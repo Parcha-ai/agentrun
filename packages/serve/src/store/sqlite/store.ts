@@ -31,6 +31,7 @@ import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evid
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, OWNED_COMPUTERS, OWNED_PAIRING_CODES, TRIGGER_HOLDS, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
+  type AgentStanding,
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type StartRefusal, type RoomTaker, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHold, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type ServedJournalReads, type UpdatedRun,
@@ -2505,6 +2506,51 @@ class SqliteStore implements Store, LeaseStore {
           agentId,
         );
         return { count: Number(row?.count ?? 0), live: Number(row?.live ?? 0) };
+      },
+      standing: async (agentIds, { workspace } = {}) => {
+        const out = new Map<string, AgentStanding>();
+        if (agentIds.length === 0) return out;
+        const listing = readableJson(d, "runs.listing"); // its title is a run's own text
+        const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
+        // Each pending kind says when under a name of its own (run-view.ts Pending).
+        const since = `COALESCE(${pending("asked_at")}, ${pending("requested_at")}, ${pending("at")})`;
+        // Its listing's status. A run that moved since it was listed has none on its row (runs_list_moved) until it is listed
+        // again. What it last waited on still stands, unless a person stopped it; what else it was listed as does not count
+        // against its row: one a message reopened works, whatever its last turn ended as.
+        const listed = d.jsonText(listing, ["item", "status"]);
+        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
+              WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' WHEN ${listed} IN ('working', 'queued') THEN ${listed} END)`;
+        // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody.
+        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
+              WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
+        const marks = agentIds.map(() => "?").join(", ");
+        const shown = `runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL AND runs.archived_at IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}`;
+        const inWorkspace = workspace === undefined ? [] : [workspace];
+        // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and,
+        // moved since they were listed, runs_listing_behind, and each agent's newest from runs_by_agent.
+        const rows = await db.all<{ agent_id: string; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
+          `SELECT agents.id AS agent_id, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
+                  (SELECT runs.started_at FROM runs WHERE runs.agent_id = agents.id AND ${shown} ORDER BY runs.started_at DESC LIMIT 1) AS last_at
+             FROM agents LEFT JOIN (
+               SELECT agent_id, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
+                      SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
+                      MAX(CASE WHEN turn = 1 THEN id END) AS top
+                 FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
+                         FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
+                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, ${pending("kind")} AS kind, ${since} AS since
+                                 FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
+                                       UNION ALL SELECT id FROM runs WHERE listing_mark < list_mark AND list_status IS NULL) AS going
+                                      CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id
+                                WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS going_now) AS placed
+                        WHERE place IS NOT NULL) AS turned
+                GROUP BY agent_id) AS stand ON stand.agent_id = agents.id
+            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL`,
+          ...inWorkspace, ...agentIds, ...inWorkspace, ...agentIds,
+        );
+        for (const row of rows) if (row.last_at !== null) out.set(row.agent_id, {
+          asks: Number(row.asks), waiting: Number(row.waiting), working: Number(row.working), queued: Number(row.queued), lastAt: Number(row.last_at), ...(row.top === null ? {} : { top: row.top }),
+        });
+        return out;
       },
       // The rows whose listing is behind, by the three ways one falls behind, each over its own partial index.
       behind: async ({ limit, offset = 0 }) => {

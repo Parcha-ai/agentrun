@@ -107,7 +107,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
   "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
-  "listRunFiles", "readRunFile", "getRunExport",
+  "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "listAgentPanes", "setCurrent", "archiveAgent", "unarchiveAgent",
@@ -359,7 +359,7 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
-  "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
+  "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",

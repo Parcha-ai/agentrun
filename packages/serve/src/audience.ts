@@ -26,7 +26,7 @@ const CUSTOMER = [
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
   "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
-  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
+  "listRunFiles", "listRunRecordings", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
   "readRunFile", "readWorkspaceDiskFile", "registerPushDevice", "unregisterPushDevice", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
   "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",

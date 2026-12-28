@@ -13,18 +13,17 @@ posts the person's turns, while the loop runs elsewhere. A small shim on the per
 mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.355) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:
 
-- It draws each block once the block ends, with a token counter while it streams, exactly as it does with a local loop.
-  So a client is sent whole messages and no stream events: each frame is redacted whole, and no delta has to be held
-  back across pieces.
+- It is sent whole messages and no stream events, so a block is drawn once it has ended (with a local loop the CLI draws
+  the lines as they arrive): each frame is redacted whole, and no delta has to be held back across pieces.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
-- `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
-  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): refused,
-  the run's model is set at its start. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
-  reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
-  so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
+- `!command` stays in the TUI's editor in this mode and is not sent. `@file` asks the session for suggestions and sends the text
+  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
+  holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
+  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
+  reaches the agent. Esc is an `interrupt`.
 
 ## Step 1: the attach point (this package)
 
@@ -33,7 +32,7 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **History from the journal.** On joining, a client is sent the conversation as the Agent SDK's messages, read from the
   transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only
   (a message taken mid-turn as the user message it was, and a prompt a recovery message carried under its submission's
-  id, as it went live), the latest 4 MiB of them whole. The latest messages sent live
+  id, as it went live), the latest 128 KB of them (whole messages; a tool result over 4,000 characters is given as its size only). The latest messages sent live
   follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
   client that attaches between turns starts nothing. Nothing else reaches a client before its history.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
@@ -48,8 +47,20 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
   turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
-  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it. Every
-  other control request is refused in words, to that client alone; nothing a client sends reaches the CLI.
+  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it.
+- **Stopping a background command.** `x` on a command in the terminal's list (`/bashes`) is a `stop_task` with the run's
+  own number for it, taken through the door's `stopTask`: whoever may stop the turn may, and a person who may not attach
+  cannot. It ends that one command as the run's end ends each (TERM, then KILL 3 s later), and a turn in flight goes on.
+  The model is told once: `stopped by the person at the terminal`, or, when the command ended by itself first (or ended
+  with a code of its own after the signal), that end, and the terminal reads that it had ended already. A sub-agent in
+  the same list, and any id the run has no command under, is refused in one sentence. With a door that has no
+  `stopTask`, the terminal is told to ask the agent.
+- **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
+  context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
+  files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
+  next answer. With a `detail` (`/memory`) it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
+  other control request but `interrupt` and `stop_task` is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
+  on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
   exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
 
@@ -58,13 +69,17 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now and
-  its result has not been sent. The latest 128 KB, a tool result past 4,000 characters as its size alone.
+- `{"history": [...], "open": bool, "again"?: true, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn
+  runs now and its result has not been sent. `again`: this server takes a `user` message sent a second time. The latest
+  128 KB, a tool result past 4,000 characters as its size alone.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
-Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the payload is a `user` message, a
-`control_request`, or (later, for the run's asks) a `control_response`.
+Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`
+message, a `control_request`, or (later, for the run's asks) a `control_response`. `again`: the client sent this `user`
+message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
+is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
+as a first one is, and it does not open a run that has ended.
 
 ## Step 2: the host (`packages/serve`)
 
@@ -77,13 +92,13 @@ Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the
   held value runs across goes as no history, with an error saying so. A message the redactor leaves no longer JSON, or
   one past 4 MiB, goes in its shape with its words withheld; an answer the client waits on goes as an error under its
   request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
-- **In.** `{"event", "ack"}` alone, its event a `user` turn (with an ack) or a `control_request`; any other event is
-  refused under its ack, anything else dropped. At most 256 acks of one client wait at once, and an ack still waiting
-  is refused again.
+- **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
+  ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
+  client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
-  keep theirs. The hub refuses `set_model` and every other request but `interrupt` in words for the person at the
-  terminal.
+  keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage` and `list_models`, and refuses `set_model`
+  and every other control request in words for the person at the terminal.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to

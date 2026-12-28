@@ -505,6 +505,8 @@ export class Children {
   /** A notification of thread `id`'s own. */
   note(id: string, n: RpcNotification): void {
     const p = n.params ?? {};
+    // A script's row waits for the thread's own words before it (code-mode.ts note), in the order they go out.
+    if (n.method === 'turn/completed' || p.item?.type === 'agentMessage') void this.after(id, (child) => child.code.note(n));
     if (n.method === 'turn/started') {
       this.turns.set(id, String(p.turn?.id ?? ''));
       this.given.delete(id);
@@ -699,6 +701,11 @@ export class Children {
     await deps.guard(synced());
     for (const [threadId, turn] of turns) deps.journal.append(TURN_STREAM, { threadId, turn, told: true });
     await deps.guard(deps.journal.flush());
+  }
+
+  /** The session's turn is over: no script's row waits for its thread's words any longer. */
+  wordsOver(): void {
+    for (const child of this.known.values()) child.code.wordsOver();
   }
 
   /** The session's turn ended: what a restart armed was for it alone. */

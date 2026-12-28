@@ -77,6 +77,40 @@ async function opencodeServe(t, gw) {
   return { api, standIn, data };
 }
 
+test("opencode keeps the original model on a follow-up and uses the edited model on a new run", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  gw.release();
+  const { api } = await opencodeServe(t, gw);
+  const firstModel = "openai/gpt-6.1-sol";
+  const nextModel = "openai/gpt-6-luna";
+  const original = agent("named", { harness: "opencode", model: firstModel });
+  const created = await api("POST", "/agents", original);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const models = () => gw.seen.map(({ body }) => body.model);
+  const start = async () => {
+    const run = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    const { after } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+    return { id, after };
+  };
+
+  const { id, after } = await start();
+  assert.deepEqual(models(), [firstModel]);
+
+  const { version: _, ...definition } = original.definition;
+  const edit = await api("PUT", "/agents/named/definition", { definition: { ...definition, model: nextModel } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.body));
+  const message = await api("POST", `/runs/${id}/messages`, { content: "Say it again." });
+  assert.equal(message.status, 202, JSON.stringify(message.body));
+  await follow(api, id, ["completed"], { after, deadlineMs: 60_000 });
+  assert.deepEqual(models(), [firstModel, firstModel]);
+
+  const fresh = await start();
+  assert.notEqual(fresh.id, id);
+  assert.deepEqual(models(), [firstModel, firstModel, nextModel]);
+});
+
 test("an opencode run whose cap can't cover one request's least pauses before anything reaches the gateway, as every harness does: input_required, waiting on its cap, at $0, in plain words", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
   gw.release();

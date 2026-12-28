@@ -70,12 +70,23 @@ export async function within(promise, what, ms = 5_000) {
   }
 }
 
-export async function until(check, what, ms = 5_000) {
+export async function until(check, what, ms = 5_000, report) {
   const deadline = Date.now() + ms;
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() > deadline) throw new Error(`not within ${ms} ms: ${what}`);
+    if (Date.now() > deadline) {
+      let message = `not within ${ms} ms: ${what}`;
+      if (report) {
+        try {
+          const details = JSON.stringify(await report());
+          if (details !== undefined) message += ` ${details.slice(0, 1_000)}`;
+        } catch {
+          // A failed diagnostic must leave the timeout intact.
+        }
+      }
+      throw new Error(message);
+    }
     await sleep(5);
   }
 }

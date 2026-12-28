@@ -107,6 +107,8 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/workflows\/validate$/, name: "validateWorkflow" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/pause$/, name: "pauseRun" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/resume$/, name: "resumeRun" },
+  // A run's computer by its kind, and the videos recorded of it (run-recordings-read.ts): the run read's, without the rest.
+  { method: "GET", pattern: /^\/runs\/([^/]+)\/recordings$/, name: "listRunRecordings" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/files$/, name: "listRunFiles" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/browser$/, name: "getRunBrowser" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/browser\/hand-back$/, name: "handBackRunBrowser" },

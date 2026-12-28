@@ -10,6 +10,91 @@ export type Agent = {
   runs: {
     count: number;
     live: number;
+    asks?: number;
+    waiting?: number;
+    working?: number;
+    queued?: number;
+    last_at?: string | null;
+    top?: {
+      run_id: Id;
+      title: string;
+      status: RunStatus;
+      pending: {
+        kind: "question";
+        question: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at: string;
+        expires_at?: string;
+      } | {
+        kind: "approval";
+        id: string;
+        tool: string;
+        call_id: string;
+        args_preview: string;
+        summary?: string;
+        asks_because?: string;
+        child?: string;
+        requested_at: string;
+        price?: number | "not metered" | "priced by usage";
+        destructive?: true;
+      } | {
+        kind: "budget";
+        limit?: "user" | "guard";
+        cap_usd: number;
+        spent_usd?: number;
+        held_usd?: number;
+        needs_usd?: number;
+        least_cap_usd?: number;
+        suggested_cap_usd?: number;
+        allowance?: {
+          provider: string | null;
+          allowance_left_usd: number | null;
+          pool_left_usd: number;
+        };
+        said: string;
+        at: string;
+        node?: string | null;
+      } | {
+        kind: "browser";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "computer";
+        computer: "desktop" | "phone";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "stopped";
+        reason?: string;
+        message?: string;
+        plan_limit?: {
+          limit?: string;
+          status: "allowed" | "allowed_warning" | "rejected";
+          used_percent?: number;
+          resets_at?: string;
+        };
+      } | {
+        kind: "model_key_spent";
+        said: string;
+        at: string;
+      } | null;
+    } | null;
   };
   region: string;
   home_etag: string;
@@ -361,6 +446,8 @@ export type SecretMeta = {
   changed_at: string | null;
 };
 
+export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+
 export type InputIssue = {
   field: string;
   reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
@@ -705,8 +792,6 @@ export type RunSummary = {
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
-
-export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
 
 export type RunState = "working" | "waiting" | "idle";
 
@@ -1449,6 +1534,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
@@ -1485,6 +1571,7 @@ export type QuestionAnswerCreate = {
     text?: string;
     note?: string;
   }>;
+  file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
@@ -1776,6 +1863,10 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_result_cut?: {
+    kept: number;
+    whole: number;
+  };
   tool_result_text?: string | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
@@ -2040,6 +2131,7 @@ export type Features = {
     kill: boolean;
     pause_workflow_runs?: boolean;
     graph?: boolean;
+    recordings?: boolean;
     list?: boolean;
     kinds?: Array<"agentic" | "workflow">;
   };
@@ -2048,6 +2140,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    files?: boolean;
     durable_after_message?: boolean;
     durable_answer?: boolean;
     durable_follow_up?: boolean;
@@ -7403,6 +7496,21 @@ export interface ReadRunFileParams {
   Range?: string;
 }
 
+/** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+export type ListRunRecordingsResponse = {
+  run_id: string;
+  computer: {
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+  } | null;
+  recordings: Array<{
+    path: string;
+    computer: string;
+    seconds: number;
+    bytes: number;
+    finished: boolean;
+  }>;
+};
+
 /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
 export interface ResumeRunParams {
   "Idempotency-Key"?: string;
@@ -10307,6 +10415,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  listRunRecordings: {"method":"GET","path":"/runs/{run_id}/recordings","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10779,6 +10888,8 @@ export function resources(call: Call) {
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
+      /** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+      recordings: (runId: string, options?: RequestOptions): Promise<ListRunRecordingsResponse> => call("listRunRecordings", [runId], undefined, undefined, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */

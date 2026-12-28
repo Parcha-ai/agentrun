@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 import { scratch } from "./support.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -352,6 +353,57 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
   const scriptImports = [...new Set((await withImports("scripts/build-console.mjs")).concat(imported.filter((path) => path.startsWith("scripts/"))))].sort();
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), scriptImports, "so the stage copies the scripts the build and console import, and no other");
+});
+
+const CODE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+/** The code files at and under a context path, installed dependencies, build output and the console's e2e folder aside
+ *  (the console's build reads none of the three). */
+async function codeFiles(path) {
+  const under = await readdir(join(ROOT, path), { recursive: true, withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+  const files = under ? under.filter((entry) => entry.isFile()).map((entry) => relative(ROOT, join(entry.parentPath, entry.name))) : [path];
+  return files.filter((file) => CODE_FILE.test(file) && !/(?:^|\/)(?:node_modules|dist)\/|^apps\/console\/e2e\//.test(file));
+}
+/** The files a relative import reads, as paths from the root: the file it names, or the source TypeScript reads for that
+ *  name, and the declarations beside a script. None when nothing on disk answers to the name. */
+function filesImported(from, spec) {
+  const named = relative(ROOT, resolve(ROOT, dirname(from), spec.replace(/\?.*$/, "")));
+  const isFile = (path) => statSync(join(ROOT, path), { throwIfNoEntry: false })?.isFile() === true;
+  const script = /\.([cm]?)jsx?$/.exec(named);
+  if (script) {
+    const stem = named.slice(0, script.index);
+    const read = [named, `${stem}.d.${script[1]}ts`].filter(isFile);
+    return read.length ? read : [`${stem}.${script[1]}ts`, `${stem}.tsx`].filter(isFile).slice(0, 1);
+  }
+  return ["", ".ts", ".tsx", ".d.ts", ".js", ".mjs", ".json", "/index.ts", "/index.tsx", "/index.js"].map((end) => named + end).filter(isFile).slice(0, 1);
+}
+
+test("every file the console stage's files import by a relative path, types too, followed through, is one the stage copies", async () => {
+  const sources = copiedPaths(stageOf(await readFile(DOCKERFILE, "utf8"), "console")).map((path) => path.replace(/\/$/, ""));
+  const copied = (path) => sources.some((source) => path === source || path.startsWith(`${source}/`));
+  const queue = (await Promise.all(sources.map(codeFiles))).flat();
+  const seen = new Set(queue);
+  assert.ok(seen.has("apps/console/src/main.tsx") && seen.has("packages/serve/src/tool-names.ts"), "the stage's files are read");
+  const missing = [];
+  for (const file of queue) {
+    const { importedFiles, referencedFiles } = ts.preProcessFile(await readFile(join(ROOT, file), "utf8"), true, true);
+    const specs = [...importedFiles.map(({ fileName }) => fileName).filter((spec) => /^\.\.?(?:\/|$)/.test(spec)), ...referencedFiles.map(({ fileName }) => fileName)];
+    for (const spec of specs) {
+      if (file.startsWith("apps/console/") && rawInTest(file.slice("apps/console/".length), spec)) continue;
+      const targets = filesImported(file, spec);
+      if (!targets.length) missing.push(`${file} imports ${spec}, which names no file`);
+      for (const target of targets) {
+        if (!copied(target)) missing.push(`${target}, which ${file} imports`);
+        else if (CODE_FILE.test(target) && !seen.has(target)) {
+          seen.add(target);
+          queue.push(target);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, [], `the console stage of packages/serve/docker/Dockerfile copies every file its files import; it lacks:\n${missing.join("\n")}`);
 });
 
 test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {

@@ -4940,6 +4940,28 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "recordings"
+    ],
+    "operationId": "listRunRecordings",
+    "method": "GET",
+    "path": "/runs/{run_id}/recordings",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A run's computer, by kind, and the videos recorded of it"
+  },
+  {
+    "command": [
+      "runs",
       "resume"
     ],
     "operationId": "resumeRun",

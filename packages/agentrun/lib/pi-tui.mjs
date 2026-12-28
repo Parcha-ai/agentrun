@@ -20,7 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import { RUN_PAUSED, wokenOf } from "./pane.mjs";
-import { inert } from "./run-line.mjs";
+import { inert, inertPlain } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
 export const CWD = "/workspace";
@@ -33,7 +33,7 @@ const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. 
 export function parkOf(answer) {
   if (answer?.idle_paused === true) return { park: "paused" };
   if (answer?.status === "completed") {
-    const text = typeof answer.result?.final_answer === "string" ? answer.result.final_answer : undefined;
+    const text = typeof answer.result?.final_answer === "string" ? inert(answer.result.final_answer) : undefined;
     return { park: "completed", notice: COMPLETED_NOTICE, ...(text ? { answer: text } : {}) };
   }
   if (answer?.pending?.kind === "question") {
@@ -64,7 +64,7 @@ const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
 
-export { inert };
+export { inert, inertPlain };
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {
@@ -277,7 +277,7 @@ export class PiScreen {
     this.status = new T.Text("", 1, 0);
     this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
-    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inert(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
 
     /** The conversation's model, as the history named it. */
     this.model = undefined;
@@ -357,9 +357,9 @@ export class PiScreen {
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
    *  have taken) is said again once one is: the history clears the chat. */
-  say(said, kind = "info") {
-    // Cut as a frame is: the words may be the dial's (an error it threw, a phase), not this file's own.
-    const text = inert(String(said));
+  say(said, kind = "info", cut = inertPlain) {
+    // Cut as a name or refusal is: the words may be the dial's (an error it threw, a phase), not this file's own.
+    const text = cut(String(said));
     if (kind === "error" && !this.synced) this.held.push(text);
     this.chat.addChild(new T.Spacer(1));
     this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
@@ -367,6 +367,9 @@ export class PiScreen {
   }
 
   get asleep() { return this.park !== undefined; }
+  /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
+   *  send of it got no answer, so the run may have it. */
+  keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
   restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
 
   /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
@@ -409,7 +412,7 @@ export class PiScreen {
     // it reads as the last one did.
     if (sent && this.sending) this.addMessage({ role: "user", content: this.sending }), (this.sending = undefined), (this.lastAnswer = "");
     if (blocked && this.queued) this.restore(this.queued.text), (this.queued = undefined);
-    this.link = inert(String(link));
+    this.link = inertPlain(link);
     this.drawFooter();
   }
 
@@ -452,7 +455,8 @@ export class PiScreen {
     this.queued = undefined;
     this.background = 0;
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
-    if (!same && notice) this.say(notice);
+    // A question is the run's own words: its joiners stay, as in a message.
+    if (!same && notice) this.say(notice, "info", inert);
     this.drawStatus();
   }
 
@@ -477,6 +481,7 @@ export class PiScreen {
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
+    if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
@@ -494,7 +499,8 @@ export class PiScreen {
 
   tool(name, id, args) {
     // No image of a result is drawn: its bytes would be decoded here and written to the terminal in its image protocol.
-    const component = new P.ToolExecutionComponent(name, id, args, { showImages: false }, this.definitions.get(name), this.ui, CWD);
+    const plainName = typeof name === "string" ? inertPlain(name) : name;
+    const component = new P.ToolExecutionComponent(plainName, id, args, { showImages: false }, this.definitions.get(plainName), this.ui, CWD);
     component.setExpanded(this.expanded);
     this.chat.addChild(component);
     this.tools.set(id, component);
@@ -521,7 +527,7 @@ export class PiScreen {
     this.blocked = false;
     this.sending = undefined;
     this.working = frame.open === true;
-    this.model = typeof frame.model === "string" ? frame.model : undefined;
+    this.model = typeof frame.model === "string" ? inertPlain(frame.model) : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
     this.background = 0;
     if (typeof frame.error === "string") this.say(frame.error, "error");
@@ -698,6 +704,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   pausing?.({
     asleep: () => screen.asleep,
     told: (line) => screen.say(line, "error"),
+    keeping: (line, lost) => screen.keep(line, lost),
     looking: () => {
       const at = turn;
       return (answer) => {
@@ -804,5 +811,5 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued ? { unsent: true } : {}), ...(screen.sending ? { unsure: true } : {}) };
+  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

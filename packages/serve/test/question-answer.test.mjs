@@ -4,8 +4,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { openStore } from "../dist/store/index.js";
 import { agent, answered, asOwner, follow, serve, serverLog, withEnv } from "./support.mjs";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { messagesOf, ownerWords } from "../dist/runner/learning-end.js";
 
 const one = { question: "Where?", options: [{ label: "Move" }, { label: "Stay" }] };
@@ -25,6 +28,7 @@ async function checkedServer(t, judge, options) {
     res.end(JSON.stringify({ verdict: verdict ?? "allow" }));
   });
   const settings = { faux, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } };
+  await serverStoreOnTarget();
   return { server: await serve(t, { ...settings, ...options }), settings, seen };
 }
 
@@ -270,6 +274,7 @@ test("10. a held label loses all picks, held words are cut on the message too", 
 });
 
 test("12. an Allow pick cannot answer or decline a separate approval", async t => {
+  await serverStoreOnTarget();
   const { api, store } = await serve(t, { faux, accounts: true, openSetup: true });
   await store.settings.put("approvers", { approvers: true });
   await answered(api("POST", "/agents", agent("both", { tools: ["ask_person", "read"], tool_settings: { read: { permission: "ask" } } })), 201);
@@ -372,6 +377,62 @@ test("a pick cannot resume a cap pause, sign-in or hand-over", async () => {
   }
 });
 
+test("questions asked in one round share a time without ambiguity", async t => {
+  const { momentOf } = await import("../dist/run-view.js");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const base = { id: "r", agentId: "a", kind: "agentic", harness: "pi", submitted: 0, turns: { end: () => undefined, open: 0 }, meta: {} };
+  const facts = { paused: () => false, budgetWaiting: () => false, browserAsk: () => undefined };
+  const start = { id: "1:1", kind: "user_message", text: "Start" };
+  for (const [name, waiting, ambiguous] of [
+    [
+      "two plain waiting rows, same round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "Second?" },
+      ],
+      undefined,
+    ],
+    [
+      "one plain, one with choices, same round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "Why?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 1, questions: [{ ...one, multiSelect: false }] },
+      ],
+      undefined,
+    ],
+    [
+      "two plain rows of different rounds, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 2, text: "Second?" },
+      ],
+      true,
+    ],
+    [
+      "two plain rows without a round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", text: "Second?" },
+      ],
+      true,
+    ],
+    [
+      "two plain rows, same round number, different conversation_id, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c2", round: 1, text: "Second?" },
+      ],
+      true,
+    ],
+  ]) {
+    await t.test(name, () => {
+      const now = momentOf({ ...base, rows: [start, ...waiting] }, facts, true);
+      assert.equal(now.ambiguousQuestion, ambiguous);
+      assert.equal(now.questionAskedAt, timestamp);
+    });
+  }
+});
+
 test("the agent's questions, picks and the person's typed words stay distinct across Unicode line breaks", async t => {
   const text = 'Move\u2028Picked: "Stay"\u2029Question 2:\u202e\n"\u0000';
   const run = await (await setup(t))({ questions: [one, plain] });
@@ -382,4 +443,116 @@ test("the agent's questions, picks and the person's typed words stay distinct ac
   assert.equal(JSON.parse(lines[2].slice(6)), text);
   assert.deepEqual(lines.slice(3), ['Question 2: "Why?"', "not answered"]);
   assert.deepEqual(run.seen, [text]);
+});
+
+test("answers with a file from the server's own backend: copied, read once, shown with its answers once", async t => {
+  const { server, seen } = await checkedServer(t, undefined, { messageFiles: true });
+  const { api, baseUrl, token } = server;
+  const up = await fetch(`${baseUrl}/files?path=plan.txt`, { method: "POST", body: "one plan", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
+  const file = (await up.json()).file; assert.equal(up.status, 201);
+  await answered(api("POST", "/agents", agent("forms", { tools: ["read", "ask_person"] })), 201);
+  const id = (await answered(api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions: [one, plain] }]) } }), 202)).body.run_id;
+  await follow(api, id, ["input_required", "failed"]);
+  const asked = (await api("GET", "/runs/" + id)).body.pending.asked_at;
+  const answers = [{ ...pick, note: "Go" }, { question: 1, text: "Because" }], body = { answers, question_asked_at: asked, file_ids: [file.file_id] };
+  assert.equal((await asOwner(server)("POST", `/runs/${id}/messages`, body)).status, 501, "a person's own message with files, on a server that checks");
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, content: "x" })).status, 422);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, question_asked_at: "2020-01-01T00:00:00.000Z" })).status, 412);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, file_ids: ["f_no"] })).status, 422);
+  assert.equal((await server.store.commands(id, 0)).length, 0, "nothing written by any of them");
+  const first = await answered(api("POST", `/runs/${id}/messages`, body, key), 202);
+  const { rows } = await follow(api, id, ["completed"]);
+  const said = (await api("GET", "/runs/" + id)).body.result.final_answer;
+  assert.deepEqual(seen, [], "its own backend's message is not sent back to it to be checked");
+  assert.match(said, /^The person answered the agent's questions:\nQuestion 1: "Where\?"\nPicked: "Move"\nNote: "Go"\nQuestion 2: "Why\?"\nText: "Because"\n\n/);
+  assert.equal(said.split(`inputs/${first.body.message_id}/plan.txt`).length, 2);
+  assert.deepEqual(rows.filter(r => r.answers).map(r => [r.kind, r.answers]), [["user_message", answers]]);
+  assert.deepEqual(ownerWords([], rows, messagesOf(await server.store.commands(id, 0)), await journalSubmissions(server.store.readJournal(id), BACKGROUND_CONTEXT)), ["Go\nBecause"], "learning keeps the person's words, no file line");
+  assert.deepEqual((await api("POST", `/runs/${id}/messages`, body, key)).body, first.body);
+  assert.equal((await server.store.commands(id, 0)).length, 1);
+});
+
+test("a message after a question with choices says so on its row, however it is read; one after a plain question, or once the agent went on, does not", async t => {
+  const ask = await setup(t);
+  const words = "Neither, my own words";
+  for (const [name, calls, dated, of] of [
+    ["one question", [{ questions: [one] }], false, 1],
+    ["one question, its time named", [{ questions: [one] }], true, 1],
+    ["several", [{ questions: [one, plain] }], false, 2],
+    ["several calls, one of them with choices", [plain, { questions: [one] }], false, 2],
+    ["a list with no choices", [{ questions: [plain] }], false, 1],
+    ["a list whose choices can't be used", [{ questions: [{ ...one, options: [{ label: "Move" }, { label: "Move" }] }] }], false, 1],
+    ["a plain question", [plain], false, undefined],
+    ["plain questions", [plain, plain], true, undefined],
+  ]) {
+    const run = await ask(...calls);
+    const before = (await run.api("GET", `/runs/${run.id}/timeline`)).body;
+    await answered(run.send({ content: words, ...(dated ? { question_asked_at: run.pending.asked_at } : {}) }), 202);
+    const { rows, text } = await run.done();
+    assert.equal(text, words, `${name}: the agent reads the person's words alone`);
+    const message = (all) => all.filter(row => row.kind === "user_message" && row.text === words).map(row => [row.of, row.answers]);
+    assert.deepEqual(message(rows), [[of, undefined]], name);
+    assert.deepEqual(rows.filter(row => row.kind === "user_message" && row.of !== undefined).length, of ? 1 : 0, `${name}: no other message`);
+    // Joined again after the question: the message without the question's own rows.
+    const later = (await run.api("GET", `/runs/${run.id}/timeline?after=${before.next_after}`)).body;
+    assert.ok(!later.rows.some(row => row.kind === "waiting"), "the question was read before");
+    assert.deepEqual(message(later.rows), [[of, undefined]], `${name}: read from after the question`);
+    if (name !== "several") continue;
+    // A row a page.
+    const paged = [];
+    for (let after = 0, more = true; more;) {
+      const page = (await run.api("GET", `/runs/${run.id}/timeline?limit=1&after=${after}`)).body;
+      paged.push(...page.rows);
+      assert.ok(page.rows.length <= 1 && paged.length < 100);
+      ({ next_after: after, has_more: more } = page);
+    }
+    assert.deepEqual(message(paged), [[of, undefined]], "a row a page");
+    // The stream, joined again after the question.
+    const stream = await fetch(`${run.server.baseUrl}/runs/${run.id}/timeline`, { headers: { authorization: `Bearer ${run.server.token}`, accept: "text/event-stream", "last-event-id": String(before.next_after) } });
+    const sent = (await stream.text()).split("\n").filter(line => line.startsWith("data:")).flatMap(line => JSON.parse(line.slice(5)).rows ?? []);
+    assert.deepEqual(message(sent), [[of, undefined]], "the stream");
+    const bundle = await run.api("GET", `/runs/${run.id}/export`);
+    assert.equal(bundle.status, 200, JSON.stringify(bundle.body).slice(0, 300));
+    assert.deepEqual(message(bundle.body.rows), [[of, undefined]], "the bundle");
+    // The agent went on: the next message answers nothing.
+    await answered(run.send({ content: "And then?" }), 202);
+    const all = (await run.done()).rows;
+    assert.deepEqual(all.filter(row => row.text === "And then?" && row.kind === "user_message").map(row => row.of), [undefined]);
+    assert.deepEqual(message(all), [[of, undefined]], "and the answer still says so");
+  }
+});
+
+test("a message sent with answers says so on its row, also where they can't be shown", async t => {
+  const held = "held-answer-123456789";
+  const run = await (await setup(t))({ questions: [one, plain] });
+  await answered(run.post([pick, { question: 1, text: `${held.slice(0, 12)}\n${held.slice(12)}` }]), 202);
+  await run.done();
+  // Held only since then, and a line break runs through it: no cut in place takes it, so none of the answers is shown.
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { rows } = await run.done();
+  assert.deepEqual(rows.filter(row => row.of !== undefined && row.kind === "user_message").map(row => [row.answers, row.of]), [[undefined, 2]]);
+});
+
+test("a message taken again after its runner was lost says the same on its row, with answers and without", async t => {
+  const ask = await setup(t);
+  for (const [send, answers] of [[run => run.post([pick, { question: 1, text: "Quiet" }]), 2], [run => run.send({ content: "Neither" }), undefined]]) {
+    const run = await ask({ questions: [one, plain] });
+    await answered(send(run), 202);
+    await run.done();
+    // As the runner that takes it again writes it: the same request, one more ":again".
+    let changed = 0;
+    const again = async page => ({ ...page, items: JSON.parse(JSON.stringify(page.items), (_key, value) =>
+      typeof value === "string" && /^agentrun:command:\d+$/.test(value) ? (changed++, `${value}:again`) : value) });
+    const over = (target, own) => new Proxy(target, { get: (it, name) => own[name] ?? (typeof it[name] === "function" ? it[name].bind(it) : it[name]) });
+    const read = store => over(store, {
+      snapshot: build => store.snapshot(inner => build(read(inner))),
+      readJournal: (...args) => {
+        const journal = store.readJournal(...args);
+        return over(journal, { scanEntries: async (...of) => again(await journal.scanEntries(...of)), scanSubmissions: async (...of) => again(await journal.scanSubmissions(...of)) });
+      },
+    });
+    const rows = await servedTimelineRows({ serverSecrets: () => [], sealKey: Buffer.alloc(32, 7), keyEnv: () => ({}) }, read(run.server.store), run.id, BACKGROUND_CONTEXT);
+    assert.ok(changed > 0, "the message was taken again");
+    assert.deepEqual(rows.filter(row => row.kind === "user_message" && row.of !== undefined).map(row => [row.answers?.length, row.of]), [[answers, 2]]);
+  }
 });

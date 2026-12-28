@@ -675,6 +675,8 @@ export type RunTools = {
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
    *  may share the run's folder with a later claim). Not given, an answer other than true or a throw: nothing is swept. */
   settleProject(options?: { readonly sweep?: () => boolean | Promise<boolean> }): Promise<readonly string[]>;
+  /** How many running background commands were ended with this run so far (in `settleProject` and `end`). */
+  backgroundEnded(): number;
 };
 
 /** Whether a sweep's `sweep` (RunTools.end, settleProject) answers true, asked now, once the run's background processes
@@ -701,6 +703,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     ...(computer?.kind === "embedded" && { wasm: deviceOffer(computer) }),
   });
   const kindTools = registry.list().map((def) => def.name).filter((name) => COMPUTER_BINDINGS.has(name));
+  let endedBackground = 0;
   return {
     workspace: run.workspace,
     filed: run.filed,
@@ -717,16 +720,17 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
       const search = grep && names.includes("read") && !names.includes("grep");
       return bindTools(run, registry, search ? [...names, "grep"] : names, options);
     },
+    backgroundEnded: () => endedBackground,
     async settleProject(settleOptions) {
       const before = await run.hands.processes?.list() ?? [];
-      await endBackground(run.hands);
+      endedBackground += await endBackground(run.hands);
       if ((await run.hands.processes?.list() ?? []).some(process => process.running)) throw new Error("Project processes have not settled.");
       await run.sweep(() => stillSaid(settleOptions?.sweep));
       return before.filter(process => process.argv[3] === "agentrun-background" && /^[1-9][0-9]*$/.test(process.argv[4] ?? "")).map(process => `background/${process.argv[4]}/output.log`);
     },
     async end(endOptions) {
       run.ending(options.endCut?.());
-      await endBackground(run.hands);
+      endedBackground += await endBackground(run.hands);
       // Asked only now: a claim lost while its background processes were ending is seen.
       await run.sweep(() => stillSaid(endOptions?.sweep));
     },

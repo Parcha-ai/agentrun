@@ -122,6 +122,10 @@ export interface ClaimIdentity {
   readonly epoch: number;
   readonly server: string;
   readonly startedAt: number;
+  /** Which sandbox this start is within the same claim after the first (0 or absent: the first). A later sandbox in
+   *  one claim gets its own create request (`...#again-<n>`) so a provider that refuses a spent request id serves it;
+   *  its labels stay the claim's own. */
+  readonly again?: number;
 }
 
 /** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
@@ -288,6 +292,8 @@ export interface ComputerForClaimDeps {
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
   readonly onLost?: (words: string) => void;
+  /** Ends the run's background commands when the sandbox is lost. */
+  readonly onSandboxLost?: () => void;
   /** The most new sandboxes the claim starts in place of ones its provider lost mid-run (lostAware); the next loss past
    *  them ends the run, code computer_unavailable. Default LOST_RECREATES (2). */
   readonly recreates?: number;
@@ -508,7 +514,10 @@ const noop = async (): Promise<void> => {};
 export const claimRequestId = (claim: ClaimIdentity): string => {
   if (typeof claim.server !== "string" || !/^[0-9a-f]{12}$/.test(claim.server)) throw new TypeError(`a claim's server must be this server's id (12 hex digits), not ${JSON.stringify(claim.server)}`);
   if (!Number.isSafeInteger(claim.startedAt) || claim.startedAt < 0) throw new TypeError(`a claim's startedAt must be its run's start in whole milliseconds, not ${JSON.stringify(claim.startedAt)}`);
-  return `${claim.server}:${claim.startedAt}:${claim.runId}#${claim.epoch}`;
+  const base = `${claim.server}:${claim.startedAt}:${claim.runId}#${claim.epoch}`;
+  if (claim.again === undefined || claim.again === 0) return base;
+  if (!Number.isSafeInteger(claim.again) || claim.again < 0) throw new TypeError(`a claim's again must be a non-negative integer, not ${JSON.stringify(claim.again)}`);
+  return `${base}#again-${claim.again}`;
 };
 
 /** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count. */
@@ -1395,6 +1404,7 @@ type Renewal = {
   words(error: unknown): string;
   /** Told once per loss, its words serve's (ComputerForClaimDeps.onLost). */
   lost?(words: string): void;
+  sandboxLost?(): void;
   /** Whether a lost one is replaced. A desktop or a phone is waited for as a sandbox is, and never replaced: a new
    *  one has none of its windows and logins, so once it is lost every later call answers so and the run goes on without
    *  it. */
@@ -1565,6 +1575,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     if (own !== undefined) renewal.note(connectionLostWords(missing(own)));
     else if (renewal.copies) renewal.note(FILES_MAY_MISS);
     renewal.lost?.(words);
+    renewal.sandboxLost?.();
     await renewal.untimed(held).catch(() => undefined);
     // Given up with no word of what became of it: it may run on, so it goes now, not at the next call. One that is not
     // replaced has no next call to let it go, whatever its provider said of it.
@@ -1579,7 +1590,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  has gone on without it. `told`: a call of the run's was answered that it was cut, never yet that it was lost. */
   type Cut = { readonly held: ProviderComputer; readonly stop: AbortController; readonly done: Promise<boolean>; told: "nothing" | "cut" | "lost" };
   /** A call was answered `how` of `one`. An answer nobody reads tells nobody: the next tool call is told then. Outside the
-   *  run's tool calls only a caller that asked to hear of a loss reads it (ComputerForClaimDeps.onLost). */
+   *  run's tool calls only a pane reads the loss itself (ComputerForClaimDeps.onLost). */
   const tell = (one: Cut | undefined, how: "cut" | "lost"): void => {
     if (one && one.told !== "lost" && answerRead(renewal.lost !== undefined)) one.told = how;
   };
@@ -2568,6 +2579,7 @@ export async function computerForClaim(
     said: (error, site) => providerFailed(error, { provider: entry.label, kind, site }, { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }).words,
     words: (error) => providerErrorWords(error, { provider: entry.label, kind }).words,
     ...(deps.onLost ? { lost: deps.onLost } : {}),
+    ...(deps.onSandboxLost ? { sandboxLost: deps.onSandboxLost } : {}),
     bounds: deps.reconnect ?? RECONNECT,
     copies: folder === "sync",
     ...(deps.signal ? { signal: deps.signal } : {}),
@@ -3222,14 +3234,14 @@ export async function computerForClaim(
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
       if (finalTaken && finalTaken.answered !== "ok") return undefined;
-      // A synced folder's own sync at the keep (what was written since its final sync landed; `final` is a synced
-      // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
-      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
+      // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
+      // (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the computer goes as at the run's end, never
+      // holding the park. An Archil mount's (its modes and links recorded,
       // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
-      if (started.final && started.sync) {
+      if (resolved.folder !== "archil" && started.final && started.sync) {
         lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
         if (lostAtKeep) {
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));

@@ -12,7 +12,7 @@ import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, until } from "./trigger-support.mjs";
+import { armed, fakeClock, until } from "./trigger-support.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
 const REPO = "acme/widgets";
@@ -44,8 +44,9 @@ async function waiting(t, { hold, until: last, desktop } = {}) {
   const answer = (event, payload) => deliver(server.baseUrl, webhookSecret, event, payload);
   const send = async (event, payload) => (await answer(event, payload)).body;
   const settle = async () => {
-    await until(() => clock.timer !== null, 30_000, "the timer is armed"); // A look under way would miss it.
-    clock.to(new Date(clock.now() + 31_000).toISOString());
+    const at = clock.now() + 31_000;
+    await armed(clock, at, 30_000); // A look under way would miss it.
+    clock.to(new Date(at).toISOString());
   };
   const told = async (n) => (await follow(api, run, ["completed"], { deadlineMs: 60_000, done: (all) => all.filter(isMessageRow).length >= n })).rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
   const quiet = async (n) => {
@@ -160,7 +161,7 @@ test("after its last time a wake hears nothing more, a push neither; what came b
   const { api, clock, wake, answer, settle, told, read } = await waiting(t, { hold, until: last });
   const before = await answer("check_run", check("unit"));
   assert.equal(before.body.firings.length, 1);
-  await until(() => clock.timer !== null, 30_000, "the timer is armed");
+  await armed(clock, Date.parse(last), 30_000);
   clock.to(last);
   const waits = async () => (await api("GET", `/triggers/${wake.id}/firings`)).body.firings.map((one) => [one.key, one.status]);
   // At its last time already, and after it: a review, a push that would take the check back, the close.

@@ -205,6 +205,13 @@ const FEATURES = { features: { tengu_remote_backend: { defaultValue: true } } };
 const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const ACK_ID = () => randomBytes(12).toString("base64url");
 const LATE = Symbol("late");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Said of a message the run may or may not have. */
+const LOST_WORDS = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+/** Said of a message typed behind one that was kept for the server's wait and then given back. */
+const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did not go in";
+/** The answers to a second sending that are no refusal: it goes again in a moment. */
+const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
 /** What the run puts above a new day's first message. */
 const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
@@ -234,7 +241,8 @@ const RENAME_MS = 50;
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
  * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
- * message. The same key twice is one message.
+ * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
+ * message is kept that long and sent once more. The same key twice is one message.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
@@ -254,6 +262,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const streams = new Set();
   const acks = new Map();
   let socket;
+  let takesAgain = false; // this connection's history said the server takes a second sending of a message
+  let typings = 0; // the messages and stops typed here
   let shut = false;
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
   // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
@@ -268,6 +278,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
+  let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
+  let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
+  let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
   // that names the day above it (DAY_LINE), and is not shown again.
@@ -370,6 +383,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       clearTimeout(lost);
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
+      takesAgain = frame.again === true;
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
@@ -501,7 +515,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       });
       clearInterval(watch);
       socket = undefined;
-      for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
+      for (const settle of acks.values()) settle({ lost: REDIAL.has(code), error: { message: LOST_WORDS } });
+      takesAgain = false;
       if (shut) return;
       asked = false;
       if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
@@ -529,6 +544,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
+      if (payload.request?.subtype === "interrupt") typings += 1;
+      if (payload.request?.subtype === "get_session_cost") {
+        push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });
+        return undefined;
+      }
       if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
       if (!sendFrame({ event: payload })) push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: "agentrun: not connected to the run" } });
       return undefined;
@@ -536,29 +556,65 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
-    if (away?.words) return sayAway(payload);
-    if (!live.length && !paused && socket?.readyState === 1) return hand(payload);
-    // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
-    // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
-    // a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = goesIn(payload);
-    if (paused) wake?.(true);
+    const mine = (typings += 1);
+    const by = Date.now() + holdMs;
+    return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
+  };
+  // A turn typed while a message is kept goes in after it, or not at all.
+  const behind = async (payload, mine, by) => {
+    held.set(payload, firstWords(payload.message?.content));
+    await keeping;
+    if (shut) return "agentrun: closed";
+    held.delete(payload);
+    return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
+  };
+  // What the TUI waits for: `handed`'s words, or, past `by`, nothing: the turn is answered, and a refusal is said then.
+  const answeredBy = async (handed, by, late) => {
     let timer;
-    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, holdMs, LATE)))]);
+    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
     clearTimeout(timer);
     if (answer !== LATE) return answer;
-    if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
+    late?.();
     void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
     return undefined;
   };
-  // A turn that waits until the run is back, or is read as ended, asking or at its cap.
-  const goesIn = async (payload) => {
-    held.set(payload, firstWords(payload.message?.content));
-    do await new Promise((resolve) => live.push(resolve));
-    while (!shut && !paused && away && !away.words);
-    if (shut) return "agentrun: closed";
-    held.delete(payload);
-    return paused ? `agentrun: the run ${atCap}` : away ? sayAway(payload, true) : hand(payload);
+  const turn = async (payload, mine, by) => {
+    if (away?.words) return answeredBy(sayAway(payload), by);
+    const now = !live.length && !paused && socket?.readyState === 1;
+    const sent = now ? await hand(payload) : undefined;
+    if (now && !sent?.lost) return sent;
+    // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
+    // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
+    // a refusal is said as a notice, with the TUI's wait for a reply ended.
+    const handed = goesIn(payload, mine, now);
+    if (paused) wake?.(true);
+    return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`));
+  };
+  // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
+  // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
+  const goesIn = async (payload, mine, again) => {
+    let busy;
+    for (let tries = 0; ; ) {
+      // Not named by `unsent` once it was sent: the run may have it.
+      held.set(payload, again ? undefined : firstWords(payload.message?.content));
+      if (busy !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(busy, redialMs * 2 ** tries++), 60_000)).unref());
+      // `takesAgain` false: the line closed during that wait, and the next history says whether it may still go.
+      if (busy === undefined || !takesAgain) {
+        do await new Promise((resolve) => live.push(resolve));
+        while (!shut && !paused && away && !away.words);
+      }
+      if (keeping) await keeping;
+      if (shut) return "agentrun: closed";
+      held.delete(payload);
+      if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
+      if (mine <= givenBack) return BEHIND_WORDS;
+      if (paused) return `agentrun: the run ${atCap}`;
+      if (away) return sayAway(payload, true);
+      const answer = await hand(payload, again);
+      if (answer?.lost) (again = true), (busy = undefined);
+      else if (answer?.busy !== undefined) busy = answer.busy;
+      else return answer;
+    }
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
   // the message an ended run goes on with.
@@ -577,9 +633,34 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const key = again ? unsure.key : payload.uuid;
     // The server refuses an answer to a question the run is past, but takes a message after an end whatever the run does
     // by now, its next question's answer too. So the run is read once more first.
-    const now = was.at ? was : await state().catch(() => ({}));
-    const { id, refused, moved, unsure: lostAnswer } = now.id === was.id && now.ended === was.ended ? await post(text, key, was) : { moved: true };
-    if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
+    const send = async () => {
+      const now = was.at ? was : await state().catch(() => ({}));
+      return now.id === was.id && now.ended === was.ended ? post(text, key, was) : { moved: true };
+    };
+    let sent = await send();
+    let settle;
+    // Not yet: kept for the wait the server names, then sent once more.
+    if (sent.ms) {
+      keeping = new Promise((resolve) => (settle = resolve));
+      doubted = again ? firstWords(payload.message?.content) : undefined;
+      held.set(payload, again ? undefined : firstWords(payload.message?.content));
+      away = { ended: was.ended };
+      note(`agentrun: ${sent.refused} ${sent.sentence}`);
+      await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
+      if (shut) return "agentrun: closed";
+      held.delete(payload);
+      doubted = undefined;
+      sent = await send();
+    }
+    const { id, moved, unsure: lostAnswer } = sent;
+    const refused = (settle && sent.words) || sent.refused;
+    if (settle) {
+      if (moved || refused) givenBack = typings;
+      keeping = undefined;
+      settle();
+    }
+    // One sent again keeps its key past a refusal for now (`about`), which says nothing of the first try.
+    if (!moved) unsure = lostAnswer || (again && sent.about) ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
       // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.
       if (moved) wake?.(false);
@@ -593,17 +674,22 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     wake?.(false);
     return undefined;
   };
-  // A turn handed to the run: undefined once its door took it, else why not.
-  const hand = async (payload) => {
+  // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ busy }` when this
+  // second sending is to wait that long; else why not.
+  const hand = async (payload, again = false) => {
     const ack = ACK_ID();
+    // The server it goes to must know it by its id too: else a second sending could be written twice.
+    const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
     if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
-      if (!sendFrame({ event: payload, ack })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
+    if (answer.lost && takes) return { lost: true };
+    if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
     if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
@@ -774,7 +860,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()]; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
@@ -786,11 +872,18 @@ const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
 const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY)$/i;
 
 /** Each file in `from` copied into the folder `to`, never over one there: a taken name is tried as `name-2.ext`, then -3.
- *  `{ saved, left }`: the names given in `to`, and the paths of those no copy was made of. */
+ *  `{ saved, left }`: the names given in `to`, and the paths of those no copy was made of (`from` itself when it can't be
+ *  read, nothing when it is gone). */
 function keepFiles(from, to) {
   const saved = [];
   const left = [];
-  for (const file of readdirSync(from, { withFileTypes: true }).filter((entry) => entry.isFile())) {
+  let files;
+  try {
+    files = readdirSync(from, { withFileTypes: true }).filter((entry) => entry.isFile());
+  } catch (error) {
+    return { saved, left: error.code === "ENOENT" ? [] : [from] };
+  }
+  for (const file of files) {
     const { name, ext } = parse(file.name);
     for (let n = 1, as = file.name; ; as = `${name}-${++n}${ext}`) {
       try {
@@ -806,13 +899,17 @@ function keepFiles(from, to) {
   return { saved, left };
 }
 
+/** The efforts the pinned CLI knows: its footer names the one in CLAUDE_CODE_EFFORT_LEVEL. */
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
  *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
- *  name, sent after the one with the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
-export function claudeLaunch(shim, { env = process.env } = {}) {
+ *  name, sent after the one with the box's folder, must change it. CLAUDE_CODE_EFFORT_LEVEL is `effort`, the run's, when the CLI knows it: the
+ *  footer names it, else its own default. Its files are written new ("wx"), never over one already there. */
+export function claudeLaunch(shim, { env = process.env, effort } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
   mkdirSync(config, { mode: 0o700 });
@@ -838,7 +935,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}) },
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}), ...(EFFORTS.includes(effort) ? { CLAUDE_CODE_EFFORT_LEVEL: effort } : {}) },
     cwd: work,
     dir,
     keep: (to) => keepFiles(work, to),

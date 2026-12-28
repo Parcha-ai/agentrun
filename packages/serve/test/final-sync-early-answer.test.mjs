@@ -451,7 +451,12 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     const inWait = async (t) => {
       const run = await started(t, { files: 400, putMs: 400, ...how });
       await until(() => run.seen.killed > 0, "the command is stopped at its limit", 60_000);
-      await sleep(8_000);
+      // The cap parks the run before the model is sent the answer; else the model is sent it, replies, and the wait begins.
+      if (why === "the cost cap") await sleep(8_000);
+      else {
+        await until(() => run.answer.at !== undefined, "the model is sent the answer", 60_000);
+        await sleep(2_000);
+      }
       assert.equal(run.answer.at === undefined, why === "the cost cap", "the model was sent the answer, but for the cap");
       assert.ok(saved(run) < run.all / 2, `${saved(run)} of ${run.all} files are in the store`);
       const states = [];

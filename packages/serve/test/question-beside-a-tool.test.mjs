@@ -2,13 +2,15 @@
 // person, showing every question it asked, and sends nothing until they answer. The same rows for every program, through
 // the real store, runner and loop, against a stand-in model on loopback.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { CODEX_SCRIPT, model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
+import { atTestEnd } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -16,6 +18,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
+const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { askPerson } = await import("../dist/tools.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { pendingOf, withAsks } = await import("../dist/run-view.js");
@@ -87,6 +90,66 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
   };
 } });
 
+function removeRun(t, dir, remove = rmSync) {
+  try {
+    remove(dir, { recursive: true, force: true });
+  } catch (error) {
+    const entries = [];
+    try {
+      for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+        const path = relative(dir, join(entry.parentPath, entry.name));
+        try {
+          const { size, mtime } = lstatSync(join(dir, path));
+          entries.push(`${JSON.stringify(path)} ${size} bytes mtime ${mtime.toISOString()}`);
+        } catch {
+          entries.push(`${JSON.stringify(path)} metadata unavailable`);
+        }
+      }
+    } catch {
+      entries.push("listing unavailable");
+    }
+    error.message += `\nremaining: ${entries.join("\n") || "none"}\nchildren: ${children()}`;
+    // node:test stops at the first thrown after-hook. Postgres already has a final cleanup queue.
+    const fail = () => { throw error; };
+    if (!atTestEnd(fail, t)) t.after(fail);
+  }
+}
+
+function children() {
+  const ps = spawnSync("ps", ["-A", "-o", "ppid=,pid=,comm="], { encoding: "utf8" });
+  if (ps.status !== 0) return "listing unavailable";
+  const names = [];
+  for (const line of ps.stdout.split("\n")) {
+    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+    if (match && Number(match[1]) === process.pid && Number(match[2]) !== ps.pid)
+      names.push(`${match[2]} ${basename(match[3])}`);
+  }
+  return names.join(", ") || "none";
+}
+
+test("a failed removal reports the late file after later cleanups run", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "question-cleanup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hooks = [];
+  const row = { after: (hook) => hooks.push(hook) };
+  let closed = false;
+  row.after(() => removeRun(row, dir, (path) => {
+    writeFileSync(join(path, "late.txt"), "private");
+    rmdirSync(path);
+  }));
+  row.after(async () => { closed = true; });
+  await assert.rejects(async () => {
+    for (const hook of hooks) await hook();
+  }, (error) => {
+    assert.equal(error.code, "ENOTEMPTY");
+    assert.equal(closed, true);
+    assert.match(error.message, /late[.]txt.*7 bytes.*mtime/);
+    assert.match(error.message, /children/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+});
+
 /** A run whose first answer makes the calls of `round`. `approval`: its writes ask a person first. `cap`: the run's cap is
  *  spent once that answer is in. `lose`: its runner can be lost (a short lease). `hang`: the first runner's writes never
  *  end; `paid`: after a paid request its provider charged. `then`: what the second request gets. `origin`: what started the run, when no person did.
@@ -95,7 +158,7 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
  *  while `here.now`. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs } = {}) {
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, copied } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -107,7 +170,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
     await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    removeRun(t, dir);
   });
   const program = round.script ? CODEX_SCRIPT : PROGRAMS[harness];
   const llm = await model(t, [round, then]);
@@ -143,6 +206,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     const createLoop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop(async (claim, run) => {
       const plain = { ...(await program.spec(given, run, deps, claim)), ...(settleMs ? { stopSettleMs: settleMs } : {}) };
       if (beside !== undefined) plain.besideQuestionMs = beside;
+      if (copied) plain.messageFiles = async (one) => (copied.push(one.body.message_id), { ...one, body: { ...one.body, text: `${one.body.text}\n\nFiles for this message:\n- ${fileOf(one.body.message_id)} (8 B)` } });
       const made = !waitsFor || n > 0 ? plain : { ...plain, gate: Object.assign(async (call, ...rest) => (await waitsFor[call.tool]?.(server), plain.gate(call, ...rest)), plain.gate) };
       const spec = !hang || n > 0 ? made : { ...made, session: { ...made.session, tools: made.session.tools.map((tool) => (tool.name === "write" ? { ...tool, call: async () => {
         if (paid) await paidRequest(parallelSearchFee(10), async () => ({ billed: true }));
@@ -178,6 +242,8 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     }, () => `${what}: ${JSON.stringify([last?.state, last?.summary, last?.runner, llm.seen.length])}`, 60_000);
   };
   const timeline = () => runTimeline(server, RUN, ctx);
+  /** The rows as a reader is served them. */
+  const served = () => servedTimelineRows({ serverSecrets: () => [], sealKey: Buffer.alloc(32, 7), keyEnv: () => ({}) }, server, RUN, ctx);
   const now = async () => ({ view: await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] }), rows: await timeline() });
   /** `until`, and past its limit the error says where the run stood: each change it saw, once a second, by its second. Kinds
    *  and ids only. */
@@ -221,9 +287,9 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       await command("stop", {});
       await until(async () => (await server.runs.get(RUN)).state === "stopped", "the run stopped", 30_000);
     },
-    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
+    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, served, usage: () => runUsageOverStore(server, RUN),
     loseRunner: (late) => (runners[0].kill(), startOne(1, late)),
-    answer: (id = "m-1", text = WORDS) => command("steer", { text, message_id: id }),
+    answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
     decide: async (kind) => {
@@ -232,6 +298,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     },
   };
 }
+const fileOf = (id) => `inputs/${id}/plan.txt`;
 const QUESTION = { alone: "Which ask-1?", both: "Which ask-1?\n\nWhich ask-2?" };
 const waits = (seen, question, calls) => assert.deepEqual([seen.state, seen.status, seen.question, seen.sent, seen.calls, seen.said], ["parked", "input_required", question, 1, calls, 0], "it waits for the person, each call finished once, nothing sent or said after");
 const goesOn = (seen, calls) => assert.deepEqual([seen.state, seen.words, seen.calls], ["ended", [0, 1], calls], "the answer is in the next request, once, and no call ran again");
@@ -464,6 +531,42 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     if (sent.length === 1) bookedOnce(record);
   });
 
+  for (const lost of [false, true]) test(`answered with a file, the other call still running${lost ? ", its runner lost then" : ""}: the agent reads the words and the file's place once`, { timeout: 120_000 }, async (t) => {
+    const copied = [];
+    const run = await open(t, harness, ["ask-1", "write-1"], { lose: lost, hang: true, copied });
+    await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
+    await run.answer("m-1", WORDS, { file_ids: ["f-1"] });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (lost) run.loseRunner();
+    else run.hung[0]();
+    await until(() => run.llm.seen.length >= 2, "the answer's request");
+    const seen = await run.look("answered with a file");
+    const record = await run.recordOf();
+    assert.deepEqual([seen.state, seen.words[0], seen.words.at(-1), seen.calls], ["ended", 0, 1, [ASKED, lost ? "write:failed" : WROTE]], "the message is there once, and no call ran again");
+    assert.ok(copied.length >= 1 && copied.every((id) => id === "m-1"), `its file copied before it was given: ${copied}`);
+    assert.equal(run.llm.seen.at(-1).split(fileOf("m-1")).length - 1, 1, "the file's place is read once");
+    assert.equal((await run.timeline()).filter((one) => one.kind === "user_message" && one.text.includes(WORDS)).length, 1, "the person sees it once");
+    assert.equal(run.hung.length, 1, "the call ran once");
+    bookedOnce(record);
+  });
+
+  for (const lost of [false, true]) test(`choices, answered in the person's own words with the other call still running${lost ? ", its runner lost then" : ""}: the message's row says so, and the next one's does not`, { timeout: 120_000 }, async (t) => {
+    const run = await open(t, harness, ["ask-choice", "write-1"], { lose: lost, hang: true });
+    await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
+    await run.answer();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (lost) run.loseRunner();
+    else run.hung[0]();
+    await until(() => run.llm.seen.length >= 2, "the answer's request");
+    await run.look("answered");
+    const said = async () => (await run.served()).filter((row) => row.kind === "user_message" && row.text?.includes(WORDS));
+    const first = await said();
+    assert.ok(first.length >= 1 && first.every((row) => row.of === 1 && row.answers === undefined), JSON.stringify(first.map((row) => [row.id, row.of])));
+    await run.reopen();
+    await until(async () => (await said()).length > first.length, "the next message's row");
+    assert.deepEqual((await said()).slice(first.length).map((row) => row.of), [undefined], "nothing was asked then");
+  });
+
   /** A run whose question was answered with its other call still running, its runner lost then: the next one's rows are on
    *  their way until `ms` after it goes on, and `meanwhile` runs once its turn has had time to wait on them. */
   const lateRows = async (t, options, ms, meanwhile = async () => {}) => {
@@ -565,7 +668,8 @@ const heldBeside = async (run) => {
 };
 describe("codex: a question asked from a script", { concurrency: 3 }, () => {
   for (const [name, round, calls] of [
-    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk]), [ASKED]]),
+    // Never given back before it has asked, however slow the machine: a second request here is one sent past the question.
+    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk], { yieldMs: 30_000 }), [ASKED]]),
     ["alone, the script ending after it was given back", script([toAsk], { after: sleep(5_000) }), [ASKED]],
     ["alone, the script never ending", script([toAsk], { after: sleep(600_000) }), [ASKED]],
     ["beside a call that ends after it", script([toAsk, inAMoment(toWrite)]), [ASKED, WROTE]],

@@ -108,12 +108,12 @@ const rests = (one, states) => until(async () => {
 const count = (requests, pattern) => requests.map((body) => (JSON.stringify(body).match(pattern) ?? []).length);
 const fileRows = (said) => said.filter((summary) => summary?.startsWith("AgentRun: This desktop's own disk"));
 
-test("a desktop that mounts no folder: the model's first request carries the files note once, in its words; the timeline shows it once; a screenshot saved with save_as is in the run's files", { timeout: 120_000 }, async (t) => {
+test("a desktop that mounts no folder: every request of the model's carries the files note once, in its words; the timeline shows it once; a screenshot saved with save_as is in the run's files", { timeout: 120_000 }, async (t) => {
   const one = await desktopRun(t, { script: [{ call: "computer_screenshot", args: { save_as: "shots/desktop.png" } }, { say: "done" }] });
   const row = await rests(one, ["ended"]);
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(one.requests.length, 2, "a screenshot, then the answer");
-  assert.deepEqual(count(one.requests, NOTES), [1, 0], "the first request carries it, the next does not");
+  assert.deepEqual(count(one.requests, NOTES), [1, 1], "each request carries it once");
   assert.equal(JSON.stringify(one.requests[0]).match(NOTES)[0], NOTE, "in its exact words");
   const said = (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary);
   assert.deepEqual(fileRows(said), [ROW], "one row of the server's, labelled once");
@@ -212,7 +212,7 @@ test("the files note is told once a run: the claim that resumes it after a park 
   }, "the run ends");
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.ok(one.requests.length > before, "the resume asked the model");
-  assert.equal(count(one.requests, NOTES).reduce((a, b) => a + b, 0), 1, `the files note once in the whole run: ${JSON.stringify(count(one.requests, NOTES))}`);
+  assert.deepEqual(count(one.requests, NOTES), one.requests.map(() => 1), "the conversation holds it once, before the park and after");
   const said = (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary);
   assert.deepEqual(fileRows(said), [ROW], "its row once");
 });
@@ -280,13 +280,13 @@ async function opencodeGateway(t) {
   return { env, bodies };
 }
 
-test("a CLI harness (opencode) on a desktop that mounts no folder: its first main-model request carries the files note once, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
+test("a CLI harness (opencode) on a desktop that mounts no folder: every main-model request carries the files note once, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
   const { env, bodies } = await opencodeGateway(t);
   const one = await desktopRun(t, { body: { harness: "opencode", tools: ["read", "write"] }, cli: { env } });
   const row = await rests(one, ["ended"]);
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.ok(bodies.length >= 1, "a request was sent");
-  assert.deepEqual(bodies.map((body) => (body.match(NOTES) ?? []).length), [1, ...bodies.slice(1).map(() => 0)], "the first request carries it, no later one");
+  assert.deepEqual(bodies.map((body) => (body.match(NOTES) ?? []).length), bodies.map(() => 1), "each request carries it once");
   const said = (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary);
   assert.deepEqual(fileRows(said), [ROW], "one row of the server's, labelled once");
 });
@@ -300,8 +300,8 @@ test("a CLI harness (opencode) not given write, or given write set to ask where 
     const one = await desktopRun(t, { body, approvers, cli: { env } });
     const row = await rests(one, ["ended"]);
     assert.equal(row.state, "ended", `${what}: ${JSON.stringify(row)}`);
-    const noted = bodies.filter((sent) => sent.match(NOTES) !== null);
-    assert.equal(noted.length, 1, `${what}: one request carries the note`);
+    const noted = bodies.filter((sent) => sent.match(NOTES)?.length === 1);
+    assert.ok(noted.length >= 1 && noted.length === bodies.length, `${what}: each request carries the note once`);
     assert.ok(noted[0].includes(NOTE_NO_FILES.slice(0, -1)), `${what}: the note says screenshots can't be saved: ${noted[0].match(NOTES)?.[0]}`);
     assert.ok(!noted[0].includes("save_as saves the screen"), `${what}: no save_as promised`);
   }

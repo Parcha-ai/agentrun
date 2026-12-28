@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { raw } from "./store-target.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -146,13 +146,14 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
     const now = await server.runs.get(RUN);
     return ends.at(-1) === "interrupted" && now.state === "running" && now.runner === null && now;
   }, "the run is passed on");
-  // The runner writes from this process too, so a locked file is asked again later: waiting in place would hold its write open.
-  const sql = (statement, ...values) => until(() => {
-    const db = new DatabaseSync(join(dir, file(dir)));
-    try { return db.prepare(statement).run(...values); }
-    catch (error) { if (error.errcode !== 5) throw error; }
-    finally { db.close(); }
-  }, "the row is written");
+  const sql = async (statement, ...values) => {
+    const db = await raw(join(dir, file(dir)));
+    try {
+      return await db.run(statement, ...values);
+    } finally {
+      await db.close();
+    }
+  };
   /** The runners so far are gone, and the one that comes next is of another daemon: the mark leaves out one not its own. */
   const another = async () => {
     for (const runner of runners.splice(0)) await runner.close();

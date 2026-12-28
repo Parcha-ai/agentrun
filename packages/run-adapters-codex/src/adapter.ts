@@ -34,7 +34,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID, TURN_STOPPED } from "./attach.js";
 import { answerStoppedCalls, CHILD_STREAM, type ChildRecord } from "./children.js";
 
 /** A name app-server accepts for a dynamic tool. */
@@ -345,7 +345,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
+       *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
+      let stopped = false;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
@@ -376,6 +379,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
         builtins: false,
         ...(options.subagents ? { subagents: options.subagents } : {}),
         // Codex's bundled skills (imagegen, skill-installer, ...), which it writes under `$CODEX_HOME/skills/.system` at every
@@ -460,6 +464,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       const run = (drives = driveTurn) => {
         const before = turnsIn(drive).length;
+        // Halted before it runs (a stop as it was being recovered): still stopped.
+        stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
@@ -607,6 +613,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // Waking has stopped: the request that asked is refused rather than left waiting. After it starts waiting
             // (it asks before it waits).
             if (wakeFailures >= 3 && driving === undefined) setTimeout(() => hub?.refuseWaiting(DRIVE_DOWN), 0);
+            // A stopped turn left open wakes no drive (it could run what was just stopped). Checked again as it refuses:
+            // the next message may have come meanwhile.
+            else setTimeout(() => void (stopped && session.phase === "open_turn" && driving === undefined && hub?.refuseRequests(TURN_STOPPED)), 0);
             return;
           }
           await ready();
@@ -664,6 +673,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       return {
         get state() { return session.state; },
         send(text, sent) {
+          // The next message is on its way: a client's request waits for its turn's drive.
+          stopped = false;
           // One at a time (two clients' turns at once): each send's turn has begun before the next waits for it to end, so
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
@@ -685,13 +696,16 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // the same turn; one that comes while an answer streams stops it, and Codex asks again with the message. The host's
         // own words (`origin.kind` server) stop no answer: they go in once it ended, at the next tool call or the turn's end.
         // One Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
-        // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
-        // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
-        // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
-        // a turn of its own once it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
+        // flight, a turn of its own. One that comes while the turn is stopping waits for its end and is never refused for the
+        // stop: its sender was told it was taken. It is then as one that came just before the stop: in the log, and it begins
+        // nothing by itself, so a run that was stopped stays stopped; the host goes on with it (recover, or the same id again).
+        // The same id again (a runner lost after the steer was written hands the row on again) writes nothing. Returns once
+        // the steer is in the log, the turn in flight's to take; one that turn ended without taking is a turn of its own once
+        // it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
         async steer(text, id, mode = "steer", how) {
+          const stopping = session.phase === "draining";
+          if (stopping) await session.running?.catch(() => {});
           if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
-          if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
           let submissionId = id ?? randomUUID();
           if (how?.origin?.kind === "server") {
             // One a stop's settle withdrew before the model read it is said again, under an id of its own (`AGAIN`).
@@ -710,7 +724,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const turn = session.phase === "turning" ? session.running : undefined;
           if (!turn) await ready();
           await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-          if (!turn) return own();
+          if (!turn) return stopping ? undefined : own();
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
@@ -718,6 +732,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
           const stops = session.haltEpoch;
+          stopped = false;
           await ready();
           if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();

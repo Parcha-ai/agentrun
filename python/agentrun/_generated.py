@@ -22,6 +22,18 @@ __all__ = [
     "AgentOwnComputer",
     "AgentRunBlockers",
     "AgentRuns",
+    "AgentRunsTop",
+    "AgentRunsTopPending1",
+    "AgentRunsTopPending1QuestionsItem",
+    "AgentRunsTopPending1QuestionsItemOptionsItem",
+    "AgentRunsTopPending2",
+    "AgentRunsTopPending3",
+    "AgentRunsTopPending3Allowance",
+    "AgentRunsTopPending4",
+    "AgentRunsTopPending5",
+    "AgentRunsTopPending6",
+    "AgentRunsTopPending6PlanLimit",
+    "AgentRunsTopPending7",
     "AgentSourceSync",
     "AgentTemplate",
     "AgentToolsItem",
@@ -460,6 +472,18 @@ __all__ = [
     "GetAgentResponseOwnComputer",
     "GetAgentResponseRunBlockers",
     "GetAgentResponseRuns",
+    "GetAgentResponseRunsTop",
+    "GetAgentResponseRunsTopPending1",
+    "GetAgentResponseRunsTopPending1QuestionsItem",
+    "GetAgentResponseRunsTopPending1QuestionsItemOptionsItem",
+    "GetAgentResponseRunsTopPending2",
+    "GetAgentResponseRunsTopPending3",
+    "GetAgentResponseRunsTopPending3Allowance",
+    "GetAgentResponseRunsTopPending4",
+    "GetAgentResponseRunsTopPending5",
+    "GetAgentResponseRunsTopPending6",
+    "GetAgentResponseRunsTopPending6PlanLimit",
+    "GetAgentResponseRunsTopPending7",
     "GetAgentResponseSourceSync",
     "GetAgentResponseTemplate",
     "GetAgentResponseToolsItem",
@@ -1007,6 +1031,9 @@ __all__ = [
     "ListRolloutsResponse",
     "ListRolloutsResponseRunsItem",
     "ListRunFilesResponse",
+    "ListRunRecordingsResponse",
+    "ListRunRecordingsResponseComputer",
+    "ListRunRecordingsResponseRecordingsItem",
     "ListRunRolloutsResponse",
     "ListRunRolloutsResponseRolloutsItem",
     "ListRunningComputersResponse",
@@ -1667,6 +1694,7 @@ __all__ = [
     "TimelineRowQuestionsItem",
     "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
+    "TimelineRowToolResultCut",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -2282,9 +2310,145 @@ class SecretMeta(TypedDict):
     changed_at: str | None
 
 
-class AgentRuns(TypedDict):
+class _AgentRunsRequired(TypedDict):
     count: int
     live: int
+
+
+class AgentRuns(_AgentRunsRequired, total=False):
+    asks: int
+    waiting: int
+    working: int
+    queued: int
+    last_at: str | None
+    top: AgentRunsTop | None
+
+
+class AgentRunsTop(TypedDict):
+    run_id: Id
+    title: str
+    status: RunStatus
+    pending: AgentRunsTopPending1 | AgentRunsTopPending2 | AgentRunsTopPending3 | AgentRunsTopPending4 | AgentRunsTopPending5 | AgentRunsTopPending6 | AgentRunsTopPending7 | None
+
+
+RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
+
+
+class _AgentRunsTopPending1Required(TypedDict):
+    kind: Literal["question"]
+    question: str
+    asked_at: str
+
+
+class AgentRunsTopPending1(_AgentRunsTopPending1Required, total=False):
+    questions: list[AgentRunsTopPending1QuestionsItem]
+    first_question: str
+    question_count: int
+    expires_at: str
+
+
+class _AgentRunsTopPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class AgentRunsTopPending1QuestionsItem(_AgentRunsTopPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[AgentRunsTopPending1QuestionsItemOptionsItem]
+
+
+class _AgentRunsTopPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class AgentRunsTopPending1QuestionsItemOptionsItem(_AgentRunsTopPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
+
+
+class _AgentRunsTopPending2Required(TypedDict):
+    kind: Literal["approval"]
+    id: str
+    tool: str
+    call_id: str
+    args_preview: str
+    requested_at: str
+
+
+class AgentRunsTopPending2(_AgentRunsTopPending2Required, total=False):
+    summary: str
+    asks_because: str
+    child: str
+    price: float | Literal["not metered"] | Literal["priced by usage"]
+    destructive: Literal[True]
+
+
+class _AgentRunsTopPending3Required(TypedDict):
+    kind: Literal["budget"]
+    cap_usd: float
+    said: str
+    at: str
+
+
+class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
+    limit: Literal["user", "guard"]
+    spent_usd: float
+    held_usd: float
+    needs_usd: float
+    least_cap_usd: float
+    suggested_cap_usd: float
+    allowance: AgentRunsTopPending3Allowance
+    node: str | None
+
+
+class AgentRunsTopPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
+
+
+class AgentRunsTopPending4(TypedDict):
+    kind: Literal["browser"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class AgentRunsTopPending5(TypedDict):
+    kind: Literal["computer"]
+    computer: Literal["desktop", "phone"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class _AgentRunsTopPending6Required(TypedDict):
+    kind: Literal["stopped"]
+
+
+class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: AgentRunsTopPending6PlanLimit
+
+
+class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class AgentRunsTopPending6PlanLimit(_AgentRunsTopPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
+
+
+class AgentRunsTopPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class AgentSourceSync(TypedDict):
@@ -2967,9 +3131,142 @@ class GetAgentResponse(_GetAgentResponseRequired, total=False):
     warnings: list[InputIssue]
 
 
-class GetAgentResponseRuns(TypedDict):
+class _GetAgentResponseRunsRequired(TypedDict):
     count: int
     live: int
+
+
+class GetAgentResponseRuns(_GetAgentResponseRunsRequired, total=False):
+    asks: int
+    waiting: int
+    working: int
+    queued: int
+    last_at: str | None
+    top: GetAgentResponseRunsTop | None
+
+
+class GetAgentResponseRunsTop(TypedDict):
+    run_id: Id
+    title: str
+    status: RunStatus
+    pending: GetAgentResponseRunsTopPending1 | GetAgentResponseRunsTopPending2 | GetAgentResponseRunsTopPending3 | GetAgentResponseRunsTopPending4 | GetAgentResponseRunsTopPending5 | GetAgentResponseRunsTopPending6 | GetAgentResponseRunsTopPending7 | None
+
+
+class _GetAgentResponseRunsTopPending1Required(TypedDict):
+    kind: Literal["question"]
+    question: str
+    asked_at: str
+
+
+class GetAgentResponseRunsTopPending1(_GetAgentResponseRunsTopPending1Required, total=False):
+    questions: list[GetAgentResponseRunsTopPending1QuestionsItem]
+    first_question: str
+    question_count: int
+    expires_at: str
+
+
+class _GetAgentResponseRunsTopPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class GetAgentResponseRunsTopPending1QuestionsItem(_GetAgentResponseRunsTopPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[GetAgentResponseRunsTopPending1QuestionsItemOptionsItem]
+
+
+class _GetAgentResponseRunsTopPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class GetAgentResponseRunsTopPending1QuestionsItemOptionsItem(_GetAgentResponseRunsTopPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
+
+
+class _GetAgentResponseRunsTopPending2Required(TypedDict):
+    kind: Literal["approval"]
+    id: str
+    tool: str
+    call_id: str
+    args_preview: str
+    requested_at: str
+
+
+class GetAgentResponseRunsTopPending2(_GetAgentResponseRunsTopPending2Required, total=False):
+    summary: str
+    asks_because: str
+    child: str
+    price: float | Literal["not metered"] | Literal["priced by usage"]
+    destructive: Literal[True]
+
+
+class _GetAgentResponseRunsTopPending3Required(TypedDict):
+    kind: Literal["budget"]
+    cap_usd: float
+    said: str
+    at: str
+
+
+class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, total=False):
+    limit: Literal["user", "guard"]
+    spent_usd: float
+    held_usd: float
+    needs_usd: float
+    least_cap_usd: float
+    suggested_cap_usd: float
+    allowance: GetAgentResponseRunsTopPending3Allowance
+    node: str | None
+
+
+class GetAgentResponseRunsTopPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
+
+
+class GetAgentResponseRunsTopPending4(TypedDict):
+    kind: Literal["browser"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class GetAgentResponseRunsTopPending5(TypedDict):
+    kind: Literal["computer"]
+    computer: Literal["desktop", "phone"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class _GetAgentResponseRunsTopPending6Required(TypedDict):
+    kind: Literal["stopped"]
+
+
+class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: GetAgentResponseRunsTopPending6PlanLimit
+
+
+class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class GetAgentResponseRunsTopPending6PlanLimit(_GetAgentResponseRunsTopPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
+
+
+class GetAgentResponseRunsTopPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class GetAgentResponseSourceSync(TypedDict):
@@ -4043,9 +4340,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     workflow: RunSummaryWorkflow | None
     workflow_calls: list[RunSummaryWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
-
-
-RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
 
 
 RunState: TypeAlias = "Literal[\"working\", \"waiting\", \"idle\"]"
@@ -11054,6 +11348,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
@@ -11096,6 +11391,7 @@ class _QuestionAnswerCreateRequired(TypedDict):
 
 
 class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
     follow_up_after: str
@@ -11207,6 +11503,24 @@ class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False)
 class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class ListRunRecordingsResponse(TypedDict):
+    run_id: str
+    computer: ListRunRecordingsResponseComputer | None
+    recordings: list[ListRunRecordingsResponseRecordingsItem]
+
+
+class ListRunRecordingsResponseComputer(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
+
+
+class ListRunRecordingsResponseRecordingsItem(TypedDict):
+    path: str
+    computer: str
+    seconds: float
+    bytes: int
+    finished: bool
 
 
 class ResumeRunResponse(TypedDict):
@@ -11475,6 +11789,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
 
@@ -11621,6 +11936,11 @@ class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
     reason: str
     outputs: int
     runner_metered_usd: float | None
+
+
+class TimelineRowToolResultCut(TypedDict):
+    kept: int
+    whole: int
 
 
 class TimelineRowLearning(TypedDict):
@@ -12121,7 +12441,7 @@ FeaturesHome = TypedDict("FeaturesHome", {"export": "bool", "import": "bool", "c
 
 
 _FeaturesRunsRequired = TypedDict("_FeaturesRunsRequired", {"stop": "bool", "cancel": "bool", "kill": "bool"})
-_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
+_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "recordings": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
 
 
 class FeaturesRuns(_FeaturesRunsRequired, _FeaturesRunsOptional):
@@ -12136,6 +12456,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    files: bool
     durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool
@@ -16298,6 +16619,7 @@ OPERATIONS: dict[str, Operation] = {
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "listRunRecordings": Operation(method="GET", path="/runs/{run_id}/recordings", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17182,6 +17504,10 @@ class RunsResource(Group):
     def read_file(self, run_id: str, path: str, *, download: Literal[0, 1] | None = None, range: str | None = None, cut: Literal["run"] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """One file's raw bytes (GET /runs/{run_id}/files/{path})."""
         return self._call("readRunFile", (run_id, path), None, {"download": download, "Range": range, "cut": cut}, timeout=timeout, stream=stream)
+
+    def recordings(self, run_id: str, *, timeout: float | None = None) -> ListRunRecordingsResponse:
+        """A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings)."""
+        return self._call("listRunRecordings", (run_id,), None, None, timeout=timeout)
 
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""

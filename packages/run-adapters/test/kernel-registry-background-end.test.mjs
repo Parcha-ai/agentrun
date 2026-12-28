@@ -2,7 +2,7 @@
 // end once, with how it ended, how long it ran and the log's last lines; none for an end a tool's answer already gave.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { armBackground, backgroundWatched, createRegistry, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundAlive, backgroundWatched, createRegistry, lookBackground, onBackgroundChange, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { localHands, until } from "./registry-support.mjs";
 
 const answer = (text) => async () => ({ text });
@@ -227,4 +227,78 @@ test("what the computer adds to say follows each background tool's own words", a
     assert.match(answer.text, /[^\n]\n+\[f is not saved\]$/, tool);
     assert.notEqual(answer.isError, true, tool);
   }
+});
+
+const STOPPED = "stopped by the person at the terminal";
+const NO_SUCH = { message: "agentrun: this run has no such background command" };
+const ENDED = { message: "agentrun: that background command had ended already" };
+/** A box with `commands` started in the background, in order: ids 1, 2, ... */
+async function started(t, ...commands) {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  for (const command of commands) await r.invoke("bash_background", { command }, { hands });
+  return { hands, r };
+}
+const looked = async (hands, told = new Set()) => (await lookBackground(hands, told)).map((one) => [one.id, one.how]);
+
+test("a person's stop ends the one command it names: the other goes on, and the end says who stopped it, once, whatever a tool read", async (t) => {
+  const { hands, r } = await started(t, "sleep 30", "sleep 30");
+  await stopBackground(hands, "1");
+  assert.match((await r.invoke("bash_output", { id: "1" }, { hands })).text, /ended by signal TERM/);
+  const [end] = await lookBackground(hands, new Set());
+  assert.deepEqual([end.id, end.how], ["1", STOPPED], "a tool's answer, which cannot say who, is not the telling");
+  assert.deepEqual(await looked(hands, new Set([end.key])), []);
+  assert.deepEqual(backgroundAlive(hands).map((one) => one.id), ["2"]);
+});
+
+test("a command that ignores TERM is killed", async (t) => {
+  const { hands, r } = await started(t, "trap '' TERM; echo ready; sleep 30");
+  await until(async () => (await r.invoke("bash_output", { id: "1" }, { hands })).text.includes("ready"), "its trap");
+  await stopBackground(hands, "1");
+  assert.equal((await hands.processes.list())[0].signal, "KILL");
+  assert.deepEqual(await looked(hands), [["1", STOPPED]]);
+});
+
+test("an id the run does not know is refused in one sentence, whatever it looks like, and no other process is reached; an ended command has words of its own", async (t) => {
+  const { hands } = await started(t, "sleep 30", "exit 0");
+  const other = await hands.processes.start({ argv: ["sleep", "30"], cwd: ".", log: "other.log", waitGroup: true, orphans: "keep" });
+  const signalled = [];
+  const signal = hands.processes.signal;
+  hands.processes.signal = async (handle, name) => (signalled.push([handle, name]), signal(handle, name));
+  for (const id of ["9", String(other.pid), other.handle, "a1f3c9", "-1", "01", ""]) await assert.rejects(stopBackground(hands, id), NO_SUCH, JSON.stringify(id));
+  await until(async () => (await hands.processes.list()).some((one) => !one.running), "one to end");
+  await assert.rejects(stopBackground(hands, "2"), ENDED);
+  assert.deepEqual(signalled, []);
+  assert.deepEqual(await looked(hands), [["2", "exited with code 0"]]);
+});
+
+test("a command that exits by itself just before the stop is told with its own exit code, not as stopped", async (t) => {
+  const { hands } = await started(t, "read line; exit 7");
+  const signal = hands.processes.signal;
+  // It was running when the stop looked; it has exited when the signal arrives, which finds no process.
+  hands.processes.signal = async (handle, name) => {
+    await hands.processes.write(handle, { data: new TextEncoder().encode("go\n") });
+    await until(async () => (await hands.processes.list()).every((one) => !one.running), "its own exit");
+    return signal(handle, name);
+  };
+  await assert.rejects(stopBackground(hands, "1"), ENDED);
+  const [end] = await lookBackground(hands, new Set());
+  assert.equal(end.how, "exited with code 7");
+  assert.deepEqual(await looked(hands, new Set([end.key])), []);
+});
+
+test("a computer that does not answer a stop is said so", async (t) => {
+  const { hands } = await started(t, "sleep 30");
+  const unanswered = { message: "agentrun: the run's computer did not stop the command, or did not answer: it may still run" };
+  const { list, signal } = hands.processes;
+  hands.processes.list = async () => { throw new Error("disconnected"); };
+  await assert.rejects(stopBackground(hands, "1"), unanswered);
+  hands.processes.list = list;
+  hands.processes.signal = async () => { throw new Error("disconnected"); };
+  await assert.rejects(stopBackground(hands, "1"), unanswered);
+  hands.processes.signal = signal;
+  await hands.processes.signal((await hands.processes.list())[0].handle, "TERM");
+  await until(async () => (await hands.processes.list()).every((one) => !one.running), "the end");
+  assert.deepEqual(await looked(hands), [["1", "ended by signal TERM (exit code 143)"]], "a stop that did not take puts no person on a later end");
 });

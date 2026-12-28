@@ -130,16 +130,16 @@ export const CASES = [
 		},
 	},
 	{
-		name: "rm -rf: every file and directory under it removed once, deepest first, nothing read",
+		name: "rm -rf: every file under it removed once, then every directory, deepest first, nothing read",
 		setup: "mkdir -p d/e/f && printf x > d/x && printf y > d/e/y && printf t > t",
 		async run(folder) {
 			await folder.sh("rm -rf d");
 			assert.deepEqual(await folder.sync(10_000), { put: 0, mkdir: 0, removed: 5, meta: false });
 			assert.deepEqual(folder.sink.calls, [
-				["remove", "d/e/f", "dir"],
 				["remove", "d/e/y", "file"],
-				["remove", "d/e", "dir"],
 				["remove", "d/x", "file"],
+				["remove", "d/e/f", "dir"],
+				["remove", "d/e", "dir"],
 				["remove", "d", "dir"],
 			]);
 			assert.deepEqual(folder.reads, []);

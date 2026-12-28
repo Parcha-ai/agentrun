@@ -104,7 +104,7 @@ import { approvalsOf, type Approvals } from "./approvals.js";
 import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
-import type { RecordingView } from "./run-recordings.js";
+import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
@@ -159,7 +159,7 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 type HoldEntry = { readonly kind: string; readonly conversationId?: unknown; readonly data?: unknown };
 /** Whether an entry of `kind` starts a turn: a CLI's turn start, or the message pi opens each of its turns with (a
  *  trigger's under the host's kind, KINDS.input). */
-const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
+export const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
 /** Whether the newest hold `isHold` finds is still in force: no entry `ends` it later in its own conversation, the
  *  root's. A run's entries come a conversation at a time, so a subagent's come after every one of the root's. */
 const holdStands = (entries: readonly HoldEntry[], isHold: (entry: HoldEntry) => boolean, ends: (kind: string) => boolean): boolean => {
@@ -318,9 +318,9 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness" | "wentOnFrom">, summ
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
- *  summary as the reason. */
+ *  summary as the reason. A failed run serves the one its end kept (landed.ts: its call never landed). */
 type SavedReview = { kind: string | null; node: string | null; reason: string };
-const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
+const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state === "failed" ? (kept ?? null) : state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
 const reviewAt = (review: SavedReview | null, endedAt: string): (SavedReview & { at: string }) | null => (review ? { kind: review.kind, node: review.node, reason: review.reason, at: endedAt } : null);
 
 /** A run's facts as statusOf and momentOf read them, built from the run's journal: whether it stands parked at its cap
@@ -396,7 +396,8 @@ interface StoreRun {
   readonly approvalsMode: Approvals;
   /** Output recorded on the end of a workflow or media program, or null when absent. */
   readonly output: unknown;
-  /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
+  /** The review its end kept (EndData.review: an escalated run's, or a failed one's whose call never landed); undefined
+   *  when it kept none. */
   readonly review?: EndData["review"];
   /** The answer stop from the served job end, including a kept end during look-back. */
   readonly stop?: StopEvidence;
@@ -857,10 +858,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Workflows and media programs record their structured output on the end entry.
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
-  // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
-  const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
+  const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
@@ -1561,7 +1562,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a
     // withheld run, whose files are refused. A run that left running with no end stamped (parked) ends now, each read: only
     // a file's trailer finishes it there.
-    ...(deps.recordings ? { recordings: unshown ? [] : await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null) } : {}),
+    ...(deps.recordings ? { recordings: unshown ? [] : shownRecordings(await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null), values) } : {}),
     poll_after_ms: settled ? 0 : 1000,
     last_progress_at: run.lastProgressAt,
   };

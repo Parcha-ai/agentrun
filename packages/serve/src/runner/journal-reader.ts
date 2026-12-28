@@ -46,7 +46,7 @@ export interface JournalRecords {
 }
 
 const PAGE = 500;
-/** pi's kinds, as pi 1.5 writes them. */
+/** pi's kinds, as pi-durable 1.12.0 writes them. */
 const PI = { tool: "pi.tool", user: "pi.user", assistant: "pi.assistant" } as const;
 /** The diagnostic code pi's recovery puts on the result of a call it interrupted (not run again). */
 const INTERRUPTED = "interrupted";

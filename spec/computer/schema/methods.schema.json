@@ -1133,6 +1133,11 @@
           "description": "Skip this many entries: pass the count already read to get the next page.",
           "type": "integer",
           "title": "offset"
+        },
+        "after": {
+          "description": "Skip every entry up to and with this one: pass the last entry's path to get the next page. The daemon walks nothing\nbefore it again, as it does for an offset. A daemon from before it answers invalid.",
+          "type": "string",
+          "title": "after"
         }
       },
       "required": [
@@ -1153,7 +1158,7 @@
           "title": "entries"
         },
         "truncated": {
-          "description": "More entries follow: list again with offset + entries.length.",
+          "description": "More entries follow: list again after the last one, or with offset + entries.length.",
           "type": "boolean",
           "title": "truncated"
         }

@@ -365,6 +365,49 @@ test("a message the run did not take goes back into its box with the run's words
   assert.equal(no.answer("words1").error.code, -32600);
 });
 
+const busy = (retry_after_ms) => ({ status: 503, body: { error: { code: "unavailable", message: "The server is busy.", retryable: true, retry_after_ms } } });
+
+test("a message the server can't take yet goes back into its box at once, with the server's words and when to send it again", { timeout: 60_000 }, async (t) => {
+  const { seen, answer } = await attach(t, "waits-busy", { awayMs: 5_000, readAway: ASKS, take: () => busy(200) }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]) });
+  assert.equal(seen.posts.length, 1);
+  assert.deepEqual(answer("words0").error, { code: -32600, message: "Not sent: The server is busy. Send it again in about 1 s." });
+});
+
+test("a refusal for now is one try and \"Not sent\", in seconds or minutes; after a try with no answer, or while the first is still at work, it says nothing of the message", async () => {
+  const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
+  const typed = async (...answers) => {
+    let tries = 0;
+    const request = async (client) => {
+      const answer = answers[tries++];
+      if (!answer) throw new Error("lost");
+      return { code: client.refused({ status: answer.status, headers: { get: () => answer.after ?? null } }, Buffer.from(JSON.stringify(answer.body))) };
+    };
+    const why = await messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7", againMs: 1 })("red", { at: ASKED_AT }, "k1");
+    return [tries, why.words];
+  };
+  const refusal = (status, code, fields) => ({ status, body: { error: { code, message: "Busy.", retryable: true, ...fields } } });
+  assert.deepEqual(await typed({ ...refusal(503, "unavailable"), after: "89" }), [1, "Not sent: Busy. Send it again in about 89 s."]);
+  assert.deepEqual(await typed(refusal(429, "rate_limited", { retry_after_ms: 90_000 })), [1, "Not sent: Busy. Send it again in about 2 min."]);
+  assert.deepEqual(await typed(refusal(503, "unavailable", { retry_after_ms: 20 * 60_000 })), [1, "Not sent: Busy. Send it again in about 20 min."]);
+  const later = refusal(503, "unavailable", { retry_after_ms: 200 });
+  const working = refusal(409, "idempotency_in_progress", { retry_after_ms: 200 });
+  for (const answers of [[undefined, later, later], [working, working, working]]) assert.match((await typed(...answers))[1], /^Not confirmed/);
+});
+
+test("a message not confirmed and typed again stays not confirmed when the server then says not yet with a 503", async () => {
+  const answers = [];
+  const request = async (client) => {
+    const answer = answers.shift();
+    if (!answer) throw new Error("lost");
+    return { code: client.refused({ status: 503, headers: { get: () => null } }, Buffer.from(JSON.stringify(answer))) };
+  };
+  const post = messagePost({ cli: { clientOf: () => ({}), request }, target: { base: "http://127.0.0.1:1/v2", token: TOKEN }, io: {}, runId: "run-7", againMs: 1 });
+  assert.equal((await post("red", { at: ASKED_AT }, "k1")).unsure, true);
+  answers.push(...Array(3).fill({ error: { code: "unavailable", message: "Busy.", retryable: true, retry_after_ms: 200 } }));
+  const why = await post("red", { at: ASKED_AT }, "k1");
+  assert.deepEqual([why.words.slice(0, 13), why.unsure], ["Not confirmed", true]);
+});
+
 test("a message is refused only on an answer that says so: with none, a fault, or its first send still at work, it goes again under its key, then reads as not confirmed", async () => {
   const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
   const typed = async (...answers) => {

@@ -11,6 +11,91 @@ export interface components {
     runs: {
       count: number;
       live: number;
+      asks?: number;
+      waiting?: number;
+      working?: number;
+      queued?: number;
+      last_at?: string | null;
+      top?: {
+        run_id: components["Id"];
+        title: string;
+        status: components["RunStatus"];
+        pending: {
+          kind: "question";
+          question: string;
+          questions?: {
+            question: string;
+            multiSelect: boolean;
+            header?: string;
+            options?: {
+              label: string;
+              description?: string;
+              preview?: string;
+              left_out?: ("description" | "preview")[];
+            }[];
+          }[];
+          first_question?: string;
+          question_count?: number;
+          asked_at: string;
+          expires_at?: string;
+        } | {
+          kind: "approval";
+          id: string;
+          tool: string;
+          call_id: string;
+          args_preview: string;
+          summary?: string;
+          asks_because?: string;
+          child?: string;
+          requested_at: string;
+          price?: number | "not metered" | "priced by usage";
+          destructive?: true;
+        } | {
+          kind: "budget";
+          limit?: "user" | "guard";
+          cap_usd: number;
+          spent_usd?: number;
+          held_usd?: number;
+          needs_usd?: number;
+          least_cap_usd?: number;
+          suggested_cap_usd?: number;
+          allowance?: {
+            provider: string | null;
+            allowance_left_usd: number | null;
+            pool_left_usd: number;
+          };
+          said: string;
+          at: string;
+          node?: string | null;
+        } | {
+          kind: "browser";
+          instruction: string;
+          completion_condition: string;
+          asked_at: string;
+          expires_at: string;
+        } | {
+          kind: "computer";
+          computer: "desktop" | "phone";
+          instruction: string;
+          completion_condition: string;
+          asked_at: string;
+          expires_at: string;
+        } | {
+          kind: "stopped";
+          reason?: string;
+          message?: string;
+          plan_limit?: {
+            limit?: string;
+            status: "allowed" | "allowed_warning" | "rejected";
+            used_percent?: number;
+            resets_at?: string;
+          };
+        } | {
+          kind: "model_key_spent";
+          said: string;
+          at: string;
+        } | null;
+      } | null;
     };
     region: string;
     home_etag: string;
@@ -708,6 +793,7 @@ export interface components {
       kill: boolean;
       pause_workflow_runs?: boolean;
       graph?: boolean;
+      recordings?: boolean;
       list?: boolean;
       kinds?: ("agentic" | "workflow")[];
     };
@@ -716,6 +802,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      files?: boolean;
       durable_after_message?: boolean;
       durable_answer?: boolean;
       durable_follow_up?: boolean;
@@ -999,6 +1086,7 @@ export interface components {
       text?: string;
       note?: string;
     }[];
+    file_ids?: components["Id"][];
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
@@ -2327,6 +2415,10 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_result_cut?: {
+      kept: number;
+      whole: number;
+    };
     tool_result_text?: string | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
@@ -7461,6 +7553,22 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRecordings: {
+    body: never;
+    answer: {
+      run_id: string;
+      computer: {
+        kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+      } | null;
+      recordings: {
+        path: string;
+        computer: string;
+        seconds: number;
+        bytes: number;
+        finished: boolean;
+      }[];
     };
   };
   listRunRollouts: {

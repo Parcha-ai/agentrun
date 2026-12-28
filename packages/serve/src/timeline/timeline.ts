@@ -3,11 +3,18 @@ import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
+
+/** The bridge records its limit too. Only the lengths of the original text belong on the timeline. */
+export function resultCut(value: unknown): TimelineEvent["tool_result_cut"] {
+  const { kept, whole } = obj(value) ?? {};
+  return typeof kept === "number" && Number.isSafeInteger(kept) && kept >= 0 &&
+    typeof whole === "number" && Number.isSafeInteger(whole) && whole > kept ? { kept, whole } : undefined;
+}
 
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
@@ -41,6 +48,8 @@ export type TimelineEvent = {
   tool_input_preview: string | null;
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
+  /** Original characters kept for the model and total before AgentRun cut the result. External cuts are unknown. */
+  tool_result_cut?: { kept: number; whole: number };
   text: string | null;
   sandbox?: SandboxEvent;
   /** Log order inside the run; a page sorts by it, never by time. */
@@ -281,10 +290,6 @@ export const CAP_REFUSED = "agentrun.cap_refused";
  *  budget). Data only, for the run's view (`paid_calls_refused`): no row, no request, no cost, and no wind-down for the
  *  cap (`stopped_for` and `budget_refused_calls` never count it). A call refused twice (a replay) is one call. */
 export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
-/** The run's model was told once, on its first request after its claim gave it a computer in place of an earlier
- *  claim's, that the old one is gone with what was on it (`words`, what it was told after the label, as the wrap-up's).
- *  A row of its own, the server's, as the wrap-up's; no request, no cost. */
-export const COMPUTER_NOTE = "agentrun.computer_note";
 /** The run's claim, letting the run go, released the browsers of the run's labels that no claim held (serve's
  *  browser-cost.ts unheld): `words` say how many and which, and any it could not release. A row of its own, the server's,
  *  as the wrap-up's; no request, no cost (each one's time is its BROWSER_CHARGED). */
@@ -1224,11 +1229,13 @@ function createProjector(options: TimelineOptions) {
     const unended = endedWithRun(view);
     const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
+    const lengths = resultCut(obj(view.details)?.agentrunResultCut);
     return make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
+      ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };

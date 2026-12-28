@@ -153,12 +153,12 @@ const toml = (s: string) => JSON.stringify(s);
  *  and its session speak one protocol (an older session makes the TUI warn, and a newer TUI's features go missing). Its
  *  own pin, apart from the codex harness's (the headless agent, tested at its own version): each platform package's npm
  *  integrity, checked before the tarball is unpacked. */
-export const ATTACH_CODEX_VERSION = "0.179.0";
+export const ATTACH_CODEX_VERSION = "0.180.0";
 export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
-  "@openai/codex-linux-x64": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
-  "@openai/codex-linux-arm64": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
-  "@openai/codex-darwin-x64": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
-  "@openai/codex-darwin-arm64": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
+  "@openai/codex-linux-x64": "sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==",
+  "@openai/codex-linux-arm64": "sha512-8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==",
+  "@openai/codex-darwin-x64": "sha512-ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA==",
+  "@openai/codex-darwin-arm64": "sha512-19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA==",
 };
 
 /** Where an image carries the pinned Codex ahead of time (an E2B template made for Codex sessions): the platform
@@ -429,7 +429,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
         imageNames = await boxImageNames(made.client, stopped.signal, log);
       });
       await guarded(async () => {
-        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, ...(made.env ? { env: made.env } : {}), stdin: true });
+        // It reads none of the session's config, and by default (since 0.180) it asks an outside address which features to
+        // switch on, signed in or not.
+        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "-c", "features.statsig_gates=false", "--listen", "stdio"], cwd: BOX_CWD, ...(made.env ? { env: made.env } : {}), stdin: true });
         if (stopped.signal.aborted) {
           await call(made.client, "process.signal", { id: proc.id, signal: "KILL" }).catch(() => undefined);
           return;
@@ -496,9 +498,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
 const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 
-/** Codex's features (0.179) that would run, install or reach something where app-server runs (the runner), each off in the
+/** Codex's features (0.180) that would run, install or reach something where app-server runs (the runner), each off in the
  *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
-export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies", "external_agent_memory_import"];
+export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies", "external_agent_memory_import", "statsig_gates"];
 
 /** The variable app-server reads the model proxy's key from (the provider's `env_key`). */
 export const PANE_MODEL_KEY_ENV = "AGENTRUN_SESSION_MODEL_KEY";

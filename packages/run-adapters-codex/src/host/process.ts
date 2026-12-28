@@ -7,7 +7,7 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, contextNote, failureText, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls,
 } from "@parcha/agentrun-kernel/process";
 export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 
@@ -123,6 +123,9 @@ export interface SessionMachine {
    *  `exec` the answer carries as it passes, both before Codex has them. The harness tells the model's words of one answer
    *  from the next by it. */
   onAnswer?(listener: (exec?: string) => void): void;
+  /** Told as the model proxy reads a message with words in an answer, before Codex has it: the id Codex's own message item
+   *  carries too. */
+  onWords?(listener: (id: string) => void): void;
   /** Told as the model proxy reads one of Codex's requests, before it goes on: the call ids of the custom tool outputs it
    *  carries, each a call Codex answered before it asked the model again. */
   onAnswered?(listener: (callIds: readonly string[]) => void): void;

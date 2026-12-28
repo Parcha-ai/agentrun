@@ -7,13 +7,15 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, resultCut, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { KERNEL_RECORDS } from "@parcha/agentrun-kernel/kernel";
+import { boundKey } from "@parcha/agentrun-kernel/process";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
 import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
-import type { MadeAt } from "../token-made.js";
+import { type HeldApart, heldApart, type MadeAt } from "../token-made.js";
 import { type RowCutAsk, rowCutRead } from "../row-cut.js";
 import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
@@ -127,6 +129,27 @@ function childShaped(entry: EntryLike, { first, last, facts, said }: Child, chil
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
  *  shaped) pass through unchanged, so a pi run is untouched. */
 export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
+  // The bridge commits the bound in the session conversation, separately from the loop's call end.
+  // Step ids are local to a session. The visible record identifies calls across the run by call id.
+  const starts = new Map<string, string>();
+  const cuts = new Map<string, unknown>();
+  const nested = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind === KINDS.callStart) {
+      // A script receives these results itself, including Codex calls with no slash in their id.
+      const call = entry.data as { parent?: string; callId?: string } | undefined;
+      if (call?.parent && call.callId) nested.add(call.callId);
+    }
+    if (entry.kind !== KERNEL_RECORDS.start && entry.kind !== KERNEL_RECORDS.end) continue;
+    const data = entry.data as { stepId?: string; name?: string; key?: string; status?: string; output?: unknown } | undefined;
+    if (!data?.stepId) continue;
+    const step = entry.conversationId + ":" + data.stepId;
+    if (entry.kind === KERNEL_RECORDS.start && data.name === "bound" && data.key) starts.set(step, data.key);
+    if (entry.kind === KERNEL_RECORDS.end && data.status === "completed") {
+      const key = starts.get(step);
+      if (key) cuts.set(key, data.output);
+    }
+  }
   const children = childrenOf(entries);
   return entries.flatMap((entry) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
@@ -164,7 +187,9 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       // outcome, never as a call that failed.
       // Any other cut off before it ended (a stop while it ran, a crash) carries its own: failed, and by no fault of its own.
       const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true } } : {};
-      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: String(data.callId ?? ""), content, ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
+      const callId = String(data.callId ?? "");
+      const lengths = !nested.has(callId) && !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
+      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: callId, content, ...(lengths ? { details: { agentrunResultCut: lengths } } : {}), ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
     }
     return entry;
   });
@@ -564,7 +589,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
     // it did not make, and never silence about why nothing ran.
     if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
-    const last = kept[kept.length - 1]!;
+    const { tool_result_cut: _cut, ...last } = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }
   // Its model requests' and paid tool calls' parts, joined by the kernel's one rule (costWordsOf): a cut request at its
@@ -599,6 +624,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   if (at < 0) {
     delete base.origin;
     delete base.trigger;
+    delete base.tool_result_cut;
   }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
@@ -693,7 +719,7 @@ type CutSet = { readonly texts: Map<string, KeptCut>; readonly facts: CutFacts; 
 type KeptCut = { readonly made: string | boolean | undefined; readonly readAt: number; readonly whole: boolean; readonly chars: number };
 /** A value set as kept: its census mode, how much of a text its cuts read, the digest of its lasting values in their order,
  *  and each short-lived one's digest with when it was made (token-made.ts); never a value. */
-type CutFacts = { readonly mode: string; readonly preview: number; readonly lasting: string; readonly tokens: ReadonlyMap<string, number> };
+type CutFacts = HeldApart & { readonly mode: string; readonly preview: number };
 const cutsKept = new WeakMap<Store, CutsOf>();
 /** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
  *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
@@ -823,17 +849,7 @@ function cutKept(origin: Store, set: string, slot: string): string | boolean | u
 /** The facts of a set of `values`, read once and only when a set is opened or carried to. */
 function factsOf(mode: string, values: readonly string[], madeAt: MadeAt = () => undefined): () => CutFacts {
   let facts: CutFacts | undefined;
-  const read = (): CutFacts => {
-    const lasting: string[] = [];
-    const tokens = new Map<string, number>();
-    for (const value of values) {
-      const at = madeAt(value);
-      if (at === undefined) lasting.push(value);
-      else tokens.set(createHash("sha256").update(value, "utf16le").digest("base64"), at);
-    }
-    return { mode, preview: redactionWindow(values) + 1, lasting: createHash("sha256").update(JSON.stringify(lasting)).digest("base64"), tokens };
-  };
-  return () => (facts ??= read());
+  return () => (facts ??= { mode, preview: redactionWindow(values) + 1, ...heldApart(values, madeAt) });
 }
 
 /** The cuts run `runId` has under the set it was last read by, moved to `set` where they are the same under it, so a token

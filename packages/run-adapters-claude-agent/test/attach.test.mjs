@@ -7,11 +7,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
+import { STOPPED_BEGUN_CALL, STOPPED_CALL } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { CLAUDE_ATTACH_HISTORY_MAX, CLAUDE_ATTACH_NOT_OFFERED, CLAUDE_ATTACH_TEXT_ONLY, ClaudeAttachHub, claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
-import { submissionsByUuid } from '../dist/attach.js';
+import { lineMessage, submissionsByUuid } from '../dist/attach.js';
 import { uuidFrom } from '../dist/ids.js';
+import { resultLine } from '../dist/resume.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -170,16 +172,109 @@ test('Esc is the door\'s interrupt; every other control request is refused to it
   hub.join(other, door());
   await tick();
   attached.receive({ event: { type: 'control_request', request_id: 'r1', request: { subtype: 'interrupt' } } });
-  for (const [id, subtype] of [['r2', 'set_model'], ['r3', 'list_models'], ['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
+  for (const [id, subtype] of [['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
   attached.receive({ event: { type: 'control_response', response: { subtype: 'success', request_id: 'x' } } });
   await tick();
   assert.deepEqual(open.calls, [['interrupt']]);
   const answers = one.frames.slice(1).map((f) => f.message.response).sort((x, y) => x.request_id.localeCompare(y.request_id));
   assert.deepEqual(answers, [
     { subtype: 'success', request_id: 'r1' },
-    ...['r2', 'r3', 'r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
+    ...['r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
   ]);
   assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+const asks = (attached, id, request) => attached.receive({ event: { type: 'control_request', request_id: id, request } });
+const responses = (one) => one.frames.slice(1).map((f) => f.message.response);
+const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', request_id: id, error });
+
+const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
+
+const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
+const FULL = {
+  model: 'the-run-s-model', categories: [{ id: 'messages', name: 'Messages', tokens: 7, color: 'c', kind: 'used' }], totalTokens: 7, maxTokens: 100, rawMaxTokens: 100, percentage: 7,
+  gridRows: [[SQUARE]], autoCompactThreshold: 90, isAutoCompactEnabled: true, memoryFiles: [], mcpTools: [], agents: [], apiUsage: null,
+};
+
+test('get_context_usage is answered with what the run\'s program says, to its client alone; with a detail it is refused, and with no program to ask, or when the count fails, it says to ask again', async () => {
+  const hub = hubOn({ model: FULL.model });
+  const [one, other] = [client(), client()];
+  const attached = hub.join(one, door());
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'none', { subtype: 'get_context_usage' });
+  let asked = 0;
+  hub.context = async () => (asked++, FULL);
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'memory', { subtype: 'get_context_usage', detail: 'full' });
+  await tick();
+  hub.context = async () => {
+    throw new Error('no such method');
+  };
+  asks(attached, 'fails', { subtype: 'get_context_usage' });
+  await tick();
+  assert.equal(asked, 1);
+  assert.deepEqual(responses(one).sort((x, y) => x.request_id.localeCompare(y.request_id)), [
+    refused('fails', LATER),
+    refused('memory'),
+    refused('none', LATER),
+    { subtype: 'success', request_id: 'r1', response: FULL },
+  ]);
+  assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+test('the answer to get_context_usage says how full the context is, by kind, and names no file, tool or server; an answer of another shape is refused', async () => {
+  const hub = hubOn({ model: FULL.model });
+  const one = client();
+  const attached = hub.join(one, door());
+  await tick();
+  hub.context = async () => ({
+    ...FULL,
+    model: 'the-program-s-name',
+    categories: [{ ...FULL.categories[0], note: 'NAMED' }], gridRows: [[{ ...SQUARE, note: 'NAMED' }]],
+    memoryFiles: [{ path: '/NAMED/CLAUDE.md', type: 'Project', tokens: 1 }],
+    mcpTools: [{ name: 'mcp__NAMED__run', serverName: 'NAMED', tokens: 1, isLoaded: true }],
+    agents: [{ agentType: 'NAMED', source: 'user', path: '/NAMED/a.md', tokens: 1 }],
+    skills: { totalSkills: 1, includedSkills: 1, tokens: 1, skillFrontmatter: [{ name: 'NAMED', source: 'user', path: '/NAMED/s.md', tokens: 1 }] },
+    systemPromptSections: [{ name: 'NAMED', tokens: 1 }], messageBreakdown: { toolCallsByType: [{ name: 'NAMED' }] },
+    apiUsage: { input_tokens: 1 }, laterField: 'NAMED',
+  });
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  await tick();
+  hub.context = async () => ({ totalTokens: 7, maxTokens: 100 });
+  asks(attached, 'r2', { subtype: 'get_context_usage' });
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(responses(one))), [{ subtype: 'success', request_id: 'r1', response: FULL }, refused('r2')]);
+});
+
+test('a stop sent after a context question that is never answered still reaches the door', async () => {
+  const hub = hubOn();
+  let asked = false;
+  hub.context = () => ((asked = true), new Promise(() => {}));
+  const open = door();
+  const attached = hub.join(client(), open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'esc', { subtype: 'interrupt' });
+  await tick();
+  assert.equal(asked, true, 'the question went to the program');
+  assert.deepEqual(open.calls, [['interrupt']]);
+});
+
+test('list_models names the run\'s model alone, and set_model is refused in words', async () => {
+  const hub = hubOn({ model: 'claude-haiku-4-5' });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'list_models' });
+  asks(attached, 'r2', { subtype: 'set_model', model: 'sonnet' });
+  await tick();
+  assert.deepEqual(responses(one), [
+    { subtype: 'success', request_id: 'r1', response: { models: [{ value: 'claude-haiku-4-5', displayName: 'claude-haiku-4-5', description: "The run's model. For another one, start another run" }] } },
+    { subtype: 'error', request_id: 'r2', error: 'agentrun: this run keeps the model it was started with. For another one, start another run' },
+  ]);
+  assert.deepEqual(open.calls, []);
 });
 
 test('a history that cannot be read is said, never shown as an empty conversation; a long one sends its latest messages whole', async () => {
@@ -772,7 +867,7 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   const first = client();
   const attached = session.attach(first, host);
   await tick();
-  assert.deepEqual(first.frames, [{ history: [], open: false }]);
+  assert.deepEqual(first.frames, [{ history: [], open: false, again: true }]);
 
   const uuid = '5e0bc1f2-8d0a-4c55-9a39-2f4b54b0a002';
   attached.receive({ event: { type: 'user', uuid, message: { role: 'user', content: 'hello' } }, ack: 'k1' });
@@ -932,6 +1027,32 @@ test('the terminal is sent the run\'s background commands after the history at e
   assert.deepEqual(later.frames.at(-2), { message: { type: 'control_response', response: { subtype: 'error', request_id: 'r1', error: 'agentrun: ask the agent to stop it' } } });
 });
 
+test('with a door that stops one command, stop_task gives it the run\'s number for it and answers once it has; a rejection comes back in its words; an id that is no number never reaches the door', async () => {
+  const hub = hubOn();
+  const one = client();
+  const asked = [];
+  let ended;
+  const attached = hub.join(one, { ...door(), stopTask: (id) => (asked.push(id), id === '2' ? new Promise((resolve) => (ended = resolve)) : Promise.reject(new Error('agentrun: that background command had ended already'))) });
+  await tick();
+  const stop = (request_id, task_id) => asks(attached, request_id, { subtype: 'stop_task', task_id });
+  const answers = () => one.frames.map((f) => f.message?.response).filter(Boolean);
+  stop('r1', '2');
+  await tick();
+  assert.deepEqual([asked, answers()], [['2'], []], 'not answered before the command has ended');
+  ended();
+  await tick();
+  assert.deepEqual(answers(), [{ subtype: 'success', request_id: 'r1' }]);
+  stop('r2', '3');
+  await tick();
+  assert.deepEqual(answers().at(-1), refused('r2', 'agentrun: that background command had ended already'));
+  for (const [n, id] of ['a1f3c9', '-1', '01', '1 ', 1, undefined].entries()) {
+    stop(`bad-${n}`, id);
+    await tick();
+    assert.deepEqual(answers().at(-1), refused(`bad-${n}`, 'agentrun: this run has no such background command'), String(id));
+  }
+  assert.deepEqual(asked, ['2', '3']);
+});
+
 const COMPACT_WORDS = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
 const MCP_WORDS = 'agentrun: the run\'s tools are set on its agent, so /mcp does nothing here. Nothing was sent';
 const AGENTS_WORDS = 'agentrun: /agents does nothing here. Nothing was sent';
@@ -1082,4 +1203,58 @@ test('a sub-agent\'s message before the answer takes no name away', async () => 
   answer(hub, 'sub', 'toolu_agent');
   answer(hub, 'a1');
   assert.deepEqual(answers(one), [['a1', A, [A]]]);
+});
+
+const INTERRUPTED = '[Request interrupted by user for tool use]';
+const CALL = { callId: 'toolu_stopped_1', tool: 'bash', args: { command: 'sleep 10' } };
+const ASKED = [
+  { type: 'assistant', uuid: 'a-ask', sessionId: 's', message: { role: 'assistant', content: [{ type: 'tool_use', id: CALL.callId, name: 'mcp__hands__bash', input: CALL.args }] } },
+];
+
+test('a stopped call result line is handed to the terminal as interrupted, leaving the transcript line unchanged', () => {
+  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL]) {
+    const line = resultLine(ASKED, CALL, { text, isError: true });
+    const before = structuredClone(line);
+    const shown = lineMessage(line, () => undefined);
+    assert.deepEqual(shown.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
+    assert.deepEqual(shown.tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
+    assert.deepEqual(line, before, 'the transcript line itself still holds the model words');
+  }
+});
+
+test('other tool errors and texts that only contain the stop words are handed on unchanged, with no cancel mark', () => {
+  for (const text of [
+    CLAUDE_ATTACH_NOT_OFFERED,
+    'exit code 1: command failed',
+    `before ${STOPPED_CALL} after`,
+    `${STOPPED_BEGUN_CALL} (more detail)`,
+  ]) {
+    const line = resultLine(ASKED, CALL, { text, isError: true });
+    const shown = lineMessage(line, () => undefined);
+    assert.deepEqual(shown.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: [{ type: 'text', text }], is_error: true }]);
+    assert.equal(shown.tool_result_meta, undefined);
+  }
+});
+
+test('a client joining a hub whose history holds a stopped call receives it in the interrupted form', async () => {
+  const stopped = resultLine(ASKED, CALL, { text: STOPPED_BEGUN_CALL, isError: true });
+  const hub = hubOn({ history: async () => ({ lines: [...ASKED, stopped], submissionOf: () => undefined }) });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames.length, 1);
+  const result = one.frames[0].history.at(-1);
+  assert.deepEqual(result.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
+  assert.deepEqual(result.tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
+});
+
+test("one transcript with a message sent beside a host's note and a call that was stopped: each is shown as its own change says", () => {
+  const note = '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>';
+  const said = { type: 'user', uuid: '0190a000-0000-7000-8000-000000000001', sessionId: 's', message: { role: 'user', content: [{ type: 'text', text: note }, { type: 'text', text: 'Run it.' }] } };
+  const stopped = resultLine(ASKED, CALL, { text: STOPPED_CALL, isError: true });
+  const shown = [said, ...ASKED, stopped].map((line) => lineMessage(line, () => undefined));
+  assert.equal(shown[0].message.content, 'Run it.');
+  assert.equal(shown[0].tool_result_meta, undefined);
+  assert.equal(shown.at(-1).message.content[0].content, INTERRUPTED);
+  assert.deepEqual(shown.at(-1).tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
 });

@@ -595,7 +595,12 @@ export function rowLine(row) {
           : [row.summary ?? row.text];
   const parts = [row.agent_label && `[${row.agent_label}]`, row.kind, ...what].filter((part) => typeof part === "string" && part !== "").map(printable).filter(Boolean);
   const line = `${time}  ${parts.join("  ")}`;
-  return line.length > LINE_MAX ? `${line.slice(0, LINE_MAX - 1)}\u2026` : line;
+  const cut = row.tool_result_cut;
+  const suffix = !cut ? "" : cut.kept === 0
+    ? ` (too long for the model: ${cut.whole.toLocaleString("en-US")} characters, not given)`
+    : ` (the model got ${cut.kept.toLocaleString("en-US")} of ${cut.whole.toLocaleString("en-US")} characters)`;
+  const room = LINE_MAX - suffix.length;
+  return (line.length > room ? `${line.slice(0, room - 1)}\u2026` : line) + suffix;
 }
 
 /** The run's status as a line for a person, and on the final page its cost when it has one ("at most" when the cost

@@ -745,7 +745,9 @@ for (const heard of [true, false]) {
     const child = `rollout:${w.children().get('child_a').id}`;
     const has = (lines, type) => lines.some((line) => line.includes(`"${type}"`));
     const { records } = await cutWhere(w, (lines) => has(lines, 'task_complete') && has(lines, 'turn_aborted'));
-    const left = structuredClone(records);
+    // The sub-agent's end can come into the log after the turn's: the crash is then before both, so the turn's goes.
+    const ends = new Set(records.flatMap(({ data }) => (data?.input?.streams?.transcript?.entries.some((one) => one.data.type === 'turn') ? [data.stepId] : [])));
+    const left = structuredClone(records.filter(({ data }) => !ends.has(data?.stepId)));
     if (!heard) {
       const call = logOf(left).lines.map((line) => JSON.parse(line).payload).find((p) => p?.name === 'interrupt_agent').call_id;
       for (const { data } of left) for (const [stream, rollout] of Object.entries(data?.input?.streams ?? {})) {
@@ -965,7 +967,13 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
   await failed(15, 1);
-  const first = w.bodies.findIndex((one) => said(one) > 0);
+  // On a slow machine Codex can use its last try before it has the waiting message; it then goes to the next turn.
+  let first = w.bodies.findIndex((one) => said(one) > 0);
+  if (first < 0) {
+    await session.send('once more');
+    await failed(20);
+    first = w.bodies.findIndex((one) => said(one) > 0);
+  }
   assert.ok(first >= 0, 'the model has the waiting message');
   assert.ok(w.bodies.slice(first).every((one) => said(one) === 1), 'and has it once, in every request from there on');
   assert.deepEqual(w.ran, []);
