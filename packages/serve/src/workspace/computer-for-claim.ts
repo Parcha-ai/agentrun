@@ -121,6 +121,10 @@ export interface ClaimIdentity {
   readonly epoch: number;
   readonly server: string;
   readonly startedAt: number;
+  /** Which sandbox this start is within the same claim after the first (0 or absent: the first). A later sandbox in
+   *  one claim gets its own create request (`...#again-<n>`) so a provider that refuses a spent request id serves it;
+   *  its labels stay the claim's own. */
+  readonly again?: number;
 }
 
 /** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
@@ -509,7 +513,10 @@ const noop = async (): Promise<void> => {};
 export const claimRequestId = (claim: ClaimIdentity): string => {
   if (typeof claim.server !== "string" || !/^[0-9a-f]{12}$/.test(claim.server)) throw new TypeError(`a claim's server must be this server's id (12 hex digits), not ${JSON.stringify(claim.server)}`);
   if (!Number.isSafeInteger(claim.startedAt) || claim.startedAt < 0) throw new TypeError(`a claim's startedAt must be its run's start in whole milliseconds, not ${JSON.stringify(claim.startedAt)}`);
-  return `${claim.server}:${claim.startedAt}:${claim.runId}#${claim.epoch}`;
+  const base = `${claim.server}:${claim.startedAt}:${claim.runId}#${claim.epoch}`;
+  if (claim.again === undefined || claim.again === 0) return base;
+  if (!Number.isSafeInteger(claim.again) || claim.again < 0) throw new TypeError(`a claim's again must be a non-negative integer, not ${JSON.stringify(claim.again)}`);
+  return `${base}#again-${claim.again}`;
 };
 
 /** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count. */
