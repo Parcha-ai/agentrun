@@ -1,13 +1,14 @@
 // Written for AgentRun.
 import { o200kTokens } from '../host/o200k.js';
 import { HOST_RESULT_MAX_CHARS } from '../types.js';
-import { RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
+import { boundTo, RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
 
 /**
  * The turn budget: what a model's context window has left for one turn's tool results, together. Each result alone is
- * held to its share of the window (tools.ts resultMaxChars); this holds a turn's results, all of them, to what the
- * context has not spent. The kernel owns the rule; a harness only reports two facts of each answer (`open`): the input
- * tokens its request held and its output, and how many tool calls it made. The session's model proxy reports them for
+ * held to its share of the window (tools.ts resultMaxChars). By default the turn shares what the context has not
+ * spent. A harness that summarises earlier messages can give the turn a fixed share of the whole window instead.
+ * A harness reports each answer's input and output tokens and how many tool calls it made (`open`).
+ * The session's model proxy reports them for
  * every harness it serves (ModelProxyOptions.turn); pi, and Claude Code on a person's login (no proxy), report them
  * from their own hooks.
  *
@@ -74,7 +75,7 @@ export interface TurnSpan {
 }
 
 /** What a turn budget journals as it happens (journalTurn): an answer's facts as it opened the turn (`open`, null when its
- *  input was unknown), and a result's length as it was handed (`settled`). */
+ *  input was unknown), and the result's charge in character units (`settled`). */
 export type TurnRecord = { open: { inputTokens: number; outputTokens: number; calls?: number } | null } | { settled: { callId: string; chars: number } };
 
 const count = (n: unknown): number | undefined => (typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined);
@@ -85,10 +86,14 @@ export class TurnBudget {
   #fixedTokens: number | undefined;
   #counting: Promise<void> | undefined;
   #facts: { inputTokens: number; outputTokens: number; calls?: number } | undefined;
-  /** What this turn's claims hold of what is left, in characters: each claim's bound until its result settles it. */
+  /** Claims use character units. A fixed share also accounts for denser text. */
   #held = 0;
-  /** Each call's claim: its bound, and once its result went back, the length it was handed at. */
-  readonly #claims = new Map<string, { max: number; settled: boolean; chars?: number }>();
+  readonly #claims = new Map<string, {
+    max: number;
+    settled: boolean;
+    chars?: number;
+    fixed?: { limit: number; reserved: number; measured?: { text: string; charge: number } };
+  }>();
   #reading = 0;
   readonly #waiting = new Set<() => void>();
   /** An answer was read into this budget (open, or restore): a journal's records never replace it. */
@@ -233,28 +238,55 @@ export class TurnBudget {
   }
 
   /**
-   * The most characters call `callId`'s result may reach the model with, on a window of `contextWindow` tokens: its share
-   * of the window left after what the context holds, and, in a turn whose answer was read, at most what is left of the
-   * turn (the budget's `share` of the room) over the calls still unanswered, which this call then holds until `settle`. A call claimed again in the same turn
-   * gets the same figure. No usable window: HOST_RESULT_MAX_CHARS.
+   * Each call holds its share of the remaining room until settle. A repeated claim gets the same bound.
+   * With `windowShare`, the result limit uses the whole window and the turn gets that fraction of it,
+   * independent of earlier messages. Otherwise both limits take the current input into account.
    */
-  claim(callId: string, contextWindow: number | undefined): number {
+  claim(callId: string, contextWindow: number | undefined, options?: { windowShare: number }): number {
     if (!usableWindow(contextWindow)) return HOST_RESULT_MAX_CHARS;
     const claimed = this.#claims.get(callId);
     if (claimed) return claimed.max;
     const facts = this.#facts;
-    const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
+    const held = options ? 0 : (facts?.inputTokens ?? this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
-    if (!facts) return share;
-    const left = Math.max(0, this.room(contextWindow)! * this.#share - this.#held);
-    const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
-    const max = Math.min(share, Math.floor(left / unanswered));
-    this.#claims.set(callId, { max, settled: false });
-    this.#held += max;
+    if (!facts && !options) return share;
+    const room = options ? contextWindow * options.windowShare * RESULT_CHARS_PER_TOKEN : this.room(contextWindow)! * this.#share;
+    const left = Math.max(0, room - this.#held);
+    const unanswered = Math.max(1, (facts?.calls ?? 0) - this.#claims.size);
+    // The character limit caps the length of a single result. Dense text can use its full token share even
+    // when that share would allow more plain characters than the limit.
+    const reserved = Math.floor(left / unanswered);
+    const max = Math.min(share, reserved);
+    this.#claims.set(callId, { max, settled: false, ...(options ? { fixed: { limit: share, reserved } } : {}) });
+    this.#held += options ? reserved : max;
     return max;
   }
 
-  /** Call `callId`'s result reached the model at `chars` characters: what it claimed and did not use is left for the rest,
+  /** Use the larger of the measured token count and the estimate from the text length. */
+  static async resultCharge(text: string): Promise<number> {
+    return Math.max(text.length, (await o200kTokens(text)) * RESULT_CHARS_PER_TOKEN);
+  }
+
+  /** Count only the text within the result limit. The host tool and the final result hook see the same text, so keep
+   *  its charge on the claim until settlement. A cut uses the measured density and keeps the original length in its note. */
+  async bound(callId: string, text: string, max: number, error: boolean): Promise<{ text: string; truncated?: true; charge: number }> {
+    const fixed = this.#claims.get(callId)?.fixed;
+    if (!fixed) {
+      const result = boundTo(text, max, { error });
+      return { ...result, charge: result.text.length };
+    }
+    if (fixed.measured?.text === text) return fixed.measured;
+    const single = boundTo(text, fixed.limit, { error });
+    const units = await TurnBudget.resultCharge(single.text);
+    const result = units > fixed.reserved
+      ? boundTo(text, Math.floor(fixed.reserved * single.text.length / units), { error })
+      : single;
+    const charge = result === single || !result.truncated ? units : Math.max(result.text.length, fixed.reserved);
+    fixed.measured = { text: result.text, charge };
+    return { ...result, charge };
+  }
+
+  /** Call `callId`'s result used `chars` character units: what it claimed and did not use is left for the rest,
    *  and what it took past its claim (a short result is whole under any bound, a refusal's words are what they are) is
    *  held, so the calls after it split only what is left. */
   settle(callId: string, chars: number): void {
@@ -263,7 +295,8 @@ export class TurnBudget {
     if (!claimed || claimed.settled || handed === undefined) return;
     claimed.settled = true;
     claimed.chars = handed;
-    this.#held += handed - claimed.max;
+    this.#held += handed - (claimed.fixed?.reserved ?? claimed.max);
+    if (claimed.fixed) delete claimed.fixed.measured;
     this.#keep(this.#sink?.({ settled: { callId, chars: handed } }));
   }
 
