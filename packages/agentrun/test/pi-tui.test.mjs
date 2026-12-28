@@ -812,3 +812,26 @@ test("a stale completed read while a continuation send is reconnecting does not 
   await settle();
   assert.doesNotMatch(await term.screen(), /ended, send a message to continue/);
 });
+
+test("after a lost POST that the server accepted, reconnecting with that message in history clears the restored draft so Enter cannot duplicate it", async (t) => {
+  const hub = await hubOf(t, { history: [...HISTORY, { role: "user", content: [{ type: "text", text: "once only" }], timestamp: 4 }] });
+  let controls;
+  let calls = 0;
+  const attach = async ({ send }) => {
+    calls++;
+    if (calls === 1) return { park: "completed", notice: "ended notice" };
+    if (send) return { park: "completed", restore: send.raw, lost: true, say: "may have your message", kind: "error" };
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("once only");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("may have your message"), "lost POST notice");
+  // Server actually accepted the POST: watcher sees running and reconnects with the message in history.
+  controls.looking()({ status: "running", idle_paused: false });
+  await until(async () => (await term.screen()).includes("Fixed add"), "reconnected with history");
+  await term.type("\r");
+  await settle();
+  assert.deepEqual(hub.got, [], "Enter after reconnect did not send a duplicate WebSocket prompt");
+});

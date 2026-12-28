@@ -361,7 +361,10 @@ export class PiScreen {
   }
 
   get asleep() { return this.park !== undefined; }
-  restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
+  restore(text, lost = false) {
+    if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender();
+    if (lost) this.restored = text;
+  }
 
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
   setLink(link, { blocked = false, sent = false } = {}) {
@@ -477,6 +480,9 @@ export class PiScreen {
     this.attached = true;
     this.park = this.parkId = undefined;
     this.blocked = this.sending = false;
+    const restored = this.restored;
+    this.restored = undefined;
+    if (restored && this.editor.getText() === restored && Array.isArray(frame.history) && frame.history.some((m) => m?.role === "user" && userText(m).trim() === restored.trim())) this.editor.setText("");
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? frame.model : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
@@ -700,7 +706,7 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
       // Parked (paused, completed, or pending question), as the dial found it or a read did meanwhile.
       if (!ws || ws.park || parked) {
         ws?.close?.(1000);
-        if (ws?.restore) screen.restore(ws.restore);
+        if (ws?.restore) screen.restore(ws.restore, ws.lost);
         if (ws?.say) screen.say(ws.say, ws.kind ?? "error");
         pause(ws?.park ?? "paused", ws ?? {});
         continue;

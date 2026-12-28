@@ -166,7 +166,7 @@ export const PI = {
           const lost = !said?.refused || said.refused.status >= 500 || said.refused.status === 408 || (said.refused.status === 409 && said.refused.code === "idempotency_in_progress");
           retry = lost ? { text: send.text, key } : undefined;
           const words = lost ? "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" : `agentrun: ${shown(said.refused.message)}`;
-          return { park: send.park, id: send.id, at: send.at, restore: send.raw, say: words, kind: "error" };
+          return { park: send.park, id: send.id, at: send.at, restore: send.raw, ...(lost ? { lost: true } : {}), say: words, kind: "error" };
         }
         retry = undefined;
         link("reconnecting", { sent: true });
@@ -186,6 +186,7 @@ export const PI = {
           // Open and silent past the bound: closed. Answered (1000) or not (1006, dialed again), it ends in the same words.
           unheard.signal.addEventListener("abort", () => ws.close(), { once: true });
           waiting = undefined;
+          retry = undefined;
           return ws;
         } catch (error) {
           if (unheard.signal.aborted) throw new Error(unheardWords);
