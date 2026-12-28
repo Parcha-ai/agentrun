@@ -9,7 +9,7 @@ import { ListFilter } from "@/components/ListFilter";
 import { Segmented } from "@/components/ui/segmented";
 import { Spinner } from "@/components/ui/spinner";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
-import { bytes, capDollars, compact, isEstimate, runEnded, soFar } from "@/lib/format";
+import { bytes, capDollars, compact, isEstimate, roundedUp, runEnded, soFar } from "@/lib/format";
 import { attemptWords, BASIS_WORDS, type Bar, between, bookedWords, budgetStop, byModel, byTool, cacheShare, costSplit, duration, findings, inputTokens, keeps, lane, lineName, lineNotes, meterWords, offset, ordered, panned, percent, place, quantityWords, redoOf, redoWords, since, type SpanKind, type SpanSort, type Spend, spanMs, type StretchBar, stretches, stretchLane, ticks, timing, traceTotals, traceWindow, usd as dollars, type View, vitals, WHOLE, zoomed } from "@/lib/trace";
 import { compareHref, runIdOf } from "@/lib/traceCompare";
 import { cn } from "@/lib/utils";
@@ -903,7 +903,7 @@ export function RunTrace({ run, read, readUsage, version, live, panel, now: fixe
   // figure. A cost that is a ceiling (a request cut before its usage was known counts at what was held for it) is at most
   // that share of the cap.
   const cap = typeof run.cost?.cap_usd === "number" ? run.cost.cap_usd : null;
-  const ofCap = cap === null ? null : typeof runUsd === "number" && cap > 0 ? `${run.cost?.upper_bound ? "at most " : ""}${percent(runUsd / cap)} of its ${capDollars(cap)} cap` : `cap ${capDollars(cap)}`;
+  const ofCap = cap === null ? null : typeof runUsd === "number" && cap > 0 ? `${run.cost?.upper_bound ? `at most ${percent(roundedUp(runUsd / cap, 2))}` : percent(runUsd / cap)} of its ${capDollars(cap)} cap` : `cap ${capDollars(cap)}`;
   const costParts = priced ? `requests ${spendWords(priced)}${totals!.cost.charged ? ` · tools ${spendWords(totals!.cost.charges)}` : ""}` : totals!.cost.charged ? `tools ${spendWords(totals!.cost.charges)}` : "Booked for the run as a whole";
   const stopped = budgetStop(run);
   const besideWords = [[beside.computers.bars.length, "computer"], [beside.browsers.bars.length, "browser session"]].filter(([n]) => (n as number) > 0).map(([n, word]) => `${n} ${word}${n === 1 ? "" : "s"}`).join(" and ");
