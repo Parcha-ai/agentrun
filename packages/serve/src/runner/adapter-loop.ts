@@ -20,7 +20,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import type { FailureCause } from "./failure-cause.js";
@@ -137,7 +137,7 @@ import type { LoopComputer } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -2250,6 +2250,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refusedOwn = false;
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
+        let capAtPause: number | undefined;
         /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
         let spentKey: { said: string; at: string } | undefined;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
@@ -2302,21 +2303,40 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
-         *  counts what parallel calls settled since the refusal. Undefined when the call would now fit (one of them settled
-         *  for less than it held): no pause, and the request goes to the cap as any does. A refusal with no call named on
-         *  it, one under the run's allowances (its words say what its provider's allowance and the pool left, which the
-         *  run's total spend does not), or a spend unknown, lands as it was. */
+         *  counts what parallel calls settled since the refusal. An allowance refusal waits for a raise before we
+         *  reconsider it. If the call now fits, drop the pause and judge the next request as usual. */
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
           const step = pending.figures?.step;
           const cap = capNow();
-          if (spec.runCap.turnBudget || !step || cap === undefined || pending.figures?.allowance) return pending;
+          if (spec.runCap.turnBudget || !step || cap === undefined) return pending;
+          const allowance = pending.figures?.allowance;
+          if (allowance && (capAtPause === undefined || cap <= capAtPause)) return pending;
+          const allowances = allowance && (raisedAllowances ?? spec.runCap.allowances?.());
+          if (allowance && !allowances) return pending;
           const beside = await capSessions.beside();
           if (beside === null) return pending;
           let spent = beside;
+          const spentBy: Record<string, number> = Object.create(null);
           for (const key of await capSessions.keys()) {
-            const spend = sessionSpendOf(await capSessions.read(key)).spentUsd;
-            if (spend === null) return pending;
-            spent += spend;
+            const records = await capSessions.read(key);
+            const spend = sessionSpendOf(records);
+            if (spend.spentUsd === null) return pending;
+            spent += spend.spentUsd;
+            if (allowance) {
+              const chargers = chargersOf(records, spec.runCap.servedBy);
+              for (const { turn, usd } of spend.figures) {
+                const by = chargers.get(turn);
+                if (by === undefined || usd === null) continue;
+                if (absorbedBy(by)) spent -= usd;
+                else spentBy[by] = (spentBy[by] ?? 0) + usd;
+              }
+            }
+          }
+          if (allowance && allowances) {
+            const room = allowanceRoomOf(allowances, cap, allowance.provider ?? undefined, spent, 0, spentBy, []);
+            if (step.holdUsd <= roomLeftUsd(room) + FIT_TOLERANCE) return undefined;
+            const { text, figures } = allowanceRefusal(cap, spent, 0, room, step.holdUsd, step);
+            return { ...pending, refuse: text, figures };
           }
           if (spent + step.holdUsd <= cap + FIT_TOLERANCE) return undefined;
           const { text, figures } = paidRefusal(cap, spent, 0, step.name, step.holdUsd, step.basis);
@@ -2411,6 +2431,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // replaces it, so no tool runs after the stop.
         pauseFor = async (refusal) => {
           if (pendingPause?.forGood) return;
+          capAtPause = capNow();
           pendingPause = refusal;
           await keepPending(refusal);
         };
@@ -3529,7 +3550,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A paid call an earlier claim refused for room whose pause never landed (the claim lost between the call's stored
         // result and the model's next request): its pending pause, restored, so that request is refused in its words and
         // the run parks for the raise the call needs.
-        if (spec.cap && pendingPause === undefined) pendingPause = pendingPauseOf(await entriesOf(gate.journal, root.id, context)) ?? pendingPause;
+        if (spec.cap && pendingPause === undefined) {
+          const entries = await entriesOf(gate.journal, root.id, context);
+          const kept = pendingPauseOf(entries);
+          if (kept) {
+            pendingPause = kept;
+            // Only a raise after this refusal can release its allowance pause.
+            const at = entries.findLastIndex((entry) => entry.kind === KINDS.pausePending);
+            capAtPause = capNowOf(spec.cap.capUsd, entries.slice(0, at));
+          }
+        }
         // A raise that answered its pause and whose follow-up was never sent: a newer raise names that pause too, so this
         // claim still sends it, and never reads the turn the pause cut as its own.
         if (restarts === 0 && spec.cap?.followUpOf) {

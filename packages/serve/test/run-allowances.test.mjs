@@ -419,6 +419,55 @@ test("pi through the adapter: a run parked at anthropic's spent allowance, raise
   assert.ok(requests.length >= 1 && requests.every((data) => data.charged_by === "anthropic"), `each model request's record names anthropic: ${JSON.stringify(requests)}`);
 });
 
+for (const raised of [0.40, 0.20, undefined]) {
+  const fits = raised === 0.40;
+  test(`a refused paid call lands ${raised ? "after its allowance rises to $" + raised.toFixed(2) : "without a raise"}: the run ${fits ? "ends" : "parks"}`, async (t) => {
+    const { paidStep } = await import("../dist/paid-calls.js");
+    const { sendCommand } = await import("../dist/runner/commands.js");
+    const script = [{ call: "lookup" }, { say: "done" }];
+    const allowances = (usd) => [allowance("parallel", usd), allowance("anthropic", 1)];
+    let server;
+    const refused = [];
+    let taken;
+    const specOf = (sent) => async (claim, run) => {
+      const lookup = {
+        name: "lookup",
+        replaySafe: false,
+        run: async () => {
+          const fee = { name: "lookup", holdUsd: 0.40, basis: "one lookup", by: "parallel" };
+          const answer = await paidStep(run.ledger.paid, "lookup", fee, async () => assert.fail("lookup sent"), () => 0.40, run.ledger.pause);
+          refused.push(answer.refused);
+          if (raised && answer.refused) {
+            const limits = { time_usd: 0, other_usd: 0, allowances: allowances(raised) };
+            const { id } = await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 1 + raised, limits } });
+            for (const from = Date.now(); Date.now() - from < 10_000; await sleep(20)) {
+              taken = (await server.commands("run-1", id - 1)).find((row) => row.id === id && row.takenAt !== null);
+              if (taken) break;
+            }
+          }
+          return answer.refused;
+        },
+      };
+      return piAdapterSpec({ script, tools: { lookup }, hooks: quiet }, { fetch: scriptedOrigin(script, sent) })(claim, run);
+    };
+    const { row, sent, store } = await capRun(t, {
+      script, specOf, during: async (opened) => { server = opened; }, cap: specCapRule(1.10),
+      runCap: { capUsd: () => 1.10, modelOf: () => ({ ...SONNET, chargedBy: "anthropic" }), allowances: () => allowances(0.10) },
+    });
+    assert.equal(refused.length, 1);
+    assert.match(refused[0], /parallel's allowance has \$0\.10 left/);
+    if (raised) assert.equal(taken?.refused, null, "the raise was taken before the tool returned");
+    assert.equal(row.runner, null);
+    const pauses = await rootEntries(store, "agentrun.budget");
+    assert.deepEqual([row.state, pauses.length, sent.length], fits ? ["ended", 0, 2] : ["parked", 1, 1]);
+    if (!fits) {
+      const left = raised ?? 0.10;
+      assert.deepEqual(pauses[0].pending.allowance, { provider: "parallel", allowance_left_usd: left, pool_left_usd: 0 });
+      assert.ok(pauses[0].words.includes(`parallel's allowance has $${left.toFixed(2)} left`), pauses[0].words);
+    }
+  });
+}
+
 /** Each model request's runner.request in run-1's records (none of a paid call), every session read. */
 async function modelRequestsOf(store) {
   const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
