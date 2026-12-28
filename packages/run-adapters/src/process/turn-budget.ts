@@ -243,14 +243,14 @@ export class TurnBudget {
    * Each call holds its share of the remaining room until settle. A repeated claim gets the same bound.
    * With `windowShare`, the result limit uses the whole window and the turn gets that fraction of it,
    * independent of earlier messages. Otherwise both limits take the current input into account.
-   * Without an input count there is no turn to split, so each call gets its own limit.
+   * Without an input count, each call gets its own limit after subtracting the session's fixed text from the window.
    */
   claim(callId: string, contextWindow: number | undefined, options?: { windowShare: number }): number {
     if (!usableWindow(contextWindow)) return HOST_RESULT_MAX_CHARS;
     const claimed = this.#claims.get(callId);
     if (claimed) return claimed.max;
     const facts = this.#facts;
-    const held = options ? 0 : (facts?.inputTokens ?? this.#fixedTokens ?? 0);
+    const held = facts ? (options ? 0 : facts.inputTokens) : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
     const room = options ? contextWindow * options.windowShare * RESULT_CHARS_PER_TOKEN : this.room(contextWindow)! * this.#share;

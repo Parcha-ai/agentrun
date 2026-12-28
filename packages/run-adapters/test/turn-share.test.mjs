@@ -139,3 +139,14 @@ test('parallel claims without reported input each get the single-result limit', 
   const limits = ['first', 'second'].map((id) => turn.claim(id, 100_000, { windowShare: 0.5 }));
   assert.deepEqual(limits, [75_000, 75_000]);
 });
+
+test('parallel claims without reported input each account for the fixed text', async () => {
+  const fixed = ' context'.repeat(23_184);
+  const turn = new TurnBudget([fixed]);
+  await turn.ready();
+  turn.open({ calls: 2 });
+  const expected = resultMaxChars({ contextWindow: 100_000, baseInputTokens: await o200kTokens(fixed) });
+  assert.ok(expected < 75_000);
+  const limits = ['first', 'second'].map((id) => turn.claim(id, 100_000, { windowShare: 0.5 }));
+  assert.deepEqual(limits, [expected, expected]);
+});
