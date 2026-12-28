@@ -21,8 +21,8 @@ const doc = (title, body, style = "body{margin:0}") => `<!doctype html><title>${
 const SHELL = "html,body{margin:0;height:100%;overflow:hidden}";
 const PAGES = {
   "/one": doc("One", `<h1>One</h1><a href="/two">Two</a> <a href="/two" target="_blank">New tab</a> <a href="/late" target="_blank">Late tab</a>`),
-  // A page its server answers after a second.
-  "/late": doc("Late", `<h1>Late</h1>`),
+  // A page its server answers after a second, that asks for the rest of itself at once.
+  "/late": doc("Late", `<h1>Late</h1><p id="rest"></p><script>fetch("/rest").then(()=>{rest.textContent="All of it"})</script>`),
   "/two": doc("Two", `<h1>Two</h1><button>Here</button>`),
   "/long": doc("Long", `<button>Top</button><div style="height:5000px"></div>`, "html{scroll-behavior:smooth}body{margin:0}"),
   "/short": doc("Short", `<p>All of it.</p>`),
@@ -54,7 +54,7 @@ async function site(t) {
       if (pathname === "/sent-unkept") res.setHeader("cache-control", "no-store");
       return res.end(doc("Sent", `<h1>Sent once</h1><a href="/two">Two</a>`));
     }
-    if (pathname === "/late") return void setTimeout(() => res.end(PAGES[pathname]), 1_000);
+    if (pathname === "/late" || pathname === "/rest") return void setTimeout(() => res.end(PAGES[pathname] ?? ""), 1_000);
     return res.end(PAGES[pathname] ?? "");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -118,7 +118,8 @@ test("a real Chrome: bottom goes to a growing page's bottom once and says the pa
 
 test("a real Chrome: a page the driver has just come to may open a dialog as it is scrolled", OPTIONS, async (t) => {
   const { run, posts } = await open(t, "/asks");
-  while (!posts.includes("/shown")) await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const end = Date.now() + 20_000; !posts.includes("/shown") && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(posts.includes("/shown"), "the page has loaded");
   const from = Date.now();
   assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now at the bottom, \d{4} px down; the page did not grow/);
   assert.ok(Date.now() - from < 15_000, `the dialog held it ${Date.now() - from} ms`);
@@ -204,7 +205,7 @@ test("a real Chrome: a tab a link opened is told with its address and shown with
   const { driver, base, goto } = own;
   await goto("/one");
   assert.match(await clickOn(own, "link", "Late tab"), new RegExp(`now driving it: ${base}/late\\.`));
-  assert.match((await driver.page()).text, /Late/);
+  assert.match((await driver.page()).text, /Late[^]*All of it/, "with what it asked for as it loaded");
 });
 
 test("a real Chrome: back to a form's result shows the browser's copy, or says it has none; the form is never sent again", OPTIONS, async (t) => {

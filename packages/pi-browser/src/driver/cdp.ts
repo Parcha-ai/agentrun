@@ -132,6 +132,8 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       if (opened) openers.set(next, { targetId: old.targetId, url: tabs.find((t) => t.targetId === old.targetId)?.url });
       ax.forget();
       await cdp.send("Target.detachFromTarget", { sessionId: old.sessionId }).catch(() => undefined);
+      // Followed from here on, so what the page asks for as it loads is seen.
+      if (opened) await ax.settle({ capMs: 0 }).catch(() => undefined);
       // A new tab has no address, and shows nothing, until its server answers: waited for, at most 3 s.
       for (const end = performance.now() + 3000; opened && !(await addressOf(next)) && performance.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 50));
       await ax.settle({ capMs: 3000 }).catch(() => undefined);
