@@ -132,7 +132,7 @@ export function standBy(server: Server): void {
 
 /** What a client knows a restart by (packages/client, restart-policy.ts): it sends a read, or a write with an
  *  Idempotency-Key, again until the server answers. */
-const RESTARTING = { reason: "server_unavailable" };
+export const RESTARTING = { reason: "server_unavailable" };
 
 /** The answer to a request held past its bound, or one over the hold's room: 503 `unavailable`, retryable, with a
  *  Retry-After. Its body is never read: it is let go. */
