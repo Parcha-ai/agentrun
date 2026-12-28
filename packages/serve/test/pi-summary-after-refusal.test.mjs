@@ -20,7 +20,8 @@ const textOf = (content) => partsOf(content).map((part) => (part.type === "tool_
 
 /** A run whose first message is `first` tokens, then one answer for each of `rounds`: `calls` calls, each result `size`
  *  characters, `dense` ones a token a character. With `child`, its first answer starts a subagent instead, which makes one
- *  call and is refused every request after it but its summary's. Returns how the run ended, and each request: whose it is,
+ *  call and is refused every request after it but its summary's. With refuseSummaries, every summary gets a non-retryable
+ *  error. summarySteps counts completed tool calls at each summary request. Returns how the run ended, and each request: whose it is,
  *  a summary or a turn, its tokens, whether it was refused, and how many tool results it carried. */
 async function runPi(t, { first, rounds, child = false, refuseSummaries = false, charsPerToken = CHARS_PER_TOKEN }) {
   const { server, runners: [store] } = await stores({ runners: 1 });
@@ -115,16 +116,17 @@ test("a subagent that ends on a refusal leaves the main conversation's summaries
   keepsNewest(requests.slice(last + 1), false);
 });
 
-test("Pi bounds refused summary requests during a single turn", { timeout: 60_000 }, async (t) => {
-  const traces = [];
+test("Pi requests another refused summary after each eligible tool call in a single turn", { timeout: 60_000 }, async (t) => {
+  // Start above the background threshold (50,848 tokens). Three large results cover the 20,000 tokens
+  // Pi keeps recent, leaving the prompt eligible for summarization. Stay below the blocking threshold (83,616).
   for (const calls of [5, 10]) {
     const rounds = Array.from({ length: calls }, (_, step) => ({ calls: 1, size: step < 3 ? 30_000 : 100 }));
     const { end, requests, summarySteps } = await runPi(t, { first: 54_000, charsPerToken: 4, rounds, refuseSummaries: true });
     t.diagnostic(`${calls} calls: ${summarySteps.length} summary requests after steps ${summarySteps.join(", ")}`);
     assert.equal(end.state, "ended", end.summary);
     assert.deepEqual(requests.filter(({ kind }) => kind === "turn").map(({ results }) => results), Array.from({ length: calls + 1 }, (_, i) => i));
-    traces.push(summarySteps);
+    const summaries = requests.filter(({ kind }) => kind === "summary");
+    assert.ok(summaries.every(({ refused }) => refused));
+    assert.deepEqual(summarySteps, Array.from({ length: calls - 2 }, (_, i) => i + 3));
   }
-  assert.ok(traces[0].length > 0);
-  assert.deepEqual(traces[1], traces[0]);
 });
