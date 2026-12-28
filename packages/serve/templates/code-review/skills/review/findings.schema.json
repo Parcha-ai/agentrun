@@ -2,6 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "findings.schema.json",
   "title": "Code review findings",
+  "x-landed": {
+    "any_of": [
+      { "tool": "pull_request_review_write", "args": { "method": "create", "event": "COMMENT" } },
+      { "tool": "pull_request_review_write", "args": { "method": "submit_pending", "event": "COMMENT" } }
+    ],
+    "unless": "No review was posted. Treat this pull request as not looked at."
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [
