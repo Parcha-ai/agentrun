@@ -2733,6 +2733,8 @@ export interface Store {
   /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
    *  them here on Postgres, in place of its data root's file. */
   readonly replays: import("./replay-records.js").ReplayRecords;
+  /** The computers that live as long as a coding task, one row each (task-computers.ts). */
+  readonly taskComputers: import("./task-computers.js").TaskComputers;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
