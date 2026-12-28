@@ -2232,6 +2232,16 @@ test("Codex lists without a closing bracket leave only the preceding settings", 
   assert.equal(ownModel('x = [\nmodel = "inside"'), undefined);
 });
 
+test("Unfinished Codex strings leave only the preceding settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  for (const quote of ['"""', "'''"]) {
+    for (const tail of ["", "\n[features]\nx = true"]) {
+      assert.equal(tuiConfig(`${before}\nstatus_line = ${quote}${tail}`), tuiConfig(before));
+    }
+  }
+});
+
 test("Codex table headers with a quoted equals sign end the TUI table", async () => {
   const { tuiConfig } = await import("../lib/codex.mjs");
   const result = tuiConfig('[tui]\ntheme = "dark"\n[projects."/a=b"]\ntheme = "x"');

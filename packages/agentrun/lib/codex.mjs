@@ -109,9 +109,9 @@ export function tuiConfig(own) {
 }
 
 /** Match comments and strings whole before counting brackets or line breaks. */
-const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\[|\]|\n/g;
+const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"""[\s\S]*|'''[\s\S]*|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\[|\]|\n/g;
 
-/** Split only outside lists. An unfinished list never yields a line. */
+/** Split only outside lists. An unfinished list or string never yields a line. */
 function* configLines(own) {
   const text = (own ?? "").replace(/\r\n/g, "\n") + "\n";
   let start = 0;
