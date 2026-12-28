@@ -15,6 +15,7 @@
 //  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
 //    checks that the session's key comes from a process this machine spawned, not from one of its children
 //    (ModelProxyOptions.peers).
+//  - With `egress`, every child runs in the network-only jail and reaches that proxy alone (egress.ts).
 import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
@@ -24,8 +25,9 @@ import { FileTail } from "@parcha/agentrun-kernel/process";
 import { childOf } from "./childless.js";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { childRunning, parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
+import { type CodexEgress, EgressRefused, endInJail, jailed, jailRefused } from "./egress.js";
 import { type Announce, codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
@@ -73,6 +75,8 @@ export interface LocalMachineOptions {
   cwd?: string;
   /** Start every child of the session (Codex) under the host's confinement. */
   confine?: ConfineChild;
+  /** Hold the network of every child of the session to the session's model proxy, or start none (egress.ts). */
+  egress?: CodexEgress;
   /** How a child is tied to this process (default what the machine supports; tests force the shim). */
   parentWatch?: ParentWatch;
   /** Codex's own sub-agents: each one's thread is read apart (SessionMachine.thread), its requests told by it. Default off. */
@@ -176,21 +180,24 @@ const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawn
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, { confine, parentWatch: watch, egress }: Pick<LocalMachineOptions, "confine" | "parentWatch" | "egress">, admit?: (pid: number | Promise<number | undefined>) => void, port?: number): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const held = Boolean(options.holdStops) && holdsStops();
   const own = { command: options.command, args: options.args ?? [] };
-  const run = confined(parentWatched(held ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], own.command, ...own.args] } : own, watch), confine);
+  const inner = held ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], own.command, ...own.args] } : own;
+  const env = { ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling };
+  // The jail is itself the watch on this process (egress.ts), in place of parentWatched's.
+  const run = confined(egress ? jailed(egress, inner, env, port) : parentWatched(inner, watch), confine);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: watchedEnv({ ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling }, watch),
+    env: egress ? env : watchedEnv(env, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
   // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything: the
   // process Codex runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
-  // the shim).
-  if (child.pid !== undefined) admit?.(watchedProcessOf(child.pid, watch));
+  // the shim), or the jail's child.
+  if (child.pid !== undefined) admit?.(egress ? childRunning(child.pid, own.command) : watchedProcessOf(child.pid, watch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -206,7 +213,7 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     });
     child.once("close", (code, signal) => {
       done = true;
-      resolve({ code, signal });
+      resolve(egress ? endInJail({ code, signal }) : { code, signal });
     });
   });
   const kill = (signal: KillSignal = "SIGTERM") => {
@@ -479,7 +486,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     // Read in a CODEX_HOME of its own, not the session's, before Codex starts: while the model proxy starts (below).
     const own = join(dirs.cache, "codex-catalog");
     if (options.catalog) mkdirSync(own, { recursive: true, mode: 0o700 });
-    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
+    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
     // Handled from here on: the read can fail (a drive stopped while it runs) before acquire awaits it, while the proxy
     // starts, and a rejection with no handler then ends the process. Acquire still gets that failure where it awaits.
     void reading?.catch(() => {});
@@ -620,13 +627,18 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       notes,
       spawn: async (spawnOptions) => {
         if (closed) throw new Error("agentrun-harness-codex: the session machine is closed");
-        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => {
+        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options, (pid) => {
           proxy.admitProcess(pid);
           // app-server alone runs the turns: never the sandbox's self-test.
           if (spawnOptions.args?.includes("app-server")) codexPid = pid;
-        }), ctx.signal);
+        }, Number(new URL(proxy.url).port)), ctx.signal);
         children.add(proc);
-        void proc.exited.then(() => children.delete(proc));
+        void proc.exited.then((exit) => {
+          children.delete(proc);
+          // Before the harness reads the exit as its app-server's death, which it would start again.
+          const refused = options.egress && !closed && jailRefused(exit, proc.stderrTail());
+          if (refused) ctx.halt?.(new EgressRefused(`its jail started nothing (${refused})`));
+        });
         return proc;
       },
       files: {

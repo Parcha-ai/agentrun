@@ -10,6 +10,7 @@ export type { SubagentsOption } from "./config.js";
 export { ATTACH_GRACE_MS, CLIENT_METHODS, NEW_RUN } from "./attach.js";
 export type { Attached, AttachClient, AttachDoor } from "./attach.js";
 export type { ChildCommand, ConfineChild } from "./host/machine.js";
+export type { CodexEgress } from "./host/egress.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";
 /** A message as Codex's JSON-RPC reader can read it, every lone UTF-16 surrogate replaced by U+FFFD (app-server.ts): for a
