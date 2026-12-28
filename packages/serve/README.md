@@ -7329,8 +7329,8 @@ The server, the store's relay and the runner carry ciphertext alone.
      turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
 10. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
-   `api.anthropic.com:443`. Unset or `off` (the default) leaves the CLI on the runner's network. Set it on every runner
-   and on the server; any other value is refused as one that can't be held.
+   `api.anthropic.com:443` (Codex on a ChatGPT login: item 11). Unset or `off` (the default) leaves the CLI on the
+   runner's network. Set it on every runner and on the server; any other value is refused as one that can't be held.
    - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
      `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
      other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
@@ -7394,10 +7394,18 @@ The server, the store's relay and the runner carry ciphertext alone.
    - **Reasoning.** Codex sends the model's reasoning back with each request, sealed by OpenAI for the account that paid
      for it. After a move, requests leave out what was sealed for the other payer. The messages, tool calls and results all
      stay, and so does the run's journal.
-   - **Network.** `AGENTRUN_LOGIN_EGRESS` (item 10) can't hold Codex yet. The token is not Codex's to send, but its process
-     can open any connection the runner can. So while the server is set `required`, or a runner that claims has the
-     setting, `features.model_login_providers` leaves `chatgpt` out, a start or a move onto the login is `503 unavailable`
-     with `details.reason` `model_login_egress`, and a runner with the setting refuses the run at its claim.
+   - **Network.** `AGENTRUN_LOGIN_EGRESS=required` (item 10) holds Codex too, in the same jail and with the same needs.
+     - Codex and everything it starts can open TCP to one loopback port and nothing else. That port is the run's own
+       model proxy, so there is no forwarder: OpenAI's hosts are out of Codex's reach as any other host is.
+     - The run's tools work as before, as none goes through Codex's network. MCP servers, the computer and AgentRun's web
+       tools are called by the run's own process, which Codex asks over its pipe. Codex's own web search runs at OpenAI,
+       inside the model request.
+     - A runner says for each login whether its jail holds it. While one can't hold Codex, or the server is set `required`
+       and a runner has not said that it does, `features.model_login_providers` leaves `chatgpt` out, and a start or a
+       move onto the login is `503 unavailable` with `details.reason` `model_login_egress`. A runner that can't hold it
+       refuses the run at its claim, and a jail that fails later ends the turn with `model_login_egress`. Codex never
+       starts without the jail.
+     - After a move to a model key, Codex is on the runner's network, as on every run on a key.
 
 #### A sealed model login kept on the workspace's disk
 
