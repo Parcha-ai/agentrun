@@ -4154,9 +4154,9 @@ prefix: that is how the listing above, and the janitor behind it, never see one.
 | `list`, `delete` | Only sandboxes that carry both the caller's name prefix and its labels |
 
 A call with no clear answer (none at all, a server error, or none in time) is never sent again. Where a read of the state
-or a look by name settles it, the call answers; where not, it throws an `UnclearAnswer`. The SDK repeats most of these
-calls by itself after a lost answer and has no option against it, so an `UnclearAnswer` has `ended`, which settles once
-the SDK is done. Keep your lock on the sandbox until then, and read its state after.
+or a look by name settles it, the call answers; where not, or where that read fails, it throws an `UnclearAnswer`. The SDK
+repeats most of these calls by itself after a lost answer and has no option against it, so an `UnclearAnswer` has `ended`,
+which settles once the SDK is done. Keep your lock on the sandbox until then, and read its state after.
 
 Archil's API has no call that lists the services made in a sandbox with `archil services create`. Such a service starts by
 itself in a fork, before the outbound rule can be read. `fork` refuses a template whose service publishes a port; it can't

@@ -103,16 +103,19 @@ export class ArchilLasting implements LastingMachines {
 		for (const [key, value] of Object.entries(labels)) if (!LABEL.test(key) || !LABEL.test(value)) throw new HostError("invalid", `Archil takes a label of 1 to 63 letters, digits and ._- on both sides, not ${JSON.stringify(`${key}=${value}`)}`);
 		const seconds = limitSeconds(limitMs);
 		const mine: Mine = { namePrefix: name, labels };
-		const named = async (): Promise<SdkSandbox | undefined> => {
-			const found = (await this.#ask("the look by name", () => this.#client.sandboxes.list({ namePrefix: name }), ctx)).find((sandbox) => sandbox.name === name && machineOf(sandbox) !== undefined);
+		const named = async (): Promise<SdkSandbox | undefined> => (await this.#ask("the look by name", () => this.#client.sandboxes.list({ namePrefix: name }), ctx)).find((sandbox) => sandbox.name === name && machineOf(sandbox) !== undefined);
+		const own = (found: SdkSandbox | undefined): SdkSandbox | undefined => {
 			if (found !== undefined && !isMine({ name, labels: found.labels ?? {} }, mine)) throw new HostError("exists", `the name ${name} is another machine's: it does not carry this request's labels`);
 			return found;
 		};
 		// An earlier call of the same request may have made it.
-		const made = (await named()) ?? (await this.#forkOnce(await this.#template(template, ctx), { name, labels }, named, ctx));
+		const made = own(await named()) ?? own(await this.#forkOnce(await this.#template(template, ctx), { name, labels }, named, ctx))!;
 		// At once, so a caller that dies here leaves no fork with its template's limit alone. Archil refuses a new limit while
-		// the fork starts, so the caller sets it again once it runs, and there a refusal counts.
-		await this.#ask("the fork's limit", () => made.setTimeout({ timeoutSeconds: seconds, idleTtlSeconds: 0 }), ctx).catch(() => {});
+		// the fork starts, so the caller sets it again once it runs, and there a refusal counts. One the SDK is still at could
+		// land over that later limit, so it is unclear, and the same request finds the fork by its name.
+		await this.#send(`the limit of the fork ${name}`, () => made.setTimeout({ timeoutSeconds: seconds, idleTtlSeconds: 0 }), ctx).catch((error: unknown) => {
+			if (error instanceof UnclearAnswer) throw error;
+		});
 		return machineOf(made) ?? { id: made.id, name, labels, state: "deleting" };
 	}
 
@@ -155,8 +158,9 @@ export class ArchilLasting implements LastingMachines {
 		const seconds = limitSeconds(ms);
 		const sandbox = await this.#need(id, ctx);
 		if (machineOf(sandbox)?.state !== "running") throw new HostError("refused", `the limit of ${id} is set while it runs, and it is ${sandbox.status}`);
-		const lost = await this.#send(`the limit of ${id}`, () => sandbox.setTimeout({ timeoutSeconds: seconds, idleTtlSeconds: 0 }), ctx);
-		const held = await this.#need(id, ctx);
+		const what = `the limit of ${id}`;
+		const lost = await this.#send(what, () => sandbox.setTimeout({ timeoutSeconds: seconds, idleTtlSeconds: 0 }), ctx);
+		const held = await this.#after(what, lost, () => this.#need(id, ctx));
 		// Never longer than asked, and ended by a pause. The vendor caps a session itself, so it may be shorter.
 		if (held.maxTtlSeconds !== undefined && held.maxTtlSeconds > 0 && held.maxTtlSeconds <= seconds && held.onTimeout === "pause" && (held.idleTtlSeconds ?? 0) === 0) return;
 		if (lost !== undefined) throw lost;
@@ -165,8 +169,9 @@ export class ArchilLasting implements LastingMachines {
 
 	async deny(id: string, ctx: HostCall): Promise<void> {
 		const sandbox = await this.#need(id, ctx);
-		const lost = await this.#send(`the outbound rule of ${id}`, () => sandbox.updateNetwork({ egress: { default: "deny" } }), ctx);
-		if (await this.denied(id, ctx)) return;
+		const what = `the outbound rule of ${id}`;
+		const lost = await this.#send(what, () => sandbox.updateNetwork({ egress: { default: "deny" } }), ctx);
+		if (await this.#after(what, lost, () => this.denied(id, ctx))) return;
 		if (lost !== undefined) throw lost;
 		throw new HostError("refused", `the outbound rule of ${id} does not read "deny everything" after it was set so`);
 	}
@@ -178,7 +183,7 @@ export class ArchilLasting implements LastingMachines {
 
 	async openPort(id: string, port: number, ttlMs: number, ctx: HostCall): Promise<PortOpen> {
 		if (!isWhole(port) || port < 1 || port > 65_535) throw new HostError("invalid", `a port is a whole number from 1 to 65535, not ${JSON.stringify(port)}`);
-		const seconds = Math.ceil(ttlMs / 1000);
+		const seconds = Math.floor(ttlMs / 1000);
 		if (!isWhole(seconds) || seconds < 1 || seconds > MAX_TOKEN_S) throw new HostError("invalid", `a port token lives 1 s to 365 days, not ${ttlMs} ms`);
 		const sandbox = await this.#need(id, ctx);
 		// A token for a sandbox that does not run would let its first request wake it.
@@ -193,10 +198,11 @@ export class ArchilLasting implements LastingMachines {
 	async closePorts(id: string, ctx: HostCall): Promise<void> {
 		const sandbox = await this.#get(id, ctx);
 		if (sandbox === undefined) return;
-		const tokens = () => this.#ask(`the port tokens of ${id}`, () => sandbox.listPortTokens(), ctx);
+		const what = `the port tokens of ${id}`;
+		const tokens = () => this.#ask(what, () => sandbox.listPortTokens(), ctx);
 		let lost: UnclearAnswer | undefined;
 		for (const token of await tokens()) lost = (await this.#send(`the delete of a port token of ${id}`, () => sandbox.deletePortToken(token.id), ctx, true)) ?? lost;
-		const left = await tokens();
+		const left = await this.#after(what, lost, tokens);
 		if (left.length === 0) return;
 		throw lost ?? new UnclearAnswer(`${left.length} port token${left.length === 1 ? " is" : "s are"} still there on ${id} after the delete`);
 	}
@@ -226,7 +232,7 @@ export class ArchilLasting implements LastingMachines {
 		try {
 			lost = await this.#send(`the fork ${name}`, async () => (made = await source.fork({ name, labels: { ...labels }, wait: false })), ctx);
 		} catch (error) {
-			const held = error instanceof HostError && error.status === 409 ? await named() : undefined;
+			const held = error instanceof HostError && error.status === 409 ? await this.#after(`the fork ${name}`, undefined, named) : undefined;
 			if (held === undefined) throw error;
 			return held;
 		}
@@ -293,6 +299,15 @@ export class ArchilLasting implements LastingMachines {
 		if (missingOk && status === 404) return undefined;
 		if (unclear(error)) return new UnclearAnswer(`${what} had no clear answer (${wordsOf(error)})`, { status });
 		throw new HostError(codeOf(error), `${what} was refused: ${wordsOf(error)}`, status);
+	}
+
+	/** The read that settles a change that was sent. Where it fails, nothing says what the change came to: an UnclearAnswer. */
+	async #after<T>(what: string, lost: UnclearAnswer | undefined, read: () => Promise<T>): Promise<T> {
+		try {
+			return await read();
+		} catch (error) {
+			throw new UnclearAnswer(`${lost?.message ?? `${what} was sent`}, and what came of it can't be read: ${wordsOf(error)}`, { ended: lost?.ended });
+		}
 	}
 
 	/** Reads something: bounded, and its failure a HostError. The SDK repeats a read by itself, which changes nothing. */

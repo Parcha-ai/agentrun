@@ -109,6 +109,62 @@ test("a fork Archil makes after the call gave up is found by the next call, once
 	assert.equal(sent(vendor, "fork"), 1);
 });
 
+test("a fork whose limit never answers is unclear until the SDK is done with it, so it can't undo a later limit", async () => {
+	const { vendor, lasting } = setup();
+	const source = template(vendor);
+	const answer = vendor.fail("setTimeout", { hang: true });
+	const error = await lasting.fork(source.id, REQUEST, CTX).then(() => assert.fail("its limit had no answer"), (thrown) => thrown);
+	assert.ok(unclear(error));
+	let over = false;
+	void error.ended.then(() => (over = true));
+	await delay(5);
+	assert.equal(over, false, "the SDK is still at it");
+	answer();
+	await error.ended;
+	const made = await lasting.fork(source.id, REQUEST, CTX);
+	await lasting.limit(made.id, HOUR, CTX);
+	assert.equal(vendor.records.get(made.id).maxTtlSeconds, 3_600);
+	assert.equal(sent(vendor, "fork"), 1);
+});
+
+test("a fork whose limit Archil refuses or loses is answered: its caller sets the limit again once it runs", async () => {
+	for (const status of [409, 500, undefined]) {
+		const { vendor, lasting } = setup();
+		vendor.fail("setTimeout", { status });
+		const made = await lasting.fork(template(vendor).id, REQUEST, CTX);
+		await lasting.limit(made.id, HOUR, CTX);
+		assert.equal(vendor.records.get(made.id).maxTtlSeconds, 3_600, String(status));
+	}
+});
+
+test("a change Archil took is unclear when the read that settles it fails, never a plain no", async () => {
+	for (const [call, args, read, fields] of [
+		["limit", [HOUR], "get", {}],
+		["deny", [], "getNetwork", { network: { egress: { default: "allow" } } }],
+		["closePorts", [], "listPortTokens", {}],
+	]) {
+		for (const fault of [{ status: 500 }, { status: 403 }, { hang: true }]) {
+			const { vendor, lasting } = setup();
+			const { id } = vendor.seed(fields);
+			if (call === "closePorts") await lasting.openPort(id, 3000, 90_000, CTX);
+			// The first read of a limit and of a token's delete comes before the change.
+			vendor.fail(read, { ...fault, after: call === "deny" ? 0 : 1 });
+			await assert.rejects(lasting[call](id, ...args, CTX), unclear, `${call} with ${JSON.stringify(fault)}`);
+			await lasting[call](id, ...args, CTX);
+		}
+	}
+});
+
+test("a fork refused because its name is taken is unclear while nobody can say whose the name is", async () => {
+	const { vendor, lasting } = setup();
+	const source = template(vendor);
+	vendor.fail("fork", { taken: true, status: 409 });
+	vendor.fail("list", { status: 500, after: 1 });
+	await assert.rejects(lasting.fork(source.id, REQUEST, CTX), unclear);
+	assert.equal((await lasting.fork(source.id, REQUEST, CTX)).name, REQUEST.name);
+	assert.equal(sent(vendor, "fork"), 1);
+});
+
 test("a name another machine has is refused, and that machine is not touched", async () => {
 	const { vendor, lasting } = setup();
 	const other = vendor.seed({ name: REQUEST.name, labels: { "example.task": "yes", "example.id": "2" } });
@@ -259,8 +315,6 @@ test("a deny whose answer is lost is settled by the rule Archil holds; a rule th
 	await assert.rejects(lasting.deny(two.id, CTX), unclear);
 	assert.equal(sent(vendor, "updateNetwork"), 1);
 	vendor.fail("getNetwork");
-	await assert.rejects(lasting.deny(one.id, CTX), coded("vendor", /failed/));
-	vendor.fail("getNetwork");
 	await assert.rejects(lasting.denied(one.id, CTX), coded("vendor", /failed/));
 });
 
@@ -289,12 +343,13 @@ test("a port opens with a token of its own on a running machine alone, and close
 	assert.deepEqual([open.auth.type, open.auth.header], ["provider_token", "X-Archil-Token"]);
 	assert.match(open.auth.value, /^port-secret-/);
 	assert.deepEqual(vendor.named("createPortToken")[0].slice(2), [3000, { ttl: "90s" }]);
-	await lasting.openPort(id, 3001, 90_000, CTX);
+	await lasting.openPort(id, 3001, 90_999, CTX);
+	assert.deepEqual(vendor.named("createPortToken")[1].slice(2), [3001, { ttl: "90s" }], "never longer than asked");
 	await lasting.closePorts(id, CTX);
 	assert.equal(vendor.records.get(id).tokens.size, 0);
 	await lasting.closePorts(id, CTX);
 	for (const status of ["paused", "stopped", "pending"]) await assert.rejects(lasting.openPort(vendor.seed({ status }).id, 3000, 90_000, CTX), coded("refused", /while it runs/), status);
-	for (const [port, ttl] of [[0, 90_000], [65_536, 90_000], [80.5, 90_000], [3000, 0], [3000, 366 * 24 * HOUR]]) await assert.rejects(lasting.openPort(id, port, ttl, CTX), coded("invalid", /port/), `${port} for ${ttl}`);
+	for (const [port, ttl] of [[0, 90_000], [65_536, 90_000], [80.5, 90_000], [3000, 0], [3000, 999], [3000, 366 * 24 * HOUR]]) await assert.rejects(lasting.openPort(id, port, ttl, CTX), coded("invalid", /port/), `${port} for ${ttl}`);
 	assert.equal(sent(vendor, "createPortToken"), 2);
 	await lasting.closePorts("6f1c2a3b-0000-4000-8000-0000000000ff", CTX);
 });

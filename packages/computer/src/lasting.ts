@@ -71,8 +71,8 @@ export class UnclearAnswer extends HostError {
 
 /**
  * The lasting machines of one vendor account. Each call answers, or throws a HostError in words: an UnclearAnswer where
- * the vendor may have done it all the same, any other where it did not. Each vendor call, and then each wait for the state
- * it leads to, takes at most ctx.timeoutMs.
+ * the vendor may have done it all the same, or where what it did can't be read; any other where the machine is known not to
+ * be as asked. Each vendor call, and then each wait for the state it leads to, takes at most ctx.timeoutMs.
  */
 export interface LastingMachines {
 	/** The longest limit the vendor holds, ms. */
@@ -85,7 +85,9 @@ export interface LastingMachines {
 	 * A machine from the disk of a stopped one, answered once the vendor has it: it may still be starting. Its outbound rule
 	 * is its template's, so a template is refused (code invalid, nothing made) unless it is stopped, reads "deny", pauses at
 	 * its limit, mounts no disk and publishes no port: the fork would have the same from its first moment, before any rule
-	 * could be set. The caller still sets and reads back the fork's own rule (deny) before it starts anything there.
+	 * could be set. The caller still sets and reads back the fork's own rule (deny) before it starts anything there, and its
+	 * limit once it runs. After an UnclearAnswer the same request, sent once that has ended, answers the machine if there is
+	 * one.
 	 */
 	fork(template: string, request: ForkRequest, ctx: HostCall): Promise<LastingMachine>;
 	/** Boots a stopped machine from its disk. One that runs already is left as it is. */
@@ -96,7 +98,10 @@ export interface LastingMachines {
 	pause(id: string, ctx: HostCall): Promise<void>;
 	/** Runs a paused machine again; a pause still under way is waited out first. One that runs already is left as it is. */
 	resume(id: string, ctx: HostCall): Promise<void>;
-	/** Deletes a machine that is the caller's; any other is refused, code denied. One the vendor no longer has is done. */
+	/**
+	 * Deletes a machine that is the caller's; any other is refused, code denied. One the vendor no longer has is done. One
+	 * that runs is stopped first, and stays stopped where the delete itself fails.
+	 */
 	delete(id: string, mine: Mine, ctx: HostCall): Promise<void>;
 	/** Has the vendor pause a running machine this long from now, whatever its caller does, and reads that back. */
 	limit(id: string, ms: number, ctx: HostCall): Promise<void>;
@@ -113,7 +118,10 @@ export interface LastingMachines {
 	 * connection. The token is shown this once. After an UnclearAnswer one may be there that nobody holds: closePorts.
 	 */
 	openPort(id: string, port: number, ttlMs: number, ctx: HostCall): Promise<PortOpen>;
-	/** Takes back every token of the machine, whoever made it: no new connection opens with one. Connections open stay open. */
+	/**
+	 * Takes back every token of the machine, whoever made it: no new connection opens with one. Connections open stay open.
+	 * After any error, one of them may still be good.
+	 */
 	closePorts(id: string, ctx: HostCall): Promise<void>;
 }
 

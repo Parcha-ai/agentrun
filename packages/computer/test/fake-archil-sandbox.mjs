@@ -143,11 +143,11 @@ function deferred() {
  * started), machineOf(id), exits(ms, which) (a promise of every shell exit pending now, or those which(state) keeps,
  * rejected after ms naming each shell still open; a shell's state is its command's kind, its sandbox, whether it is
  * attached and whether its process ended).
- * For lasting sandboxes: fail(name, { taken, status, times, hang }) makes the next `times` calls of that name throw as the
- * SDK does for a lost answer (no status, or the one given), after Archil took the call (taken) or before; with hang the
- * call answers only once the function fail() gives is called. seed(fields) puts a sandbox on the account as it is,
- * settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and resume in its passing state until
- * settle.
+ * For lasting sandboxes: fail(name, { taken, status, times, hang, after }) makes the next `times` calls of that name throw
+ * as the SDK does for a lost answer (no status, or the one given), after Archil took the call (taken) or before; with hang
+ * the call answers only once the function fail() gives is called; `after` calls go through first. seed(fields) puts a
+ * sandbox on the account as it is, settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
+ * resume in its passing state until settle.
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -165,7 +165,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	/** One call of the SDK's, with the fault set for it, if any. */
 	async function faulty(name, call) {
 		const fault = faults.get(name);
-		if (fault === undefined) return call();
+		if (fault === undefined || fault.after-- > 0) return call();
 		if (--fault.times <= 0) faults.delete(name);
 		if (fault.hang) {
 			const answer = fault.taken ? await call() : undefined;
@@ -536,9 +536,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		machineOf,
 		seed,
 		settle: (id, status) => void (records.get(id).status = status),
-		fail: (name, { taken = false, status, times = 1, hang = false } = {}) => {
+		fail: (name, { taken = false, status, times = 1, hang = false, after = 0 } = {}) => {
 			const gate = hang ? deferred() : undefined;
-			faults.set(name, { taken, status, times, hang: gate?.promise });
+			faults.set(name, { taken, status, times, after, hang: gate?.promise });
 			return () => gate?.resolve();
 		},
 		set moves(hold) {
