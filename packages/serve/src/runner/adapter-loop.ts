@@ -34,6 +34,7 @@ import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.j
 import { armBackground, backgroundAlive, backgroundLost, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
+import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
 import { computerStartRefused, errorOfRow } from "../run-failure.js";
@@ -769,31 +770,18 @@ const piRefused = (entries: readonly unknown[]): boolean => {
   return answer?.stopReason === "error" && answer.rawStopReason === "refusal";
 };
 
-const PLAIN_ERROR_TOKEN = /^[A-Za-z0-9._-]{1,64}$/;
+const PLAIN_ERROR_TOKEN = /^[a-z0-9_]{1,64}$/;
 const REQUEST_ID_TOKEN = /^[A-Za-z0-9._:-]{1,128}$/;
+const REQUEST_ID_HEADERS = ["request-id", "x-request-id", "anthropic-request-id", "openai-request-id", "x-litellm-call-id"] as const;
 const LOG_FIELD_MAX = 128;
 
-type PiDiagnostic = {
-  error?: { code?: unknown };
-  details?: Record<string, unknown>;
-};
-
-type PiErrorAnswer = {
-  stopReason?: unknown;
-  rawStopReason?: unknown;
-  errorMessage?: unknown;
-  model?: unknown;
-  responseModel?: unknown;
-  responseId?: unknown;
-  diagnostics?: readonly PiDiagnostic[];
-};
-
 const parseProviderErrorJson = (text: string): Record<string, unknown> | undefined => {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return undefined;
+  const at = text.indexOf("{");
+  if (at < 0) return undefined;
+  const head = text.slice(0, at);
+  if (head !== "" && !/^\d{3}:?\s*$/.test(head) && !/^\S+ API error \(\d{3}\):\s*$/.test(head)) return undefined;
   try {
-    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    const parsed: unknown = JSON.parse(text.slice(at));
     return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
   } catch {
     return undefined;
@@ -816,12 +804,8 @@ const lastTurnRequestId = (records: readonly SessionRecord[]): string | undefine
     if (record.kind !== RUNNER_RECORDS.turn && record.kind !== RUNNER_RECORDS.response) continue;
     const data = record.data as { turn?: unknown; providerIds?: Record<string, unknown> } | undefined;
     if (data?.turn !== lastTurn || !data.providerIds) continue;
-    const ids = data.providerIds;
-    for (const key of ["request-id", "x-request-id", "anthropic-request-id", "openai-request-id"]) {
-      const value = ids[key];
-      if (typeof value === "string" && REQUEST_ID_TOKEN.test(value)) return value;
-    }
-    for (const value of Object.values(ids)) {
+    for (const key of REQUEST_ID_HEADERS) {
+      const value = data.providerIds[key];
       if (typeof value === "string" && REQUEST_ID_TOKEN.test(value)) return value;
     }
   }
@@ -837,52 +821,31 @@ const piProviderFailureLog = (
 ): string => {
   const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[])
     .filter((entry) => entry.kind === PI_ASSISTANT)
-    .map((entry) => entry.model?.[0] as PiErrorAnswer | undefined)
+    .map((entry) => entry.model?.[0] as { stopReason?: unknown; rawStopReason?: unknown; errorMessage?: unknown; model?: unknown } | undefined)
     .at(-1);
   if (answer?.stopReason !== "error") return "";
 
-  const diagnostics = Array.isArray(answer.diagnostics) ? answer.diagnostics : [];
   const rawMessage = typeof answer.errorMessage === "string" ? answer.errorMessage.trim() : "";
+  if (proxyAnswerOf(rawMessage)) return "";
+
   const body = rawMessage ? parseProviderErrorJson(rawMessage) : undefined;
-  const nested = body?.error && typeof body.error === "object" && !Array.isArray(body.error)
+  const error = body?.error && typeof body.error === "object" && !Array.isArray(body.error)
     ? body.error as Record<string, unknown>
-    : undefined;
+    : body;
 
-  const diagnosticStatus = diagnostics
-    .map((d) => d.details?.status)
-    .find((s): s is number => typeof s === "number" && Number.isInteger(s) && s >= 100 && s <= 599);
   const parsedStatus = rawMessage ? providerStatus(rawMessage) : undefined;
-  const status = diagnosticStatus ?? (parsedStatus !== undefined && parsedStatus >= 100 && parsedStatus <= 599 ? parsedStatus : undefined);
+  const status = parsedStatus !== undefined && parsedStatus >= 100 && parsedStatus <= 599 ? parsedStatus : undefined;
 
-  const code = [
-    ...diagnostics.flatMap((d) => [d.details?.errorCode, d.details?.code, d.details?.type, d.error?.code]),
-    nested?.code,
-    nested?.type,
-    body?.code,
-    body?.type !== "error" ? body?.type : undefined,
-  ].find((value): value is string => typeof value === "string" && PLAIN_ERROR_TOKEN.test(value));
+  const code = [error?.code, error?.type !== "error" ? error?.type : undefined]
+    .find((value): value is string => typeof value === "string" && PLAIN_ERROR_TOKEN.test(value));
 
-  const rawModel = typeof answer.responseModel === "string" && answer.responseModel.trim()
-    ? answer.responseModel.trim()
-    : typeof answer.model === "string" && answer.model.trim()
-      ? answer.model.trim()
-      : undefined;
-
-  const requestId = [
-    lastTurnRequestId(records),
-    answer.responseId,
-    ...diagnostics.map((d) => d.details?.requestId),
-    nested?.request_id,
-    nested?.requestId,
-    body?.request_id,
-    body?.requestId,
-  ].find((value): value is string => typeof value === "string" && REQUEST_ID_TOKEN.test(value));
-
+  const rawModel = typeof answer.model === "string" && answer.model.trim() ? answer.model.trim() : undefined;
+  const requestId = lastTurnRequestId(records);
   const field = (value: string): string => cutWhole(redact(value), LOG_FIELD_MAX);
 
   if (status === undefined && code === undefined && requestId === undefined) {
     if (!rawMessage && answer.rawStopReason !== "refusal") return "";
-    const own = "the model's provider refused the request and gave no code";
+    const own = "the model's request failed and gave no status or code";
     return rawModel ? `${own} (model=${field(rawModel)})` : own;
   }
 
