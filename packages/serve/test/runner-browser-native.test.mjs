@@ -8,7 +8,7 @@
 // completes BEFORE the seal: at the run's end, and at a park. Through the runner, its dispatch and the spec builder, on
 // the faux browser and a scripted model origin.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -59,7 +59,6 @@ async function storeWith(t, body, launch, settings, before, keys = BROWSERBASE) 
   t.after(async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
   });
   for (const [name, value] of Object.entries(keys)) await putSealedKey(server, SEAL_KEY, name, value);
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Browse.", ...body } });

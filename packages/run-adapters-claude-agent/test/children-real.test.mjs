@@ -1,7 +1,7 @@
 // Claude Code's own sub-agents in a hosted session: the actual pinned CLI, its model a scripted local server. No provider
 // credentials, external network or paid request.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -24,7 +24,6 @@ const CUT = 'interrupted before they finished';
  *  (`CHILD-a`) and `asked` how many requests of its the model had before this one. */
 async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', search = false, subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-children-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { asked: [], own: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
   const provider = await fakeAnthropic({
     reply: async (request) => {
