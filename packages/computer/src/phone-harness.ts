@@ -1232,6 +1232,16 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return listTested("Phone harness", await this.list({}, context));
 	}
 
+	/** The account's prepaid credit: one GET /me. Below zero is an answer too: a session may end past the last cent. */
+	async credit({ signal }: CallContext = {}): Promise<Result<{ cents: number }>> {
+		const got = await this.#api("GET", "/me", signal ? { signal } : {});
+		if (!got.ok) return got;
+		const cents = (got.value.json as { balance_cents?: unknown } | null | undefined)?.balance_cents;
+		// The answer holds the account's own details, so none of it is in the words.
+		if (typeof cents !== "number" || !Number.isFinite(cents)) return vendorFail("phone-harness", "GET /me answered no balance_cents");
+		return ok({ cents: Math.floor(cents) });
+	}
+
 	async #list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		// The ledger is read before the account's sessions: a phone whose entry is read was made before the GET, so it is
 		// in its answer unless it is gone. An entry a create writes later is not seen by this list, and so not forgotten.
