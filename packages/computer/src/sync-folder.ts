@@ -44,6 +44,8 @@ const IN_FLIGHT = 8;
  *  so a folder of many small files waits on the sink, not on work, and its time falls with this number. */
 const SMALL_IN_FLIGHT = 32;
 const SMALL_BYTES = 256 * 1024;
+/** The fewest files worth one tar of their directory: a tar takes three requests, a file read on its own takes one. */
+const TREE_FILES = 4;
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
 /**
@@ -209,6 +211,45 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
 	return at === size ? body : body.subarray(0, at);
 }
 
+/**
+ * Of `files`, those to read by their directory: by each topmost directory at least TREE_FILES of them are under, where
+ * they are half or more of its files and of its bytes, so its tar brings no more to pass over than to keep. One with a
+ * file larger than SYNC_WINDOW_BYTES under it, which is read in pieces on its own, or one already `treed`, is none.
+ */
+function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [string, FileEntry][], treed: ReadonlySet<string>): Map<string, Map<string, FileEntry>> {
+	const byDir = new Map<string, Map<string, FileEntry>>();
+	const alone = files.filter(([path]) => !treed.has(path));
+	if (alone.length < TREE_FILES) return byDir;
+	const read = new Set(alone.map(([path]) => path));
+	const held = new Map<string, { files: number; bytes: number; read: number; readBytes: number; apart: boolean }>();
+	for (const [path, entry] of listing) {
+		if (entry.type !== "file") continue;
+		for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
+			let one = held.get(dir);
+			if (one === undefined) held.set(dir, (one = { files: 0, bytes: 0, read: 0, readBytes: 0, apart: false }));
+			one.files++;
+			one.bytes += entry.size;
+			if (read.has(path)) {
+				one.read++;
+				one.readBytes += entry.size;
+			}
+			if (entry.size > SYNC_WINDOW_BYTES || treed.has(path)) one.apart = true;
+		}
+	}
+	for (const [path, entry] of alone) {
+		let top: string | undefined;
+		for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
+			const one = held.get(dir);
+			if (one && !one.apart && one.read >= TREE_FILES && one.read * 2 >= one.files && one.readBytes * 2 >= one.bytes) top = dir;
+		}
+		if (top === undefined) continue;
+		let wanted = byDir.get(top);
+		if (wanted === undefined) byDir.set(top, (wanted = new Map()));
+		wanted.set(path, entry);
+	}
+	return byDir;
+}
+
 const knownOf = (entry: FileEntry, settled: boolean): Known => ({
 	type: entry.type as Known["type"],
 	size: entry.size,
@@ -337,9 +378,9 @@ export class FolderSync {
 
 	/**
 	 * What changed since the last sync, written to the sink: removes for paths whose type changed (deepest first), then
-	 * puts (a new directory's whole tree as one tar.pull, other files by files.read up to MAX_CHUNK_BYTES, a tar.pull of the
-	 * file above it), then empty directories, then, once every put has landed, deletes (deepest first), then the meta when
-	 * it differs from the last written. An entry of the manifest advances only once its write answered; what failed is
+	 * puts (a new directory's whole tree as one tar.pull, and one most of whose files are read, mostlyRead; other files by
+	 * files.read up to MAX_CHUNK_BYTES, a tar.pull of the file above it), then empty directories, then, once every put has
+	 * landed, deletes (deepest first), then the meta when it differs from the last written. An entry of the manifest advances only once its write answered; what failed is
 	 * sent again at the next sync, and the sync fails in words naming it. `listed`: told how many entries the computer's
 	 * listing gave, once it answered (a step mark's count). `taken`: told the bytes this sync has taken of its
 	 * budget (each body's size, at its header, before the body comes; given back for a retry), at each change.
@@ -447,7 +488,13 @@ export class FolderSync {
 				}
 			}
 		}
-		const trees = [...roots].filter((dir) => wantedIn.has(dir));
+		// So is a directory the sink holds where most of what is under it is read anyway (a racy re-read of many files, a
+		// folder written anew): one request for each file would cost a round trip each.
+		for (const [dir, wanted] of mostlyRead(listing, files, treed)) {
+			wantedIn.set(dir, wanted);
+			for (const path of wanted.keys()) treed.add(path);
+		}
+		const trees = [...wantedIn.keys()];
 
 		// The bytes this sync may still read: each body takes its size before it is held, so a file grown since the listing
 		// never makes a sync hold more than SYNC_MAX_BYTES.
@@ -537,15 +584,15 @@ export class FolderSync {
 							return true;
 						},
 					};
-		const tasks: Promise<void>[] = [];
+		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal));
+		const tasks: Promise<unknown>[] = [];
 		for (const dir of trees) {
 			const wanted = wantedIn.get(dir) as Map<string, FileEntry>;
-			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal)));
+			// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
+			const tree = pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
+			tasks.push(tree.then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry)))));
 		}
-		for (const [path, entry] of files) {
-			if (treed.has(path)) continue;
-			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal)));
-		}
+		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));
 		await Promise.all(tasks);
 
 		// Directories and links carry no bytes. An empty directory is recorded (new, or emptied since: a file or directory
@@ -804,11 +851,12 @@ export class FolderSync {
 	}
 
 	/**
-	 * A new directory's tree as one tar.pull: each file of it the listing has (`wanted`) put as it comes, one up to
+	 * A directory's tree as one tar.pull: each file of it the listing has (`wanted`) put as it comes, one up to
 	 * SYNC_WINDOW_BYTES held whole under a grant of its size while its put is in flight, a larger one handed to the sink
 	 * in pieces (`pieces`, where the sink takes them) under a grant of SYNC_WINDOW_BYTES before the tar reads on. Each
 	 * entry takes its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails
-	 * it, kind limit. A listed file the tar does not hold went since the listing (`went`).
+	 * it, kind limit. A listed file the tar does not hold went since the listing (`went`). Answers the listed files a tar
+	 * that stopped did not reach, for the caller to read each on its own.
 	 */
 	async #pullTree(
 		dir: string,
@@ -821,7 +869,7 @@ export class FolderSync {
 		take: (bytes: number) => boolean,
 		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
-	): Promise<void> {
+	): Promise<[string, FileEntry][]> {
 		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
 		const writing: Promise<void>[] = [];
 		/** The listed files the tar reached, each handed to a put. */
@@ -881,23 +929,24 @@ export class FolderSync {
 		} catch (error) {
 			await Promise.all(writing);
 			const done = await pulled.done;
-			if (refused) return void failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`);
+			if (refused) return failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`), [];
 			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
 			// file that goes while it is walked, as a temporary file moved into place does; tar.pull.begin or a
-			// tar.pull.read answers not_found), so the tar ended there: the bytes its headers took for bodies never handed
-			// to a put are given back, and each listed file it did not reach is read on its own, where one gone since
-			// writes nothing either.
-			if (!done.ok && done.error.code === "not_found") {
+			// tar.pull.read answers not_found), or the computer's user can't read a file of it (denied). The tar ended
+			// there: the bytes its headers took for bodies never handed to a put are given back, and each listed file it
+			// did not reach is the caller's to read on its own, where one gone writes nothing and one unreadable fails alone.
+			if (!done.ok && (done.error.code === "not_found" || done.error.code === "denied")) {
 				giveBack(charged - kept);
-				for (const [path, entry] of wanted) if (!taken.has(path)) await this.#pullFile(path, entry, put, pieces, failed, went, take, giveBack, signal);
-				return;
+				return [...wanted].filter(([path]) => !taken.has(path));
 			}
-			return void failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
+			failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
+			return [];
 		}
 		await Promise.all(writing);
-		if (stopped) return void failed("aborted", `${dir}/: the sync was aborted while it waited for memory to read it in`);
+		if (stopped) return failed("aborted", `${dir}/: the sync was aborted while it waited for memory to read it in`), [];
 		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
 		for (const path of wanted.keys()) if (!taken.has(path)) went(path);
+		return [];
 	}
 
 	/**

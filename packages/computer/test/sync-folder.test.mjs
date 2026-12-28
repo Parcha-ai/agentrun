@@ -241,7 +241,8 @@ test("a folder listed again: a file rewritten at the same size in the same secon
  * `state.gone`: paths the listing names that went since (another call moved or removed them): their files.read,
  * files.stat, files.list and tar.pull.begin answer not_found. `state.unseen`: paths whose files.read and tar.pull.begin
  * answer not_found while their files.stat still finds them. `state.walkStops`: directories whose tar.pull.begin answers
- * not_found, as computerd's walk stops where a file under one goes while it is walked.
+ * not_found, as computerd's walk stops where a file under one goes while it is walked. `state.shut`: files, and the
+ * directories that hold them, whose files.read and tar.pull.begin answer denied, as where the computer's user can't read one.
  */
 const scripted = (state) => ({
 	async call(method, params) {
@@ -250,6 +251,7 @@ const scripted = (state) => ({
 		if (state.gone?.includes(under) && ["files.read", "files.stat", "files.list", "tar.pull.begin"].includes(method)) return notFound;
 		if (state.unseen?.includes(under) && (method === "files.read" || method === "tar.pull.begin")) return notFound;
 		if (state.walkStops?.includes(under) && method === "tar.pull.begin") return notFound;
+		if (state.shut?.includes(under) && (method === "files.read" || method === "tar.pull.begin")) return { ok: false, error: { code: "denied", message: `open ${params.path}: permission denied` } };
 		if (method === "files.stat") return { ok: true, value: { type: "file", size: 1, mode: 0o644, mtimeMs: 1 } };
 		if (method === "files.list" && params.path === "/workspace") return { ok: true, value: { entries: state.entries, truncated: false } };
 		if (method === "files.list") {
@@ -359,6 +361,48 @@ test("a new directory whose tar stops where a file under it went since the listi
 	state.gone = ["d/t"];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["put", "d/a", "A"]]);
+});
+
+test("a directory read as one tar where one of its files can't be read: that one alone fails, and those beside it land", async () => {
+	const names = ["a", "b", "c", "d", "e"].map((name) => `d/${name}`);
+	const state = { entries: [dir("d"), ...names.map((name) => file(name))] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [dir("d"), ...names.map((name) => ({ ...file(name), mtimeMs: 2 }))];
+	state.shut = ["d", "d/c"];
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied" } });
+	assert.deepEqual(sink.calls, ["d/a", "d/b", "d/d", "d/e"].map((path) => ["put", path, "A"]));
+});
+
+test("directories whose tars stop at their first file: their files are read side by side, not one after the other, and all land; a file that can't be read fails alone", { timeout: 10_000 }, async () => {
+	for (const [dirs, why] of [[1, "walkStops"], [1, "shut"], [9, "walkStops"], [9, "shut"]]) {
+		const names = Array.from({ length: dirs }, (_, d) => Array.from({ length: 13 }, (_, i) => `d${d}/f${i}`));
+		const state = { entries: [] };
+		const sink = fakeSink();
+		const client = scripted(state);
+		let reading = 0;
+		let most = 0;
+		const held = {
+			async call(method, params) {
+				if (method !== "files.read") return client.call(method, params);
+				most = Math.max(most, ++reading);
+				await new Promise((resolve) => setImmediate(resolve));
+				reading--;
+				return client.call(method, params);
+			},
+			close() {},
+		};
+		const sync = new FolderSync(held, sink);
+		assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+		state.entries = names.flatMap((files, d) => [dir(`d${d}`), ...files.map((name) => file(name))]);
+		state[why] = names.flatMap((files, d) => (why === "shut" ? [`d${d}`, files[0]] : [`d${d}`]));
+		const synced = await sync.sync();
+		assert.equal(synced.ok, why !== "shut", JSON.stringify(synced));
+		if (!synced.ok) assert.match(synced.error.message, new RegExp(`^${dirs} of the folder's changes did not land`));
+		assert.deepEqual(sink.calls.map(([, path]) => path).sort(), names.flatMap((files) => (why === "shut" ? files.slice(1) : files)).sort());
+		assert.equal(most, 8, `${dirs} ${why}: eight reads under way at once, and no more`);
+	}
 });
 
 test("a file moved twice around a sync (a to b, listed, then b to c before its read) keeps its old copy: no delete lands in a sync that found a listed file gone, until one that lands where it went", async () => {
