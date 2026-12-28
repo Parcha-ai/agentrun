@@ -2,13 +2,15 @@
 // person, showing every question it asked, and sends nothing until they answer. The same rows for every program, through
 // the real store, runner and loop, against a stand-in model on loopback.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { CODEX_SCRIPT, model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
+import { atTestEnd } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -87,6 +89,66 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
   };
 } });
 
+function removeRun(t, dir, remove = rmSync) {
+  try {
+    remove(dir, { recursive: true, force: true });
+  } catch (error) {
+    const entries = [];
+    try {
+      for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+        const path = relative(dir, join(entry.parentPath, entry.name));
+        try {
+          const { size, mtime } = lstatSync(join(dir, path));
+          entries.push(`${JSON.stringify(path)} ${size} bytes mtime ${mtime.toISOString()}`);
+        } catch {
+          entries.push(`${JSON.stringify(path)} metadata unavailable`);
+        }
+      }
+    } catch {
+      entries.push("listing unavailable");
+    }
+    error.message += `\nremaining: ${entries.join("\n") || "none"}\nchildren: ${children()}`;
+    // node:test stops at the first thrown after-hook. Postgres already has a final cleanup queue.
+    const fail = () => { throw error; };
+    if (!atTestEnd(fail, t)) t.after(fail);
+  }
+}
+
+function children() {
+  const ps = spawnSync("ps", ["-A", "-o", "ppid=,pid=,comm="], { encoding: "utf8" });
+  if (ps.status !== 0) return "listing unavailable";
+  const names = [];
+  for (const line of ps.stdout.split("\n")) {
+    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+    if (match && Number(match[1]) === process.pid && Number(match[2]) !== ps.pid)
+      names.push(`${match[2]} ${basename(match[3])}`);
+  }
+  return names.join(", ") || "none";
+}
+
+test("a failed removal reports the late file after later cleanups run", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "question-cleanup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hooks = [];
+  const row = { after: (hook) => hooks.push(hook) };
+  let closed = false;
+  row.after(() => removeRun(row, dir, (path) => {
+    writeFileSync(join(path, "late.txt"), "private");
+    rmdirSync(path);
+  }));
+  row.after(async () => { closed = true; });
+  await assert.rejects(async () => {
+    for (const hook of hooks) await hook();
+  }, (error) => {
+    assert.equal(error.code, "ENOTEMPTY");
+    assert.equal(closed, true);
+    assert.match(error.message, /late[.]txt.*7 bytes.*mtime/);
+    assert.match(error.message, /children/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+});
+
 /** A run whose first answer makes the calls of `round`. `approval`: its writes ask a person first. `cap`: the run's cap is
  *  spent once that answer is in. `lose`: its runner can be lost (a short lease). `hang`: the first runner's writes never
  *  end; `paid`: after a paid request its provider charged. `then`: what the second request gets. `origin`: what started the run, when no person did.
@@ -107,7 +169,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
     await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    removeRun(t, dir);
   });
   const program = round.script ? CODEX_SCRIPT : PROGRAMS[harness];
   const llm = await model(t, [round, then]);
@@ -586,7 +648,8 @@ const heldBeside = async (run) => {
 };
 describe("codex: a question asked from a script", { concurrency: 3 }, () => {
   for (const [name, round, calls] of [
-    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk]), [ASKED]]),
+    // Never given back before it has asked, however slow the machine: a second request here is one sent past the question.
+    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk], { yieldMs: 30_000 }), [ASKED]]),
     ["alone, the script ending after it was given back", script([toAsk], { after: sleep(5_000) }), [ASKED]],
     ["alone, the script never ending", script([toAsk], { after: sleep(600_000) }), [ASKED]],
     ["beside a call that ends after it", script([toAsk, inAMoment(toWrite)]), [ASKED, WROTE]],
