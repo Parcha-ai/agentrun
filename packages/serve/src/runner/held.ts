@@ -108,10 +108,16 @@ export interface HeldComputerAsk {
   readonly startNow?: true;
 }
 
+export interface HeldProjectCheckpoint {
+  readonly checkpoint: ProjectCheckpoint;
+  readonly backgroundEnded: number;
+}
+
 export interface Held {
-  /** The host captures this claim's placed project once after draining its exported capabilities. No child-selected
-   * identifiers, paths, callbacks, workspace or secret values cross this boundary. */
-  projectCheckpoint(signal?: AbortSignal): Promise<ProjectCheckpoint>;
+  /** The host captures this claim's placed project once after draining its exported capabilities, returning the
+   * checkpoint alongside how many background commands its own tools ended while settling and cleaning up. No
+   * child-selected identifiers, paths, callbacks, workspace or secret values cross this boundary. */
+  projectCheckpoint(signal?: AbortSignal): Promise<HeldProjectCheckpoint>;
   /** The ChatGPT sign-in's reader (chatgpt-plan.ts planReaderOf), for a run whose models reach the plan; else none. */
   plan(): Promise<PlanReader | undefined>;
   /** Claude Code's login on this machine, for a claim of a run that goes on it (claude-login.ts loginForRun, the

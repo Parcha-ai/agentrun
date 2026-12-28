@@ -80,6 +80,10 @@ export const lastRootStep = <T extends { readonly kind: string; readonly data?: 
  *  it again. Words alone, a plain step of the host's (HOST_PHASE): no reader of a run's end counts it. */
 const NO_ANSWER_AT_CAP = "The model gave no answer, and the run's spend cap left no room to ask it again.";
 const noAnswerAtCapEntry = (at: number) => ({ kind: HOST_PHASE, data: { summary: NO_ANSWER_AT_CAP, at } });
+const endedBackgroundEntry = (count: number, at: number) => ({
+  kind: HOST_PHASE,
+  data: { summary: count === 1 ? "Ended with the run: 1 background command that was still running." : `Ended with the run: ${count} background commands that were still running.`, at },
+});
 
 /** The summary of a run paused because its usage could not be read afresh, on its row and its root (HOST_PHASE). */
 const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
@@ -386,6 +390,8 @@ export interface AdapterRunSpec {
    *  end calls it before its commit, so no run reads final while its folder still holds the pull request's code. Never
    *  throws out: a failure is logged. Absent: the run has no checkout. */
   readonly endCheckout?: () => Promise<void>;
+  /** How many running background commands were ended with this run, read after `endCheckout`. Absent: 0. */
+  readonly backgroundEnded?: () => number;
   /** A park of this pass keeps the run's desktop, phone or sandbox for its resume (computer-for-claim.ts ClaimComputer.keeps): the
    *  words the loop says so in on the run's timeline as it parks (computer-deps.ts computerKeptWords), read at the park.
    *  Absent, or undefined at the park (the run's gate turned the computer off since the pass began): a park lets the
@@ -5621,6 +5627,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const cause = data.state === "failed" && saysCause(errorOfRow(data.summary ?? null, data.stop, data.cause)) ? data.cause : undefined;
         if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now(), cause)] as never });
         if (noAnswerAtCap && keptAt === undefined && data.state === "ended") await tx.appendEntry(conversation.id, noAnswerAtCapEntry(now()));
+        const endedBackground = specNow?.backgroundEnded?.() ?? 0;
+        if (endedBackground > 0) await tx.appendEntry(conversation.id, endedBackgroundEntry(endedBackground, keptAt ?? now()));
         return tx.appendEntry(conversation.id, { kind: KINDS.end, data: data as unknown as JsonValue });
       }, context);
     } catch (error) {
