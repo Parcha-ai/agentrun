@@ -36,7 +36,7 @@ const DESKTOP = { kind: "desktop", provider: "faux-desktop" };
 const FAUX = fauxComputers();
 after(closeOpenSessions);
 
-const HOLD = "The desktop is kept for 10 minutes while you decide.";
+const HOLD = "The desktop is kept for up to 10 minutes while the run waits.";
 const SAME = "It's the same desktop, as the wait left it.";
 const LAPSED = "The time to keep the desktop has expired.";
 const ROW = "AgentRun: Your computer was replaced. The earlier one is gone, with its screen and refs. Look at the screen again before acting.";
