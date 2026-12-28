@@ -328,6 +328,12 @@ test("limit holds a running machine to at most the time given, reads it back, an
 	assert.equal(vendor.records.get(id).maxTtlSeconds, 7_200);
 	vendor.fail("setTimeout");
 	await assert.rejects(lasting.limit(id, HOUR, CTX), unclear, "two hours are still held, more than the one asked");
+	// Archil reads back what it was given, never the time left: the same figure as before says nothing of a lost renewal.
+	for (const taken of [true, false]) {
+		vendor.fail("setTimeout", { taken });
+		await assert.rejects(lasting.limit(id, 2 * HOUR, CTX), unclear, `renewed with an answer that was lost, ${taken ? "" : "not "}taken`);
+	}
+	await lasting.limit(id, 2 * HOUR, CTX);
 	const deletes = vendor.seed({ onTimeout: "delete" });
 	await assert.rejects(lasting.limit(deletes.id, HOUR, CTX), coded("vendor", /then delete/));
 	await assert.rejects(lasting.limit(vendor.seed({ status: "paused" }).id, HOUR, CTX), coded("refused", /while it runs/));

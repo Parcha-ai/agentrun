@@ -159,11 +159,13 @@ export class ArchilLasting implements LastingMachines {
 		const sandbox = await this.#need(id, ctx);
 		if (machineOf(sandbox)?.state !== "running") throw new HostError("refused", `the limit of ${id} is set while it runs, and it is ${sandbox.status}`);
 		const what = `the limit of ${id}`;
+		const before = sandbox.maxTtlSeconds;
 		const lost = await this.#send(what, () => sandbox.setTimeout({ timeoutSeconds: seconds, idleTtlSeconds: 0 }), ctx);
 		const held = await this.#after(what, lost, () => this.#need(id, ctx));
+		// Archil reads back the limit it was given, never the time left. So a lost call is settled only by a new figure.
+		if (lost !== undefined && (held.maxTtlSeconds !== seconds || before === seconds)) throw lost;
 		// Never longer than asked, and ended by a pause. The vendor caps a session itself, so it may be shorter.
 		if (held.maxTtlSeconds !== undefined && held.maxTtlSeconds > 0 && held.maxTtlSeconds <= seconds && held.onTimeout === "pause" && (held.idleTtlSeconds ?? 0) === 0) return;
-		if (lost !== undefined) throw lost;
 		throw new HostError("vendor", `Archil holds ${id} to ${held.maxTtlSeconds} s, then ${held.onTimeout}, idle ${held.idleTtlSeconds ?? 0} s, not to the ${seconds} s, then pause, idle 0 s it was given`);
 	}
 
