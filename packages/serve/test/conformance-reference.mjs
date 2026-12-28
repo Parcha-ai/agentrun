@@ -150,6 +150,8 @@ function referenceLoop({ script, tools, hooks }, deps) {
       const done = callsOf(entries).length + messagesOf(entries).filter((m) => m.role === "model").length;
       // A resume skips the step it crashed before (case 1's mutant: the call never runs).
       let step = MUTANT === "skip-replayed" && claim.from === "running" && done === 0 ? 1 : done;
+      // The rows that waited for this claim are in the inbox before its first step.
+      await deps.delivered;
       for (; step < script.length; step++) {
         if (stopReason?.kind === "command") return writeStop();
         if (stopReason) return { state: "interrupted" };
@@ -215,6 +217,10 @@ function referenceLoop({ script, tools, hooks }, deps) {
           if (last) return { state: "ended" };
         }
       }
+      // Opened again past the script's end by a message: its row is taken before the run ends again.
+      if (stopReason?.kind === "command") return writeStop();
+      if (stopReason) return { state: "interrupted" };
+      await writeSteers();
       await append(KINDS.message, { role: "model", text: "" }, { run: { state: "ended" } });
       return { state: "ended" };
 
