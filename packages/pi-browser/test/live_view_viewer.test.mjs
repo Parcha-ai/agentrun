@@ -32,10 +32,12 @@ async function viewerServer(token) {
   const requests = [];
   const received = [];
   const sockets = new Set();
+  let pageStatus = 200;
   const policy = { "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'", "referrer-policy": "no-referrer" };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
     if (req.headers["sec-fetch-mode"]) requests.push(url.pathname + url.search); // only a browser's requests: a stranger's probe (the box's moshi-hook connects to new loopback listeners) is not the viewer's
+    if (url.pathname === `/v/${id}` && pageStatus !== 200) { res.writeHead(pageStatus, policy); return res.end(); }
     if (url.pathname === `/v/${id}`) { res.writeHead(200, { "content-type": "text/html; charset=utf-8", ...policy }); return res.end(viewerAssets.html); }
     if (url.pathname === "/viewer.js") { res.writeHead(200, { "content-type": "text/javascript", ...policy }); return res.end(viewerAssets.js); }
     if (url.pathname === "/viewer.css") { res.writeHead(200, { "content-type": "text/css", ...policy }); return res.end(viewerAssets.css); }
@@ -71,6 +73,8 @@ async function viewerServer(token) {
     id, base, requests, received, token, sockets: () => sockets.size,
     send: (message) => { for (const s of sockets) s.write(frameOf(1, Buffer.from(JSON.stringify(message)))); },
     sendFrame: (jpeg, w, h) => { for (const s of sockets) s.write(frameOf(2, encodeFrame(jpeg, w, h))); },
+    /** What the page's own address answers from now on: 200 is the page, 503 a server that is away, 404 a session that is gone. */
+    answerPage: (status) => { pageStatus = status; },
     closeSockets: () => { for (const s of sockets) s.end(Buffer.from([0x88, 0x00])); },
     close: () => new Promise((resolve) => { for (const s of sockets) s.destroy(); server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
@@ -468,7 +472,7 @@ test("before the host says ready the viewer says it is connecting and refuses in
   assert.equal(web.received.some((m) => m.type === "key" && m.key === "a"), false, "and the key refused before ready never arrives late");
 });
 
-test("once the connection has closed, input leaves the disconnect notice alone: it never turns into 'still connecting' for a link that will not come back, whether the socket closed before ready or after", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+test("once the connection has closed for good, input leaves the disconnect notice alone: it never turns into 'still connecting' for a link that will not come back, whether the socket closed before ready or its page is gone after", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
   const TOKEN = randomBytes(32).toString("base64url");
   step("server");
   const web = await viewerServer(TOKEN);
@@ -494,6 +498,7 @@ test("once the connection has closed, input leaves the disconnect notice alone: 
       web.send({ type: "ready", drive: "idle" });
       assert.ok(await until(async () => (await notice()).hidden === true), `${label}: ready cleared the notice`);
     }
+    web.answerPage(afterReady ? 404 : 200);
     web.closeSockets();
     assert.ok(await until(async () => /disconnected/i.test((await notice()).text)), `${label}: the viewer says it is disconnected`);
     await viewer.evaluate(`document.getElementById("sink").focus()`);
@@ -506,6 +511,47 @@ test("once the connection has closed, input leaves the disconnect notice alone: 
     assert.doesNotMatch(after.text, /still connecting/i, `${label}: input on a closed connection does not say the viewer is connecting`);
     assert.equal(after.hidden, false);
   }
+});
+
+test("a connection lost with the session still going comes back by itself: it waits out a server that is away, connects again with the same link, takes input again, and input made meanwhile is never sent", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const TOKEN = randomBytes(32).toString("base64url");
+  const web = await viewerServer(TOKEN);
+  const root = await mkdtemp(path.join(tmpdir(), "lv-viewer-"));
+  const provider = cdpProvider({ chrome: { executablePath: CHROME, profileRoot: root } });
+  let ref = null;
+  const tabs = [];
+  t.after(async () => { for (const tab of tabs) tab.close(); if (ref) await within(20_000, provider.release(ref)); await within(5_000, web.close()); await within(5_000, rm(root, { recursive: true, force: true })); }, { timeout: 40_000 });
+  ref = await within(60_000, provider.create({ tag: "lv-viewer", maxLifetimeS: 600, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1000, height: 700 }, metadata: {} }, new AbortController().signal));
+  assert.ok(ref, "the browser started");
+  const attached = await within(30_000, provider.attach(ref));
+  assert.ok(attached, "the browser answered attach");
+  const viewer = await openTab(attached.sdkCdpUrl, `${web.base}/v/${web.id}#t=${TOKEN}`);
+  tabs.push(viewer);
+  const hello = { type: "hello", token: TOKEN };
+  const notice = () => viewer.evaluate(`({ hidden: document.getElementById("notice").hidden, text: document.getElementById("notice").textContent })`);
+  const back = () => viewer.evaluate(`document.getElementById("back").click()`);
+  assert.ok(await until(() => web.received.length === 1), "the viewer connected");
+  web.send({ type: "ready", drive: "idle" });
+  assert.ok(await until(async () => (await notice()).hidden), "it is ready");
+
+  web.answerPage(503);
+  web.closeSockets();
+  assert.ok(await until(async () => /reconnecting/i.test((await notice()).text)), "it says it is reconnecting");
+  await back();
+  const asked = web.requests.length;
+  assert.ok(await until(() => web.requests.length >= asked + 2), "it asks again while the server is away");
+  assert.equal(web.received.length, 1, "and neither connects nor sends the click made meanwhile");
+  assert.match((await notice()).text, /reconnecting/i);
+
+  web.answerPage(200);
+  assert.ok(await until(() => web.received.length === 2, 15_000), "once the server is back it connects again");
+  assert.deepEqual(web.received[1], hello, "with the same link");
+  assert.equal(await viewer.evaluate(`location.hash`), "", "whose token is off the address bar again");
+  web.send({ type: "ready", drive: "idle" });
+  assert.ok(await until(async () => (await notice()).hidden), "it is ready again");
+  await back();
+  assert.ok(await until(() => web.received.length === 3), "and takes input");
+  assert.equal(web.received[2].type, "nav");
 });
 
 test("a view-only viewer: ready with readOnly shows 'view only', turns its controls off and sends nothing but its hello; no_page says 'No page yet' until a page or a frame comes", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {

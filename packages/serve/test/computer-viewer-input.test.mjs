@@ -242,3 +242,42 @@ test("a park's end says the run waits and the computer is kept until a time, Tak
   late.socket.onmessage({ data: JSON.stringify({ type: "ended", reason: "parked", message: "Waiting for your answer. The phone is kept for 10 minutes.", keptMs: 0, lapsed: "The phone wasn't kept: 10 minutes passed. A new one starts when the run goes on." }) });
   assert.equal(late.notice.textContent, "The phone wasn't kept: 10 minutes passed. A new one starts when the run goes on.");
 });
+
+test("a connection lost while the session goes on: the page asks for itself until the server answers, then loads itself anew with the same link; one that is gone, not this person's any more, or that never got through says to open it again", async () => {
+  const run = async (statuses, lose = (v) => v.socket.onclose()) => {
+    const asked = [];
+    const urls = [];
+    let reloads = 0;
+    const page = viewer("desktop", "#t=token&hands=page", {
+      location: { hash: "#t=token&hands=page", pathname: "/v2/runs/r/computer/live/v/x", search: "?viewer=c", protocol: "http:", host: "h", reload: () => void (reloads += 1) },
+      history: { replaceState: (_state, _title, url) => void urls.push(url) },
+      AbortSignal,
+      setTimeout: (fn) => setImmediate(fn),
+      fetch: async (url) => {
+        asked.push(url);
+        const status = statuses.shift();
+        if (status === undefined) throw new Error("no server");
+        return { status, redirected: false };
+      },
+    });
+    lose(page);
+    const said = page.notice.textContent;
+    for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r));
+    return { asked, urls, reloads, said, last: page.notice.textContent, sent: page.sent };
+  };
+  const here = "/v2/runs/r/computer/live/v/x?viewer=c";
+  const back = await run([503, 502, 200]);
+  assert.match(back.said, /Reconnecting/);
+  assert.deepEqual(back.asked, [here, here, here]);
+  assert.equal(back.reloads, 1);
+  assert.equal(back.urls.at(-1), `${here}#t=token&hands=page`, "the same link, its token in the fragment alone");
+  assert.deepEqual(back.sent, [], "nothing is sent on the way");
+  for (const status of [401, 403, 404]) {
+    const over = await run([status]);
+    assert.equal(over.reloads, 0, `${status}`);
+    assert.equal(over.asked.length, 1, `${status} is not asked again`);
+    assert.match(over.last, /Open the live view again/, `${status}`);
+  }
+  const refused = await run([200], (v) => { v.socket.onmessage({ data: JSON.stringify({ type: "refused", reason: "released" }) }); v.socket.onclose(); });
+  assert.deepEqual([refused.asked.length, refused.reloads], [0, 0], "a refusal is final");
+});

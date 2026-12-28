@@ -64,7 +64,9 @@ body.over #stage { opacity: 0.35; }
 
 const js = `"use strict";
 (function () {
-  var params = new URLSearchParams(location.hash.slice(1));
+  // Kept in memory alone, for the page to load itself anew after a lost connection (comeBack).
+  var fragment = location.hash.slice(1);
+  var params = new URLSearchParams(fragment);
   var token = params.get("t");
   // Framed by a page with its own Take over and Hand back (the console's Screen tab says hands=page): no second button
   // here, nor a second line of who drives; a phone's bar keeps its back, home and recents, a desktop's bar goes.
@@ -229,7 +231,33 @@ const js = `"use strict";
     else if (m.type === "ended" && m.reason === "parked") { fatal = true; ready = false; holding = false; handsEl.disabled = true; parked(m); }
     else if (m.type === "ended") { fatal = true; ready = false; holding = false; handsEl.disabled = true; say(ENDED[m.reason] || "This computer has ended.", true); }
   };
-  ws.onclose = function () { closed = true; ready = false; holding = false; handsEl.disabled = true; setDrive(""); if (!fatal) say("Disconnected. Open the live view again.", true); };
+  var DISCONNECTED = "Disconnected. Open the live view again.";
+  // The connection was lost with the session still going: the server behind this page was replaced, or the network dropped.
+  // Once this page is served again it loads itself anew with the same link, so nothing of the old connection is kept and
+  // no input is sent twice. A page that is gone (404) or no longer this person's (401, 403) is not waited for.
+  var RETURN_MS = 120000;
+  function comeBack() {
+    var until = Date.now() + RETURN_MS;
+    var wait = 500;
+    var here = location.pathname + location.search;
+    say("Connection lost. Reconnecting...", true);
+    function ask() {
+      fetch(here, { cache: "no-store", signal: AbortSignal.timeout(10000) }).then(function (r) { return r.redirected ? 401 : r.status; }, function () { return 0; }).then(function (status) {
+        if (status === 200) { history.replaceState(null, "", here + "#" + fragment); location.reload(); return; }
+        if (status === 401 || status === 403 || status === 404 || Date.now() > until) { say(DISCONNECTED, true); return; }
+        wait = Math.min(wait * 2, 5000);
+        setTimeout(ask, wait);
+      });
+    }
+    setTimeout(ask, wait);
+  }
+  ws.onclose = function () {
+    var wasReady = ready;
+    closed = true; ready = false; holding = false; handsEl.disabled = true; setDrive("");
+    if (fatal) return;
+    // One that never got through is not tried again: it would load itself forever.
+    if (wasReady) comeBack(); else say(DISCONNECTED, true);
+  };
 
   // Input, in the screen's real pixels: from the canvas's box and the latest frame's w and h.
   function point(e) {
