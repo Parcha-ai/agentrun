@@ -4,7 +4,11 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { WebSocket } from "ws";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { runnerComputers, runEnv } from "../dist/runner/main.js";
@@ -12,6 +16,7 @@ import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { personOf } from "../dist/workspace/owned-computers.js";
 import { attachDriver, DRIVER_HELLO } from "./fixtures/attach-driver.mjs";
 import { scriptJailPath } from "./script-jail-support.mjs";
+import { raw } from "./store-target.mjs";
 import { agent, client, follow, printed, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 
@@ -278,6 +283,118 @@ test("no trigger starts or messages anything on a person's computer, one made be
   assert.equal(started.status, 409, JSON.stringify(started.body));
   assert.doesNotMatch(JSON.stringify(started.body), /Ada's PC/);
   assert.equal((await hers("POST", "/agents/plain/runs", { input })).status, 202, "the owner's own start, on the same agent, has it");
+});
+
+/** Every way a request in a workspace makes a run go on, on an API-only server. */
+const DRIVES = {
+  "a message": ["POST", "/messages", { content: "Go on." }],
+  "a raise of its cap": ["PATCH", "", { max_cost_usd: 2 }],
+  "a start of its held turn": ["POST", "/start", {}],
+};
+/** What drives its computer: served outside a workspace alone, where no request names the computer's owner. */
+const SCREEN = {
+  "a take-over": ["POST", "/computer/take-over", {}],
+  "a hand-back": ["POST", "/computer/hand-back", {}],
+  "a viewer link": ["POST", "/computer/viewer", {}],
+};
+
+test("only its owner sends a run on a person's computer on, answers it, drives its screen or attaches to it; anybody else still stops it", async (t) => {
+  // Codex needs a model road to be saved and started; nothing listens on this one.
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" });
+  const { server, api, token, plain: unscoped, paired, dial } = await fixture(t);
+  const pc = await paired();
+  dial(pc.token);
+  assert.ok(await until(() => server.attachHub.online(pc.computer)));
+  for (const made of [definition("hers", pc.computer), agent("plain")]) {
+    const saved = await api("POST", "/agents", { ...made, definition: { ...made.definition, harness: "codex" } }, ADA);
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  }
+  const start = async (id) => {
+    const run = await api("POST", `/agents/${id}/runs`, { input: { content: "Go." }, max_cost_usd: 1 }, ADA);
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const attach = async (run, scope) => {
+    const socket = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${run}/attach/codex`, { headers: { authorization: `Bearer ${token}`, ...scope } });
+    socket.on("error", () => undefined);
+    // A terminal that is let through waits for the run's session, which no runner here ever opens.
+    const answer = await Promise.race([once(socket, "unexpected-response"), sleep(1_500, "waits")]);
+    socket.terminate();
+    if (answer === "waits") return answer;
+    answer[1].destroy();
+    return answer[1].statusCode;
+  };
+  const strangers = { "another person": as("user:bo"), "a key": as("key:k1"), "a trigger": as("trigger:t1"), "the backend alone": as(undefined) };
+  const words = /belongs to a person, and only that person/;
+  const run = await start("hers");
+  const plain = await start("plain");
+  const drive = (id, [method, path, body], scope) => api(method, `/runs/${id}${path}`, body, scope);
+  // A token that names no workspace, as an operator's.
+  const operator = (id, [method, path, body], scope) => client(server.baseUrl, unscoped)(method, `/runs/${id}${path}`, body, scope);
+  const refusedEverywhere = async () => {
+    for (const [who, scope] of Object.entries(strangers)) {
+      for (const [what, call] of Object.entries(DRIVES)) {
+        const answer = await drive(run, call, scope);
+        assert.deepEqual([answer.status, answer.body.error?.code], [403, "forbidden"], `${what} by ${who}: ${JSON.stringify(answer.body)}`);
+        assert.match(answer.body.error.message, words);
+        assert.doesNotMatch(JSON.stringify(answer.body), /Ada/);
+      }
+      assert.equal(await attach(run, scope), 403, `a terminal by ${who}`);
+    }
+    // A single call to a run's computer is served on no API-only server, whoever asks.
+    for (const [ask, scope] of [[drive, ADA], [operator, {}]]) assert.ok([403, 404].includes((await ask(run, ["POST", "/computer/call", { method: "screen.shot", params: {} }], scope)).status));
+    for (const [what, call] of Object.entries(SCREEN)) {
+      for (const scope of [{}, { "agentrun-caller": "user:ada" }]) {
+        const answer = await operator(run, call, scope);
+        assert.equal(answer.status, 403, `${what}: ${JSON.stringify(answer.body)}`);
+        assert.match(answer.body.error.message, words, what);
+      }
+      assert.equal((await drive(run, call, ADA)).status, 403, `${what} in a workspace`);
+      assert.doesNotMatch(JSON.stringify((await operator(plain, call, {})).body), words, `${what} on a plain run`);
+    }
+  };
+  await refusedEverywhere();
+  for (const [what, call] of Object.entries(DRIVES)) {
+    assert.equal((await drive(run, call, as("user:ada", TWO))).status, 404, `${what} from another workspace`);
+    // The owner's own, and anybody's on a run with no such computer, get the route's own answer.
+    assert.doesNotMatch(JSON.stringify((await drive(run, call, ADA)).body), words, `${what} by the owner`);
+    assert.doesNotMatch(JSON.stringify((await drive(plain, call, strangers["another person"])).body), words, `${what} on a plain run`);
+  }
+  for (const call of ["a message", "a raise of its cap"]) assert.ok((await drive(run, DRIVES[call], ADA)).status < 300, `${call} by the owner lands`);
+  assert.equal(await attach(run, ADA), "waits", "the owner's terminal is let through");
+  assert.equal(await attach(plain, strangers["another person"]), "waits", "as anybody's is on a plain run");
+  // A computer that is removed leaves the run its owner's.
+  assert.equal((await api("DELETE", `/owned-computers/${pc.computer}`, undefined, ADA)).status, 204);
+  await refusedEverywhere();
+  const bo = strangers["another person"];
+  assert.doesNotMatch(JSON.stringify((await api("POST", `/runs/${run}/computer/release`, {}, bo)).body), words, "a release only ends");
+  assert.ok((await api("POST", `/runs/${run}/cancel`, {}, bo)).status < 300, "whoever may stop the run still does");
+  // Written as ended: no runner here ends the run, and only an ended one is graded.
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  await db.run("UPDATE runs SET state = 'stopped' WHERE id = ?", run);
+  await db.close();
+  const grade = (scope, more) => api("PUT", `/runs/${run}/grade`, { correct: false, ...more }, scope);
+  assert.match((await grade(bo, { label: "Do it again." })).body.error?.message ?? "", words, "a grade's words are a turn");
+  assert.equal((await grade(bo)).status, 200, "a grade alone asks for nothing");
+});
+
+test("a run started from another run has a person's computer only where the owner is named on its own start", async (t) => {
+  const { server, api, paired, dial } = await fixture(t);
+  const pc = await paired();
+  const driver = dial(pc.token);
+  assert.ok(await until(() => server.attachHub.online(pc.computer)));
+  assert.equal((await api("POST", "/agents", definition("hers", pc.computer), ADA)).status, 201);
+  assert.equal((await api("POST", "/agents", agent("plain"), ADA)).status, 201);
+  // A plain agent's run may be anybody's; what it starts is judged by the person its own start names, never by its parent's.
+  for (const [who, scope, status] of [["the owner's", ADA, 202], ["a trigger's", as("trigger:t1"), 409], ["another person's", as("user:bo"), 409], ["nobody's", as(undefined), 409]]) {
+    const parent = await api("POST", "/agents/plain/runs", { input: { content: "Go." } }, scope);
+    assert.equal(parent.status, 202, who);
+    const caller = (await server.store.runs.launch(parent.body.run_id)).body.caller;
+    const child = await api("POST", "/agents/hers/runs", { input: { content: "Go." }, labels: { parent: parent.body.run_id } }, scope);
+    assert.equal(child.status, status, `${who}: ${JSON.stringify(child.body)}`);
+    if (status === 202) assert.equal((await server.store.runs.launch(child.body.run_id)).body.caller, caller);
+  }
+  assert.ok(driver.open);
 });
 
 test("switched off, no code is made or taken, a paired computer waits outside, no run has it, and nothing else changes", async (t) => {

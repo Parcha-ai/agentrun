@@ -6653,9 +6653,15 @@ runner of the store. Another person, or the same person in another workspace, ge
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
-no trigger messages a run on one. **The server does not hold the run's messages, its page or its live screen to the owner:**
-whoever the backend lets reach the run reaches the computer through it, so a backend keeps such an agent and its runs
-the owner's alone.
+no trigger messages a run on one.
+
+Only the owner, in the computer's workspace, sends such a run on: a message or an answer, a raise of its cap, a resume, a
+grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A call
+to the computer, a take-over, a hand-back and a viewer link are refused to everybody: those routes take no request in a
+workspace, so none of them names the owner, who has the computer at hand. Whoever may stop, cancel,
+pause or delete the run still can, and may release its computer. **What the run shows is not held to the owner:** its
+page, its files and its answers are read by whoever the backend lets reach the run, so a backend keeps such an agent and
+its runs the owner's alone.
 
 ### Share host
 

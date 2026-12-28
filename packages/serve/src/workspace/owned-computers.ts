@@ -46,3 +46,20 @@ export const OWNED_TEXT_MAX = 128;
 
 /** `owner` as a computer is told it and gives it back at its pairing: a mark of the two names, never the names. */
 export const ownerMark = (owner: DeviceOwner): string => createHash("sha256").update(JSON.stringify(["owner", owner.workspace, owner.person])).digest("hex");
+
+/** The routes that make a run go on or drive its computer: on a run that has a person's computer, that person's alone. What
+ *  ends or holds a run (stop, cancel, pause, its computer's release, its delete) is not one, nor is any read. */
+export const OWNED_RUN_DRIVES: ReadonlySet<string> = new Set([
+  "sendMessage", "answerApproval", "raiseRunCap", "resumeRun", "startRun", "callRunComputer", "takeOverRunComputer", "handBackRunComputer",
+  "createRunComputerViewer", "handBackRunBrowser",
+]);
+
+/** Why such a run takes nothing from anybody else. */
+export const OWNED_RUN_WORDS = "This run works on a computer that belongs to a person, and only that person can send it on, answer it or drive its computer. It can still be stopped.";
+
+/** Whether `ask` may drive a run whose computer is `provider`'s: anybody the route lets, where that is no person's; else its
+ *  owner alone, in its workspace. A removed computer is still its owner's. */
+export async function mayDrive(owned: Pick<OwnedComputers, "get">, provider: string, ask: Omit<OwnedAsk, "agentWorkspace">): Promise<boolean> {
+  const row = await owned.get(provider);
+  return row === undefined || (row.owner.person === ask.person && row.owner.workspace === ask.workspace);
+}

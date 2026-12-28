@@ -32,7 +32,7 @@ const errorOf = (answer) => {
 };
 
 test("no route but POST /v2/hooks/{id} (and capabilities, the document and health) answers without the token: every other operation is 401, and a path that only looks like a hook is never served", { timeout: 120_000 }, async (t) => {
-  withEnv(t, SEAL);
+  withEnv(t, SEAL, [...Object.keys(SEAL), "AGENTRUN_OWNED_COMPUTERS"]);
   const { api, baseUrl } = await serve(t);
   await made(api, "triage");
   const { id, signing_secret: secret } = (await api("POST", "/triggers", hooked("triage"))).body;

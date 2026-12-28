@@ -337,7 +337,7 @@ import { AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { embeddedGrantsFrom, grantedDevice, grantsEmbedded, reservedPairing, retiredReservation } from "./workspace/embedded-grant.js";
 import { type AttachTiming, ATTACH_TOKEN_PREFIX, bearerOf as deviceBearer, createAttachRoutes, liveRelays, noOwnedComputer, ownedView, pairedView, sha256Hex } from "./computer-attach.js";
-import { ownedFor, personOf } from "./workspace/owned-computers.js";
+import { mayDrive, OWNED_RUN_DRIVES, OWNED_RUN_WORDS, ownedFor, personOf } from "./workspace/owned-computers.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
 import { PairedPresence } from "./workspace/paired-presence.js";
 import { readRoute } from "./workspace/paired-route.js";
@@ -2281,6 +2281,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  agent of `workspace`: the claim asks the same again of the run's own start. Undefined for any other. */
   const ownedNow = async (provider: string | undefined, workspace: string | null | undefined = workspaceNow()) =>
     servesOwned && provider !== undefined && namesPaired({ provider }) ? ownedFor(store.ownedComputers, provider, { workspace: workspaceNow(), agentWorkspace: workspace, person: personOf(callerNow()) }) : undefined;
+  /** Run `runId`'s computer setting, as its claim reads it; undefined for a run with none, or that is not there. */
+  const runSetting = async (runId: string) => {
+    const run = await store.runs.get(runId);
+    if (run === undefined) return undefined;
+    const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+    return settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store);
+  };
+  /** Whether run `id` works on a person's computer and this is not that person, in its workspace: its messages, its answers
+   *  and its computer are theirs alone, whatever the run's readers may see. */
+  const othersComputer = async (id: string, workspace: string | undefined, caller: string | undefined): Promise<boolean> => {
+    const setting = servesOwned ? await runSetting(id) : undefined;
+    return setting !== undefined && namesPaired(setting) && !(await mayDrive(store.ownedComputers, setting.provider, { workspace, person: personOf(caller) }));
+  };
+  const refuseOthersComputer = async (id: string): Promise<void> => {
+    if (await othersComputer(id, workspaceNow(), callerNow())) throw new ApiError("forbidden", OWNED_RUN_WORDS);
+  };
   const pairedAllowed = async (workspace: string | null | undefined, setting: { kind: string; provider: string }) =>
     (grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider))) || (await ownedNow(setting.provider, workspace)) !== undefined;
   /** The paired computers a setting that names `provider` is read among: the operator's, and this person's own. */
@@ -2816,12 +2832,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (recordings-disk.ts); null in Mode 1.
   const recordingsOnDisk = (runId: string) => serverRecordingsWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
   // Whether a run's computer records (computer.record, as its claim reads it): only such a run's disk is listed.
-  const runRecords = async (runId: string): Promise<boolean> => {
-    const run = await store.runs.get(runId);
-    if (run === undefined) return false;
-    const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-    return (await settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
-  };
+  const runRecords = async (runId: string): Promise<boolean> => (await runSetting(runId))?.record === true;
   const keptRecordings = keptRecordingsReader(runRecords, recordingsOnDisk, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // A run read as a whole (its own read, its archive) lists its recordings too: those in its recordings folder on this
   // machine (run-recordings.ts), where a runner beside the server writes them, and in Mode 2 those its runner put on its
@@ -4278,6 +4289,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, runWrite,
     lookingBack: (row) => lookingBackEnd(store, row),
     refuseOpenLabel: async (req, runId) => {
+      await refuseOthersComputer(runId);
       if (byServerToken(req)) return;
       if ((await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown. Nothing was graded: send it again.`)) === RUN_EGRESS_OPEN) {
         throw new ApiError("not_continuable", OPEN_RUN_LABEL, { details: { reason: "open_egress" } });
@@ -4703,6 +4715,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // and join are (runs-over-store.ts refuseOpenRun). Reading it, answering its approvals, stopping it and releasing its
     // computer are not.
     if (OPEN_RUN_DRIVES.has(found.name) && id && ID.test(id) && !byServerToken(req)) await refuseOpenRun(store.runs, id);
+    if (OWNED_RUN_DRIVES.has(found.name) && id && ID.test(id)) await refuseOthersComputer(id);
     // The live read uses the retained cut even after purge. Never share a cached answer.
     if (found.name === "getLiveRunUsage") {
       const usage = ID.test(id) && await servedLiveUsage({ serverSecrets, signIns, sealKey }, store, id);
@@ -5516,7 +5529,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ownerSignedIn: (req) => !!owner && signedIn(req, owner),
     sessionValid: (value) => owner!.valid(value),
     runOver: (id) => runOver(store, id),
-    openRunStatus: (id) => openRunStatus(store.runs, id),
+    // The console's own session is no person a computer belongs to.
+    openRunStatus: async (id) => (await openRunStatus(store.runs, id)) ?? ((await othersComputer(id, undefined, undefined)) ? "403 Forbidden" : undefined),
     moment: (id) => momentOverStore(store, id, viewDepsFor(ownOriginOf())),
     viewerFor: (id, rest) => liveViewerFor(store, sealKey, id, rest),
     viewerById: (id, viewer) => liveViewerById(store, sealKey, id, viewer),
@@ -5573,6 +5587,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (named === undefined) return false;
       const caller = callerOf(req);
       return !byServerToken(req) || typeof named !== "string" || !CALLER.test(named) || caller === undefined || !SESSION_CALLER.test(caller);
+    },
+    othersComputer: (req, runId) => {
+      const workspace = req.headers[WORKSPACE_HEADER];
+      return othersComputer(runId, typeof workspace === "string" ? workspace : undefined, callerOf(req));
     },
     member: (req) => options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req)),
     messageGate: async (req) => {

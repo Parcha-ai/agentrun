@@ -36,6 +36,8 @@ interface AttachUpgradeDeps {
   /** Whether the attach names a person (AgentRun-Caller) it may not: on anything but a server token, or in no shape the
    *  HTTP routes take (request-headers.ts) or the session can be told (run-caller.ts SESSION_CALLER). */
   callerRefused(req: IncomingMessage): boolean;
+  /** Whether the run works on a computer that belongs to a person who is not the attach's (workspace/owned-computers.ts). */
+  othersComputer(req: IncomingMessage, runId: string): Promise<boolean>;
   /** Whether the attach is a member's (message-check.ts memberAttach) on a server behind a launch hook's host. */
   member(req: IncomingMessage): boolean;
   /** The status an attach is refused in before its run is read, under the message check: a member's unless each of their
@@ -99,6 +101,9 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         // A pane session's turns go to its terminal, which no check reads: a member, admitted above only while the check
         // is on, never attaches to one (PANE_UNCHECKED). Read after the workspace's check, so another's run says nothing.
         if (deps.member(req) && (await paneSession(deps.runs, runId))) return deny("403 Forbidden", PANE_UNCHECKED);
+        if (signal.aborted) return void socket.destroy();
+        // Whoever attaches types into the session: on a person's computer, that person alone.
+        if (await deps.othersComputer(req, runId)) return deny("403 Forbidden");
         if (signal.aborted) return void socket.destroy();
         // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (openRunStatus).
         if (!deps.serverToken(req)) {
