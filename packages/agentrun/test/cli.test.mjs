@@ -101,6 +101,18 @@ for (const [args, expected] of [
   });
 }
 
+test("codex forwards words and flags after -- and accepts short and negated help", async () => {
+  const { runLocal } = await import("../lib/cli.mjs");
+  const { LOCAL } = await import("../lib/local.mjs");
+  const entry = LOCAL.find((item) => item.command[0] === "codex");
+  const run = ({ args, values }) => {
+    assert.deepEqual(args, ["resume", "--last"]);
+    assert.equal(values.help, false);
+    return 0;
+  };
+  assert.equal(await runLocal({ ...entry, run }, ["codex", "-h", "--no-help", "--", "resume", "--last"], {}, process), 0);
+});
+
 test("API commands identify the CLI and preserve an explicit User-Agent", async (t) => {
   const { env } = scratch(t);
   const { base, requests } = await listener(t);
