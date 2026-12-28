@@ -371,7 +371,16 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
-      for (const message of frame.history) serve(message);
+      // The TUI keeps a person's message back until an answer names it, or its turn ends: one missed while away would be
+      // drawn under a later turn.
+      let missed = [];
+      for (const message of frame.history) {
+        const text = message?.type === "user" && !toolOutput(message);
+        if (text && started && typeof message.uuid === "string" && !uuids.has(message.uuid)) missed.push(message.uuid);
+        const names = message?.type === "assistant" && missed.length > 0;
+        serve(names ? { ...message, user_message_uuid: missed.at(-1), user_message_uuids: missed } : message);
+        if (names) missed = [];
+      }
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
