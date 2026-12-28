@@ -161,7 +161,7 @@ export const PI = {
             heard = true;
             holdUnheard();
           }, { once: true });
-          // Open and silent past the bound: closed, so the next dial ends it in plain words.
+          // Open and silent past the bound: closed. Answered (1000) or not (1006, dialed again), it ends in the same words.
           unheard.signal.addEventListener("abort", () => ws.close(), { once: true });
           waiting = undefined;
           return ws;
@@ -229,7 +229,7 @@ export const PI = {
     if (how.closed || how.failed) {
       const { code, reason } = how.closed ?? {};
       const refused = !how.failed && refusedClose(how.closed);
-      const words = how.failed ? shown(how.failed.message ?? how.failed).replace(/^agentrun: /, "") : code === 1009 ? "a message was too large for the run's connection, so the server closed it. The run goes on." : refused ? shown(reason) || "Attaching a terminal to this run was refused." : `the server closed the run's connection (${code}${reason ? `: ${shown(reason)}` : ""}).`;
+      const words = how.failed ? shown(how.failed.message ?? how.failed).replace(/^agentrun: /, "") : code === 1009 ? "a message was too large for the run's connection, so the server closed it. The run goes on." : refused ? shown(reason) || "Attaching a terminal to this run was refused." : unheard.signal.aborted ? unheardWords : `the server closed the run's connection (${code}${reason ? `: ${shown(reason)}` : ""}).`;
       // Closed before the run sent the TUI anything: a run this command started is cancelled, as at a refused wait.
       const cancelled = !heard && ownRun;
       if (cancelled) await ownRun(unheard.signal.aborted ? "its terminal never attached" : undefined);

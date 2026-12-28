@@ -97,6 +97,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     if (answer === "silent-drop") return void socket.destroy();
     if (answer === "silent") return;
+    if (answer === "silent-echo") return void socket.on("data", (chunk) => chunk[0] === 0x88 && socket.end(frame(8, Buffer.from([0x03, 0xe8]))));
     if (answer === "late") {
       let sent = false;
       const send = () => !sent && socket.writable && ((sent = true), socket.write(frame(1, JSON.stringify(HISTORY))));
@@ -412,9 +413,8 @@ test("paused runs and runs waiting for a person before the first frame are not b
 });
 
 test("an attach that opens and stays silent ends within the first-frame bound in plain words: the command's own run is cancelled once, a --run one never", { timeout: 60_000 }, async (t) => {
-  const answers = (n) => (n === 1 ? undefined : "silent");
-  for (const argv of [["--agent", "box"], ["--run", "run-7"]]) {
-    const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers });
+  for (const [argv, silent] of [["--agent", "box"], ["--run", "run-7"]].flatMap((argv) => [[argv, "silent"], [argv, "silent-echo"]])) {
+    const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers: (n) => (n === 1 ? undefined : silent) });
     const run = pi(t, [...argv, "--base-url", base], { readyMs: 300 });
     assert.equal(await within(run.code, 3_000), 1, run.err());
     assert.match(run.err(), /^agentrun pi: run run-7's pi session did not come up in time\.$/m);
