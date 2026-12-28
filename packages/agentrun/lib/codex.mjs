@@ -74,27 +74,18 @@ const ALT_SCREEN = 'alternate_screen = "always"';
 
 /** The TUI's config.toml: the kept lines of the person's (`own`, their config.toml's text, or undefined), then the
  *  session's. A top-level key is kept when OWN_KEYS has it; a table, with every line under it, when OWN_TABLES matches
- *  its header. Line by line, as Codex writes its config (one key or header a line; a multi-line value is dropped whole). */
+ *  its header. Line by line, as Codex writes its config (one key or header per logical line). */
 export function tuiConfig(own) {
   const kept = [];
   let table;
-  let open = false;
-  for (const line of (own ?? "").split(/\r?\n/)) {
-    if (open) {
-      if (/^\s*(\]|""")/.test(line) || /"""\s*$/.test(line)) open = false;
-      continue;
-    }
+  for (const line of configLines(own)) {
     const header = /^\s*\[/.test(line) && !/^\s*\[\s*[^\]]*=/.test(line);
     if (header) {
       table = OWN_TABLES.test(line);
       if (table) kept.push("", line.trim());
       continue;
     }
-    const key = /^\s*("[^"]*"|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(line);
-    if (key && (/^\[\s*$/.test(key[2]) || /^"""/.test(key[2]) && !/^""".*"""\s*$/.test(key[2]))) {
-      open = true;
-      continue;
-    }
+    const key = /^\s*("[^"]*"|[A-Za-z0-9_.-]+)\s*=/.exec(line);
     // The person's alternate_screen, bare or quoted (the same TOML key): ALT_SCREEN replaces it.
     if (table && key && key[1].replace(/^"(.*)"$/, "$1") === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
     if (table === undefined ? key && OWN_KEYS.has(key[1]) : table && key) kept.push(line.trim());
@@ -118,14 +109,33 @@ export function tuiConfig(own) {
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
 
-/** TOML's comments and strings, whichever starts first: a quote in a comment, or a # in a string, starts nothing. */
-const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/g;
+/** Match comments and strings whole before counting brackets or line breaks. */
+const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\[|\]|\n/g;
+
+/** Split only outside lists. An unfinished list never yields a line. */
+function* configLines(own) {
+  const text = (own ?? "").replace(/\r\n/g, "\n") + "\n";
+  let start = 0;
+  let depth = 0;
+  for (const { 0: token, index } of text.matchAll(TOML_TOKENS)) {
+    if (token === "[") depth++;
+    if (token === "]") depth--;
+    if (token === "\n" && depth === 0) {
+      yield text.slice(start, index);
+      start = index + 1;
+    }
+  }
+}
 
 /** The person's own top-level setting `key`, a one-line string, in their Codex config (`own`), its key bare or quoted, or
  *  undefined. A line inside a multi-line string, a comment or a table is no setting. */
 function ownSetting(own, key) {
-  const lines = (own ?? "").replace(TOML_TOKENS, (token) => (/^(#|"""|''')/.test(token) ? "" : token));
-  return new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`, "m").exec(lines.split(/^\s*\[/m)[0])?.[3];
+  const setting = new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`);
+  for (const line of configLines(own)) {
+    if (/^\s*\[/.test(line)) break;
+    const match = setting.exec(line);
+    if (match) return match[3];
+  }
 }
 
 /** The run's effort from the person's own Codex config (model_reasoning_effort): a run takes low, medium or high, so
