@@ -658,3 +658,18 @@ test("a stored spend-cap refusal message is unchanged after being sent to a clie
   assert.deepEqual(root.store[0].model[0], before);
   assert.equal(root.store[0].model[0].errorMessage, cap);
 });
+
+test("a cap-shaped upstream error marked as an answer reaches a client unchanged, while one marked as a cap refusal uses capSaid", async (t) => {
+  const failed = (id, errorMessage, agentrunRequestOutcome) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage, agentrunRequestOutcome }] });
+  const upstream = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: upstream fixture message"}}';
+  const refused = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
+  const root = fakeRoot({ store: [failed(1, upstream, { kind: "answer" }), failed(2, refused, { kind: "refused", category: "cap" })], first: { entries: [], before: 2, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [upstream, CAP_PAUSED]);
+  await root.emit({ entries: [failed(3, upstream, { kind: "answer" }), failed(4, refused, { kind: "refused", category: "cap" })], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [upstream, CAP_PAUSED]);
+});
