@@ -37,10 +37,15 @@ const runEnd = (text, from, pattern, limit = text.length) => {
   return end;
 };
 
-// A word starts after a JSON escape too (`\n`, `\u001f`), as redact/match.ts wordStart reads it.
+// A terminal's colour code, its ESC as it is or as JSON writes it.
+const COLOUR_CODE = String.raw`(?:\x1b|\\u001[bB])\[[\d;]{0,40}[mK]`;
+const afterColour = new RegExp(`${COLOUR_CODE}$`);
+
+// A word starts after a JSON escape (`\n`, `\u001f`) or a colour code too, as redact/match.ts wordStart reads it.
 const wordStart = (text, at, pattern) => {
   if (at === 0 || !pattern.test(text[at - 1])) return true;
   if (text[at - 2] === "\\") return "nrtbf".includes(text[at - 1]);
+  if (afterColour.test(text.slice(Math.max(0, at - 48), at))) return true;
   const escaped = /^\\u([0-9a-f]{4})$/i.exec(text.slice(Math.max(0, at - 6), at));
   return escaped !== null && !pattern.test(String.fromCharCode(Number.parseInt(escaped[1], 16)));
 };
@@ -109,7 +114,7 @@ function endAt(text, at, row, prefix) {
 }
 
 // The same for a gate's own pattern that begins at a word's edge.
-const afterEscapeToo = (pattern) => pattern.replace(/^\\b/, String.raw`(?:\b|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4}))`);
+const afterEscapeToo = (pattern) => pattern.replace(/^\\b/, String.raw`(?:\b|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=${COLOUR_CODE}))`);
 
 export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
   const found = [];
