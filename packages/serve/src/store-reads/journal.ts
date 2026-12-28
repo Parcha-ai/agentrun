@@ -13,7 +13,7 @@ import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
 import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
-import type { MadeAt } from "../token-made.js";
+import { type HeldApart, heldApart, type MadeAt } from "../token-made.js";
 import { askedWhether, readChars, type RowCutAsk, rowCutRead } from "../row-cut.js";
 import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
@@ -693,7 +693,7 @@ type CutSet = { readonly texts: Map<string, KeptCut>; readonly facts: CutFacts; 
 type KeptCut = { readonly made: string | boolean | undefined; readonly readAt: number; readonly whole: boolean; readonly chars: number };
 /** A value set as kept: its census mode, how much of a text its cuts read, the digest of its lasting values in their order,
  *  and each short-lived one's digest with when it was made (token-made.ts); never a value. */
-type CutFacts = { readonly mode: string; readonly preview: number; readonly lasting: string; readonly tokens: ReadonlyMap<string, number> };
+type CutFacts = HeldApart & { readonly mode: string; readonly preview: number };
 const cutsKept = new WeakMap<Store, CutsOf>();
 /** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
  *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
@@ -825,17 +825,7 @@ function cutKept(origin: Store, set: string, slot: string): string | boolean | u
 /** The facts of a set of `values`, read once and only when a set is opened or carried to. */
 function factsOf(mode: string, values: readonly string[], madeAt: MadeAt = () => undefined): () => CutFacts {
   let facts: CutFacts | undefined;
-  const read = (): CutFacts => {
-    const lasting: string[] = [];
-    const tokens = new Map<string, number>();
-    for (const value of values) {
-      const at = madeAt(value);
-      if (at === undefined) lasting.push(value);
-      else tokens.set(createHash("sha256").update(value, "utf16le").digest("base64"), at);
-    }
-    return { mode, preview: redactionWindow(values) + 1, lasting: createHash("sha256").update(JSON.stringify(lasting)).digest("base64"), tokens };
-  };
-  return () => (facts ??= read());
+  return () => (facts ??= { mode, preview: redactionWindow(values) + 1, ...heldApart(values, madeAt) });
 }
 
 /** The cuts run `runId` has under the set it was last read by, moved to `set` where they are the same under it, so a token

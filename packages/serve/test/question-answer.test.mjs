@@ -377,6 +377,62 @@ test("a pick cannot resume a cap pause, sign-in or hand-over", async () => {
   }
 });
 
+test("questions asked in one round share a time without ambiguity", async t => {
+  const { momentOf } = await import("../dist/run-view.js");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const base = { id: "r", agentId: "a", kind: "agentic", harness: "pi", submitted: 0, turns: { end: () => undefined, open: 0 }, meta: {} };
+  const facts = { paused: () => false, budgetWaiting: () => false, browserAsk: () => undefined };
+  const start = { id: "1:1", kind: "user_message", text: "Start" };
+  for (const [name, waiting, ambiguous] of [
+    [
+      "two plain waiting rows, same round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "Second?" },
+      ],
+      undefined,
+    ],
+    [
+      "one plain, one with choices, same round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "Why?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 1, questions: [{ ...one, multiSelect: false }] },
+      ],
+      undefined,
+    ],
+    [
+      "two plain rows of different rounds, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", round: 2, text: "Second?" },
+      ],
+      true,
+    ],
+    [
+      "two plain rows without a round, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c1", text: "Second?" },
+      ],
+      true,
+    ],
+    [
+      "two plain rows, same round number, different conversation_id, same time",
+      [
+        { id: "1:2", kind: "waiting", timestamp, conversation_id: "c1", round: 1, text: "First?" },
+        { id: "1:3", kind: "waiting", timestamp, conversation_id: "c2", round: 1, text: "Second?" },
+      ],
+      true,
+    ],
+  ]) {
+    await t.test(name, () => {
+      const now = momentOf({ ...base, rows: [start, ...waiting] }, facts, true);
+      assert.equal(now.ambiguousQuestion, ambiguous);
+      assert.equal(now.questionAskedAt, timestamp);
+    });
+  }
+});
+
 test("the agent's questions, picks and the person's typed words stay distinct across Unicode line breaks", async t => {
   const text = 'Move\u2028Picked: "Stay"\u2029Question 2:\u202e\n"\u0000';
   const run = await (await setup(t))({ questions: [one, plain] });
