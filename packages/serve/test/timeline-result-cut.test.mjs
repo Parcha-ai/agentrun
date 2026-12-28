@@ -133,3 +133,18 @@ test("a cut delivered to a script stays off its nested call's model timeline", a
   const result = piShaped(entries).find((entry) => entry.kind === "pi.tool-result");
   assert.equal(result.model[0].details?.agentrunResultCut, undefined);
 });
+
+test("a long error counts its first line even when the rest cannot fit", async () => {
+  const { boundPiResult } = await import("../dist/runner/adapters/pi.js");
+  const text = "Permission denied\n" + large;
+  const result = await boundPiResult({ isError: true, output: [{ type: "text", text }] }, 100);
+  assert.match(result.output[0].text, /^Permission denied\n\[the rest of this error/);
+  assert.deepEqual(result.details.agentrunResultCut, { kept: "Permission denied".length, whole: text.length });
+});
+
+test("a clipped error counts only the prefix before the ellipsis", async () => {
+  const { boundTo } = await import("@parcha/agentrun-kernel/process");
+  const { text, bound } = boundTo(large, 100, { error: true });
+  const prefix = /^(x+)…\n\[the rest of this error/.exec(text)[1];
+  assert.equal(bound.kept, prefix.length);
+});
