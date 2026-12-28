@@ -2,7 +2,7 @@
 name: code-review
 display_name: "Code review: ${parameters.owner}/${parameters.repo}"
 version: 0.5.0
-description: Reviews a pull request on its own read-only checkout, decides itself how deep to go, has a second reviewer look at every new pull request, posts one COMMENT review and answers with the findings as JSON.
+description: Reviews a pull request on its own read-only checkout, decides itself how deep to go, posts one COMMENT review and answers with the findings as JSON.
 license: Apache-2.0
 author: { name: Parcha Labs }
 repository: https://github.com/Parcha-ai/agentrun
@@ -25,9 +25,9 @@ effort: medium
 # shell, AgentRun checks the pull request out in repo/ before the first turn.
 computer: [shell, none]
 checkout: pull_request
-tools: [read, bash, subagent]
+tools: [read, bash]
 # bash is read-only (bash-read-only.ts): the gate refuses a command that could write, run code or read outside the run's
-# folder. A helper's bash goes through the same gate.
+# folder.
 tool_policy: { bash: read-only }
 mcp:
   - source: github
@@ -49,7 +49,7 @@ parameters:
   owner: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", description: "the GitHub account that owns the repository to review, as GitHub spells it, like Parcha-ai" }
   repo: { type: string, pattern: "^[A-Za-z0-9._-]{0,99}[A-Za-z0-9_-]$", description: "the repository's name alone, without its owner, as GitHub spells it, like agentrun" }
   focus: { type: string, required: false, description: "optional: one line on what matters most here (\"auth and money paths\"), read before the repo's own rules" }
-# Each run's spend cap, helpers included. A cap, not a price: a host may refuse a run whose cap is below its effort's
+# Each run's spend cap. A cap, not a price: a host may refuse a run whose cap is below its effort's
 # floor, and medium's can be above $2.00.
 budget: { per_run_usd: 5.00 }
 learning: false
