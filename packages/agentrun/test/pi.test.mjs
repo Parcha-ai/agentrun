@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import xterm from "@xterm/headless";
 import { runLocal } from "../lib/cli.mjs";
+import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PI, PI_MODEL } from "../lib/pi.mjs";
 import { checkout } from "./pane-support.mjs";
 import { scratch } from "./support.mjs";
@@ -86,7 +87,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
   });
   server.on("upgrade", async (req, socket) => {
     if (seen.upgrades.length && dialMs) await sleep(dialMs);
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     seen.wakes.push(req.headers["agentrun-wake"] !== undefined);
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
@@ -154,7 +155,7 @@ test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on 
   assert.equal(made.place.mode, "sandbox");
   assert.deepEqual(seen.creates, [{ agent: made.id, body: { input: { content: "" } } }], "a regular run, blank: its first turn the TUI's first message");
   assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the TUI's socket");
-  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}` });
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
   assert.equal(seen.cancels, 0, "a leave cancels nothing");
   assert.ok(run.err().includes(`agentrun pi: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun pi --run run-7 --base-url ${base}\n`), run.err());
   assert.ok(run.err().includes(`To continue it later: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), run.err());
@@ -186,7 +187,7 @@ test("agentrun pi --run attaches to the run with no start, and its leave cancels
   run.term.type("\x04");
   assert.equal(await within(run.code), 0, run.err());
   assert.deepEqual(seen.requests.filter((request) => request.startsWith("POST")), [], "nothing started or cancelled");
-  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}` });
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
 });
 
 test("a server gone for longer than a first attach is tried is dialed until it is back: the TUI stays, its typed text kept", { timeout: 60_000 }, async (t) => {
