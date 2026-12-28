@@ -105,6 +105,14 @@ test("an agent given none of the named tools, or with no x-landed, completes as 
   completed((await ran(api, "plain", "Answer only.")).run);
 });
 
+test("a granted tool whose server handed the run no credential was never offered, and the run needs review", { timeout: 120_000 }, async (t) => {
+  const { api, fake } = await setUp(t);
+  assert.equal((await api("PUT", "/settings/mcp-servers/later", { url: fake.url, auth: { type: "per_run", headers: { authorization: `Bearer ${TOKEN}` } } })).status, 200);
+  await make(api, "unconnected", { tools: [`mcp:later/${POST}`], tool_settings: { "mcp:later/*": { permission: "allow" } } });
+  needsReview((await ran(api, "unconnected", "Answer only.")).run);
+  assert.equal(fake.log.filter((entry) => entry.method === "tools/call").length, 0);
+});
+
 test("a follow-up message to a run that needs review is taken, and a call that lands then clears it", { timeout: 120_000 }, async (t) => {
   const { api } = await setUp(t);
   await make(api, "reviewer");

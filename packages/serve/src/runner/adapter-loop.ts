@@ -452,6 +452,9 @@ export interface AdapterRunSpec {
    *  that misses it is asked again once, in the same session under the same cap (the output contract's retry); absent:
    *  the run's answer is never checked here. */
   readonly outputSchema?: unknown;
+  /** The tools the run's agent is granted, by their catalog names (its revision's `tools`), whether or not this claim could
+   *  offer them: what `x-landed` is read against (landed.ts). Beside an outputSchema alone. */
+  readonly grantedTools?: readonly string[];
   /** The model route its requests take, as the run's GenAI trace names it (otel/genai.ts TracedRun): the provider id its
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
@@ -4968,17 +4971,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
   }
 
-  /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
-   *  its cost and metrics are unknown (END_PATCH_UNKNOWN), and `repair` says which (EndRepair), for the runner to read
-   *  them again after the end (end-repair.ts), with the spec's own metrics read (`metricsRead`). */
-  /** The reason this run's end waits for a person: its agent was given a tool its output schema names in `x-landed` and
-   *  no call landed. A replay or an audit's shadow (learningChild) makes no outside call to check. */
+  /** The reason this run's end waits for a person: its agent was given a tool its output schema names in `x-landed`
+   *  (offered this claim, or granted and its server not there to offer it) and no call landed. A replay or an audit's
+   *  shadow (learningChild) makes no outside call to check. */
   async function missedCall(theGate: Gate): Promise<string | undefined> {
     const spec = specNow;
     if (!spec || spec.learningChild || !namesLanded(spec.outputSchema)) return undefined;
-    return notLanded(spec.outputSchema, await journalEntries(theGate.journal, context), offeredTools, (name) => mcp.current?.catalogOf(name));
+    return notLanded(spec.outputSchema, await journalEntries(theGate.journal, context), [...offeredTools, ...(spec.grantedTools ?? [])], (name) => mcp.current?.catalogOf(name));
   }
 
+  /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
+   *  its cost and metrics are unknown (END_PATCH_UNKNOWN), and `repair` says which (EndRepair), for the runner to read
+   *  them again after the end (end-repair.ts), with the spec's own metrics read (`metricsRead`). */
   async function endPatchOf(data: EndData): Promise<{ patch: Pick<EndData, "outcome" | "costUsd" | "costUpperBound" | "metrics">; repair?: EndRepair }> {
     const spec = specNow;
     if (!spec?.endPatch && !spec?.endCost) return { patch: {} };

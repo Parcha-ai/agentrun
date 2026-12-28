@@ -39,7 +39,7 @@ export function landedProblem(schema: Record<string, unknown>): string | undefin
 }
 
 /** Why a run waits for a person, when it does: `schema`'s `unless`, for a run given one of its `x-landed` tools (`tools`,
- *  the names the run's tools are offered by) whose `entries` (its whole journal) show no call of one that landed: run to
+ *  the names its tools are offered by and the catalog names it was granted) whose `entries` (its whole journal) show no call of one that landed: run to
  *  a good end, never an error result, with every `args` value. `catalogOf`: an MCP tool's catalog name by the name the
  *  journal records (ClaimMcp.catalogOf). Undefined too for a schema with no rule, or one a save would refuse. */
 export function notLanded(schema: unknown, entries: Parameters<typeof toolCalls>[0], tools: readonly string[], catalogOf: (name: string) => string | undefined): string | undefined {
