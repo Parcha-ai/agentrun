@@ -73,4 +73,23 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
 - **Stop.** `interrupt()` aborts OpenCode's turn and waits up to 3 s for its end to be in the records: the next message
   is a plain turn. If it does not end in time, the drive is halted and the next turn is a recovery.
 
+- **OpenCode's network, held, where the host asks for it.** With `provider.egress: { jail }`, a path to the host's
+  `agentrun-jail`, each drive's OpenCode and everything it starts run in that jail
+  (`agentrun-jail pane --network-only --serve`). No setting, provider or login turns it on: only this option does.
+  - It connects to two TCP ports on the loopback interface, the session's model proxy and its MCP server, and to no
+    other: no other host or port, no UDP, so no DNS. The kernel holds that (Landlock and seccomp).
+  - It has one listener, on loopback, and opens no other. The kernel answers a connection to it only where it is signed
+    (TCP-MD5) with a random key the jail alone holds. The jail opens one for each connection this process asks for, over
+    a descriptor the two alone share, and hands it over. Any other process of the machine, of whatever user, gets no
+    answer from that port. The drive's password is still required behind it. A process that may trace this one or the
+    jail (root, or an unconfined one of the same user) can take what this one holds, the password included, as it can
+    without the jail.
+  - It needs Linux 6.7 or newer, a kernel with TCP-MD5, and an `agentrun-jail` of this release. Where the jail is
+    missing or refuses, the turn fails with an error that begins `model_login_egress`, and OpenCode never starts.
+  - The check of the binary doesn't start OpenCode either (`verifyOpenCode(…, { start: false })`): the pinned sha256
+    says its version. So the adapter refuses a platform with no pinned sha256, which today is every one but Linux x64.
+  - A SIGTERM or SIGHUP to the jail ends no turn while this process lives. When this process ends, however it ends, so do
+    the jail and OpenCode.
+  - It holds the network alone. OpenCode reads what files its user may.
+
 OpenCode is MIT-licensed (https://github.com/anomalyco/opencode). The server ships none of it.

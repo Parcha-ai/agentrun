@@ -62,7 +62,8 @@
 // signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
 // gate refuses where it can't hold that. With --hold-stops too, for a CLI that must live until its caller ends it (Codex,
 // whose turn its runner finishes while the platform stops the machine): a SIGTERM or SIGHUP ends the jail only once its
-// caller has gone. The CLI's own signals are its caller's to block (env --block-signal in front of it).
+// caller has gone. The CLI's own signals are its caller's to block (env --block-signal in front of it). With --serve FD,
+// for a CLI that is a server to its caller (OpenCode): one loopback listener, which that caller alone reaches (pane_serve.go).
 package main
 
 import (
@@ -72,6 +73,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -103,6 +105,8 @@ type panePolicy struct {
 	listens int
 	// holdStops (--hold-stops, a network-only pane's): a stop signal ends the jail only once its caller has gone (firstEnd).
 	holdStops bool
+	// door (--serve FD, a network-only pane's): the CLI's one listener, and its caller's connections to it (pane_serve.go).
+	door *callerDoor
 }
 
 const (
@@ -219,6 +223,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 				return refuse("--keep-fd %d: stdio is kept anyway; a kept descriptor is 3 to 65536", n)
 			}
 			p.keepFds = append(p.keepFds, int(n))
+		case "--serve":
+			if p.door != nil || n < 3 || n > 1<<16 {
+				return refuse("--serve %d: one descriptor of its caller's, 3 to 65536", n)
+			}
+			p.door = &callerDoor{fd: int(n)}
 		case "--cpu":
 			p.cpu = n
 		case "--memory":
@@ -255,6 +264,12 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	}
 	if p.holdStops && !p.networkOnly {
 		return refuse("--hold-stops needs --network-only: a terminal's pane ends on its hangup")
+	}
+	if p.door != nil && (!p.networkOnly || p.listens > 0) {
+		return refuse("--serve needs --network-only, and takes the place of --listen: its CLI has one listener")
+	}
+	if p.door != nil && slices.Contains(p.keepFds, p.door.fd) {
+		return refuse("--serve %d is the jail's: --keep-fd would hand it to the CLI", p.door.fd)
 	}
 	if p.networkOnly && p.paneUID != 0 {
 		return refuse("--pane-uid requires a tiered pane")
@@ -314,6 +329,9 @@ func cmdPane(args []string, stderr io.Writer) int {
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
+	}
+	if p.door != nil {
+		go p.door.serve(stderr)
 	}
 	kill := func() error { return killPane(callerFd) }
 	if net.networkOnly() || p.terminalSession != "" {
@@ -753,7 +771,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, liste
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 	}
-	listening, done, err = runPaneLayers(steps, p.listens, func() (string, error) {
+	listening, done, err = runPaneLayers(steps, p.listeners(), func() (string, error) {
 		said, owned, err := paneLandlock(abi, reads, p.writes, p.connect, ownUID)
 		for _, path := range owned {
 			warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))

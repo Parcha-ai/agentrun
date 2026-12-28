@@ -256,3 +256,6 @@ test("a run on its host's ChatGPT login and its follow-up complete under AGENTRU
     assert.equal(parent.filter((flag) => flag === "--connect").length, 1);
   }
 });
+
+// OpenCode's network in the real jail (opencode-egress.test.mjs), in the CI job that builds the jail and runs this file.
+if (real) await import("./opencode-egress.test.mjs");
