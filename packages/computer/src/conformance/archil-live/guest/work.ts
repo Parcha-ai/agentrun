@@ -6,8 +6,10 @@
 //   memory-fixed --workers W --units U  copies between buffers larger than any cache
 //   disk    --dir D --bytes B        writes B bytes that do not compress, syncs, then reads each back and compares
 //   disk-fixed --dir D --units U     U files of 64 MB written and synced, one after the other
+//   build-fixed --dir D --workers W --units U  U batches of short processes over small files, W at a time
 //   files   --dir D --cycle C        a few files of cycle C, not synced; prints their sums
 //   sums    --dir D                  the sum of every file there
+import { execFileSync } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statfsSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -176,6 +178,29 @@ function diskFixed(dir: string, units: number): void {
 	result({ units, ms });
 }
 
+/** How many small source files a build reads from, and how many steps one batch makes. */
+const SOURCES = 400;
+const STEPS = 8;
+/** A batch: each step reads three sources and writes an object, by four short processes. $1 is the batch's number. */
+const BATCH = `i=0; while [ $i -lt ${STEPS} ]; do n=$(($1 * ${STEPS} + i)); i=$((i + 1))
+cat src/$((n % ${SOURCES})) src/$(((n * 7 + 1) % ${SOURCES})) src/$(((n * 13 + 2) % ${SOURCES})) | sort > out/$n.i && sha256sum < out/$n.i > out/$n.o && rm out/$n.i || exit 255; done`;
+/** What a build asks of a machine, with only what the image holds: thousands of processes that each live a moment, and
+ *  small files read and written. The sources are written first and all is removed after, neither of it in the time. */
+function build(dir: string, workers: number, units: number): void {
+	const root = join(dir, "build");
+	rmSync(root, { recursive: true, force: true });
+	for (const name of ["src", "out"]) mkdirSync(join(root, name), { recursive: true });
+	for (let n = 0; n < SOURCES; n++) writeFileSync(join(root, "src", String(n)), randomBytes(6_000).toString("base64").replaceAll(/.{60}/g, "$&\n"));
+	const batches = Array.from({ length: units }, (_, n) => `${n}\n`).join("");
+	const from = performance.now();
+	execFileSync("xargs", ["-P", String(workers), "-n", "1", "sh", "-c", BATCH, "sh"], { cwd: root, input: batches, stdio: ["pipe", "ignore", "inherit"], env: { PATH: process.env.PATH ?? "", LC_ALL: "C" } });
+	const ms = performance.now() - from;
+	const made = readdirSync(join(root, "out")).length;
+	rmSync(root, { recursive: true, force: true });
+	if (made !== units * STEPS) throw new Error(`the build made ${made} objects of ${units * STEPS}`);
+	result({ units, ms });
+}
+
 const sumOf = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 async function main(): Promise<void> {
@@ -187,6 +212,7 @@ async function main(): Promise<void> {
 	if (what === "memory-fixed") return result({ workers, ...(await crew(workers, { kind: "memory", units })) });
 	if (what === "disk") return disk(dir, Number(values.bytes));
 	if (what === "disk-fixed") return diskFixed(dir, units);
+	if (what === "build-fixed") return build(dir, workers, units);
 	mkdirSync(dir, { recursive: true });
 	if (what === "files") {
 		for (const [name, size] of [["small", 100], ["page", 4096], ["large", 3 * MB]] as const) writeFileSync(join(dir, `${values.cycle}-${name}`), randomBytes(size));

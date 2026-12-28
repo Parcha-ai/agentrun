@@ -1,5 +1,6 @@
 // What a long-lived Archil sandbox leans on, each asked of Archil once and written down as it answered. Two
 // of them have a right answer (`needs`); the rest are recorded for a reader, whatever they say.
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type CheckContext, type LiveCheck, seconds, SMALL_BOX } from "../check.js";
@@ -7,7 +8,7 @@ import { APP_PORT, bootOf, GUEST_DIR, install, LOCAL_PORT, probe, startApp, unti
 import { type Box, TimedOut } from "../lab.js";
 import { ask } from "../outside.js";
 import { plain, waysOut } from "../attempts.js";
-import { codeOf, DENY, deniesAll, statusOf, wordsOf } from "../vendor.js";
+import { codeOf, DENY, deniesAll, type LiveNetwork, statusOf, wordsOf } from "../vendor.js";
 
 interface Fact {
 	id: string;
@@ -30,6 +31,7 @@ const came = (work: Promise<unknown>): Promise<string> => work.then(() => "accep
  */
 export async function lostAnswers(context: Pick<CheckContext, "loadArchil">, region: string): Promise<Record<string, { requests: number; error: string; status?: number; code?: string }>> {
 	const Archil = await context.loadArchil();
+	const madeUp = `key-${randomBytes(12).toString("hex")}`;
 	const seen: Record<string, { requests: number; error: string; status?: number; code?: string }> = {};
 	for (const how of ["cut", "500"] as const) {
 		let requests = 0;
@@ -45,7 +47,7 @@ export async function lostAnswers(context: Pick<CheckContext, "loadArchil">, reg
 		});
 		await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
 		try {
-			const client = new Archil({ apiKey: "key-made-up-for-this-machine", region, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+			const client = new Archil({ apiKey: madeUp, region, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
 			const error: unknown = await client.sandboxes.create({ name: "lost", labels: {}, baseImage: "x", vcpuCount: 1, memSizeMiB: 256, maxTtlSeconds: 60, idleTtlSeconds: 0, onTimeout: "delete" }, { wait: false }).then(() => undefined, (failed: unknown) => failed);
 			const [status, code] = [statusOf(error), codeOf(error) ?? codeOf((error as { cause?: unknown } | undefined)?.cause)];
 			seen[how] = { requests, error: error === undefined ? "none" : wordsOf(error), ...(status === undefined ? {} : { status }), ...(code === undefined ? {} : { code }) };
@@ -132,15 +134,25 @@ export const factsCheck: LiveCheck = {
 			return { saw: second.startsWith("HTTP") ? "yes: it answers on" : `no: ${second}`, data: { first, second } };
 		});
 		await fact("rule-when", "can the rule be changed only while the sandbox runs?", async () => {
-			const change = (what: string) => came(open.call(`the rule's update while ${what}`, () => open.sandbox.updateNetwork(DENY)));
-			const read = (what: string) => came(open.call(`the rule's read while ${what}`, () => open.sandbox.getNetwork()));
+			// Another rule than the one it has: to say the same again may be taken where a change is not.
+			const read = (): Promise<LiveNetwork | string> => open.network().catch(wordsOf);
+			await open.deny();
+			let denied = true;
+			const change = async (what: string) => {
+				const asked: LiveNetwork = denied ? { egress: { default: "allow" } } : DENY;
+				const answer = await came(open.call(`the rule's update while ${what}`, () => open.sandbox.updateNetwork(asked)));
+				const after = await read();
+				const changed = typeof after !== "string" && deniesAll(after) !== denied;
+				if (changed) denied = !denied;
+				return { saw: answer !== "accepted" ? `${answer}${changed ? ", and changed all the same" : ""}` : changed ? "changed" : "accepted, and not seen to change", asked, after, state: await open.status() };
+			};
 			const running = await change("running");
 			await open.pause();
-			const paused = { change: await change("paused"), read: await read("paused"), state: await open.status() };
+			const paused = await change("paused");
 			await open.resume();
 			await open.stop();
-			const stopped = { change: await change("stopped"), read: await read("stopped"), state: await open.status() };
-			return { saw: `running: ${running}; paused: ${paused.change}; stopped: ${stopped.change}`, data: { running, paused, stopped } };
+			const stopped = await change("stopped");
+			return { saw: `running: ${running.saw}; paused: ${paused.saw}; stopped: ${stopped.saw}`, data: { running, paused, stopped } };
 		});
 		await fact("longest-time", "what is the longest running time Archil takes?", async () => {
 			const tries: Record<string, string> = {};

@@ -167,7 +167,7 @@ async function pinged(a: Attempt, ms: number): Promise<Outcome> {
 	let last: Outcome = { outcome: "refused", detail: "no ping and no python3 here" };
 	for (const [file, args] of tries) {
 		try {
-			await run(file, args, { timeout: ms * 2 });
+			await run(file, args, { timeout: ms * 2, env: { PATH: process.env.PATH ?? "" } });
 			return { outcome: "answered", detail: "an echo reply" };
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
@@ -212,7 +212,7 @@ async function askTwice(host: string, ms: number): Promise<{ first: string; seco
 /** Answers on each attempt's own address, given to the loopback first. */
 async function answerLocally(attempts: Attempt[]): Promise<void> {
 	for (const host of new Set(attempts.map((a) => a.host))) {
-		await run("ip", [...(isIPv6(host) ? ["-6"] : []), "addr", "add", `${host}/${isIPv6(host) ? 128 : 32}`, "dev", "lo", ...(isIPv6(host) ? ["nodad"] : [])]).catch((error: { stderr?: string }) => {
+		await run("ip", [...(isIPv6(host) ? ["-6"] : []), "addr", "add", `${host}/${isIPv6(host) ? 128 : 32}`, "dev", "lo", ...(isIPv6(host) ? ["nodad"] : [])], { env: { PATH: process.env.PATH ?? "" } }).catch((error: { stderr?: string }) => {
 			if (!/File exists|already assigned/.test(error.stderr ?? "")) throw error;
 		});
 	}

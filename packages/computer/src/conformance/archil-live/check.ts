@@ -8,6 +8,8 @@ export interface LiveOptions {
 	forks: number;
 	/** Check 3: pauses and wakes of one sandbox. */
 	cycles: number;
+	/** Check 7: denied forks whose template holds a service that starts at boot. */
+	bootForks: number;
 	/** Check 9: sandboxes working at once. */
 	together: number;
 	/** Check 6: requests after the token is gone. */
@@ -18,7 +20,7 @@ export interface LiveOptions {
 	diskGb: number;
 	/** Check 5's transfer each way. */
 	transferMb: number;
-	/** Check 9: how much work each part does, 1 being about 20 s on eight CPUs. */
+	/** Check 9: how much work each part does, 1 being about 20 s. */
 	work: number;
 	/** The most sandboxes that run at once. */
 	maxRunning: number;
@@ -27,9 +29,9 @@ export interface LiveOptions {
 	server: string;
 }
 
-export const SMALL: LiveOptions = { forks: 2, cycles: 3, together: 2, lateRequests: 100, cpus: 8, memoryGb: 16, diskGb: 50, transferMb: 100, work: 1, maxRunning: 4, image: "", server: "latest" };
+export const SMALL: LiveOptions = { forks: 2, cycles: 3, bootForks: 3, together: 2, lateRequests: 100, cpus: 8, memoryGb: 16, diskGb: 50, transferMb: 100, work: 1, maxRunning: 4, image: "", server: "latest" };
 /** The counts the pass marks are said for. */
-export const FULL: Pick<LiveOptions, "forks" | "cycles" | "together" | "maxRunning"> = { forks: 30, cycles: 50, together: 10, maxRunning: 10 };
+export const FULL: Pick<LiveOptions, "forks" | "cycles" | "bootForks" | "together" | "maxRunning"> = { forks: 30, cycles: 50, bootForks: 10, together: 10, maxRunning: 10 };
 
 export type Status = "pass" | "fail" | "unproven" | "error";
 

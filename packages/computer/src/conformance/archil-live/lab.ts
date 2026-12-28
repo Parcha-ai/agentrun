@@ -3,7 +3,7 @@
 // of its own), looks a sandbox up by name when a create's answer was lost, and cleans up only what carries this run's
 // name and label. The account may be shared: nothing here lists by anything wider, or deletes by anything less.
 import { setTimeout as sleepFor } from "node:timers/promises";
-import { DENY, deniesAll, type LiveClient, type LiveCreate, type LiveNetwork, type LiveSandbox, type Redactor, statusOf, tail, unknownResult, wordsOf } from "./vendor.js";
+import { CallFailed, cut, DENY, deniesAll, type LiveClient, type LiveCreate, type LiveNetwork, type LiveSandbox, lostConnection, type Redactor, statusOf, tail, unknownResult, wordsOf } from "./vendor.js";
 
 /** Every sandbox of a run is named with this and the run's id. Never the provider's own prefix (`computer-`): its
  *  sweeps would take ours for its own. */
@@ -62,6 +62,18 @@ export async function bounded<T>(work: Promise<T>, ms: number, what: string, sig
 	}
 }
 
+/** One call to the vendor, bounded, whose failure says which call it was. */
+export function calling<T>(what: string, work: () => Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+	const named = (async () => {
+		try {
+			return await work();
+		} catch (error) {
+			throw error instanceof CallFailed ? error : new CallFailed(what, error);
+		}
+	})();
+	return bounded(named, ms, what, signal);
+}
+
 export interface LabOptions {
 	client: LiveClient;
 	/** The run's id: 12 hex characters. */
@@ -104,7 +116,12 @@ export interface ExecOptions {
 	onLine?(line: string): void;
 	/** Take an exit code other than 0: without it that is an error. */
 	anyExit?: true;
+	/** It changes nothing, so it is sent again when its connection is lost, and counted (Lab.repeats). */
+	safe?: true;
 }
+
+/** How often a call that may be repeated is sent, at the most. */
+const SENDS = 3;
 
 /** A way into one port: Archil's token for it, and where it answers. */
 export interface Door {
@@ -134,7 +151,19 @@ export class Box {
 
 	/** One SDK call, held to the lab's bound and its signal. */
 	call<T>(what: string, work: () => Promise<T>, ms: number = this.#lab.options.timing.callMs): Promise<T> {
-		return bounded(work(), ms, `${what} of ${this.name}`, this.#lab.options.signal);
+		return calling(`${what} of ${this.name}`, work, ms, this.#lab.options.signal);
+	}
+
+	/** A call that leaves the same behind however often it is made: made again when its connection is lost, and counted. */
+	async #safely<T>(what: string, work: () => Promise<T>): Promise<T> {
+		for (let sent = 1; ; sent++) {
+			try {
+				return await work();
+			} catch (error) {
+				if (sent === SENDS || !lostConnection(error)) throw error;
+				this.#lab.again(`${what} of ${this.name}`, error);
+			}
+		}
 	}
 
 	/** The state Archil gives now. Reading it wakes nothing. */
@@ -167,10 +196,13 @@ export class Box {
 	 * A shell command as the image's user, root on Archil's own: its output, exit code and time. Archil ends what a command
 	 * started when the command exits, so a program meant to stay is launched (launch) and never sent to the background here.
 	 */
-	async exec(command: string, { env, timeoutMs = 60_000, input, onLine, anyExit }: ExecOptions = {}): Promise<Ran> {
+	exec(command: string, options: ExecOptions = {}): Promise<Ran> {
+		const what = `the command ${JSON.stringify(cut(command, 120))}`;
+		return options.safe === true ? this.#safely(what, () => this.#exec(what, command, options)) : this.#exec(what, command, options);
+	}
+	async #exec(what: string, command: string, { env, timeoutMs = 60_000, input, onLine, anyExit }: ExecOptions): Promise<Ran> {
 		const from = performance.now();
-		const what = `the command ${JSON.stringify(command.slice(0, 80))}`;
-		const proc = await this.call(what, () => this.sandbox.run(command, { collectOutput: false, ...(env === undefined ? {} : { env }) }));
+		const proc = await this.call(`the start of ${what}`, () => this.sandbox.run(command, { collectOutput: false, ...(env === undefined ? {} : { env }) }));
 		const out: Buffer[] = [];
 		const err: Buffer[] = [];
 		let line = "";
@@ -203,17 +235,22 @@ export class Box {
 
 	/** Starts a program that stays: Archil keeps what a command started when the connection leaves before it ends. */
 	async launch(command: string, env?: Record<string, string>): Promise<void> {
-		const proc = await this.call("the start of a program", () => this.sandbox.run(command, { collectOutput: false, ...(env === undefined ? {} : { env }) }));
-		await this.call("letting go of a program", () => proc.disconnect());
+		const what = `the program ${JSON.stringify(cut(command, 120))}`;
+		const proc = await this.call(`the start of ${what}`, () => this.sandbox.run(command, { collectOutput: false, ...(env === undefined ? {} : { env }) }));
+		await this.call(`letting go of ${what}`, () => proc.disconnect());
 	}
 
 	async put(path: string, bytes: Uint8Array, mode?: number): Promise<void> {
-		await this.call(`the upload of ${path}`, () => this.sandbox.files.uploadFile(bytes, path, mode === undefined ? {} : { mode }), this.#lab.options.timing.stateMs);
+		const what = `the upload of ${path}`;
+		await this.#safely(what, () => this.call(what, () => this.sandbox.files.uploadFile(bytes, path, mode === undefined ? {} : { mode }), this.#lab.options.timing.stateMs));
 	}
 	async get(path: string): Promise<Buffer> {
-		const chunks: Buffer[] = [];
-		await this.call(`the download of ${path}`, () => this.sandbox.files.downloadFile(path, (chunk) => void chunks.push(Buffer.from(chunk))), this.#lab.options.timing.stateMs);
-		return Buffer.concat(chunks);
+		const what = `the download of ${path}`;
+		return this.#safely(what, async () => {
+			const chunks: Buffer[] = [];
+			await this.call(what, () => this.sandbox.files.downloadFile(path, (chunk) => void chunks.push(Buffer.from(chunk))), this.#lab.options.timing.stateMs);
+			return Buffer.concat(chunks);
+		});
 	}
 
 	/** Sets "deny everything", then reads it back by a call of its own: the rule as Archil holds it, never as it was sent. */
@@ -227,9 +264,9 @@ export class Box {
 		return this.call("the read of the network rule", () => this.sandbox.getNetwork());
 	}
 
-	async pause(): Promise<void> {
+	async pause(ms?: number): Promise<void> {
 		await this.call("the pause", () => this.sandbox.pause(), this.#lab.options.timing.stateMs);
-		await this.until("paused");
+		await this.until("paused", ms);
 		this.#lab.running.delete(this.name);
 	}
 	async resume(): Promise<void> {
@@ -275,11 +312,20 @@ export interface LostAnswer {
 	found: boolean;
 }
 
+/** A call made again, and why. */
+export interface Repeat {
+	what: string;
+	words: string;
+	times: number;
+}
+
 export class Lab {
 	readonly options: LabOptions;
 	/** The names that run now, as far as this check's own calls say. */
 	readonly running = new Set<string>();
 	readonly lost: LostAnswer[] = [];
+	/** Every call that was made again after it failed on the way: a run that needed one says so. */
+	readonly repeats: Repeat[] = [];
 	made = 0;
 	#closed = false;
 	readonly #making = new Set<Promise<unknown>>();
@@ -291,6 +337,15 @@ export class Lab {
 	/** One polling step. */
 	async pause(ms: number = this.options.timing.pollMs): Promise<void> {
 		await sleepFor(ms, undefined, { signal: this.options.signal });
+	}
+
+	/** Counts one call made again, and says so. */
+	again(what: string, error: unknown): void {
+		const words = wordsOf(error);
+		this.options.log(`${what} is asked again: ${words}`);
+		const same = this.repeats.find((one) => one.what === what && one.words === words);
+		if (same === undefined) this.repeats.push({ what, words, times: 1 });
+		else same.times++;
 	}
 
 	/** How many more may run now. */
@@ -334,7 +389,7 @@ export class Lab {
 	async fork(source: Box, role: string): Promise<Box> {
 		const { name, labels } = this.#next(role);
 		this.options.log(`forking ${name} (${role}) from ${source.name}`);
-		const limit = (sandbox: LiveSandbox) => bounded(sandbox.setTimeout({ timeoutSeconds: this.options.ttlSeconds, idleTtlSeconds: 0 }), this.options.timing.callMs, `the time limit of ${name}`, this.options.signal);
+		const limit = (sandbox: LiveSandbox) => calling(`the time limit of ${name}`, () => sandbox.setTimeout({ timeoutSeconds: this.options.ttlSeconds, idleTtlSeconds: 0 }), this.options.timing.callMs, this.options.signal);
 		// At once, so that a run that dies here leaves no fork with a vendor's day to live. Archil may refuse it before the
 		// fork is up, so it is set again then, and there a refusal counts.
 		const box = await this.#settle(name, "the fork", () => source.sandbox.fork({ name, labels, wait: false }), (sandbox) => limit(sandbox).catch(() => {}));
@@ -374,7 +429,7 @@ export class Lab {
 		try {
 			return await bounded(call(), timing.callMs, `${what} of ${name}`);
 		} catch (error) {
-			if (!unknownResult(error)) throw error;
+			if (!unknownResult(error)) throw new CallFailed(`${what} of ${name}`, error);
 			const words = wordsOf(error);
 			this.options.log(`${what} of ${name} got no clear answer (${words}): looking for it by name`);
 			const end = performance.now() + timing.lookupMs;
@@ -404,7 +459,7 @@ export class Lab {
 /** The run's own sandboxes: both its name prefix and its label, or it is not ours. */
 export async function listRun(client: LiveClient, run: string, callMs: number, check?: string): Promise<LiveSandbox[]> {
 	const prefix = `${namePrefix(run)}${check === undefined ? "" : `${check}-`}`;
-	const listed = await bounded(client.sandboxes.list({ namePrefix: prefix }), callMs, "the listing");
+	const listed = await calling("the listing", () => client.sandboxes.list({ namePrefix: prefix }), callMs);
 	return listed.filter((sandbox) => sandbox.name.startsWith(prefix) && sandbox.labels[LIVE_LABEL] === run && sandbox.status !== "deleted");
 }
 
@@ -440,16 +495,17 @@ export async function sweepRun({ client, run, check, timing, log, remove }: Swee
 	let left: LiveSandbox[] = [];
 	for (;;) {
 		try {
-			left = (await listRun(client, run, timing.callMs, check)).filter((sandbox) => !remove || !GONE.has(sandbox.status));
+			left = await listRun(client, run, timing.callMs, check);
 		} catch (error) {
-			if (performance.now() > end) return { found: seen.size, deleted: 0, left: [`the listing failed: ${wordsOf(error)}`] };
+			if (performance.now() > end) return { found: seen.size, deleted: 0, left: [wordsOf(error)] };
 			await sleepFor(timing.pollMs);
 			continue;
 		}
 		for (const { name } of left) seen.add(name);
 		if (!remove) return { found: seen.size, deleted: 0, left: left.map(({ name, status }) => `${name} (${status})`) };
 		if (left.length === 0 || performance.now() > end) break;
-		await Promise.all(left.map(async (sandbox) => {
+		// One that is on its way out is still there, and still named, until Archil lists it no more.
+		await Promise.all(left.filter(({ status }) => !GONE.has(status)).map(async (sandbox) => {
 			try {
 				await removeOne(sandbox, timing);
 				why.delete(sandbox.name);
@@ -465,8 +521,8 @@ export async function sweepRun({ client, run, check, timing, log, remove }: Swee
 
 async function removeOne(sandbox: LiveSandbox, timing: Timing): Promise<void> {
 	try {
-		if (!INACTIVE.has(sandbox.status)) await bounded(sandbox.stop(), timing.callMs, `the stop of ${sandbox.name}`);
-		await bounded(sandbox.delete(), timing.callMs, `the delete of ${sandbox.name}`);
+		if (!INACTIVE.has(sandbox.status)) await calling("the stop", () => sandbox.stop(), timing.callMs);
+		await calling("the delete", () => sandbox.delete(), timing.callMs);
 	} catch (error) {
 		if (statusOf(error) !== 404) throw error;
 	}

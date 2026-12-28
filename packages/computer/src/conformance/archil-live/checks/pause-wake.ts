@@ -24,7 +24,8 @@ export const pauseWakeCheck: LiveCheck = {
 		const ballast = await askJson<{ sha256: string }>(door, "/ballast");
 		const files: Record<string, string> = {};
 		const lost: string[] = [];
-		const cycles: { pauseMs: number; commandMs: number; appMs: number; awakeMs: number }[] = [];
+		/** `asked` counts the requests until the app answered: over 1, the ones before were lost or too slow. */
+		const cycles: { pauseMs: number; commandMs: number; appMs: number; awakeMs: number; asked: number; missed?: string }[] = [];
 
 		let ticks = first.ticks;
 		for (let n = 1; n <= options.cycles; n++) {
@@ -36,21 +37,21 @@ export const pauseWakeCheck: LiveCheck = {
 			await box.resume();
 			// Both ways in at once: awake is when the later of them answers.
 			const since = () => Math.round(performance.now() - waking);
-			const answers = await Promise.all([box.exec("true").then(since), untilAnswers(lab, door).then((answer) => [since(), answer] as const)]).catch((error: unknown) => wordsOf(error));
+			const answers = await Promise.all([box.exec("true", { safe: true }).then(since), untilAnswers(lab, door).then((answer) => [since(), answer] as const)]).catch((error: unknown) => wordsOf(error));
 			if (typeof answers === "string") {
 				lost.push(`cycle ${n}: no answer after the wake: ${answers}`);
 				break;
 			}
 			const [commandMs, [appMs, now]] = answers;
 			const awakeMs = Math.max(commandMs, appMs);
-			cycles.push({ pauseMs, commandMs, appMs, awakeMs });
+			cycles.push({ pauseMs, commandMs, appMs, awakeMs, asked: now.asked, ...(now.missed === undefined ? {} : { missed: now.missed }) });
 			log(`cycle ${n}: paused in ${seconds(pauseMs)}, awake in ${seconds(awakeMs)}`);
 
 			if (now.secret !== first.secret || now.pid !== first.pid) lost.push(`cycle ${n}: the app is another process`);
 			if (now.ticks < ticks) lost.push(`cycle ${n}: the app's counter went back`);
 			ticks = now.ticks;
 			if ((await bootOf(box)).bootId !== boot.bootId) lost.push(`cycle ${n}: the machine booted again`);
-			const sums = await program<Record<string, string>>(box, `work.js sums --dir ${GUEST_DIR}/files`);
+			const sums = await program<Record<string, string>>(box, `work.js sums --dir ${GUEST_DIR}/files`, undefined, { safe: true });
 			for (const [name, sum] of Object.entries(files)) if (sums[name] !== sum) lost.push(`cycle ${n}: file ${name} is ${sums[name] === undefined ? "gone" : "changed"}`);
 			if (lost.length > 0) break;
 		}
@@ -58,7 +59,8 @@ export const pauseWakeCheck: LiveCheck = {
 		const last = await health(door).catch(() => undefined);
 		const awake = cycles.map((cycle) => cycle.awakeMs);
 		const p95 = percentile(awake, 95);
-		const words = `awake in ${seconds(percentile(awake, 50))} at the median, ${seconds(p95)} at p95, over ${cycles.length} cycles`;
+		const again = cycles.filter(({ asked }) => asked > 1).length;
+		const words = `awake in ${seconds(percentile(awake, 50))} at the median, ${seconds(p95)} at p95, over ${cycles.length} cycles${again > 0 ? `, in ${again} of them only a later request was answered` : ""}`;
 		return {
 			status: lost.length > 0 || p95 > AWAKE_MS ? "fail" : "pass",
 			summary: lost.length > 0 ? `${lost.slice(0, 3).join("; ")}; ${words}` : `nothing lost; ${words}`,

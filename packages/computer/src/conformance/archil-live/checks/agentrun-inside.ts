@@ -28,11 +28,22 @@ const AGENT = { definition: { id: "boxed", name: "Boxed", instructions: "Do each
 /** The server's log without its own setup code. */
 const SERVER_LOG = `grep -v 'event=request\\|setup#code' ${DIR}/server.log`;
 
+/**
+ * Docker's daemon in a control group of its own. It reads what the kernel can limit from the group it runs in, and the
+ * root group, where a command of Archil's starts, has no memory.swap.max: it would say that swap has no limit here, and
+ * AgentRun's Docker sandbox rightly refuses such a host. First what a stopped machine leaves behind, which the daemon
+ * will not start over.
+ */
+const DOCKERD = `rm -f /var/run/docker.pid /run/docker/containerd/containerd.pid
+echo '+cpuset +cpu +io +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/dockerd
+echo $$ > /sys/fs/cgroup/dockerd/cgroup.procs
+exec dockerd > /var/log/dockerd.log 2>&1`;
+
 /** Starts Docker's daemon and the server, and waits until the server is ready. The token is this run's own. */
 async function up(box: Box, token: string): Promise<{ dockerMs: number; serverMs: number }> {
 	const from = performance.now();
-	// A stopped machine leaves these behind, and Docker's daemon will not start over them.
-	await box.launch("rm -f /var/run/docker.pid /run/docker/containerd/containerd.pid; exec dockerd > /var/log/dockerd.log 2>&1");
+	await box.launch(DOCKERD);
 	const docker = await box.exec("for i in $(seq 120); do docker info > /dev/null 2>&1 && exit 0; sleep 0.5; done; tail -c 600 /var/log/dockerd.log; exit 1", { timeoutMs: 120_000, anyExit: true });
 	if (docker.exitCode !== 0) throw new Error(`Docker's daemon did not start: ${docker.stdout.trim()}`);
 	const dockerMs = performance.now() - from;
@@ -57,13 +68,16 @@ async function api<T>(door: Door, token: string, path: string, body?: unknown): 
 	return (path.includes("/files/") ? text : JSON.parse(text)) as T;
 }
 
-/** A call that changes nothing, asked again while it fails on the way: one lost connection is not the server's answer. */
+/** A call that changes nothing, asked again while it fails on the way, each time counted: one lost connection is not the
+ *  server's answer. */
 async function read<T>(lab: Lab, door: Door, token: string, path: string): Promise<T> {
 	for (const end = performance.now() + lab.options.timing.lookupMs; ; ) {
 		try {
 			return await api<T>(door, token, path);
 		} catch (error) {
 			if (performance.now() > end) throw error;
+			// A run's own id would make every call another one in the count.
+			lab.again(`the server's ${path.replace(/^\/runs\/[^/]+/, "/runs/<run>")}`, error);
 			await lab.pause(lab.options.timing.pollMs * 4);
 		}
 	}

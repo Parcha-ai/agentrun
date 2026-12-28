@@ -4154,7 +4154,8 @@ about 0.3 s; Archil's GCP region has no sandboxes.
 
 An Archil sandbox kept for days leans on more than the provider's contract: a fork of a stopped template, a pause that
 loses nothing, no way out, and a port that stays shut. `src/conformance/archil-live/` asks each of these of a real
-account, with a made-up app of its own, in one command:
+account, with a made-up app of its own, in one command. It runs from a built checkout of this repository: the npm
+package does not hold it.
 
 ```sh
 pnpm --filter @parcha/agentrun-computer run live:archil --dry-run   # what it makes, and the most it could cost; no key
@@ -4171,19 +4172,21 @@ pnpm --filter @parcha/agentrun-computer run live:archil --sweep <run id>   # wha
 | 3 `pause-wake` | 50 pauses and wakes lose no file and no process, awake within 10 s at p95 |
 | 4 `no-way-out` | about 20 outbound attempts as root all fail: as made, after a fork, after a pause and a wake |
 | 5 `control` | commands, files and 100 MB each way work through Archil's API with outbound traffic denied, by checksum |
-| 6 `app-port` | requests, streams and WebSockets work with outbound traffic denied; with the token deleted and the sandbox paused, 100 late requests on old and new connections do not wake it |
-| 7 `nothing-early` | in a fork, nothing set to start at boot has started before the rule is read back as deny |
-| 8 `agentrun-inside` | `@parcha/agentrun-serve` from npm and its own Docker sandbox make a run in a denied fork, from what the template holds |
-| 9 `together` | 10 sandboxes do the same CPU, memory and disk work at once, each within 10% of its time alone |
+| 6 `app-port` | requests, streams and WebSockets work with outbound traffic denied; with the token deleted and the sandbox paused, 100 late requests on old and new connections do not wake it. It says when Archil closed each old connection, and what requests on them did after the token's delete, during the pause and after it |
+| 7 `nothing-early` | in 10 forks of a denied template, one of Archil's own services tries to get out from boot on and never does, though the same service does in a fork with no rule; and nothing else set to start at boot starts. It records whether `archil services` can list and delete one |
+| 8 `agentrun-inside` | `@parcha/agentrun-serve` from npm and its own Docker sandbox make a run in a denied fork, from what the template holds. Docker's daemon runs in a control group of its own: in the root one it cannot see that swap can be limited, and the server refuses such a host |
+| 9 `together` | 10 sandboxes do the same work at once (a build of many short processes over small files, CPU, memory streaming, disk), each within 10% of its time alone, by the medians of three rounds of about 20 s a part. It also reports which sandboxes slowed down alike, a hint that they share a host, and how many machine speeds it saw |
 | `facts` | a fork keeps the network rule and boots from disk; it also records how Archil answers a rule changed while paused, a template deleted under its fork, a time limit that runs out, and a create whose answer is lost |
 
-- **Small by default.** 2 forks, 3 cycles and 2 at once; `--full` is the counts above. A pass at a small count says so
-  (`pass (2 of 30)`). Every count and size is a flag (`--help`), and the cheap checks run first.
+- **Small by default.** 2 forks, 3 cycles, 3 boot forks and 2 at once; `--full` is the counts above. A pass at a small
+  count says so (`pass (2 of 30)`). Every count and size is a flag (`--help`), and the cheap checks run first.
 - **Results.** A line per check, and a JSON report of everything measured, written again after each check
   (`archil-live-<run id>.json`, mode 0600, ignored by git). A check is `pass`, `FAIL`, `unproven` (it ran, and settles
   nothing: a control failed, the machine was too noisy, or check 7 found no way to plant one of Archil's own services) or
-  `ERROR` (it could not finish). The exit code is 0 only
-  when every check passed and nothing is left.
+  `ERROR` (it could not finish, and the line names the call that failed). The exit code is 0 only when every check passed
+  and nothing is left.
+- **Repeats.** A call that failed on the way is made again only where that changes nothing (a read, a file written again
+  whole), and the check's line and the report's `repeats` say how often. Any other failure ends the check.
 - **Controls.** An attempt to get out counts as stopped only if the same attempt gets out of a sandbox with no rule, or,
   for an address nothing may be behind, reaches an answer put on that address inside a sandbox. What the checks cannot
   see is a packet that leaves and whose answer is blocked: nothing outside listens for one.

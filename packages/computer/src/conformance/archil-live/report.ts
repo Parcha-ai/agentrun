@@ -1,6 +1,6 @@
 // A live run's report: the JSON file, the short table, and the dry run's list with the most it could cost.
 import type { LiveCheck, LiveOptions, Plan, Status } from "./check.js";
-import type { LostAnswer, SweepResult } from "./lab.js";
+import type { LostAnswer, Repeat, SweepResult } from "./lab.js";
 
 export interface CheckReport {
 	id: string;
@@ -14,6 +14,8 @@ export interface CheckReport {
 	seconds: number;
 	made: number;
 	lostAnswers: LostAnswer[];
+	/** Calls made again after they failed on the way. */
+	repeats: Repeat[];
 	cleanUp: SweepResult;
 	data: unknown;
 }

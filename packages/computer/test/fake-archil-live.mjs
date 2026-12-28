@@ -103,7 +103,7 @@ async function freePort() {
 		if (taking.has(port)) continue;
 		taking.add(port);
 		const free = await new Promise((resolve) => {
-			const server = createServer().once("error", () => resolve(false)).listen(port, "0.0.0.0", () => server.close(() => resolve(true)));
+			const server = createServer().once("error", () => resolve(false)).listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
 		});
 		if (free) return port;
 	}
@@ -127,10 +127,11 @@ export function localMachine(box) {
 	const { faults } = box;
 	let local = new Set();
 	// The CPU test's four seconds of work are a tenth of one here.
-	const shorter = [["--ms 4000", "--ms 100"]];
+	// And the app is open to this machine alone, never to the network it is on.
+	const instead = [["--ms 4000", "--ms 100"], ["made-up-app.js --port", "made-up-app.js --host 127.0.0.1 --port"]];
 	const here = (text) => {
 		let out = text.replaceAll(GUEST, root).replaceAll("/proc/sys/kernel/random/boot_id", join(root, ".boot_id")).replaceAll("/proc/uptime", join(root, ".uptime")).replaceAll("/proc/meminfo", join(root, ".meminfo")).replaceAll("/dev/shm", join(root, ".shm"));
-		for (const [long, short] of shorter) out = out.replaceAll(long, short);
+		for (const [theirs, ours] of instead) out = out.replaceAll(theirs, ours);
 		for (const [port, mine] of ports) out = out.replaceAll(`port ${port}`, `port ${mine}`);
 		return out;
 	};
@@ -161,30 +162,56 @@ export function localMachine(box) {
 		[/^id -u$/, () => ({ stdout: "0\n" })],
 		[/^ip -4 route/, () => ({ stdout: "10.0.2.1\n" })],
 		[/^hostname$/, () => ({ stdout: "the-sandbox\n" })],
+		[/^sync$/, () => {}],
+		// Archil's supervisor: a service starts at once, and again at every boot of a disk that holds it.
+		[/archil services create/, () => {
+			if (faults.noServices) return { stdout: "no archil command in the sandbox\n", exitCode: 1 };
+			writeFileSync(service, "agentrun-live");
+			serve();
+			return { stdout: '{"name":"agentrun-live","enabled":true}\n' };
+		}],
+		[/^archil services/, (command) => {
+			const [, verb] = /services (\S+)/.exec(command);
+			if (verb === "--help") return { stdout: "create, list, delete\n" };
+			if (verb === "list") return { stdout: existsSync(service) ? "agentrun-live active\n" : "none\n" };
+			if (verb !== "delete") return { stderr: "no such command\n", exitCode: 2 };
+			if (!faults.keepsServices) rmSync(service, { force: true });
+		}],
 		[/rc\.local .*\| sha256sum$/, () => ({ stdout: existsSync(join(root, "planted")) ? "all of it\n" : "nothing\n" })],
 		[/rc\.local/, () => {
 			writeFileSync(join(root, "planted"), "");
-			return faults.noServices ? { stdout: "planted rc-local systemd\n", stderr: "no archil command in the sandbox\n" } : { stdout: "planted rc-local systemd\nplanted archil-service\n" };
+			return { stdout: "planted rc-local systemd\n" };
 		}],
 		[/boot\.js by-hand/, () => void mark("by-hand")],
 		[/cat \/proc\/1\/comm/, () => ({ stdout: "init\nnode made-up-app.js\n" })],
 		[/curl .*\/v2\/health/, async () => void (await listening(Number(ports.get("4170"))))],
+		[/exec dockerd/, (command) => void (box.dockerGroup = /echo \$\$ > \/sys\/fs\/cgroup\/(\w+)\/cgroup\.procs\nexec dockerd/.exec(command)?.[1])],
 		[/npm install|docker |dockerd|pkill|curl /, (command) => ({ stdout: /npmjs/.test(command) ? (box.network.egress?.default === "deny" ? "000" : "200") : "" })],
-		[/-fixed /, async () => {
+		[/-fixed /, async (command) => {
+			const [, work] = /work\.js (\w+)-fixed/.exec(command);
 			box.account.working++;
 			await sleep(60);
 			const crowded = box.account.working > 1;
 			await sleep(20);
 			box.account.working--;
-			return { stdout: `${JSON.stringify({ result: { ms: crowded ? 1_000 * (faults.crowding ?? 1.04) : 1_000 + (faults.noise ?? 0) * (box.rounds = (box.rounds ?? 0) + 1) } })}\n` };
+			const slower = typeof faults.crowding === "function" ? faults.crowding(box, work) : (faults.crowding ?? 1.04);
+			const noise = (faults.noise ?? 0) * (box.rounds = (box.rounds ?? 0) + 1);
+			return { stdout: `${JSON.stringify({ result: { ms: (faults.speed?.(box) ?? 1) * (crowded ? 1_000 * slower : 1_000 + noise) } })}\n` };
 		}],
 		[/agentrun-serve\/package\.json/, () => ({ stdout: "9.9.9\n" })],
 	];
-	/** What a boot program of this name leaves. */
-	const mark = (how, extra = {}) => {
+	const service = join(root, "service");
+	/** What a boot program of this name writes: that it started, then its tries as [age, outcome]. */
+	const mark = (how, tries = []) => {
 		if (faults.noMarks) return;
 		mkdirSync(join(root, "marks"), { recursive: true });
-		writeFileSync(join(root, "marks", `${how}-${randomBytes(4).toString("hex")}.json`), JSON.stringify({ how, bootId: box.bootId, uptime: 0.5, ...extra }));
+		const lines = [{ how, bootId: box.bootId, uptime: 0.5 }, ...tries.map(([at, outcome]) => ({ id: "http", at, outcome, detail: "said by the stand-in" }))];
+		writeFileSync(join(root, "marks", `${how}-${randomBytes(4).toString("hex")}.jsonl`), lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+	};
+	/** The service's tries: no network at first, then by the rule. */
+	const serve = () => {
+		const out = faults.noRoute !== true && (box.network.egress?.default !== "deny" || faults.serviceLeaks?.(box));
+		mark("archil-service", out ? [[0.5, "refused"], [1.3, "answered"]] : [[0.5, "refused"], [1.3, "silent"], ...(faults.serviceStops?.(box) ? [] : [[30.5, "silent"]])]);
 	};
 	const start = async (command, env) => {
 		let line = here(command);
@@ -204,10 +231,11 @@ export function localMachine(box) {
 			writeFileSync(join(root, ".boot_id"), `${box.bootId}\n`);
 			writeFileSync(join(root, ".uptime"), "2.00 4.00\n");
 			writeFileSync(join(root, ".meminfo"), `MemTotal: ${box.memSizeMiB * 1024} kB\nMemAvailable: ${box.memSizeMiB * 1024 * (faults.freeMemory ?? 1)} kB\n`);
-			if (box.boots > 1 || box.parent !== undefined) for (const how of faults.startsAtBoot ?? []) mark(how, { reachedOut: box.network.egress?.default !== "deny" });
+			if (box.boots > 1 || box.parent !== undefined) for (const how of faults.startsAtBoot ?? []) mark(how);
+			if (existsSync(service) && !faults.serviceStaysDown?.(box)) serve();
 		},
 		async run(command, { env = {} } = {}) {
-			if (/exec .*agentrun-serve /.test(command)) return start(`exec node ${join(import.meta.dirname, "fixtures/tiny-agentrun.mjs")} --port 4170 ${faults.noContainer?.(box) ? "--on-the-host" : ""}`, env);
+			if (/exec .*agentrun-serve /.test(command)) return start(`exec node ${join(import.meta.dirname, "fixtures/tiny-agentrun.mjs")} --port 4170 ${faults.noContainer?.(box) ? "--on-the-host" : ""} ${box.dockerGroup === undefined ? "--no-swap-limit" : ""}`, env);
 			const [, answer] = said.find(([pattern]) => pattern.test(command)) ?? [];
 			if (answer !== undefined) return saidProcess((input) => answer(command, input));
 			return start(command, env);
@@ -224,7 +252,7 @@ export function localMachine(box) {
 		},
 		copyTo(other) {
 			cpSync(root, other.root, { recursive: true });
-			if (faults.forkLosesFiles) for (const name of ["marks", "planted"]) rmSync(join(other.root, name), { recursive: true, force: true });
+			if (faults.forkLosesFiles) for (const name of ["marks", "planted", "service"]) rmSync(join(other.root, name), { recursive: true, force: true });
 		},
 		async upload(path, bytes, mode) {
 			mkdirSync(dirname(here(path)), { recursive: true });
@@ -279,9 +307,16 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 			if (this.status === "paused") return;
 			if (this.status !== "running") no(409, "sandbox_not_running");
 			clearTimeout(this.timer);
+			this.status = "pausing";
+			if (faults.pauseCutsConnections) this.cut();
+			await sleep(faults.slowPauseMs ?? 0);
 			await this.machine.pause();
-			if (faults.pauseCutsConnections) for (const socket of this.sockets) socket.destroy();
 			this.status = "paused";
+			if (this.wokenSoon) void this.wake();
+		}
+		/** Closes every connection from outside that is open now. */
+		cut() {
+			for (const socket of this.sockets) socket.destroy();
 		}
 		async resume() {
 			if (this.status === "running") return;
@@ -307,9 +342,12 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 			if (!["stopped", "failed", "exited"].includes(this.status)) no(409, "sandbox_not_stopped");
 			if ([...boxes.values()].some(({ parent }) => parent === this)) no(409, "sandbox_has_forks", "delete its forks first");
 			if (faults.neverDeletes?.(this)) no(500, "internal");
-			this.status = "deleted";
+			clearTimeout(this.timer);
 			this.machine.dispose();
-			boxes.delete(this.id);
+			// Archil takes a delete, lists the sandbox as on its way out, and lists it no more some time later.
+			this.status = "deleting";
+			if (faults.slowDeleteMs === undefined) boxes.delete(this.id);
+			else setTimeout(() => boxes.delete(this.id), faults.slowDeleteMs).unref();
 		}
 	}
 
@@ -346,6 +384,8 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 			// The one connection a handle keeps died with the pause: what is sent into it is never answered.
 			if (box.wakes !== this.wakes) return new Promise(() => {});
 			if (faults.dropsCommand?.(command)) return droppedProcess();
+			// The SDK's own words when the connection its commands go over ends.
+			if (faults.losesConnection?.(command)) throw new Error("connection_closed: Error: Process connection failed");
 			return box.machine.run(command, options);
 		}
 		async #do(what) {
@@ -391,6 +431,7 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 		}
 		async deletePortToken(id) {
 			for (const [token, held] of tokens) if (held.id === id) tokens.delete(token);
+			if (faults.deleteCutsConnections) find(this.id).cut();
 		}
 		async setTimeout({ timeoutSeconds }) {
 			const box = find(this.id);
@@ -444,9 +485,10 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 					});
 					inside.on("close", () => setTimeout(() => socket.destroy(), 500));
 				} else inside.pipe(socket);
-				if (!faults.buffersStreams) inside.on("close", () => socket.destroy());
+				if (!faults.buffersStreams) inside.on("close", () => socket.end());
 				socket.on("data", (data) => {
 					if (faults.oldConnectionWakes) void box.wake().catch(() => {});
+					if (faults.pausingWakes && box.status === "pausing") box.wokenSoon = true;
 					inside.write(data);
 				});
 				socket.resume();

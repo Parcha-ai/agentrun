@@ -20,6 +20,7 @@ import { type CheckContext, FULL, type LiveCheck, type LiveOptions, type Outcome
 import { liveChecks } from "./checks/index.js";
 import { bounded, Lab, sweepRun, type SweepResult, type Timing, TIMING, upNow } from "./lab.js";
 import { type CheckReport, type LiveReport, planTable, resultTable } from "./report.js";
+import { ENV } from "../archil-sandbox.js";
 import { ARCHIL_IMAGE, type LiveArchil, openArchil, Redactor, wordsOf } from "./vendor.js";
 
 const ids = liveChecks.map(({ id }) => id).join(", ");
@@ -27,15 +28,16 @@ const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run live:archil [-
        pnpm --filter @parcha/agentrun-computer run live:archil --sweep <run id> [--delete]
   --dry-run       print what would be made, for how long, and the most it could cost; needs no key and makes nothing
   --only          these checks alone, by number (1 to 9) or name: ${ids}
-  --full          the pass marks' own counts: ${FULL.forks} forks, ${FULL.cycles} cycles, ${FULL.together} at once, ${FULL.maxRunning} running at most
+  --full          the pass marks' own counts: ${FULL.forks} forks, ${FULL.cycles} cycles, ${FULL.bootForks} boot forks, ${FULL.together} at once, ${FULL.maxRunning} running at most
   --forks <n>     check 2's forks (default ${SMALL.forks})
   --cycles <n>    check 3's pauses and wakes (default ${SMALL.cycles})
+  --boot-forks <n>  check 7's denied forks with a service that starts at boot (default ${SMALL.bootForks})
   --together <n>  check 9's sandboxes at once (default ${SMALL.together})
   --max-running <n>  the most sandboxes that run at once (default ${SMALL.maxRunning}); check 2 forks that many at a time
   --cpus <n> --memory-gb <n> --disk-gb <n>  the size checks 1 and 9 ask for (default ${SMALL.cpus}, ${SMALL.memoryGb}, ${SMALL.diskGb})
   --transfer-mb <n>  check 5's transfer each way (default ${SMALL.transferMb})
   --late <n>      check 6's late requests (default ${SMALL.lateRequests})
-  --work <n>      check 9's work, 1 being about 20 s a part (default ${SMALL.work})
+  --work <n>      check 9's work, 1 being about 20 s a part and round (default ${SMALL.work})
   --server <version>  check 8's @parcha/agentrun-serve, an npm version or tag (default ${SMALL.server})
   --image <ref>   what the sandboxes start from (default ${ARCHIL_IMAGE})
   --run <id>      the run's id, 12 hex characters (default a fresh one)
@@ -59,6 +61,7 @@ interface Args {
 const COUNTS: Record<string, { field: keyof LiveOptions; whole: boolean }> = {
 	"--forks": { field: "forks", whole: true },
 	"--cycles": { field: "cycles", whole: true },
+	"--boot-forks": { field: "bootForks", whole: true },
 	"--together": { field: "together", whole: true },
 	"--max-running": { field: "maxRunning", whole: true },
 	"--cpus": { field: "cpus", whole: true },
@@ -71,6 +74,7 @@ const COUNTS: Record<string, { field: keyof LiveOptions; whole: boolean }> = {
 
 function checksOf(names: string): LiveCheck[] {
 	const asked = names.split(",").map((name) => name.trim()).filter(Boolean);
+	if (asked.length === 0) throw new Usage(`--only names no check; they are 1 to 9 or ${ids}`);
 	for (const name of asked) if (!liveChecks.some((check) => check.id === name || String(check.n) === name)) throw new Usage(`--only: ${name} is no check; they are 1 to 9 or ${ids}`);
 	return liveChecks.filter((check) => asked.includes(check.id) || asked.includes(String(check.n)));
 }
@@ -161,6 +165,8 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
 	if (args.help) return out(USAGE), 0;
 	if (args.dryRun) return out(`${planTable(args.checks, args.options)}\n\nNothing was made. Every name would start with agentrun-live-<run id>.`), 0;
 
+	// Before the client is made: its own failure may quote the key.
+	redactor.add(env[ENV.key]);
 	let opened: Awaited<ReturnType<typeof openArchil>>;
 	try {
 		opened = await openArchil(env, { makes: args.sweep === undefined, ...(io.Archil === undefined ? {} : { Archil: io.Archil }) });
@@ -168,7 +174,6 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
 		log(wordsOf(error));
 		return 2;
 	}
-	redactor.add(opened.secret);
 	const { client, region } = opened;
 
 	if (args.sweep !== undefined) {
@@ -223,7 +228,9 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
 		ended.abort(new Error(`check ${check.id} has ended`));
 		const cleanUp = await lab.cleanUp().catch((error: unknown): SweepResult => ({ ...NO_SWEEP, left: [`the clean-up failed: ${wordsOf(error)}`] }));
 		for (const one of cleanUp.left) say(`still there: ${one}`);
-		return { id: check.id, ...(check.n === undefined ? {} : { n: check.n }), title: check.title, mark: check.mark, ...outcome, ...(plan.counts === undefined ? {} : { counts: plan.counts }), seconds: Math.round((performance.now() - from) / 100) / 10, made: lab.made, lostAnswers: lab.lost, cleanUp };
+		const again = lab.repeats.reduce((sum, { times }) => sum + times, 0);
+		if (again > 0) outcome.summary += `; ${again} ${again === 1 ? "call was" : "calls were"} made again after a failure on the way`;
+		return { id: check.id, ...(check.n === undefined ? {} : { n: check.n }), title: check.title, mark: check.mark, ...outcome, ...(plan.counts === undefined ? {} : { counts: plan.counts }), seconds: Math.round((performance.now() - from) / 100) / 10, made: lab.made, lostAnswers: lab.lost, repeats: lab.repeats, cleanUp };
 	}
 }
 

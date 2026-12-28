@@ -100,8 +100,6 @@ export const deniesAll = (network: LiveNetwork): boolean => network.egress?.defa
 export interface OpenedArchil {
 	client: LiveClient;
 	region: string;
-	/** The key, for the redactor alone. */
-	secret: string;
 }
 
 /** The account's client. Refused without the live switch, unless it is only to list or sweep (`makes` false). */
@@ -111,7 +109,7 @@ export async function openArchil(env: Env, { makes, Archil }: { makes: boolean; 
 	const apiKey = settings.apiKey as string;
 	const region = settings.region as string;
 	const Sdk = Archil ?? (await vendorSdk<{ Archil: LiveArchil }>(ARCHIL.label, "disk")).Archil;
-	return { client: new Sdk({ apiKey, region }), region, secret: apiKey };
+	return { client: new Sdk({ apiKey, region }), region };
 }
 
 /** The HTTP status an SDK error carries; a call that got no answer at all has none. */
@@ -141,6 +139,21 @@ export function wordsOf(error: unknown): string {
 	const words = error instanceof Error ? error.message : String(error);
 	return cut((marks === "" ? words : `${marks}: ${words}`).replaceAll(/\s+/g, " "), 400);
 }
+
+/** A call that failed, with what it was: the vendor's own words rarely say. Its status and code are read as before. */
+export class CallFailed extends Error {
+	readonly status: number | undefined;
+	readonly code: string | undefined;
+	constructor(what: string, cause: unknown) {
+		super(`${what} failed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+		this.status = statusOf(cause);
+		this.code = codeOf(cause) ?? codeOf((cause as { cause?: unknown } | null)?.cause);
+	}
+}
+
+/** Whether the connection a sandbox's commands and files go over was lost: the SDK says so in words alone. What was sent
+ *  over it may have been done. */
+export const lostConnection = (error: unknown): boolean => /process connection|connection_closed/i.test(error instanceof Error ? error.message : String(error));
 
 /** Cuts every secret it was told of from a text. Everything the checks print or write goes through one. */
 export class Redactor {

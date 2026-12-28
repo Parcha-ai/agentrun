@@ -1,4 +1,5 @@
-// The made-up app the live checks run inside a sandbox: `node made-up-app.js --port <n> [--local-port <n>] [--ballast-mb <n>]`.
+// The made-up app the live checks run inside a sandbox: `node made-up-app.js --port <n> [--local-port <n>] [--ballast-mb <n>]
+// [--host <address>]`. A test on a developer's machine gives --host, so that its app is not open to the network.
 // It answers plain requests, a streamed one and a WebSocket, and keeps in memory what only a process that never ended
 // can still say: a random secret, a counter, and every gap in its own clock ticks, so a caller can tell from the app
 // itself when it was asleep and how many requests reached it. No packages, only Node's own modules.
@@ -7,7 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { parseArgs } from "node:util";
 import { acceptOf, FrameReader, textFrame } from "./ws.js";
 
-const { values } = parseArgs({ options: { port: { type: "string" }, "local-port": { type: "string" }, "ballast-mb": { type: "string", default: "0" } } });
+const { values } = parseArgs({ options: { port: { type: "string" }, "local-port": { type: "string" }, host: { type: "string", default: "0.0.0.0" }, "ballast-mb": { type: "string", default: "0" } } });
 const TICK_MS = 250;
 /** A gap between ticks this long is a sleep, not a busy moment. */
 const GAP_MS = 1_500;
@@ -85,5 +86,5 @@ function serve(port: string, host: string): void {
 	});
 	server.listen(Number(port), host);
 }
-if (values.port !== undefined) serve(values.port, "0.0.0.0");
+if (values.port !== undefined) serve(values.port, values.host);
 if (values["local-port"] !== undefined) serve(values["local-port"], "127.0.0.1");

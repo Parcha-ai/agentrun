@@ -156,6 +156,7 @@
   },
   "files": [
     "dist",
+    "!dist/conformance/archil-live",
     "box",
     "media",
     "documents",

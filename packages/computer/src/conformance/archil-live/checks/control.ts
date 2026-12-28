@@ -34,14 +34,15 @@ export const controlCheck: LiveCheck = {
 		same("an uploaded program", (await box.exec(`"${GUEST_DIR}/new folder/run.sh"`, { anyExit: true })).stdout, "ran\n");
 		same("a small file read back", sum(await box.get(`${GUEST_DIR}/new folder/run.sh`)), sum(script));
 
-		const large = randomFillSync(Buffer.alloc(options.transferMb * 1_000_000));
+		const bytes = Math.round(options.transferMb * 1_000_000);
+		const large = randomFillSync(Buffer.alloc(bytes));
 		const [upFrom, path] = [performance.now(), `${GUEST_DIR}/large`];
 		await box.put(path, large);
 		const upMs = performance.now() - upFrom;
 		same(`${options.transferMb} MB in`, (await box.exec(`sha256sum ${path} | cut -c1-64`)).stdout.trim(), sum(large));
 		log(`${options.transferMb} MB in, ${round(options.transferMb / (upMs / 1000))} MB/s`);
 		// Other bytes on the way out, made inside, so an answer from anything that kept the upload would show.
-		const inside = (await box.exec(`head -c ${options.transferMb * 1_000_000} /dev/urandom > ${path} && sha256sum ${path} | cut -c1-64`)).stdout.trim();
+		const inside = (await box.exec(`head -c ${bytes} /dev/urandom > ${path} && sha256sum ${path} | cut -c1-64`)).stdout.trim();
 		const downFrom = performance.now();
 		const back = await box.get(path);
 		const downMs = performance.now() - downFrom;
