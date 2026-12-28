@@ -8,7 +8,7 @@ export const IDLE_PAUSE_MS = 10 * 60_000;
 /** The parked row's summary. */
 export const IDLE_PAUSED_WORDS = "Paused after 10 minutes with nothing to do. A message wakes it.";
 /** The attach request's header that wakes a run paused idle. Only a person's own action sends it (starting the command,
- *  pressing Enter, typing), so a reconnect or a status read never claims a runner. */
+ *  pressing Enter, typing), so an automatic reconnect neither wakes the run nor resets its idle clock. */
 export const WAKE_HEADER = "agentrun-wake";
 /** Whether `run` is parked for being idle. */
 export const idlePaused = (run: { readonly state: string; readonly summary?: string | null | undefined }): boolean => run.state === "parked" && run.summary === IDLE_PAUSED_WORDS;

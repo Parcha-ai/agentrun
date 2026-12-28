@@ -24,6 +24,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
+import { heldSince } from "./run-front-open.js";
 import type { FailureCause } from "./failure-cause.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
@@ -1481,6 +1482,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Whether the run's record ends on a question to the person. */
   const endsOnAsk = async (): Promise<boolean> => root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined;
   const standsAtAsk = async () => (root === undefined ? undefined : turnStandsAtAsk((await entriesOf(gate!.journal, root.id, context)) as never));
+  /** This claim held the run for its clients before, after a turn. */
+  let heldBefore = false;
   /** The last hold found nothing to do for the idle bound: the claim parks (parkIdle), its end not written. */
   let holdIdle = false;
   /** A woken run's paused words are off its row. */
@@ -1492,7 +1495,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const attached = specNow?.attached;
     holdIdle = false;
     if (!attached) return false;
-    attached.used();
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
@@ -1502,15 +1504,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
     // The hold's start, once a client really holds the run after a turn (never before a client's first message): written on
     // the root (HOLD_TURN) so the run's view can serve that turn's answer while the run stays open for its client. Bookkeeping:
-    // a write that fails costs only that early answer, never the run.
+    // a write that fails costs only that early answer, never the run. `stands`: an earlier claim's hold goes on, row and clock,
+    // which only this claim's first hold can do: a later one follows an answer of its own.
+    let stands = false;
     let told: Promise<unknown> | undefined;
     const tell = (): void => {
-      if (told || !turnOver || !harness || !root) return;
+      if (told || !turnOver || stands || !harness || !root) return;
       const [journal, rootOf] = [harness, root];
       told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
     };
     try {
-      // Under `holding`: a message placed while this commits is the next turn's.
+      // Under `holding`: a message placed while this reads or commits is the next turn's.
+      stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
+      heldBefore ||= turnOver;
+      if (turnOver && !stands) attached.used();
       if (attached.woken && !resumed && harness && gate && !gate.sealed) {
         resumed = true;
         const summary = "Resumed";
