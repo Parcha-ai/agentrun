@@ -251,6 +251,11 @@ test("a person's stop ends the one command it names: the other goes on, and the 
   assert.match((await r.invoke("bash_output", { id: "1" }, { hands })).text, /^Background process 1 was stopped by the person at the terminal\. /);
   assert.match((await r.invoke("bash_list", {}, { hands })).text, /^1: was stopped by the person at the terminal; /m);
   assert.deepEqual(await looked(hands), [], "read there, it is told no more");
+  for (const [name, args, so] of [["bash_input", { id: "1", text: "y" }, "it takes no input"], ["bash_signal", { id: "1", signal: "TERM" }, "no signal was sent"]]) {
+    const answer = await r.invoke(name, args, { hands });
+    assert.deepEqual([answer.isError ?? false, answer.details?.stopped_by, answer.endsRead], [false, "person", [end.key]], name);
+    assert.equal(answer.text, `Background process 1 was stopped by the person at the terminal, so ${so}.`);
+  }
   assert.deepEqual(backgroundAlive(hands).map((one) => one.id), ["2"]);
 });
 

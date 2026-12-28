@@ -21,6 +21,7 @@ import { timelineOf } from "../dist/timeline/index.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { bindTools } from "../dist/workspace/run-tools.js";
 import { boundTools } from "./background-tools-support.mjs";
 import { fakeEvents, fakeRecipe } from "../../run-adapters-acp/test/helpers.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
@@ -1034,15 +1035,17 @@ for (const [how, end] of [["its turn ends", "finish"], ["an Esc ends its turn", 
   await run.release();
 });
 
-test("a stopped command a tool's answer named as stopped, in a turn that ended well, is said no more", { timeout: 30_000 }, async (t) => {
+for (const [name, args] of [["bash_output", { id: "1" }], ["bash_list", {}], ["bash_input", { id: "1", text: "y\n" }], ["bash_signal", { id: "1", signal: "TERM" }]]) test(`a stopped command ${name}'s answer named as stopped, in a turn that ended well, is said no more`, { timeout: 30_000 }, async (t) => {
   const box = computer();
-  const run = await scenario(t, { box, open: true, tools: boundTools(box) });
+  // Bound here, since boundTools leaves bash_input out.
+  const registry = createRegistry({ maxExecS: 600, shell: "computer", executors: Object.fromEntries(["read", "write", "edit", "bash"].map((one) => [one, async () => ({ text: "" })])) });
+  const run = await scenario(t, { box, open: true, tools: bindTools({ hands: box.hands, names: [] }, registry, ["bash_background", name]) });
   await until(() => run.sends.length === 1, "the job's turn");
   const tool = (name, args, callId) => run.tools.find((one) => one.name === name).call(args, { callId, signal: run.io.signal });
   await tool("bash_background", { command: "bash suite.sh" }, "call-1");
   await stopOne(box, "1");
   await quiet();
-  assert.match((await tool("bash_output", { id: "1" }, "call-2")).text, /^Background process 1 was stopped by the person at the terminal\. /);
+  assert.match((await tool(name, args, "call-2")).text, /was stopped by the person at the terminal/);
   run.finish();
   await quiet();
   await says(run, "go on");

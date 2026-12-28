@@ -285,6 +285,15 @@ function partialLines(processes: Processes): Map<string, boolean> {
   return lines;
 }
 
+/** A call that finds its command ended: refused, but for one a person stopped, where it answers so. An error carries no
+ *  `endsRead`, and the runner would say the stop again. */
+const tooLate = (processes: Processes, id: string, info: ProcessInfo, so: string): ToolAnswer => {
+  const state = stateIn(processes, info);
+  const words = `background process ${id} ${stateWords(state)}, so ${so}`;
+  if (state.state !== "exited" || !state.stopped_by) throw new Error(words);
+  return { endsRead: noteRead(processes, [info]), text: `B${words.slice(1)}.`, details: { id, ...state } };
+};
+
 const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {
   const given = args as { id?: unknown; text?: unknown; close?: unknown };
   const id = idOf(given.id);
@@ -294,7 +303,7 @@ const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswe
   const close = given.close === true;
   if (!text && !close) throw new Error("text is what to write: give some, or close: true to close stdin");
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateIn(processes, info))}, so it takes no input`);
+  if (!info.running) return tooLate(processes, id, info, "it takes no input");
   // Ctrl-D at a line's start is the end of input; after a partial line (this call's text, or an earlier call's left
   // unterminated), the first one sends the line on and the second ends the input.
   const lines = partialLines(processes);
@@ -319,7 +328,7 @@ const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const signal = typeof given.signal === "string" ? given.signal.trim().toUpperCase().replace(/^SIG/, "") : "";
   if (!(BACKGROUND_SIGNALS as readonly string[]).includes(signal)) throw new Error(`signal is one of ${BACKGROUND_SIGNALS.join(", ")}`);
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateIn(processes, info))}, so no signal was sent`);
+  if (!info.running) return tooLate(processes, id, info, "no signal was sent");
   let note: string | undefined;
   try {
     ({ note } = await processes.signal(info.handle, signal as (typeof BACKGROUND_SIGNALS)[number]));
