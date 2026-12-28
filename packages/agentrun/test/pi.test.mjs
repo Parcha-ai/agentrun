@@ -180,8 +180,7 @@ test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on 
   assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the TUI's socket");
   for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
   assert.equal(seen.cancels, 0, "a leave cancels nothing");
-  assert.ok(run.err().includes(`agentrun pi: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun pi --run run-7 --base-url ${base}\n`), run.err());
-  assert.ok(run.err().includes(`To continue it later: agentrun runs message run-7 --content TEXT --base-url ${base}, or the console\n`), run.err());
+  assert.ok(run.err().includes(`agentrun pi: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun pi --run run-7 --base-url ${base}\n`), run.err());
 });
 
 test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the server's own model; an agent with no sandbox is refused before any run", { timeout: 60_000 }, async (t) => {
@@ -265,7 +264,7 @@ test("the server's close of the TUI's socket is said with its reason made inert,
   const ended = pi(t, ["--agent", "box", "--base-url", over.base]);
   assert.equal(await within(ended.code), 0, ended.err());
   assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
-  assert.match(ended.err(), /^  To continue it: agentrun runs message run-7 --content TEXT --base-url http:\S+, then attach again$/m);
+  assert.match(ended.err(), /^  To go on with it: agentrun pi --run run-7 --base-url http:\S+$/m);
   assert.equal(over.seen.cancels, 0);
 });
 
@@ -808,7 +807,7 @@ test("a question read while the connection is still open: the foot waits for the
 test("left on a question or on an ended run: stderr says which", { timeout: 60_000 }, async (t) => {
   for (const [status, pending, words, said] of [
     ["input_required", PORT, "Which port?", /run run-7 waits for you in the console, and goes on once it has your answer/],
-    ["completed", undefined, ENDED_NOTICE, /run run-7 ended \(completed\): its pi session with it\n {2}To continue it: agentrun runs message run-7/],
+    ["completed", undefined, ENDED_NOTICE, /run run-7 ended \(completed\): its pi session with it\n {2}To go on with it: agentrun pi --run run-7/],
   ]) {
     const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status, pending });
     const run = joined(t, stand);

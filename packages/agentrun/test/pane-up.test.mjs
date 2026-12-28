@@ -3,11 +3,14 @@
 // so an attached terminal attaches again when the server is back. Without patience (the first attach) such an answer
 // still fails the wait, as a server it cannot reach does.
 import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runLocal } from "../lib/cli.mjs";
-import { ASKED_WAIT_MAX_MS, endRead, paneUp, recordPace, refusedMessages } from "../lib/pane.mjs";
+import { ASKED_WAIT_MAX_MS, endRead, joinRun, paneUp, recordPace, refusedMessages } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pane-up-test-token-0123456789";
@@ -438,3 +441,165 @@ for (const [what, reads, body, expected] of [
     if (body) assert.deepEqual(asked, [], "the server's words are said as they are, with nothing read");
   });
 }
+
+/** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
+ *  it is refused with. */
+async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending } = {}) {
+  const sent = [];
+  const keys = [];
+  const server = createServer(async (req, res) => {
+    const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(pending ? { pending } : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (refuse) return answer(409, { error: { code: "conflict", message: refuse } });
+    assert.match(req.headers["idempotency-key"], /^[0-9a-f-]{36}$/);
+    keys.push(req.headers["idempotency-key"]);
+    if (keys.length <= later.length) return answer(503, { error: { code: "not_yet", message: "The run can't take it yet.", ...later[keys.length - 1] } });
+    sent.push(JSON.parse(body));
+    answer(202, { run_id: "run-9", message_id: "m-1" });
+  });
+  server.on("upgrade", (_req, socket) => socket.end((sent.length && !after.length) || pending ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { base: `http://127.0.0.1:${server.address().port}/v2`, sent, keys };
+}
+
+/** A terminal command as its --run, --continue and --task go: `keys` typed on its terminal once it asks (none: it has no
+ *  terminal). Its exit code and what it said. */
+async function opened(env, base, args, keys) {
+  let said = "";
+  let over;
+  const stdin = Object.assign(new PassThrough(), { isTTY: keys !== undefined });
+  const stderr = Object.assign(new PassThrough(), { isTTY: keys !== undefined, columns: 80 });
+  const type = async () => {
+    for (const key of keys) stdin.write(key), await sleep(200);
+  };
+  stderr.on("data", (text) => {
+    const asked = said.includes("goes on with it:\n");
+    said += text;
+    if (!asked && said.includes("goes on with it:\n")) setTimeout(type, 50);
+  });
+  const command = {
+    command: ["open"], pathParams: [], help: [], summary: "", route: "",
+    options: { run: { type: "string" }, agent: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" } },
+    run: async ({ values, env, io, cli }) => {
+      const target = cli.targetOf(values, env);
+      const { sent } = await joinRun({ cli, target, io, env, name: "claude", values });
+      await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId: values.run ?? "run-9", path: "/v2/runs/run-9/attach/claude", name: "claude", label: "Claude Code session", ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
+      return 0;
+    },
+  };
+  const code = await runLocal(command, ["open", "--base-url", base, ...args], { ...env, AGENTRUN_API_KEY: TOKEN }, { stdin, stdout: { write: () => true }, stderr });
+  return { code, said, over };
+}
+
+test("a run that ended goes on with the message typed where its terminal is opened: its last answer above the question, a pasted text whole, and no message on Ctrl-C, an empty line, an end no message goes on from, or off a terminal", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-asked");
+  const rows = [
+    [["go on\r"], ["go on"]],
+    [["first\nsecond\nthird", "\r"], ["first\nsecond\nthird"]],
+    [["half a thought", "\u0003"], []],
+    [["first\nsecond", "\u0003"], []],
+    [["\r"], []],
+    [undefined, []],
+    [["go on\r"], [], "failed"],
+  ];
+  await Promise.all(rows.map(async ([keys, texts, status]) => {
+    const { base, sent } = await endedRun(t, { status });
+    const { code, said } = await opened(env, base, ["--run", "run-9"], keys);
+    const row = JSON.stringify([keys, status, said]);
+    assert.deepEqual([sent.map(({ content }) => content), code], [texts, texts.length ? 0 : 1], row);
+    assert.equal(said.includes("The first answer.\n\nagentrun claude: run run-9 has ended (completed). Your next message goes on with it:\n"), keys !== undefined && !status, row);
+    assert.doesNotMatch(said, /\u001b\[2J/, "no control of the run's reaches the terminal");
+    if (!texts.length) assert.equal(said.includes(`Run run-9 has ended (${status ?? "completed"}): it has no Claude Code session to attach to.${status ? "" : `\n  To go on with it: agentrun claude --run run-9 --task TEXT`}\n`), true, row);
+  }));
+});
+
+test("a message the server can't take yet is sent once more after the wait it names, under the same key, and no other refusal is", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-later");
+  const yet = { retryable: true, retry_after_ms: 300 };
+  const rows = [
+    [[yet], 2, 0, "The run can't take it yet. Your message goes in by itself in about 1 s: keep this terminal open until then.\n"],
+    [[yet, yet], 2, 1],
+    [[{ retryable: true, retry_after_ms: 1_200_000 }], 1, 1],
+    [[{ retry_after_ms: 300 }], 1, 1],
+  ];
+  await Promise.all(rows.map(async ([later, tries, exit, words]) => {
+    const { base, sent, keys } = await endedRun(t, { later });
+    const { code, said } = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
+    const row = JSON.stringify([later, said]);
+    assert.deepEqual([keys.length, new Set(keys).size, sent.length, code], [tries, 1, exit ? 0 : 1, exit], row);
+    if (words) assert.equal(said.includes(words), true, row);
+    if (exit) assert.equal(said.includes("Run run-9 did not take the message: The run can't take it yet."), true, row);
+  }));
+});
+
+test("the end a run still shows after it took the message is not the new one: no second question, no old answer; a message it then refused is said", { timeout: 40_000 }, async (t) => {
+  const { env } = scratch("pane-up-old-end");
+  const refusedNow = { refused_messages: [{ message_id: "m-1", reason: "Its files are gone." }] };
+  const rows = [
+    [["--run", "run-9"], ["go on\r"], [{}, {}, { status: "working" }], 0],
+    [["--run", "run-9", "--task", "go on"], undefined, [{}, {}, { status: "working" }], 0],
+    [["--run", "run-9"], ["go on\r"], [{}, refusedNow, {}], 1],
+    [["--run", "run-9", "--task", "go on"], undefined, [{}, refusedNow, {}], 1],
+  ];
+  await Promise.all(rows.map(async ([args, keys, after, exit]) => {
+    const { base, sent } = await endedRun(t, { after: [...after] });
+    const { code, said, over } = await opened(env, base, args, keys);
+    const row = JSON.stringify([args, exit, said, over]);
+    assert.deepEqual([sent.length, code, said.split("goes on with it:").length - 1, over], [1, exit, keys ? 1 : 0, undefined], row);
+    assert.equal(said.includes("agentrun: message m-1 to this run: Its files are gone."), exit === 1, row);
+  }));
+});
+
+test("--task never answers what the run asks: it is not sent, and the terminal opens", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-asks");
+  const { base, sent } = await endedRun(t, { status: "input_required", pending: { kind: "question", question: "Which folder?" } });
+  const { code, said } = await opened(env, base, ["--run", "run-9", "--task", "go on"]);
+  assert.deepEqual([code, sent, said], [0, [], "agentrun claude: --task is not sent: the run waits for you first.\n"]);
+});
+
+test("--task with --run or --continue is the run's next message; one the server refuses fails the command in its words", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-task");
+  const { base, sent } = await endedRun(t);
+  assert.equal((await opened(env, base, ["--run", "run-9", "--task", "Fix it"])).code, 0);
+  assert.equal((await opened(env, base, ["--continue", "--task", "And that"])).code, 0);
+  assert.deepEqual(sent, [{ content: "Fix it" }, { content: "And that" }]);
+  const refusing = await endedRun(t, { refuse: "Its files are gone." });
+  const no = await opened(env, refusing.base, ["--run", "run-9", "--task", "Fix it"]);
+  assert.deepEqual([no.code, no.said.endsWith("Run run-9 did not take the message: Its files are gone.\n")], [1, true], no.said);
+});
+
+test("--continue opens the run last open in this folder, on this server; with none it says how to name one, and it goes with no --run or --agent", { timeout: 30_000 }, async (t) => {
+  const { dir, env } = scratch("pane-up-continue");
+  const [one, other] = [await endedRun(t), await endedRun(t)];
+  const none = await opened(env, one.base, ["--continue"]);
+  assert.deepEqual([none.code, none.said], [1, "agentrun claude: no run was open in this folder yet. agentrun runs list names your runs, and agentrun claude --run RUN_ID opens one.\n"]);
+  assert.equal((await opened(env, one.base, ["--run", "run-9", "--task", "Fix it"])).code, 0);
+  assert.equal((await opened(env, one.base, ["--continue"])).code, 0, "a run of --run");
+  assert.equal((await opened(env, other.base, ["--continue"])).code, 1, "another server's");
+  const here = process.cwd();
+  process.chdir(dir);
+  try {
+    assert.equal((await opened(env, one.base, ["--continue"])).code, 1, "another folder");
+    assert.equal((await opened(env, one.base, [])).code, 0);
+    assert.equal((await opened(env, one.base, ["--continue"])).code, 0, "a run the command started");
+  } finally {
+    process.chdir(here);
+  }
+  for (const flag of [["--run", "run-9"], ["--agent", "coder"]]) {
+    const both = await opened(env, one.base, ["--continue", ...flag]);
+    assert.deepEqual([both.code, both.said.startsWith("agentrun claude takes --continue (the run last open in this folder), --run RUN_ID or --agent AGENT_ID, one of them.")], [2, true], both.said);
+  }
+  // A file cut short names no run.
+  const last = join(env.XDG_CACHE_HOME, "agentrun", "last");
+  for (const file of readdirSync(last)) writeFileSync(join(last, file), "");
+  assert.equal((await opened(env, one.base, ["--continue"])).said, none.said);
+  // A cache no file can be written to costs only --continue.
+  const shut = join(dir, "shut");
+  mkdirSync(shut);
+  chmodSync(shut, 0o500);
+  assert.equal((await opened({ ...env, XDG_CACHE_HOME: shut }, one.base, [])).code, 0);
+});
