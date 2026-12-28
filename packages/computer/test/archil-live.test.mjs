@@ -22,9 +22,10 @@ import { cut, Redactor, tail, vendorHosts, wordsOf } from "../dist/conformance/a
 import { fakeArchilLive, KEY, REGION } from "./fake-archil-live.mjs";
 
 const ENV = { AGENTRUN_COMPUTER_LIVE_ARCHIL: "1", COMPUTER_ARCHIL_API_KEY: KEY, COMPUTER_ARCHIL_REGION: REGION };
-/** Sizes this machine can give several times over, and waits a vendor that answers at once does not need. */
+/** Sizes this machine can give several times over, and waits a vendor that answers at once does not need. A limit that a
+ *  slow machine could reach is longer than any test needs; one that a test waits out, that test sets. */
 const SMALL = ["--cpus", "1", "--memory-gb", "0.0625", "--disk-gb", "0.01", "--transfer-mb", "0.3", "--late", "20", "--cycles", "2", "--boot-forks", "2"];
-const TIMING = { pollMs: 10, callMs: 5_000, stateMs: 5_000, lookupMs: 200, answerMs: 3_000, lateMs: 300, quietMs: 150, cleanMs: 600, probeMs: 100, bootWatchMs: 20 };
+const TIMING = { pollMs: 10, callMs: 5_000, stateMs: 5_000, lookupMs: 2_000, answerMs: 3_000, lateMs: 1_000, quietMs: 150, cleanMs: 5_000, probeMs: 100, bootWatchMs: 20 };
 const RUN = "0123456789ab";
 const dir = mkdtempSync(join(tmpdir(), "archil-live-test-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -161,7 +162,7 @@ test("check 2 judges by its percentiles alone: one fork in ten that never comes 
 	assert.match(data.times.find(({ error }) => error).error, /is failed, not running/);
 	assert.ok(one.peak <= 4);
 	assert.deepEqual(one.left, [], "the failed one is deleted too");
-	const stuck = await live(["--only", "2", "--forks", "3", "--max-running", "1"], { faults: { staysPending: () => true }, timing: { ...TIMING, stateMs: 200 } });
+	const stuck = await live(["--only", "2", "--forks", "3", "--max-running", "1"], { faults: { staysPending: () => true }, timing: { ...TIMING, stateMs: 1_000 } });
 	assert.equal(stuck.check("start").status, "fail");
 	assert.match(stuck.check("start").summary, /3 never answered, 2 of them not tried/);
 });
@@ -199,25 +200,24 @@ test("check 4 is unproven, never a pass, when an attempt's control fails", async
 });
 
 test("check 6 notices a late request on an old connection that wakes the sandbox", async () => {
-	const ran = await live(["--only", "6"], { faults: { oldConnectionWakes: true } });
+	// The check sends five at most while the pause is under way, so the tenth goes only once it is paused.
+	const ran = await live(["--only", "6"], { faults: { pauseAfterAnswers: 5, oldConnectionWakes: (request) => request.startsWith("GET /late?n=9 ") } });
 	assert.equal(ran.check("app-port").status, "fail");
 	assert.match(ran.check("app-port").summary, /requests once paused woke it \(.*running/);
 });
 
 test("check 6 notices that a request sent while the pause is under way wakes it, and says that this was when", async () => {
-	const ran = await live(["--only", "6"], { faults: { pausingWakes: true, slowPauseMs: 40 } });
+	const ran = await live(["--only", "6"], { faults: { pausingWakes: true, pauseAfterAnswers: 1 } });
 	assert.equal(ran.check("app-port").status, "fail");
 	assert.match(ran.check("app-port").summary, /requests while pausing woke it \(.*running/);
 	assert.equal(ran.check("app-port").data.requests["once paused"], undefined, "the late requests would tell nothing more");
 });
 
 test("check 6 says what became of the older connections: tried when paused, or closed at the pause or at the token's delete", async () => {
-	const kept = (await live(["--only", "6"], { faults: { slowPauseMs: 40 } })).check("app-port");
+	const kept = (await live(["--only", "6"], { faults: { pauseAfterAnswers: 5 } })).check("app-port");
 	assert.equal(kept.status, "pass", kept.summary);
-	assert.match(kept.summary, /^with the token deleted, 5 of 5 requests on older connections were still answered; of 10 older connections Archil closed none; while pausing \d requests?, \d on older connections, and once paused 20 requests, 10 on older connections, did not wake it; a good token's request woke it/);
-	const { sent, onOlder } = kept.data.requests["while pausing"];
-	assert.ok(sent > 0 && sent <= 5 && onOlder === sent, JSON.stringify(kept.data.requests));
-	const atPause = (await live(["--only", "6"], { faults: { pauseCutsConnections: true, slowPauseMs: 40 } })).check("app-port");
+	assert.match(kept.summary, /^with the token deleted, 5 of 5 requests on older connections were still answered; of 10 older connections Archil closed none; while pausing 5 requests, 5 on older connections, and once paused 20 requests, 10 on older connections, did not wake it; a good token's request woke it/);
+	const atPause = (await live(["--only", "6"], { faults: { pauseCutsConnections: true, pauseAfterAnswers: 2 } })).check("app-port");
 	assert.equal(atPause.status, "pass", atPause.summary);
 	assert.match(atPause.summary, /5 of 5 requests on older connections were still answered; of 10 older connections Archil closed 10 while pausing \(0\.\d s after the pause was asked for\); .* once paused 20 requests, 0 on older connections, did not wake it/);
 	assert.deepEqual(atPause.data.streamAndWebSocket, { "closed from there while pausing": 2 });
@@ -437,7 +437,7 @@ test("clean-up and the sweep touch only what has both the run's name and its lab
 });
 
 test("a sandbox that will not go is named, with the way to try again, and the run does not exit 0", async () => {
-	const ran = await live(["--only", "5"], { faults: { neverDeletes: () => true } });
+	const ran = await live(["--only", "5"], { faults: { neverDeletes: () => true }, timing: { ...TIMING, cleanMs: 600 } });
 	assert.equal(ran.check("control").status, "pass");
 	assert.equal(ran.code, 1);
 	assert.match(ran.said, /STILL ON THE ACCOUNT:\n +agentrun-live-0123456789ab-control-1 \(stopped: 500 internal: the delete failed: internal\)\nRun again with --sweep 0123456789ab --delete/);
@@ -447,13 +447,13 @@ test("a sandbox on its way out is waited for, and named when it does not go", as
 	const slow = await live(["--only", "5"], { faults: { slowDeleteMs: 150 } });
 	assert.equal(slow.code, 0, slow.said);
 	assert.deepEqual([slow.left, slow.calls.filter((call) => call.startsWith("delete ")).length], [[], 1], "and is deleted once");
-	const stuck = await live(["--only", "5"], { faults: { slowDeleteMs: 60_000 } });
+	const stuck = await live(["--only", "5"], { faults: { slowDeleteMs: 60_000 }, timing: { ...TIMING, cleanMs: 600 } });
 	assert.equal(stuck.code, 1);
 	assert.deepEqual(stuck.report.left, ["agentrun-live-0123456789ab-control-1 (deleting)"]);
 });
 
 test("a sandbox an earlier check could not stop counts against the cap", async () => {
-	const ran = await live(["--only", "5,2", "--max-running", "2"], { faults: { neverStops: ({ name }) => name.includes("-control-") } });
+	const ran = await live(["--only", "5,2", "--max-running", "2"], { faults: { neverStops: ({ name }) => name.includes("-control-") }, timing: { ...TIMING, cleanMs: 600 } });
 	assert.equal(ran.check("start").status, "error");
 	assert.match(ran.check("start").summary, /^not run: 1 of this run's sandboxes are up still, and with the 2 it needs that is over --max-running 2$/);
 	assert.equal(ran.check("start").made, 0);

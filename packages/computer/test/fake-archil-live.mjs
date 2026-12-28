@@ -108,9 +108,9 @@ async function freePort() {
 		if (free) return port;
 	}
 }
-/** Settles once something listens on the port, or after three seconds. */
+/** Settles once something listens on the port, or after ten seconds. */
 async function listening(port) {
-	for (let i = 0; i < 150; i++) {
+	for (let i = 0; i < 500; i++) {
 		const up = await new Promise((resolve) => {
 			const socket = connect(port, "127.0.0.1", () => (socket.destroy(), resolve(true))).once("error", () => resolve(false));
 		});
@@ -285,7 +285,7 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 
 	class Box {
 		constructor({ name, labels = {}, vcpuCount = 1, memSizeMiB = 2048, maxTtlSeconds = maxTtl, onTimeout = "pause", network = {} }, parent) {
-			Object.assign(this, { id: `sbx-${randomBytes(6).toString("hex")}`, name, labels, vcpuCount, memSizeMiB, maxTtlSeconds, onTimeout, network: structuredClone(network), parent, status: "pending", boots: 0, wakes: 0, sockets: new Set(), dropped: 0, faults, account });
+			Object.assign(this, { id: `sbx-${randomBytes(6).toString("hex")}`, name, labels, vcpuCount, memSizeMiB, maxTtlSeconds, onTimeout, network: structuredClone(network), parent, status: "pending", boots: 0, wakes: 0, sockets: new Set(), dropped: 0, answered: 0, faults, account });
 			this.machine = machine(this);
 			boxes.set(this.id, this);
 		}
@@ -297,6 +297,11 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 		}
 		session() {
 			this.status = "running";
+			this.renew();
+		}
+		/** A time limit of a minute is a second here, and starts over at each command, so that a slow machine's install does not
+		 *  use it up. */
+		renew() {
 			clearTimeout(this.timer);
 			this.timer = setTimeout(() => void this.end(), this.maxTtlSeconds === 60 ? 1_000 : this.maxTtlSeconds * 1000).unref();
 		}
@@ -312,7 +317,10 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 			clearTimeout(this.timer);
 			this.status = "pausing";
 			if (faults.pauseCutsConnections) this.cut();
-			await sleep(faults.slowPauseMs ?? 0);
+			// A pause that takes its time: it takes hold once so many requests have had their answer since, however slow this
+			// machine is, or after two seconds if they never come.
+			const until = this.answered + (faults.pauseAfterAnswers ?? 0);
+			for (let i = 0; this.answered < until && i < 400; i++) await sleep(5);
 			await this.machine.pause();
 			this.status = "paused";
 			if (this.wokenSoon) void this.wake();
@@ -377,6 +385,7 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 		async awake() {
 			const box = find(this.id);
 			await box.wake();
+			box.renew();
 			return box;
 		}
 		async refresh() {
@@ -440,7 +449,7 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 			const box = find(this.id);
 			if (timeoutSeconds > maxTtl) no(400, "invalid_request", `max_ttl_seconds is at most ${maxTtl}`);
 			box.maxTtlSeconds = timeoutSeconds;
-			if (box.status === "running") box.session();
+			if (box.status === "running") box.renew();
 		}
 		async delete() {
 			const box = find(this.id);
@@ -471,11 +480,19 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 				socket.pause();
 				const token = /^x-archil-token: *(\S+)/im.exec(head.toString("latin1"))?.[1];
 				const held = tokens.get(token);
-				if ((held?.box !== box || held.port !== port) && !faults.anyToken) return void socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+				if ((held?.box !== box || held.port !== port) && !faults.anyToken) {
+					box.answered++;
+					return void socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+				}
 				await box.wake();
 				const inside = await box.machine.dial(port);
 				inside.on("error", () => socket.destroy());
 				socket.on("close", () => inside.destroy());
+				let asked = true;
+				inside.on("data", () => {
+					if (asked) box.answered++;
+					asked = false;
+				});
 				inside.write(head);
 				if (faults.buffersStreams) {
 					// All of an answer at once, a while after its last piece.
@@ -490,7 +507,8 @@ export function fakeArchilLive({ machine = localMachine, faults = {}, others = [
 				} else inside.pipe(socket);
 				if (!faults.buffersStreams) inside.on("close", () => socket.end());
 				socket.on("data", (data) => {
-					if (faults.oldConnectionWakes) void box.wake().catch(() => {});
+					asked = true;
+					if (faults.oldConnectionWakes?.(data.toString("latin1"))) void box.wake().catch(() => {});
 					if (faults.pausingWakes && box.status === "pausing") box.wokenSoon = true;
 					inside.write(data);
 				});
