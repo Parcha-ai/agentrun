@@ -556,6 +556,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const was = away;
     if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
     const text = textOf(payload.message?.content);
+    // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
+    const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
+    if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
     if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
