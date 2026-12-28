@@ -912,6 +912,17 @@ test("a request the run's cap refused is shown to a Claude terminal as a pause w
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
 
+test("a request refused because the run parked is shown to a Claude terminal as a pause that names no reason, live and in the history; the model's own text is left alone", () => {
+  const redact = (text) => text;
+  const words = "API Error: 400 refused before it was sent: the run parked before the request could be sent";
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: words }] } };
+  const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
+  assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
+  assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
+  assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
