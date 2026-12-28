@@ -509,18 +509,19 @@ const SPACES = /\s+/y;
 
 /** Where the piece of `text` read from `from` ends: at its last whitespace before ANSWER_PIECE characters; with none, at
  *  runCut's place, else at the next whitespace (a run read as one, or unread past ANSWER_PIECE). Never inside a private
- *  key block whose END line is in reach (keyWhole). */
+ *  key block (keyWhole). */
 function pieceEnd(text: string, from: number): number {
   return keyWhole(text, from, spaceEnd(text, from));
 }
 
 /** `end`, the end of the piece read from `from`, or, where a private key block crosses it, where the piece ends instead,
  *  so the block is read whole in one piece and cut whole by its shape: a piece cut inside it would show the rest of its
- *  body and its END line in the next piece, where no shape starts. Only the last "-----BEGIN" in the piece (at most a
- *  piece back from `end`) can start a block that crosses it: the END line an earlier one reads stops at that one's
- *  dashes. The piece ends at the last whitespace before the block's BEGIN line, so the next piece starts with the block;
- *  with none in the piece (the block starts it, a run glued to it), at the block's END line, so the block is one piece
- *  (or, longer than a piece, one run read as "[redacted]"). */
+ *  body in the next piece, where no shape starts. Only the last "-----BEGIN" in the piece (at most a piece back from
+ *  `end`) can start a block that crosses it: an earlier one's reading stops at that one's dashes. The piece ends at the
+ *  last whitespace before the block's BEGIN line, so the next piece starts with the block; or at the BEGIN line itself
+ *  where that whitespace may be inside an earlier block's own BEGIN or END line ("-----" stands between: a JSON string's
+ *  line breaks are no whitespace). With none in the piece (the block starts it, a run glued to it), it ends where the
+ *  block does, so the block is one piece (or, longer than a piece, one run read as "[redacted]"). */
 function keyWhole(text: string, from: number, end: number): number {
   if (end >= text.length) return end;
   const start = Math.max(from, end - ANSWER_PIECE);
@@ -530,7 +531,9 @@ function keyWhole(text: string, from: number, end: number): number {
   if (begin < 0) return end;
   const block = privateKeyEnd(text, start + begin);
   if (block <= end) return end;
-  const space = window.slice(0, begin).search(/\s\S*$/);
+  const before = window.slice(0, begin);
+  const space = before.search(/\s\S*$/);
+  if (before.includes("-----", space + 1)) return start + begin;
   return space >= 0 ? start + space + 1 : block;
 }
 
