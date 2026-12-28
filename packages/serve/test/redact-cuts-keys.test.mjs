@@ -122,7 +122,7 @@ test("what is kept is only what a reader is shown, by digest: no held value, and
   assert.ok(raw.length >= SEARCHES / 2);
   for (const { set, slot, made } of kept) {
     assert.match(set, /^run-1\0[0-9a-f]{64}$/, "a set is the run and a digest");
-    assert.match(slot, /^(redact|holds)\0[A-Za-z0-9+/]{43}=$/, "a slot is a sha256 digest");
+    assert.match(slot, /^(redact|holds|web)\0[A-Za-z0-9+/]{43}=$/, "a slot is a sha256 digest");
     assert.ok(typeof made === "boolean" || typeof made === "string");
     const all = `${set}${slot}${made}`;
     assert.ok(!all.includes(KEY) && !all.includes(LATER), `no held value kept: ${all.slice(0, 120)}`);
