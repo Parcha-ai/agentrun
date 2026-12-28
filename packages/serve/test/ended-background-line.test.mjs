@@ -2,8 +2,9 @@
 // host phase line ("Ended with the run: N background command(s) that was still running."), and nothing when none were
 // running, without changing the run's state, answer, or ending behavior and without putting command text in the line
 // or logs. Covers Pi (adapterRunSpecFromLaunch), a CLI harness (cliRunSpecFromLaunch), person's Stop, claim lost while
-// ending, and a run that saves a project in its own process (runTools.settleProject + end).
+// ending, and isolated runs saving a moved project through the real child host (run-child-host.ts projectCheckpoint).
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 import { queue, release, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { agent, follow, serve } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -25,8 +27,11 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { claimComputer, localWorkspace } = await import("../dist/workspace/index.js");
-const { runTools } = await import("../dist/workspace/run-tools.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
+const { runFolder } = await import("../dist/workspace/paths.js");
+const { sourceSnapshotDigest } = await import("../dist/native/source-snapshot-types.js");
+const { sourceWorkspace } = await import("../dist/source-sync/workspace.js");
+const { commitSourceSnapshot } = await import("../dist/source-sync/snapshots.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { renderText } = await import("../dist/timeline/render-text.js");
@@ -334,62 +339,145 @@ test("claim lost while ending writes no line from the lost claim and no second l
   assert.deepEqual(endedRows(rows), [], `lost claim must not write a line and takeover must not write a second: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
 });
 
-test("run saving a project in its own process (settleProject then end) records one ended-background line", { timeout: 60_000 }, async (t) => {
-  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "ended-bg-project-"));
-  const processes = [{ id: "p1", argv: ["sh", "-c", "echo SECRET_PROJ_CMD && sleep 60", "agentrun-background", "7"], running: true, exitCode: null, signal: null, startedAt: 1 }];
-  const computer = fakeComputer(root);
-  computer.overrides["process.list"] = () => ({ processes, truncated: false, next: 0 });
-  computer.overrides["process.signal"] = ({ id, signal }) => {
-    assert.equal(id, "p1");
-    assert.equal(signal, "TERM");
-    processes[0].running = false;
-    processes[0].signal = "TERM";
-    return {};
-  };
-  const tools = await runTools(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context: ctx });
+const CANDIDATE_KEYS = ["baselineDigest", "baselineRevision", "digest", "epoch", "revision", "runId", "sourceId", "status", "version"];
+const UNCERTAIN_KEYS = ["epoch", "reason", "runId", "sourceId", "stage", "status", "version"];
 
-  const opened_ = await stores({ runners: 1, t });
-  await queue(opened_.server, RUN);
-  const r = startRunner({
-    store: opened_.runners[0],
-    name: "r0",
-    ...STEADY_LEASE,
-    pollMs: 20,
-    commandPollMs: 30,
-    createLoop: createAdapterLoop(() => ({
-      adapter: standInAdapter("saved"),
-      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
-      input: "Save project.",
-      runCap: { capUsd: () => undefined, modelOf: () => undefined },
-      record: "loop",
-      hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
-      projectCheckpoint: {
-        async capture() {
-          const logs = await tools.settleProject();
-          assert.deepEqual(logs, ["background/7/output.log"]);
-          return { status: "saved", projectId: "proj-1", revision: 1 };
-        },
-        uncertain: () => ({ status: "uncertain", projectId: "proj-1" }),
-      },
-      async endCheckout() {
-        await tools.end();
-      },
-      backgroundEnded: () => tools.backgroundEnded(),
-    })),
+async function runMovedProjectChild(t, { harness, runningCount, failSync = false }) {
+  const logs = [];
+  let server;
+  const computerForClaim = async (launch) => {
+    const folder = runFolder(server.data, launch.agentId, launch.runId);
+    const processes = Array.from({ length: runningCount }, (_, i) => ({
+      id: `bg-fake-${i + 1}`,
+      pid: 100 + i,
+      argv: ["sh", "-c", `echo SECRET_CHILD_CMD_${i} && sleep 60`, "agentrun-background", String(i + 1), `echo SECRET_CHILD_CMD_${i}`],
+      argvClipped: false,
+      pty: false,
+      running: true,
+      exitCode: null,
+      signal: null,
+      startedAt: 1,
+      endedAt: null,
+    }));
+    const computer = fakeComputer(folder);
+    realProcesses(computer, folder);
+    const realList = computer.overrides["process.list"];
+    const realSignal = computer.overrides["process.signal"];
+    computer.overrides["process.list"] = (params) => {
+      const base = realList ? realList(params) : { processes: [] };
+      const merged = [...base.processes, ...processes];
+      return { processes: merged, truncated: false, next: 0 };
+    };
+    computer.overrides["process.signal"] = (params) => {
+      const target = processes.find((p) => p.id === params.id);
+      if (target) {
+        target.running = false;
+        target.signal = params.signal;
+        target.exitCode = 143;
+        target.endedAt = 2;
+        return {};
+      }
+      return realSignal ? realSignal(params) : {};
+    };
+    return {
+      computer: { kind: "sandbox", computer, check: { readBackOf } },
+      syncProject: failSync ? async () => { throw new Error("fixture failed sync after settle"); } : async () => {},
+      release: async () => {},
+    };
+  };
+
+  server = await serve(t, {
+    ...(harness ? { harnessTable: fauxTable(FAUX_HARNESS) } : {}),
+    childRuns: { log: (line) => logs.push(line) },
+    computerForClaim,
   });
-  t.after(async () => {
-    await r.close().catch(() => {});
-    await release(opened_);
+
+  const agentId = harness ? "moved-cli" : "moved-pi";
+  const agentSpec = harness
+    ? agent(agentId, { harness, tools: ["read", "write"] })
+    : agent(agentId, { tools: ["read", "write"] });
+  assert.equal((await server.api("POST", "/agents", agentSpec)).status, 201);
+
+  const bytes = Buffer.from("source baseline");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const body = {
+    version: 1,
+    complete: true,
+    source: { runtime: "codex", machine_id: "fixture", project: "/fixture/project", selector: { kind: "project" } },
+    entries: [
+      { path: "project", role: "project", type: "directory", mode: 0o755, bytes: 0 },
+      { path: "project/state.txt", role: "project", type: "file", mode: 0o644, bytes: bytes.length, sha256 },
+    ],
+    blobs: { [sha256]: bytes.toString("base64") },
+    instructions: { text: "", layers: [] },
+    skills: [],
+    configuration: { model: null, tools: [], permissions: {}, credentials: [] },
+    project: { git: null },
+    blockers: [],
+  };
+  const snapshot = { ...body, digest: sourceSnapshotDigest(body) };
+  const entry = await server.store.agents.get(agentId);
+  const revision = await server.store.agents.revision(entry.currentRevision);
+  await server.store.agents.addRevision({
+    agentId: entry.id,
+    id: "moved-baseline",
+    kind: revision.kind,
+    ifCurrent: entry.currentRevision,
+    body: { ...revision.body, sourceSync: { id: "a".repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: "b".repeat(64) } },
   });
-  const row = await until(async () => {
-    const now = await opened_.server.runs.get(RUN);
-    return now.state === "ended" && now.runner === null && now;
-  }, "run ended", 15_000);
-  assert.equal(row.state, "ended");
-  assert.equal(tools.backgroundEnded(), 1, "settleProject counted 1 and subsequent end() added 0");
-  const rows = await runTimeline(opened_.server, RUN, ctx);
+  const cache = await sourceWorkspace(server.store, entry.id, { data: server.data, sealKey: undefined, env: {} });
+  try { await commitSourceSnapshot(cache.workspace, snapshot); } finally { await cache.end(); }
+
+  const started = await server.api("POST", `/agents/${entry.id}/runs`, { input: { content: "Finish with project." } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(server.api, runId, ["completed"], { deadlineMs: 60_000 });
+  const rows = await runTimeline(server.store, runId, ctx);
+  const receipts = await server.store.runs.projectCheckpoints({ agentId: entry.id, runId });
+  return { rows, receipts, logs };
+}
+
+test("child host (pi): moved project with 1 background command running records one phase line (count 1) and keeps stored checkpoint unchanged", { timeout: 120_000 }, async (t) => {
+  const { rows, receipts, logs } = await runMovedProjectChild(t, { runningCount: 1 });
   const lines = endedRows(rows);
-  assert.equal(lines.length, 1, JSON.stringify(rows.map((x) => [x.kind, x.summary])));
+  assert.equal(lines.length, 1, `expected one ended-background line: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
   assert.equal(lines[0].summary, "Ended with the run: 1 background command that was still running.");
-  assert.ok(!lines[0].summary.includes("SECRET_PROJ_CMD"));
+  assert.ok(!JSON.stringify(rows).includes("SECRET_CHILD_CMD"), "no command text in timeline");
+  assert.ok(!logs.join("\n").includes("SECRET_CHILD_CMD"), "no command text in logs");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].checkpoint.status, "candidate");
+  assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), CANDIDATE_KEYS, "stored checkpoint holds no new field");
+});
+
+test("child host (cli codex): moved project with 1 background command running records one phase line (count 1) and keeps stored checkpoint unchanged", { timeout: 120_000 }, async (t) => {
+  const { rows, receipts, logs } = await runMovedProjectChild(t, { harness: "codex", runningCount: 1 });
+  const lines = endedRows(rows);
+  assert.equal(lines.length, 1, `expected one ended-background line: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.equal(lines[0].summary, "Ended with the run: 1 background command that was still running.");
+  assert.ok(!JSON.stringify(rows).includes("SECRET_CHILD_CMD"), "no command text in timeline");
+  assert.ok(!logs.join("\n").includes("SECRET_CHILD_CMD"), "no command text in logs");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].checkpoint.status, "candidate");
+  assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), CANDIDATE_KEYS, "stored checkpoint holds no new field");
+});
+
+test("child host (pi): moved project with 0 background commands running writes no ended-background phase line", { timeout: 120_000 }, async (t) => {
+  const { rows, receipts } = await runMovedProjectChild(t, { runningCount: 0 });
+  assert.deepEqual(endedRows(rows), [], `expected no ended-background line: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].checkpoint.status, "candidate", JSON.stringify(receipts[0].checkpoint));
+  assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), CANDIDATE_KEYS, "stored checkpoint holds no new field");
+});
+
+test("child host (pi): capture failing after background commands were ended still records the phase line and keeps stored checkpoint unchanged", { timeout: 120_000 }, async (t) => {
+  const { rows, receipts, logs } = await runMovedProjectChild(t, { runningCount: 1, failSync: true });
+  const lines = endedRows(rows);
+  assert.equal(lines.length, 1, `expected one ended-background line even when capture fails: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.equal(lines[0].summary, "Ended with the run: 1 background command that was still running.");
+  assert.ok(!JSON.stringify(rows).includes("SECRET_CHILD_CMD"), "no command text in timeline");
+  assert.ok(!logs.join("\n").includes("SECRET_CHILD_CMD"), "no command text in logs");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].checkpoint.status, "uncertain");
+  assert.equal(receipts[0].checkpoint.stage, "sync");
+  assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), UNCERTAIN_KEYS, "stored checkpoint holds no new field");
 });

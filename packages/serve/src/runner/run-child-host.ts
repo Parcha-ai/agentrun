@@ -123,7 +123,7 @@ import { logLine } from "../print.js";
 import { IMAGE_ENV } from "../place-offers.js";
 import { needsOwnUser } from "../harness-own-user.js";
 import { stepMarks, stepNow } from "../step-marks.js";
-import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
+import { type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCheckpoint, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { stopGrace } from "./process-close.js";
 import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
@@ -1249,7 +1249,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const projectGate = moved ? new ProjectHostGate() : undefined;
   const projectStop = new AbortController();
   const projectSignal = reads.signal ? AbortSignal.any([reads.signal, projectStop.signal]) : projectStop.signal;
-  let projectIO: Promise<SourceIOReceipt> | undefined, projectCapture: Promise<ProjectCheckpoint> | undefined;
+  let projectIO: Promise<SourceIOReceipt> | undefined, projectCapture: Promise<HeldProjectCheckpoint> | undefined;
   let projectComputer: ClaimComputer | undefined, projectWorkspace: Workspace | undefined, projectMode: 1 | 2 = 1, projectNoExec: string | undefined;
   let projectFailed = false, projectReleased = false, projectClosing = false, projectCaptureDone = false;
   let projectRelease: Promise<void> | undefined;
@@ -1499,7 +1499,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           try { if (tools) await tools.end({ sweep: () => projectOwns(true).then(() => true, () => false) }); }
           catch { projectFailed = true; result = { ...uncertain(), reason: "project_capture_failed", stage: "cleanup" }; }
         }
-        return result;
+        return { checkpoint: result, backgroundEnded: tools?.backgroundEnded() ?? 0 };
       })().finally(() => { projectCaptureDone = true; });
       return projectCapture;
     },
