@@ -83,8 +83,9 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a
+   *  person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, and
+   *  nothing was lost with one before it; `computer_kept`,
    *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
