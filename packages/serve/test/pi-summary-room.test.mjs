@@ -133,7 +133,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       await harness.close(ctx);
     }
   }
-  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, server: ran.server, store: ran.store };
+  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, requestCount: () => turns + summariesAsked, server: ran.server, store: ran.store };
 }
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
@@ -250,7 +250,7 @@ test("a person's stop while the round waits for the summary ends the turn at onc
       },
     },
   });
-  const { row, bills, server } = await run(t, {
+  const { row, bills, server, requestCount } = await run(t, {
     ...LONG,
     summaryBeside: undefined,
     readBooked: false,
@@ -264,10 +264,15 @@ test("a person's stop while the round waits for the summary ends the turn at onc
   });
   assert.equal(row.state, "stopped", JSON.stringify(row));
   await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  let current;
   const afterReopen = await until(async () => {
-    const current = await server.runs.get("run-1");
+    current = await server.runs.get("run-1");
     return current.runner === null && current.state === "ended" && current;
-  }, "the follow-up message to be answered", 30_000);
+  }, "the follow-up message to be answered", 30_000, () => ({
+    state: current.state,
+    runner: current.runner,
+    requests: requestCount(),
+  }));
   assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
   assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
 });
