@@ -117,7 +117,8 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // The image pins the store holds before the claim (image-builds.ts), by key.
   for (const [key, pin] of Object.entries(pins)) await store.settings.put(key, pin);
-  // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
+  // `gate`: a promise each create waits on before it answers (a create held open), or, given the create's signal, what it
+  // answers. `sent`: each call with its params.
   // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
   // build of a spec, which answers img-<n>.
   const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, releaseGate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
@@ -141,7 +142,8 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     hasImage: async (image) => ({ ok: true, value: !record.gone.has(image) }),
     async create(spec, context) {
       record.requests.push(context.requestId);
-      await record.gate;
+      const refused = await (typeof record.gate === "function" ? record.gate(context.signal) : record.gate);
+      if (refused) return { ok: false, error: refused };
       if (record.gone.has(spec.image)) return { ok: false, error: { code: "invalid", message: `Snapshot ${spec.image} not found` } };
       if (record.refuse > 0) {
         record.refuse -= 1;
@@ -1012,6 +1014,32 @@ test("a person's stop leaves a hung lazy start at once, and a claim release righ
     assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
   } finally {
     openRelease?.();
+  }
+});
+
+for (const step of ["create", "set-up"]) test(`a claim released while a stopped command's sandbox start hangs in its ${step} cuts that start, and stops no run`, async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const { record, answer, inTool, paused, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Never answered: only its signal ends it.
+  const hung = (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: "aborted", message: "aborted" }), { once: true }));
+  let begun = false;
+  if (step === "create") record.gate = (signal) => ((begun = true), hung(signal));
+  else record.fail = (_id, method, signal) => (method === "files.mkdir" ? ((begun = true), hung(signal)) : undefined);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => begun);
+    personStop.abort(new Error("person stopped the turn"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    hands.ending();
+    const late = new Promise((resolve) => setTimeout(() => resolve("late"), 5_000).unref());
+    assert.equal(await Promise.race([answer.release().then(() => "released"), late]), "released", "the claim's own signal was never cut");
+    assert.deepEqual(record.released, step === "create" ? [] : [["c1", "delete"]], "a sandbox that was made is let go");
+    assert.deepEqual(await intervalsOf(store), step === "create" ? [] : [["c1", true]], "its interval ended");
+    assert.deepEqual([paused, record.notes], [[], []], "no run is stopped and nothing is said of it");
+  } finally {
+    claimStop.abort(new Error("the test ended"));
   }
 });
 
