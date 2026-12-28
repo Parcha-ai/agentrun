@@ -696,13 +696,16 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // the same turn; one that comes while an answer streams stops it, and Codex asks again with the message. The host's
         // own words (`origin.kind` server) stop no answer: they go in once it ended, at the next tool call or the turn's end.
         // One Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
-        // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
-        // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
-        // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
-        // a turn of its own once it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
+        // flight, a turn of its own. One that comes while the turn is stopping waits for its end and is never refused for the
+        // stop: its sender was told it was taken. It is then as one that came just before the stop: in the log, and it begins
+        // nothing by itself, so a run that was stopped stays stopped; the host goes on with it (recover, or the same id again).
+        // The same id again (a runner lost after the steer was written hands the row on again) writes nothing. Returns once
+        // the steer is in the log, the turn in flight's to take; one that turn ended without taking is a turn of its own once
+        // it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
         async steer(text, id, mode = "steer", how) {
+          const stopping = session.phase === "draining";
+          if (stopping) await session.running?.catch(() => {});
           if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
-          if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
           let submissionId = id ?? randomUUID();
           if (how?.origin?.kind === "server") {
             // One a stop's settle withdrew before the model read it is said again, under an id of its own (`AGAIN`).
@@ -721,7 +724,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const turn = session.phase === "turning" ? session.running : undefined;
           if (!turn) await ready();
           await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-          if (!turn) return own();
+          if (!turn) return stopping ? undefined : own();
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
