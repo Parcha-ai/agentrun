@@ -970,10 +970,10 @@ test("stopped while its run is made: SIGHUP is silent, a 402 or existing run is 
   }
 });
 
-test("stopped while its run is made: a lost answer (connection drop or 502) prints the list line, silent on SIGHUP", { timeout: 60_000 }, async (t) => {
+test("stopped while its run is made: a lost connection or 500 prints the list line, silent on SIGHUP", { timeout: 60_000 }, async (t) => {
   for (const [label, finish, signal, expected] of [
-    ["drop", ({ req }) => req.socket.destroy(), "SIGTERM", /^agentrun pi: a run may have been started \(the server's answer was lost\): check with agentrun runs list --agent box\b/m],
-    ["502", ({ json }) => json(502, { error: { code: "bad_gateway", message: "Bad Gateway" } }), "SIGTERM", /^agentrun pi: a run may have been started \(HTTP 502\): check with agentrun runs list --agent box\b/m],
+    ["drop", ({ req }) => req.socket.destroy(), "SIGTERM", /^agentrun pi: a run may have been started \(the connection was lost\): check with agentrun runs list --agent box\b/m],
+    ["500", ({ json }) => json(500, { error: { code: "internal_error", message: "Internal Server Error" } }), "SIGTERM", /^agentrun pi: a run may have been started \(Internal Server Error\): check with agentrun runs list --agent box\b/m],
     ["drop-sighup", ({ req }) => req.socket.destroy(), "SIGHUP", null],
   ]) {
     let release;

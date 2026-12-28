@@ -757,15 +757,14 @@ export function startingSignals(undo) {
 /** How long a cancel or an in-flight create may wait when stopped (CANCEL_MS, overridable in tests via AGENTRUN_CANCEL_MS). */
 const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? Number(env.AGENTRUN_CANCEL_MS) : CANCEL_MS);
 
-/** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing, ownRun, starting }`, existing when
- *  the server answered with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI
- *  joins; `ownRun` cancels the created run once if unattached; `starting` is the active `startingSignals` handler
- *  installed before the create request so signals while creating or waiting for the TUI cancel the run once. A name
- *  other than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
+/** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
+ *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
+ *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
  *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
  *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
- *  the body `again` makes. */
+ *  the body `again` makes. A new run also gives `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
+ *  the request on cancels the run, or says one may have been started when no clear answer came). */
 export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
@@ -781,16 +780,17 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     if (runId === undefined && inFlight) {
       let timer;
       const done = await Promise.race([
-        inFlight.catch(() => ({ lost: true })),
+        inFlight.catch(() => undefined),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve({ late: true }), cancelMs);
           timer.unref?.();
         }),
       ]);
       clearTimeout(timer);
-      const unknown = done?.late ? `no answer within ${Math.round(cancelMs / 1000)} s` : done?.lost ? "the server's answer was lost" : done?.refused?.status === 502 || done?.refused?.status === 504 ? `HTTP ${done.refused.status}` : undefined;
-      if (unknown) {
-        said.stderr.write(`${say}: a run may have been started (${unknown}): check with agentrun runs list --agent ${agent}${flags}\n`);
+      // No answer, a lost one or a server's fault: none says that no run was made.
+      const unclear = done?.late ? `no answer within ${Math.round(cancelMs / 1000)} s` : !done ? "the connection was lost" : done.refused?.status >= 500 ? spoken(done.refused.message) : undefined;
+      if (unclear) {
+        said.stderr.write(`${say}: a run may have been started (${unclear}): check with agentrun runs list --agent ${agent}${flags}\n`);
         return;
       }
       if (typeof done?.answer?.run_id === "string" && ID.test(done.answer.run_id)) {
