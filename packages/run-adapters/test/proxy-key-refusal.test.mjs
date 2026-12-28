@@ -19,6 +19,8 @@ const policy = {
 };
 // Each row's second booking, as it was before a refusal's take-back read the answer's end.
 const ROW_USD = [70, 73, 24, 55, 11];
+// A blocked key is final at once, whatever else is open; a spent one waits for the others first (proxy-ask-again.test.mjs).
+const BLOCKED = 'Key is blocked. Update via `/key/unblock` if you are admin.';
 const body = (message, type) => JSON.stringify({ error: { message, ...(type ? { type } : {}) } });
 
 test("only the gateway's own refusal of the key is read: a spent budget or a block, never an upstream provider's answer, a rate limit or a revoked key", () => {
@@ -85,7 +87,7 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   const told = [];
   const booked = [];
   const hooks = { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage), keySpent: (said) => void told.push(said) };
-  const spent = () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
+  const spent = () => new Response(body(BLOCKED, 'auth_error'), { status: 401, headers: { 'content-type': 'application/json' } });
   const good = () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   let release;
   const held = new Promise((resolve) => (release = resolve));
@@ -100,10 +102,10 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   const running = send('m');
   while (asked < 1) await new Promise((resolve) => setImmediate(resolve));
   await send('m');
-  assert.deepEqual(told, ['Budget has been exceeded!']);
+  assert.deepEqual(told, [BLOCKED]);
   release();
   await running;
-  assert.deepEqual(told, ['Budget has been exceeded!', undefined]);
+  assert.deepEqual(told, [BLOCKED, undefined]);
   assert.deepEqual(booked.map((usage) => usage.usd), [0, 1]);
   const before = ended.length;
   const side = await send('a-small-model');
@@ -115,16 +117,16 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
 test("an answer takes a refusal back once it has completed without an error: one that fails after its headers leaves the run waiting", async (t) => {
   const event = (data) => `data: ${JSON.stringify(data)}\n\n`;
   const endings = [
-    ['an error event', (controller) => { controller.enqueue(new TextEncoder().encode(event({ error: { message: 'the provider failed' } }))); controller.close(); }, ['Budget has been exceeded!']],
-    ['a lost connection', (controller) => controller.error(new Error('the connection was lost')), ['Budget has been exceeded!']],
-    ['its end', (controller) => { controller.enqueue(new TextEncoder().encode(event({ ok: true }))); controller.close(); }, ['Budget has been exceeded!', undefined]],
+    ['an error event', (controller) => { controller.enqueue(new TextEncoder().encode(event({ error: { message: 'the provider failed' } }))); controller.close(); }, [BLOCKED]],
+    ['a lost connection', (controller) => controller.error(new Error('the connection was lost')), [BLOCKED]],
+    ['its end', (controller) => { controller.enqueue(new TextEncoder().encode(event({ ok: true }))); controller.close(); }, [BLOCKED, undefined]],
   ];
   for (const [name, finish, expected] of endings) {
     const told = [];
     const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, keySpent: (said) => void told.push(said) };
     let stream;
     const first = async () => new Response(new ReadableStream({ start: (controller) => { stream = controller; controller.enqueue(new TextEncoder().encode(event({ started: true }))); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    const refused = async () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
+    const refused = async () => new Response(body(BLOCKED, 'auth_error'), { status: 401, headers: { 'content-type': 'application/json' } });
     // The refusal is read first, then the other request gets its headers, and only then does its stream end.
     let release;
     const held = new Promise((resolve) => (release = resolve));
@@ -138,7 +140,7 @@ test("an answer takes a refusal back once it has completed without an error: one
     await (await send()).text();
     release();
     const answer = await running;
-    assert.deepEqual(told, ['Budget has been exceeded!'], `${name}: an answer that only began takes nothing back`);
+    assert.deepEqual(told, [BLOCKED], `${name}: an answer that only began takes nothing back`);
     finish(stream);
     await answer.text().catch(() => {});
     assert.deepEqual(told, expected, name);
