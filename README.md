@@ -342,7 +342,7 @@ until you tick each MCP tool yourself.
 | Template | What it does |
 | --- | --- |
 | `agent-scout` | Reads a GitHub repository on a read-only checkout and suggests up to five agents its app could call, each with the lines of code that show why. The **Suggested agents** page shows them: Create opens a pull request that adds the agent and a client to your repository; Discard hides it for good |
-| `code-review` | Reviews a pull request (or a pasted diff) for real bugs, reviews every new pull request twice where the harness allows a helper, posts one comment review and returns the findings as JSON. A re-review says which open findings are fixed. It sets up its own GitHub trigger |
+| `code-review` | Reviews a pull request (or a pasted diff) for real bugs, posts one comment review and returns the findings as JSON. A re-review says which open findings are fixed. It sets up its own GitHub trigger |
 | `code-review-composio` | A code review for a server that reaches GitHub through Composio: eight reviewers, no checkout or shell. It posts one COMMENT review with a comment on each finding's line, and sets up its own Composio trigger on each new pull request |
 | `kyb` | Due diligence on one company: registries, owners, sanctions lists, dated adverse media, and a verdict with every claim cited |
 | `market-monitor` | Every Monday, a digest of what changed at the companies you watch, each item dated and linked |
