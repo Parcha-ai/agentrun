@@ -9,6 +9,7 @@ import "./ambient-tool-keys.mjs";
 import "./tmpdir-own.mjs";
 import { registerHooks } from "node:module";
 import { isMainThread } from "node:worker_threads";
+import { guardConnections } from "./sqlite-guard.mjs";
 import { resolve } from "./sqlite-guard-hooks.mjs";
 
 registerHooks({ resolve });
@@ -17,7 +18,12 @@ registerHooks({ resolve });
 // Ubuntu user's 0o002 leaves group write on, and the checks of an install refuse such a folder). The rows that hold the
 // server's own folders to that under 0o002 set it themselves (harness-archive, harness-install-sweep, agy-bake).
 // A worker thread (the store's) shares the process's umask and may not set it.
-if (isMainThread) process.umask(0o022);
+if (isMainThread) {
+  process.umask(0o022);
+  // Install before any test opens a store, even when it imports node:sqlite only later.
+  const { Connection } = await import("../../dist/store/sqlite/connection.js");
+  guardConnections(Connection);
+}
 
 // A test process in which any read of the store was missed by its read-ahead (read-ahead.ts readAheadFallbacks.missed:
 // a reader built outside its snapshot made a read its list did not, and was built again inside one) exits failed, so a
