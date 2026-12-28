@@ -94,6 +94,8 @@ export interface JournalSessionStoreOptions {
    * batches. `barrier` and `flush` send them at once. Default 0.
    */
   coalesceMs?: number;
+  /** How long the CLI waits on a silent stream, when the host sets it. A wait on an open message outlasts it. */
+  streamIdleMs?: number;
   /**
    * The host's cut of every value it keeps secret (ModelPort.cutRequest):
    * each entry, its every string and name, is cut by it before it goes to the
@@ -149,6 +151,7 @@ export class JournalSessionStore {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly coalesceMs: number;
   private readonly timers: BarrierTimers;
+  private readonly openMessageMs: number;
   private readonly cut: ((text: string) => string) | undefined;
   private readonly onFailure: ((error: Error) => void) | undefined;
   /** The cut's failure, once it threw: every later release fails with it, and nothing held is sent. */
@@ -162,6 +165,7 @@ export class JournalSessionStore {
   ) {
     this.coalesceMs = options.coalesceMs ?? 0;
     this.timers = options.timers ?? SYSTEM_TIMERS;
+    this.openMessageMs = Math.max(OPEN_MESSAGE_MS, (options.streamIdleMs ?? 0) + 60_000);
     this.cut = options.cut;
     this.onFailure = options.onFailure;
     for (const r of options.records) {
@@ -337,7 +341,7 @@ export class JournalSessionStore {
       let timer: unknown;
       const restart = () => {
         clock.clearTimeout(timer);
-        const ms = this.callScopes.has(id) ? OPEN_MESSAGE_MS : timeoutMs;
+        const ms = this.callScopes.has(id) ? this.openMessageMs : timeoutMs;
         timer = clock.setTimeout(() => fail(new Error(`the transcript entry ${entry} tool call ${id} did not reach the log within ${ms} ms`)), ms);
       };
       const stop = () => {

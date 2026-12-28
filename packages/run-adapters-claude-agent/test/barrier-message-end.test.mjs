@@ -213,10 +213,10 @@ test("a refusal whose answer never reaches the log is reported the barrier after
 });
 
 /** The store alone, on a journal that keeps nothing. */
-async function storeOn(clock) {
+async function storeOn(clock, options = {}) {
   const { JournalSessionStore } = await import('../dist/store.js');
   const journal = { append: () => {}, message: () => {}, flush: async () => {} };
-  return new JournalSessionStore(journal, { records: [], timers: clock });
+  return new JournalSessionStore(journal, { records: [], timers: clock, ...options });
 }
 const assistantCall = (id, parent = null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', id, name: 'mcp__hands__submit', input: {} }] } });
 const streamEvent = (parent = null) => ({ type: 'stream_event', parent_tool_use_id: parent, event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{}' } } });
@@ -320,6 +320,16 @@ test('a stalled open message bounds a refused answer at eleven minutes from its 
   store.heard(streamEvent());
   await clock.advance(OPEN_MS);
   assert.deepEqual(await result, { ok: false, at: 25_000 + OPEN_MS, error: 'the transcript entry answering tool call refused did not reach the log within 660000 ms' });
+});
+
+test("a host's longer stream idle limit moves the bound of an open message with it", async () => {
+  const clock = fakeClock();
+  const idle = 30 * 60_000;
+  const store = await storeOn(clock, { streamIdleMs: idle });
+  store.heard(assistantCall('slow'));
+  const slow = settledAt(clock, store.barrier('slow', BARRIER_MS));
+  await clock.advance(idle + 60_000);
+  assert.deepEqual(await slow, { ok: false, at: idle + 60_000, error: 'the transcript entry for tool call slow did not reach the log within 1860000 ms' });
 });
 
 test('ending a turn removes both waits and rejects late arrivals without starting a timer', async () => {
