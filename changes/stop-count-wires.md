@@ -1,9 +1,0 @@
----
-packages: @parcha/agentrun-harness-codex, @parcha/agentrun-harness-claude, @parcha/agentrun-kernel, @parcha/agentrun-serve
-kind: fix
----
-A stopped GPT request behind a LiteLLM gateway, or a stopped request for a model other than Claude that the gateway translates onto Messages, now books the input its provider counts, not its whole input bound. Those streams give their input only at their end, so a stop after the first chunk had none to read and booked the bound.
-- The codex policy (used by Codex and Pi for GPT on Responses) asks the gateway's `/v1/responses/input_tokens`. The anthropic policy, for a model that is not Claude's, asks `/v1/messages/count_tokens`. Both are asked ahead, as the agy count is, and only a count the provider made is read. The gateway's own estimate keeps the bound.
-- A Claude model states its input at its stream's start and asks no count. A ChatGPT plan's route is held at $0 and asks none.
-- A stop whose answer reported no input now prices the part of its input its provider was expected to read from its cache at the cache-read rate, on every run. That part is what the turn before it left in the cache when it was answered within 4 minutes (the same expectation a run that prices "expected" admits a request at). It comes out of the count where one came back, else out of the bound. A stop a few seconds after a turn that cached 31,000 tokens of its context was booked as if none of them were cached. It now costs about a quarter of that. Past 4 minutes, all of its input is priced uncached, as before. This is an expectation: when the provider missed its cache, the stop is booked below what the provider billed, by the cached share at the input rate less the cache-read rate.
-- The proxy logs one line for each stop whose answer reported no input, in numbers only: the count (or none), the bound, and the cached share it used.
