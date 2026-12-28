@@ -26,6 +26,7 @@ const b64 = (bytes) => Buffer.from(bytes).toString("base64");
 export function fakeComputer(root, options = {}) {
   const calls = [];
   const pushes = new Map();
+  let begun = 0;
   const chunk = options.chunk ?? 512 * 1024;
   const host = (path) => {
     if (path !== "/workspace" && !path.startsWith("/workspace/")) throw new Error(`the fake computer was asked for ${path}, outside /workspace`);
@@ -93,7 +94,7 @@ export function fakeComputer(root, options = {}) {
     // A tar push, held whole and extracted at its end by the system's tar, which keeps each file's mode and mtime and
     // makes dirs and links, as computerd's extraction does.
     "tar.push.begin": ({ path }) => {
-      const id = `push-${pushes.size + 1}`;
+      const id = `push-${++begun}`;
       pushes.set(id, { dir: path, bytes: [] });
       return { id };
     },

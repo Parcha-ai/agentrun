@@ -25,7 +25,7 @@
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
-import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
@@ -56,6 +56,13 @@ export type StoredFolder = { readonly entries: readonly StoredEntry[]; readonly 
 
 /** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES). */
 const AHEAD = 4;
+/** How many large files of one folder go into its computer at once. The first of them asks nobody, so a folder is always on
+ *  its way in; the others take turns with those of every other folder this process opens (EXTRA_AT_ONCE between them), on a
+ *  budget of their own: a computer that stops answering holds up no other's folder, and no save (syncBudget). */
+const BESIDE = 4;
+const EXTRA_AT_ONCE = 8;
+const EXTRA_BUDGET_BYTES = EXTRA_AT_ONCE * SYNC_WINDOW_BYTES;
+const extraBudget = new ByteBudget(EXTRA_BUDGET_BYTES);
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
@@ -170,16 +177,36 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
   return first ?? (body === undefined ? new Uint8Array(0) : body.subarray(0, at));
 }
 
-/** The folder's entries as tar entries, by path (a directory before what is in it), then its links (FolderSync.push gives
- *  each file its mtime). A file up to SYNC_WINDOW_BYTES is read whole, AHEAD ahead of the one written, each under a grant
- *  of its size from `budget`, let go once the tar took it; a larger one is read in ranges as the tar takes them, under a
- *  grant of SYNC_WINDOW_BYTES, and nothing is read ahead past it. So what is held is those few, never the folder or a
- *  large file, and every push and sync of the process together hold at most the budget. */
+const modeOf = (meta: FolderMeta, path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
+/** Whether a file is read as the tar takes it, never held whole. */
+const large = (entry: StoredEntry): boolean => entry.type === "file" && entry.size > SYNC_WINDOW_BYTES;
+
+/** The files of `queue` as tar entries, each taken off it as its turn comes, so several pushes share one queue; each is
+ *  read as the tar takes it. With a `budget`, each under a grant of SYNC_WINDOW_BYTES from it, the wait for one over once
+ *  the queue is `empty`. */
+async function* largeEntries(store: Pick<FolderStore, "read">, queue: StoredEntry[], empty: AbortController, meta: FolderMeta, budget: ByteBudget | undefined, signal: AbortSignal): AsyncGenerator<TarEntry> {
+  while (queue.length > 0) {
+    const release = await budget?.acquire(SYNC_WINDOW_BYTES, AbortSignal.any([signal, empty.signal])).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+    });
+    try {
+      const entry = queue.shift();
+      if (queue.length === 0) empty.abort();
+      if (entry === undefined) return;
+      yield { name: entry.path, type: "file", mode: modeOf(meta, entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size, signal) };
+    } finally {
+      release?.();
+    }
+  }
+}
+
+/** The folder's entries but its large files (largeEntries) as tar entries, by path (a directory before what is in it),
+ *  then its links (FolderSync.push gives each file its mtime). A file is read whole, AHEAD ahead of the one written, each
+ *  under a grant of its size from `budget`, let go once the tar took it. So what is held is those few, never the folder,
+ *  and every push and sync of the process together hold at most the budget. */
 async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
-  const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
-  const sorted = [...entries].sort(byPath);
+  const sorted = entries.filter((entry) => !large(entry)).sort(byPath);
   const files = sorted.filter((entry) => entry.type === "file");
-  const whole = (entry: StoredEntry): boolean => entry.size <= SYNC_WINDOW_BYTES;
   const readWhole = async (entry: StoredEntry): Promise<{ readonly body: Uint8Array; readonly release: Release }> => {
     const release = await budget.acquire(entry.size, signal);
     try {
@@ -192,34 +219,22 @@ async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: 
   const reads: Promise<{ readonly body: Uint8Array; readonly release: Release }>[] = [];
   let next = 0;
   const ahead = () => {
-    for (; next < files.length && reads.length < AHEAD && whole(files[next]!); next++) reads.push(quiet(readWhole(files[next]!)));
+    for (; next < files.length && reads.length < AHEAD; next++) reads.push(quiet(readWhole(files[next]!)));
   };
   ahead();
   try {
     for (const entry of sorted) {
       if (entry.type === "dir") {
-        yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
+        yield { name: entry.path, type: "dir", mode: modeOf(meta, entry.path, DIR_MODE) };
         continue;
       }
-      if (whole(entry)) {
-        const { body, release } = await reads.shift()!;
-        try {
-          ahead();
-          yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
-        } finally {
-          release();
-        }
-        continue;
-      }
-      // Every file before it was read and let go: reads ahead stop at it.
-      next++;
-      const release = await budget.acquire(SYNC_WINDOW_BYTES, signal);
+      const { body, release } = await reads.shift()!;
       try {
-        yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size, signal) };
+        ahead();
+        yield { name: entry.path, type: "file", mode: modeOf(meta, entry.path, FILE_MODE), body };
       } finally {
         release();
       }
-      ahead();
     }
     for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
   } finally {
@@ -239,7 +254,7 @@ export type HeldFolder = {
   moved?: () => void;
 };
 
-/** What a push of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers (the
+/** What the pushes of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers (the
  *  listing it ends with among them), each added up over calls under way at once, so it may pass the time it took. */
 export type PushFigures = { files: number; bytes: number; largest: number; diskMs: number; computerMs: number };
 
@@ -273,7 +288,8 @@ function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigu
 
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
- * one streaming tar (FolderSync.push), then the computer's listing read as the manifest: the sync the claim
+ * its large files BESIDE at once into their directories, made first, then all else as one streaming tar
+ * (FolderSync.push), which gives the directories their modes, then the computer's listing read as the manifest: the sync the claim
  * holds from then on (the caller sets HeldFolder.folder to it), at the claim's start and for a new sandbox in place of a
  * lost one, whose files the old manifest does not describe. The links an exec made on the disk (linkObjects), now links
  * in the computer, are then removed from the disk. Throws in words where the push, the listing or a remove fails.
@@ -289,6 +305,18 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
   const timed = timedPush(store, client, figures);
   const folder = new FolderSync(timed.client, store);
   const options = signal ? { signal } : {};
+  const queue = stored.entries.filter(large).sort(byPath);
+  if (queue.length > 0) {
+    // Their directories first, by one push: two that make the same one at once refuse each other. The last push gives
+    // each its own mode.
+    const dirs = stored.entries.filter((entry) => entry.type === "dir").sort(byPath).map((entry): TarEntry => ({ name: entry.path, type: "dir", mode: DIR_MODE }));
+    const empty = new AbortController();
+    const lanes = Array.from({ length: Math.min(BESIDE, queue.length) }, (_, lane) => (stop: AbortSignal) => largeEntries(timed.store, queue, empty, stored.meta, lane === 0 ? undefined : extraBudget, stop));
+    for (const sources of [[() => (async function* () { yield* dirs; })()], lanes]) {
+      const sent = await folder.pushBeside(sources, options);
+      if (!sent.ok) throw failedWith(`the run's folder ${sent.error.message}`, sent.error);
+    }
+  }
   // An empty folder is an empty tar, as conformance pushes it.
   const held = await folder.push(tarEntries(timed.store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
