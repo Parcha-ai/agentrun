@@ -320,7 +320,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}) } });
-      const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
+      const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
@@ -375,11 +375,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);
-        if (current.questionAskedAt && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+        if (current.questionAskedAt && !current.ambiguousQuestion && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+          // Releasing the runner's claim can move the mark without changing the question.
+          // CommandRaced rolled back the write. Recheck the run and text under a fresh mark.
+          if (attempt < 3) return write(attempt + 1);
           throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
         }
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
+      const { mode, messageId, acknowledgement } = await write(1);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message");
     return send(res, answer.status, answer.body, answer.headers);

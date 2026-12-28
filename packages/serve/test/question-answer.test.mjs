@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { openStore } from "../dist/store/index.js";
 import { agent, answered, asOwner, follow, serve, serverLog, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -12,7 +15,7 @@ const pick = { question: 0, picked: ["Move"] };
 const key = { "Idempotency-Key": "first-answer" };
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
 
-async function setup(t, judge) {
+async function checkedServer(t, judge, options) {
   const seen = [];
   const hook = await hookServer(t, async (res, sent) => {
     if (sent.kind !== "message_check") return res.end("{}");
@@ -22,7 +25,11 @@ async function setup(t, judge) {
     res.end(JSON.stringify({ verdict: verdict ?? "allow" }));
   });
   const settings = { faux, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } };
-  const server = await serve(t, settings);
+  return { server: await serve(t, { ...settings, ...options }), settings, seen };
+}
+
+async function setup(t, judge) {
+  const { server, settings, seen } = await checkedServer(t, judge);
   const { api, store } = server;
   await answered(api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   return async (...args) => {
@@ -167,6 +174,68 @@ test("5. a different question at the write, including a keyed retry", async t =>
   }
   assert.equal((await run.commands()).length, 1);
   assert.deepEqual(run.seen, [""]);
+});
+
+// Keep the runner claim until the answer reaches the store. Releasing it advances
+// the mark while the same question stays open, even with no other command.
+for (const { scenario, keyed, replace, releases, attempts, status } of [
+  { scenario: "one release", releases: 1, attempts: 2, status: 202 },
+  { scenario: "one release and a keyed replay", keyed: true, releases: 1, attempts: 2, status: 202 },
+  { scenario: "a release on every write", releases: Infinity, attempts: 3, status: 503 },
+  { scenario: "a replacement on the second write", replace: true, releases: 2, attempts: 2, status: 412 },
+]) test(`answer race: ${scenario}`, async t => {
+  let db;
+  const { server, seen } = await checkedServer(t, undefined, {
+    runner: false, openStore: async options => (db = await openStore(options)),
+  });
+  const { api, store } = server;
+  await answered(api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
+  const { body: { run_id: id } } = await answered(api("POST", "/agents/forms/runs", { input: { content: "Choose." } }), 202);
+  const claim = () => store.claim(id, "runner", { leaseMs: 60_000 });
+  const first = await claim();
+  const ask = async (held, call, at, question) => {
+    const journal = store.journal(held);
+    const writes = held === first ? [{ type: "conversation", value: { id: 1 } }] : [];
+    for (const [kind, message] of [
+      ["pi.user", { role: "user", content: "Choose." }],
+      ["pi.assistant", { role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: call, name: "ask_person", arguments: { questions: [question] } }] }],
+      ["pi.tool-result", { role: "tool", toolCallId: call, content: [{ type: "text", text: "ok" }] }],
+    ]) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...message, timestamp: at }] } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+    await store.runs.update(held, { state: "parked" });
+  };
+  const at = Date.now() - 2000;
+  await ask(first, "first", at, one);
+  const command = db.command.bind(db);
+  const marks = [];
+  let receipt;
+  t.mock.method(db, "command", async (runId, input, options) => {
+    marks.push(options.questionMark);
+    receipt = options.receipt;
+    assert.ok(marks.length <= 3);
+    if (marks.length <= releases) {
+      const held = marks.length === 1 ? first : await claim();
+      if (replace && marks.length === 2) await ask(held, "second", at + 1000, many);
+      await store.release(held, { state: "parked", wakeAt: at });
+    }
+    return command(runId, input, options);
+  });
+  const body = { answers: [{ ...pick, note: "east" }], question_asked_at: new Date(at).toISOString() };
+  const post = () => asOwner(server)("POST", "/runs/" + id + "/messages", body, keyed ? key : undefined);
+  const reply = await answered(post(), status);
+  if (keyed) {
+    const replay = await answered(post(), 202);
+    assert.deepEqual(replay.body, reply.body);
+    assert.equal(replay.headers.get("idempotent-replayed"), "true");
+  }
+  if (status === 412) assert.deepEqual(reply.body.error.details, { reason: "question_not_pending", question_asked_at: new Date(at + 1000).toISOString() });
+  if (status === 503) assert.equal(reply.body.error.message, "The run changed while answering. Retry the same answer with its original key.");
+  assert.equal(marks.length, attempts);
+  assert.equal(new Set(marks).size, attempts);
+  assert.deepEqual(seen, ["east"]);
+  const commands = await store.commands(id, 0);
+  assert.deepEqual(commands.map(c => c.body.message_id), status === 202 ? [reply.body.message_id] : []);
+  if (keyed) assert.equal((await store.mutationReceipt(receipt)).commandId, commands[0].id);
 });
 
 test("7, 9. places across calls, picks alone and a failed message check", async t => {
