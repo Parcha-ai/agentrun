@@ -683,7 +683,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
             for (const message of entry?.model ?? []) nextTokens += estimateMessageTokens(message as never);
           }
           if (nextTokens <= contextWindow - reserveTokens) return undefined;
-          for (const compaction of pending) await run.harness.waitForTask(compaction.taskId, hookContext);
+          for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
           return undefined;
         },
         onRunEnd: (_end, api) => summariseAll(api.conversationId, false),

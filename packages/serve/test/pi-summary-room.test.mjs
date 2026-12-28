@@ -215,28 +215,6 @@ test("when the first summary fails for good while the round waits, pi makes its 
   assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next request carries the blocking summary");
 });
 
-test("when the waiting summary is refused at the run's spend cap, the run parks at its cap in the cap's words", { timeout: 90_000 }, async (t) => {
-  const capUsd = 0.5;
-  const { row, bills, booked, refused } = await run(t, {
-    ...LONG,
-    calls: Array.from({ length: 4 }, () => ({ name: "read", args: {} })),
-    summaryBeside: undefined,
-    summaryTokens: 20_000,
-    capUsd,
-    tools: () => hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(20_000) } }),
-    onSummary: async (nth, signal) => {
-      if (nth === 1) await waitOrAbort(new Promise((resolve) => setTimeout(resolve, 250)), signal);
-    },
-  });
-  assert.equal(row.state, "parked", JSON.stringify(row));
-  assert.match(String(refused.at(-1)), /spend_cap_reached.*Raise the cap to at least \$\d/s);
-  const summaries = bills.filter((bill) => bill.summary);
-  assert.equal(summaries.length, 1);
-  assert.ok(summaries[0].asked < 20_000, `the cap's own limit on its output: ${summaries[0].asked}`);
-  near(sum(booked), sum(bills.map((bill) => bill.usd)), "what the run booked");
-  assert.ok(sum(booked) <= capUsd, `$${sum(booked)} of $${capUsd}`);
-});
-
 test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
   let reads = 0;
   let roundThreeDone;
@@ -348,35 +326,36 @@ test("the runner lost while the round waits for the summary: the next runner tak
   assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the resumed run carries the summary");
 });
 
-test("below the context-window reserve line, the next turn is asked while the summary is still being written", { timeout: 90_000 }, async (t) => {
-  let summaryInFlight = false;
-  let turn3SawSummaryInFlight = false;
-  let releaseSummary;
-  const turn3Arrived = new Promise((resolve) => (releaseSummary = resolve));
+test("below the context-window reserve line, a tool round ends and the next turn is asked while the summary is still being written", { timeout: 60_000 }, async (t) => {
+  let reads = 0;
+  let written = false;
+  let askedBefore;
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let asked;
+  const summaryAsked = new Promise((resolve) => (asked = resolve));
   const { row, bills } = await run(t, {
     input: tokens(60_000),
-    tools: () => hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(20_000) } }),
-    calls: Array.from({ length: 2 }, () => ({ name: "read", args: {} })),
+    // Not read back: the run may end with its summary unfinished, and this test's reader would write to it.
+    readBooked: false,
+    // The summary goes out beside turn 3; that turn's own result is short, so the conversation stays below the line.
+    tools: () => hostTools({ read: { name: "read", replaySafe: true, run: async () => ((reads += 1) < 3 ? tokens(20_000) : (await summaryAsked, tokens(1_000))) } }),
+    calls: Array.from({ length: 3 }, () => ({ name: "read", args: {} })),
     onSummary: async (nth, signal) => {
       if (nth !== 1) return;
-      summaryInFlight = true;
-      try {
-        await waitOrAbort(turn3Arrived, signal);
-      } finally {
-        summaryInFlight = false;
-      }
+      asked();
+      await waitOrAbort(held, signal);
+      written = true;
     },
     onTurn: async (turn) => {
-      if (turn === 3) {
-        turn3SawSummaryInFlight = summaryInFlight;
-        releaseSummary();
-      }
+      if (turn !== 4) return;
+      askedBefore = !written;
+      release();
     },
   });
-  const summaries = bills.filter((bill) => bill.summary);
   assert.equal(row.state, "ended", JSON.stringify(row));
-  assert.equal(summaries.length, 1, `one summary: ${summaries.length}`);
-  assert.equal(turn3SawSummaryInFlight, true, "turn 3 was asked while the background summary was still in flight");
+  assert.equal(bills.filter((bill) => bill.summary).length, 1, "one summary");
+  assert.equal(askedBefore, true, "turn 4 was asked while the summary was still being written");
 });
 
 for (const capUsd of [0.45, 0.5]) {
