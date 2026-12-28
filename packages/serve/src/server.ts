@@ -1661,6 +1661,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.sharedStore ? { presence: new PairedPresence(store.settings, randomUUID()) } : {}),
     ...(options.attachTiming ? { timing: options.attachTiming } : {}),
     log: attachLog,
+    // Read at the call: the run commands are made below, before this server listens.
+    onPersonStop: (run, held) => runCommands.stopAtComputer(run, held),
   });
   // An API-only host with a reserved device hands off its socket when a runner claims the job.
   const attachTicks = startAttachTicks(attach, options.apiOnly === true && embeddedGrant === undefined, attachLog);

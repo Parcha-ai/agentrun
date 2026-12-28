@@ -110,14 +110,27 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
+  /** Ends `run`'s turn and its wakes, for the person who asked. */
+  async function stopRun(run: RunMoment, request: EndRequest) {
+    let { stopped, replayed } = await stopRunOverStore(store, run, request);
+    // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
+    // ones a try that broke off left, and none set since.
+    await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
+    return { stopped, replayed };
+  }
+
+  /** A Stop pressed at the computer run `id` holds (computer-attach.ts personStopped): the page's own stop, with no request.
+   *  `held` false: the run lost the computer as its runner went, and is stopped only if it is still at work. */
+  async function stopAtComputer(id: string, held: boolean): Promise<void> {
+    const run = await needRun(id);
+    if (held || (await runStatusState(id)).state === "working") await stopRun(run, {});
+  }
+
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
-      let { stopped, replayed } = await stopRunOverStore(store, run, request);
-      // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
-      // ones a try that broke off left, and none set since.
-      await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
-      if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
+      const { stopped, replayed } = await stopRun(run, request);
       const { status, state } = await runStatusState(run.id);
       return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
     });
@@ -369,5 +382,5 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return empty(res);
   }
 
-  return { stop, pauseOrResume, archive, deleteRun, cancelRun, sendMessage, answerApproval };
+  return { stop, stopAtComputer, pauseOrResume, archive, deleteRun, cancelRun, sendMessage, answerApproval };
 }
