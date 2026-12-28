@@ -1318,3 +1318,32 @@ for (const open of [false, true]) test(`stopped answers keep a fresh hub ${open 
   hub.callsStopped(stoppedLines);
   assert.deepEqual(one.frames.slice(1).map(({ message }) => message.type), open ? ['user', 'user'] : ['user', 'user', 'result']);
 });
+
+const HUNKS = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }];
+/** The result line of a call, its MCP answer's `_meta` as the CLI writes it into the transcript. */
+const answered = (text, meta) => ({ ...resultLine(ASKED, CALL, { text, isError: false }), toolUseResult: [{ type: 'text', text }], mcpMeta: { _meta: meta, structuredContent: { kept: 'from the terminal' } } });
+const pastResult = async (line) => {
+  const hub = hubOn({ history: async () => ({ lines: [...ASKED, line], submissionOf: () => undefined }) });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  return one.frames[0].history.at(-1);
+};
+
+test('a history takes an edit\'s hunks from a line\'s mcpMeta, and nothing else of it: another server\'s _meta changes nothing', async () => {
+  const content = [{ type: 'text', text: 'edited' }];
+  assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': HUNKS, 'other/key': 'x' }))).tool_use_result, { content, _meta: { 'agentrun/editHunks': HUNKS } });
+  const other = await pastResult(answered('edited', { 'other/key': 'x' }));
+  assert.deepEqual(other.tool_use_result, content);
+  assert.equal(other.mcpMeta, undefined);
+  // A line written for a call settled from the record carries them the same way.
+  const settled = await pastResult(resultLine(ASKED, CALL, { text: 'edited', isError: false, hunks: HUNKS }));
+  assert.deepEqual(settled.tool_use_result, { _meta: { 'agentrun/editHunks': HUNKS } });
+});
+
+test('a history\'s bound on a result is its content\'s: hunks within their own bound stay, and go with a result too long to show', async () => {
+  const hunks = [{ ...HUNKS[0], lines: Array.from({ length: 500 }, (_, i) => `+line ${i}`) }];
+  assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
+  assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
+  assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
+});
