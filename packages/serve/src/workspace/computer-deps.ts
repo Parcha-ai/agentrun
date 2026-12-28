@@ -14,9 +14,11 @@
 //
 // A key goes into the server-side provider call alone (the provider's create() options): the spec a computer is made
 // with names no key, no account key and no database or Redis credential, and carries no environment at all.
+import type { RunnerDial } from "../dial-handover.js";
+import type { HostStep } from "../timeline/index.js";
 import { isIP } from "node:net";
 import { posix } from "node:path";
-import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, type HostedDial, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
+import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
 // The local container engine's provider, for its check() of the operator's size settings at the start (dockerLimitsOf).
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 import type { DockerPaths } from "../box-paths.js";
@@ -185,7 +187,7 @@ export interface ComputerDepsOptions {
   /** The server's dial (Serve.dial), where this runner shares the server's process: every remote provider's create
    *  takes it, and one whose host dials the server (facts.connect "dial") mints its machine's token there. Absent: a
    *  runner of its own process, where such a provider's create refuses in words. */
-  readonly dial?: HostedDial;
+  readonly dial?: RunnerDial;
   /** The server's seal key: absent, no saved key is opened (a key from the environment still is). */
   readonly sealKey: Buffer | undefined;
   /** The kind registry: the computer package's unless given (a test's fixture). */
@@ -371,6 +373,11 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
   return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
 };
 
+/** What computerReadyWords' row tells (HostStep): the computer is ready; where the words say more, that it is the one kept,
+ *  or replaced an earlier one, with or without the run's folder. */
+export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =>
+  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
+
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
  *  for 10 minutes while you decide." */
 export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for ${KEEP_WORDS} while you decide.`;
@@ -515,6 +522,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),
     ...(options.answers ? { answers: options.answers } : {}),
+    ...(options.dial?.handover ? { dialHandover: options.dial.handover } : {}),
     ...(options.serverFacts ? { servesOwner: async () => !(await servesOthers(options.serverFacts!())) } : {}),
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),

@@ -4,14 +4,14 @@
 // run already took is not sent again after a restart, nor does it open the run.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { ROUTES } from "../dist/server.js";
-import { call, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, RUN_EXEC, firings, made } from "./trigger-support.mjs";
+import { call, follow, launchOf, scratch, serve, withEnv } from "./support.mjs";
+import { firings, made } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -126,7 +126,7 @@ test("malformed, duplicated or oversized webhook headers, a webhook-id past 255 
   assert.deepEqual((await api("GET", `/triggers/${id}/firings`)).body.firings, [], "none fired");
 });
 
-test("the signature covers the exact bytes: a body serialised again differently fails; the content type is not trusted; a signed body that is no JSON fires with its raw text as the payload; the 401's log line holds no signature, secret or body", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("the signature covers the exact bytes: a body serialised again differently fails; the content type is not trusted; a signed body that is no JSON fires with its raw text as the payload; the 401's log line holds no signature, secret or body", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const lines = [];
   const { api, baseUrl, data } = await serve(t, { log: (line) => lines.push(line) });
@@ -148,7 +148,7 @@ test("the signature covers the exact bytes: a body serialised again differently 
     assert.equal(answer.status, 202, `${type}: ${answer.text}`);
     const [firing] = await firings(api, id, n + 1);
     assert.equal(firing.status, "started", `${type}: ${JSON.stringify(firing)}`);
-    const { content } = JSON.parse(await readFile(join(runDir(data, firing.run_id), "serve.json"), "utf8")).input;
+    const { content } = launchOf(data, firing.run_id).input;
     assert.ok(content.includes(`<trigger-payload source="webhook" scheme="standard" untrusted>\n${text}\n</trigger-payload>`), content);
     await follow(api, firing.run_id, ["completed"]);
   }
@@ -177,7 +177,7 @@ const userMessages = (rows) => rows.filter(isMessageRow).length;
 
 // A firing's message to a run whose turn works is a command row queued at once (answers false), never a refusal kept due
 // and tried again: the run takes it at its next safe point, after the turn, whatever its harness (the runner reads the row).
-test("a busy run gets a firing's message as a queued command row at once: once its turn ends it takes it, once", { timeout: 180_000, skip: MESSAGE_RUN }, async (t) => {
+test("a busy run gets a firing's message as a queued command row at once: once its turn ends it takes it, once", { timeout: 180_000 }, async (t) => {
   withEnv(t, SEAL);
   const { api, baseUrl, store } = await serve(t);
   const go = join(await scratch(t), "go");
@@ -188,7 +188,7 @@ test("a busy run gets a firing's message as a queued command row at once: once i
   assert.ok(rows.some((row) => row.summary === "Answer 2."), "and answered");
 });
 
-test("a firing's message queued for a busy run outlives the server's restart: the run takes it once, after its turn, and the next server sends nothing again", { timeout: 240_000, skip: MESSAGE_RUN }, async (t) => {
+test("a firing's message queued for a busy run outlives the server's restart: the run takes it once, after its turn, and the next server sends nothing again", { timeout: 240_000 }, async (t) => {
   withEnv(t, SEAL);
   const data = join(await scratch(t), "agents");
   const go = join(await scratch(t), "go");

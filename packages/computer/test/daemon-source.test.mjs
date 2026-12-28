@@ -1,12 +1,13 @@
 // Where the daemon binaries come from without Go (scripts/daemon-source.mjs): a published package on npm, only when its
 // record names this checkout's daemon version and source, and its files are the recorded bytes. The registry is a stub npm here; no network.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { adoptPublished, fetchPublished, RECORD, sourceDigest, writeRecord } from "../scripts/daemon-source.mjs";
 
 const VERSION = "9.9.9-test";
@@ -106,4 +107,41 @@ test("fetchPublished packs this version from the registry by npm and unpacks it;
 	writeFileSync(failing, "#!/bin/sh\necho 'npm error 404 Not Found' >&2\nexit 1\n");
 	chmodSync(failing, 0o755);
 	assert.throws(() => fetchPublished(VERSION, { npm: failing }), /could not be fetched from npm \(npm error 404 Not Found\): install Go 1\.26\.11 or newer/);
+});
+
+test("build:daemon without go and with an unpublished version keeps npm's error above a last line naming Go on PATH, go.mod's version and the command to run again", (t) => {
+	const bin = scratch(t);
+	const npm = join(bin, "npm");
+	writeFileSync(
+		npm,
+		[
+			"#!/bin/sh",
+			'echo "npm error code ETARGET" >&2',
+			'echo "npm error notarget No matching version found for $2." >&2',
+			'echo "npm error notarget In most cases you or one of your dependencies are requesting" >&2',
+			'echo "npm error notarget a package version that doesn\'t exist." >&2',
+			"exit 1",
+			"",
+		].join("\n"),
+	);
+	chmodSync(npm, 0o755);
+
+	const script = fileURLToPath(new URL("../scripts/build-daemon.mjs", import.meta.url));
+	const goVersion = /^go\s+(\S+)/m.exec(readFileSync(new URL("../daemon/go.mod", import.meta.url), "utf8"))?.[1];
+	assert.ok(goVersion, "daemon/go.mod names a Go version");
+
+	const result = spawnSync(process.execPath, [script], {
+		env: { ...process.env, PATH: bin },
+		encoding: "utf8",
+	});
+
+	assert.equal(result.status, 1, `expected exit code 1, got ${result.status}`);
+	const lines = result.stderr.trim().split("\n");
+	assert.ok(lines.length >= 2, `expected npm errors above the final line, got:\n${result.stderr}`);
+	const above = lines.slice(0, -1).join("\n");
+	assert.match(above, /notarget/, "npm's notarget error stays above the final line");
+	const last = lines.at(-1);
+	assert.match(last, /needs Go .* on PATH/, `last line should say this build needs Go on PATH: ${last}`);
+	assert.ok(last.includes(goVersion), `last line should name Go ${goVersion} from daemon/go.mod: ${last}`);
+	assert.match(last, /pnpm --filter @parcha\/agentrun-computer run build:daemon/, `last line should give the command to run again: ${last}`);
 });

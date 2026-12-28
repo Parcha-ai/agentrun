@@ -10,13 +10,14 @@
 // a read-back or an error. Whatever a computer prints is scrubbed of it before it reaches an error's words.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
-import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
 
 /** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the disk's
  *  shared folders, desk/ and repos/, read-only: read live, never written, and no other folder of the disk. */
@@ -316,11 +317,24 @@ function helper(verb: "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMo
 /**
  * EXPERIMENTAL. The server's takeover of an agent's workspace on a workspace disk (a mount with view) that another client
  * holds: it lets the hold go only when Archil lists every delegation on the folder as orphaned and `boxGone` answers true
- * (this provider lists no other computer recording a mount of the folder), and answers ok then; else it refuses in
+ * (this provider has no other computer recording a mount of the folder, in any state), and answers ok then; else it refuses in
  * words, and nothing was revoked. The caller's (serve's folder-takeover.ts), since the disk's control key is the server's
  * and never the computer's.
  */
 export type ArchilTakeOver = (folder: { disk: string; folder: string; boxGone: () => Promise<boolean> }) => Promise<Result<void>>;
+
+/** Another computer that records a mount of the folder, as its provider reads it now, in whatever state. */
+export interface FolderHolder {
+	ref: ComputerRef;
+	/** Its state in words. */
+	state: string;
+	/** It never runs again: its provider is deleting it, or it ended or failed and its record is still there. */
+	over?: "deleting" | "ended";
+}
+
+/** How long boxGone waits for a computer that is being deleted, and the pause between its reads. */
+export const FOLDER_GONE_WAIT_MS = 20_000;
+const FOLDER_GONE_EVERY_MS = 2_000;
 
 export interface ArchilMountOptions {
 	root: ArchilRoot;
@@ -335,9 +349,13 @@ export interface ArchilMountOptions {
 	egress?: ArchilEgress;
 	/** A pane's folder found held: the server's takeover (ArchilTakeOver). None, and a held pane's folder is refused. */
 	takeOver?: ArchilTakeOver;
-	/** The computers this provider lists recording a mount of the same folder (its MOUNT_LABEL), for the takeover's
-	 *  `boxGone`: every one but `self` keeps the folder held. */
-	holders?: () => Promise<Result<ComputerRef[]>>;
+	/** The computers of this provider recording a mount of the same folder (its MOUNT_LABEL), in every state, for the
+	 *  takeover's `boxGone`: every one but `self` keeps the folder held. */
+	holders?: () => Promise<Result<FolderHolder[]>>;
+	/** Deletes a holder that ended or failed, before boxGone reads the holders again. None, and such a one keeps the folder. */
+	deleteHolder?: (ref: ComputerRef, signal: AbortSignal) => Promise<Result<void>>;
+	/** How long boxGone waits for holders that are being deleted (default FOLDER_GONE_WAIT_MS). */
+	goneWaitMs?: number;
 	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
 	otherServerHoldsFolder?: () => Promise<Result<boolean>>;
 	signal?: AbortSignal;
@@ -359,7 +377,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -435,13 +453,41 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!first.value.output.includes(HELD)) return failed("mount", first.value);
 		if (twins.length > 0) return fail("refused", `the pane's folder ${mount.folder} is held, and the run has ${twins.join(", ")} at this claim's same epoch: release that computer, or attach to it`);
 		if (takeOver === undefined) return fail("refused", `the pane's folder ${mount.folder} is held by another client, and nothing here may take it over`);
+		let standing = "";
+		// Every state is asked for: a computer still starting or being deleted holds the folder like a running one. One that
+		// ended or failed is deleted first, so its record never keeps the folder; one being deleted is waited for.
 		const boxGone = async (): Promise<boolean> => {
 			if (holders === undefined) return false;
-			const listed = await holders();
-			return listed.ok && listed.value.every((ref) => ref.id === computer.id);
+			const until = Date.now() + goneWaitMs;
+			const refused = new Map<string, string>();
+			for (;;) {
+				const listed = await holders();
+				if (!listed.ok) {
+					standing = `; the computers that record it could not be read: ${scrubBoth(listed.error.message)}`;
+					return false;
+				}
+				const others = listed.value.filter(({ ref }) => ref.id !== computer.id);
+				standing = others.length === 0 ? "" : `; ${others.map(({ ref, state, over }) => `${ref.name} (${ref.id}) reads ${state}${over === "ended" && refused.has(ref.id) ? `, and its delete failed: ${refused.get(ref.id)}` : ""}`).join("; ")}`;
+				if (others.length === 0) return true;
+				if (others.some(({ over }) => over === undefined)) return false;
+				const ended = others.filter(({ over }) => over === "ended");
+				if (ended.some(({ ref }) => refused.has(ref.id))) return false;
+				if (ended.length > 0 && deleteHolder === undefined) return false;
+				const left = until - Date.now();
+				if (left <= 0 || signal?.aborted) return false;
+				if (ended.length === 0) {
+					await new Promise((next) => setTimeout(next, Math.min(FOLDER_GONE_EVERY_MS, left)));
+					continue;
+				}
+				const bound = AbortSignal.timeout(left);
+				await Promise.all(ended.map(async ({ ref }) => {
+					const deleted = await deleteHolder!(ref, signal ? AbortSignal.any([signal, bound]) : bound);
+					refused.set(ref.id, deleted.ok ? "it is still there" : scrubBoth(deleted.error.message));
+				}));
+			}
 		};
 		const taken = await takeOver({ disk: mount.disk, folder: mount.folder, boxGone });
-		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}`);
+		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}${standing}`);
 		const again = await step(helper("mount", mount, egress), "mount", `${mount.token}\n`);
 		if (!again.ok) return again;
 		return again.value.exitCode === 0 ? ok(undefined) : failed("mount", again.value);
@@ -479,6 +525,19 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
  *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
 export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
 
+/** Whether `method` failed to save what it wrote, where the sync after it left the files `unsaved`: a write or a move onto
+ *  one of them. Where the path can't be told from theirs (outside the folder, a folder with links, a pushed archive), it is
+ *  one the same sync refused. Any other call's own work landed. */
+function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullable<ComputerError["unsaved"]>): boolean {
+	if (method === "tar.push.end") return unsaved.found === true;
+	if (method !== "files.write" && method !== "files.move") return false;
+	const { path, to } = params as { path?: string; to?: string };
+	const at = posix.normalize((method === "files.move" ? to : path) ?? "").replace(/\/+$/, "");
+	const rel = at.startsWith(`${WORKSPACE}/`) ? at.slice(WORKSPACE.length + 1) : undefined;
+	if (rel !== undefined && unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`))) return true;
+	return unsaved.found === true && (rel === undefined || unsaved.links === true);
+}
+
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
@@ -499,7 +558,8 @@ const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process
  * told what asked it (SyncAsked), for its step mark alone. `stopping` fires once the run is stopping: from then a call
  * that ends a program or sees it ended (ENDING), one already waiting included, answers its own answer without waiting for
  * the sync, which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
- * that one did not land.
+ * that one did not land. A sync that left only files refused until they change (ComputerError.unsaved) fails no call but
+ * the one that wrote such a file (wroteUnsaved): any other answers its own value, with the sync's words as its `note`.
  */
 export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
@@ -574,6 +634,11 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			if (synced === "ending") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
+			const { unsaved } = synced.error;
+			if (unsaved !== undefined && !wroteUnsaved(method, params, unsaved)) {
+				const own = noteOf(result.value);
+				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
+			}
 			await endBegun();
 			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
 		},

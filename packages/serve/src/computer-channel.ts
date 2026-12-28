@@ -17,6 +17,7 @@
 // POST /v2/runs/{id}/computer/call is the owner's door to it (computer-held-routes.ts); another door, such as an MCP
 // route, calls callComputer the same way.
 import type { InputIssue } from "./errors.js";
+import { seal, unseal } from "./sealing.js";
 import { ApiError } from "./errors.js";
 import { RunFinal, type Store } from "./store/index.js";
 import { unknownFields } from "./validate.js";
@@ -75,10 +76,48 @@ export const PORT_OPEN = "port.open";
 /** A call's answer, the computer's own: the method's result, or its error as the protocol gives it. */
 export type ComputerAnswer = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly data?: unknown } };
 
-/** One call: a protocol method and its params. */
-export type ComputerCall = { readonly method: string; readonly params: Record<string, unknown> };
+/** One call: a protocol method and its params. `sealed_as`: the caller's name for this call, when its params are to be
+ *  kept sealed in the store (rowParams). */
+export type ComputerCall = { readonly method: string; readonly params: Record<string, unknown>; readonly sealed_as?: string };
 
-/** A call body's issues: `method` one of CHANNEL_METHODS, `params` an object when given, no other field. */
+/** The most characters a call's `sealed_as` has. */
+export const SEALED_AS_MAX = 200;
+/** What a call's `sealed_as` is made of: printable ASCII with no space. The name stands in the row as it came, and the
+ *  row is read as JSON when the call settles, where an escaped NUL or half of a surrogate pair is refused. */
+export const SEALED_AS_PATTERN = `^[!-~]{1,${SEALED_AS_MAX}}$`;
+const SEALED_AS = new RegExp(SEALED_AS_PATTERN, "u");
+/** What a sealed call's params are bound to: its run, its method and the caller's name for it, so one call's params never
+ *  open as another's. */
+const sealedFor = (runId: string, method: string, name: string): string => JSON.stringify(["computer_call", runId, method, name]);
+
+/** A row's params as the server seals them: `{ sealed_as, sealed }` in place of the JSON text. */
+type SealedParams = { readonly sealed_as: string; readonly sealed: string };
+
+/** `call`'s params as its row holds them: one JSON text, or that text sealed under the server's seal key when the call
+ *  names `sealed_as`. With no key it is refused, never written plain. */
+function rowParams(runId: string, call: ComputerCall, sealKey: Buffer | undefined): string | SealedParams {
+  const text = JSON.stringify(call.params ?? {});
+  if (call.sealed_as === undefined) return text;
+  if (!sealKey) throw new ApiError("unavailable", "this server cannot keep a call's params sealed: the call was not sent");
+  return { sealed_as: call.sealed_as, sealed: seal(sealKey, Buffer.from(text, "utf8"), sealedFor(runId, call.method, call.sealed_as)).toString("base64") };
+}
+
+/** Run `runId`'s computer_call row as its runner hands it to the run's loop: a sealed one's params opened under the
+ *  runner's seal key, any other as it is. Refused in words when they do not open for this run, method and name. */
+export function openedCall<Row extends { readonly kind: string; readonly body: unknown }>(runId: string, row: Row, sealKey: Buffer | undefined): Row | { readonly refused: string } {
+  const body = row.kind === COMPUTER_CALL ? (row.body as { method?: unknown; params?: unknown } | null) : null;
+  if (!body || typeof body.params !== "object" || body.params === null) return row;
+  const { sealed_as, sealed } = body.params as Partial<SealedParams>;
+  try {
+    if (!sealKey || typeof body.method !== "string" || typeof sealed_as !== "string" || typeof sealed !== "string") throw new Error("not a sealed call");
+    return { ...row, body: { ...body, params: unseal(sealKey, Buffer.from(sealed, "base64"), sealedFor(runId, body.method, sealed_as)).toString("utf8") } };
+  } catch {
+    return { refused: "The call's sealed params did not open, so the call was not run." };
+  }
+}
+
+/** A call body's issues: `method` one of CHANNEL_METHODS, `params` an object and `sealed_as` a short plain name when given, no
+ *  other field. */
 export function callIssues(body: Record<string, unknown>): InputIssue[] {
   const issues = unknownFields(body, BODY_FIELDS.callRunComputer);
   if (typeof body.method !== "string" || !CHANNEL_METHODS.includes(body.method)) {
@@ -87,14 +126,18 @@ export function callIssues(body: Record<string, unknown>): InputIssue[] {
   if (body.params !== undefined && (typeof body.params !== "object" || body.params === null || Array.isArray(body.params))) {
     issues.push({ field: "params", reason: "wrong_type", message: "params is an object: the method's params" });
   }
+  if (body.sealed_as !== undefined && (typeof body.sealed_as !== "string" || !SEALED_AS.test(body.sealed_as))) {
+    issues.push({ field: "sealed_as", reason: "wrong_type", message: `sealed_as is a text of 1 to ${SEALED_AS_MAX} printable ASCII characters with no space: the call's name, when its params are to be kept sealed` });
+  }
   return issues;
 }
 
 /** The slice of the store the channel reads and writes. */
 export type ChannelStore = Pick<Store, "command" | "commands" | "runs" | "answerOf" | "watchCommands">;
 
-/** A test's own waits: how often the server reads the row with no wake, and how long it waits for a runner to take it. */
-export type ChannelOptions = { readonly pollMs?: number; readonly takeMs?: number };
+/** A test's own waits: how often the server reads the row with no wake, and how long it waits for a runner to take it.
+ *  `sealKey`: the server's seal key, for a call that names `sealed_as`. */
+export type ChannelOptions = { readonly pollMs?: number; readonly takeMs?: number; readonly sealKey?: Buffer };
 
 /** Resolves at run `runId`'s next answered wake, or after `ms`; one per wait. */
 function wakes(store: ChannelStore, runId: string): { next(ms: number): Promise<void>; close(): void } {
@@ -169,7 +212,7 @@ export async function callComputer(store: ChannelStore, runId: string, call: Com
   if (run.state !== "running") throw new ApiError("computer_not_live", `run ${runId}'s computer is not up now: the run is ${run.state}`);
   // The params as one JSON text: the store never reads into them, and a string Postgres's jsonb refuses (an escaped NUL, a
   // lone surrogate) is only escaped text inside it, so the row settles (store/dialect.ts settledBody) whatever was typed.
-  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, ...(options.watchExit ? { watchExit: true } : {}), params: JSON.stringify(call.params ?? {}), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
+  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, ...(options.watchExit ? { watchExit: true } : {}), params: rowParams(runId, call, options.sealKey), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
   const answer = await store.answerOf(runId, id);
   return (answer?.value as ComputerAnswer | undefined) ?? { ok: false, error: { code: "gone", message: "the call's answer was already read" } };
 }

@@ -29,6 +29,11 @@ function findOnPath(name) {
 	return undefined;
 }
 
+function goModVersion() {
+	const match = /^go\s+(\S+)/m.exec(readFileSync(join(root, "daemon", "go.mod"), "utf8"));
+	return match?.[1];
+}
+
 const go = findOnPath("go");
 if (go === undefined) {
 	const own = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
@@ -49,6 +54,11 @@ if (go === undefined) {
 		}
 	}
 	for (const error of failed) console.error(`build:daemon: ${error.message}`);
+	if (failed.length > 0) {
+		const required = goModVersion();
+		const goRequirement = required ? `Go ${required} or newer` : "Go";
+		console.error(`build:daemon: this build needs ${goRequirement} on PATH (https://go.dev/dl/); install it and run \`pnpm --filter ${PACKAGE} run build:daemon\` again`);
+	}
 	process.exit(failed.length > 0 ? 1 : 0);
 }
 mkdirSync(dist, { recursive: true });

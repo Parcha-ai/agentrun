@@ -78,9 +78,13 @@ const DEEPENS = 6;
 
 /** The file in the checkout's .git naming the claim that made it: a removal takes only its own claim's checkout. */
 const OWNER_FILE = "agentrun-claim";
-/** The file in a checkout's .git written last, once its tree and git state are whole: a repository's checkout is kept for
- *  the run's next claim only with it (kept). One without it is unfinished (a runner gone mid-copy) or not ours. */
+/** The file in a checkout's .git written last, by a write of the server's own once the command that laid the checkout has
+ *  answered, never by that command: a repository's checkout is kept for the run's next claim only with it (kept). One
+ *  without it is unfinished, not confirmed, or not ours. */
 const COMPLETE_FILE = "agentrun-complete";
+/** The file in a checkout's .git its command writes last: every step was done, no more. It never makes a checkout one to
+ *  keep: the server asks it only where the command answered with its time run out or an error, and then confirms. */
+const LAID_FILE = "agentrun-laid";
 /** The most folders a run's earlier repo/ is moved aside to (moveAside) that its folder keeps: past it, no checkout is
  *  made until the run clears them, so tampering can't fill its disk. None is ever deleted by the server. */
 export const KEPT_ASIDE_MAX = 3;
@@ -256,6 +260,9 @@ type CheckoutPlace = {
   /** Cut short by `signal` (its reason thrown) or past `deadline` (ms since the epoch), checked before each entry: what it
    *  had copied is removed through the Workspace before it throws. */
   place(signal: AbortSignal | undefined, deadline: number): Promise<void>;
+  /** The checkout marked whole (COMPLETE_FILE), once `run` and `place` have answered: a write of its own, whose failure
+   *  leaves the checkout unconfirmed. In Mode 1 `place` has written it already. */
+  confirm(): Promise<void>;
   removal(): Promise<void>;
 };
 
@@ -269,6 +276,7 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
     return {
       run: (argv, options) => workspace.exec(argv, options),
       place: async () => {},
+      confirm: () => workspace.write(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`, `${claim}\n`),
       removal: async () => {
         const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
         if (result.code !== 0) throw new Error(`the run's ${CHECKOUT_DIR}/ checkout could not be removed (exit ${result.code ?? result.signal}): ${tail(result.stderr, secrets)}`);
@@ -286,7 +294,7 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
     for (const name of names) {
       cut();
       const child = rel === "" ? name : `${rel}/${name}`;
-      if (child === `.git/${OWNER_FILE}` || child === `.git/${COMPLETE_FILE}`) continue;
+      if (child === `.git/${OWNER_FILE}` || child === `.git/${COMPLETE_FILE}` || child === `.git/${LAID_FILE}`) continue;
       const at = await lstat(join(from, child));
       if (at.isDirectory()) {
         await workspace.mkdir(`${CHECKOUT_DIR}/${child}`);
@@ -341,6 +349,7 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
         await privateGone();
       }
     },
+    confirm: async () => {},
     removal,
   };
 }
@@ -733,7 +742,7 @@ rg ls-tree -r --name-only HEAD > "$R/.git/${FILE_LIST}" || exit 12
 commit=$(rg rev-parse HEAD) || exit 12
 files=$(wc -l < "$R/.git/${FILE_LIST}" | tr -d ' ')
 mv "$R/.git"/* .git/ || exit 10
-printf '%s\\n' "$claim" > .git/${COMPLETE_FILE} || exit 10
+printf '%s\\n' "$claim" > .git/${LAID_FILE} || exit 10
 printf '%s %s %s %s %s\\n' "$commit" "$files" "\${branch:--}" "$mode" "\${fetched:-0}"
 `;
 
@@ -841,23 +850,41 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   let deadline = Date.now() + budget;
   const warm = options.warm?.(repo, token ? "app" : "anonymous");
   let sha = "", count = "", branch = "", used = "", fetched = "", copy: string | undefined;
-  const landed = async (): Promise<boolean | undefined> => workspace.read(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`).then(
+  /** Whether .git's `file` names this claim; undefined when it could not be read. */
+  const names = async (file: string): Promise<boolean | undefined> => workspace.read(`${CHECKOUT_DIR}/.git/${file}`).then(
     (bytes) => Buffer.from(bytes).toString("utf8").trim() === claim,
     (error: unknown) => isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT" ? false : undefined,
   );
-  // A command can finish without its output reaching the caller. Never retry over or remove a completed checkout, and
-  // leave it alone when the marker cannot be read: the command may have completed.
-  const completedOrUncertain = async (): Promise<RepoCheckout | undefined> => {
-    const complete = await landed();
-    if (complete === false) return undefined;
+  // A checkout the server could not confirm: never removed nor fetched over, by this claim or its end. The next claim
+  // keeps it if it finds the marker, else moves it aside whole (moveAside).
+  const unconfirmed = (): RepoCheckout => {
     options.held?.({ end: async () => {} });
-    return complete
-      ? { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.`, end: async () => {} }
-      : noCheckout(`The repository checkout could not be confirmed; ${CHECKOUT_DIR}/ was left as it is.`);
+    const last = options.push === true ? "push what must last" : `keep a copy of what must last outside ${CHECKOUT_DIR}/`;
+    return noCheckout(`The checkout of ${repo} in ${CHECKOUT_DIR}/ could not be confirmed as saved, so it was left as it is and may be incomplete. If you work in it, ${last}: when this run starts again, the server may move it aside whole, to a ${CHECKOUT_DIR}.kept-* folder it names, and check the repository out afresh.${moved}`);
+  };
+  // A command that gave no answer may have ended or still run: what it laid, told by the owner file it writes first, is
+  // left alone, as it is when that file could not be read. False: it laid nothing.
+  const mayHaveLaid = async (): Promise<boolean> => (await names(OWNER_FILE)) !== false;
+  /** The laid checkout marked whole: false when that could not be confirmed. From here it is the run's, so a lost claim
+   *  leaves it (the next claim keeps it): its removal is no longer the claim's. */
+  const confirmed = async (): Promise<boolean> => {
+    options.held?.({ end: async () => {} });
+    try {
+      await where.confirm();
+      return true;
+    } catch {
+      options.signal?.throwIfAborted();
+      return false;
+    }
+  };
+  // A command that answered, but not well: a checkout it had laid whole all the same is kept.
+  const cut = async (why: string): Promise<PrCheckout> => {
+    const laid = await names(LAID_FILE);
+    if (laid === false) return failed(why);
+    if (laid === undefined || !(await confirmed())) return unconfirmed();
+    return { note: `The repository ${repo} was checked out in ${CHECKOUT_DIR}/, but its checkout output could not be read.${moved}`, end: async () => {} };
   };
   const failed = async (why: string): Promise<PrCheckout> => {
-    const kept = await completedOrUncertain();
-    if (kept !== undefined) return kept;
     await revoke();
     await removal().catch(() => {});
     return noCheckout(`The repository ${repo} could not be checked out (${why}), so there is no ${CHECKOUT_DIR}/ folder: read it through the GitHub tools if you have them, else say that you could not read it.${moved}`);
@@ -882,15 +909,15 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
       result = await run(offered);
     } catch (error) {
       if (options.signal?.aborted) throw error;
+      if (await mayHaveLaid()) return unconfirmed();
       if (!mounted) return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
-      const kept = await completedOrUncertain();
-      if (kept !== undefined) return kept;
       lent = undefined;
       deadline = Date.now() + budget;
       try {
         result = await run(undefined);
       } catch (again) {
         if (options.signal?.aborted) throw again;
+        if (await mayHaveLaid()) return unconfirmed();
         return failed(`the fetch could not run: ${tail(String((again as Error)?.message ?? again), secrets)}`);
       }
     }
@@ -900,21 +927,21 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
         result = await run(undefined);
       } catch (error) {
         if (options.signal?.aborted) throw error;
+        if (await mayHaveLaid()) return unconfirmed();
         return failed(`the fetch could not run: ${tail(String((error as Error)?.message ?? error), secrets)}`);
       }
     }
-    if (result.timedOut) return failed(`the fetch took more than ${Math.round(budget / 1000)} s`);
+    if (result.timedOut) return cut(`the fetch took more than ${Math.round(budget / 1000)} s`);
     if (result.code !== 0) {
       const step = result.code === 10 ? "its folder could not be made" : result.code === 11 ? `${web}/${repo} did not give its default branch${token ? "" : `, fetched with no token: ${anonymous}`}` : result.code === 12 ? "its head could not be checked out" : `git ended with ${result.code ?? result.signal}`;
       const said = tail(result.stderr, secrets);
-      return failed(said ? `${step}: ${said}` : step);
+      return cut(said ? `${step}: ${said}` : step);
     }
     const placed = await placedOr(where, options.signal, deadline, secrets);
-    if (placed !== undefined) return failed(placed);
+    if (placed !== undefined) return (await names(COMPLETE_FILE)) === false ? failed(placed) : unconfirmed();
     [sha = "", count = "", branch = "", used = "", fetched = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
-    // The run's checkout is in its folder, and is the run's: from here a lost claim leaves it (the next claim keeps it),
-    // so its removal is no longer the claim's, before the copy step, which a lost claim cuts short.
-    options.held?.({ end: async () => {} });
+    // Before the copy step, which a lost claim cuts short.
+    if (!(await confirmed())) return unconfirmed();
     // Only now, with what is left of the checkout's time, the copy (copyStep). A copy the checkout could not have is held
     // by another run's checkout or copy step: busy.
     copy = warm === undefined ? undefined : offered === undefined ? "no-time" : lent === undefined ? "busy" : await copyStep(workspace, warm, { url: `${web}/${repo}.git`, scope: `${web}/`, header, claim, how: used === "borrowed" ? "refresh" : "build", deadline, ...(options.signal ? { signal: options.signal } : {}) });

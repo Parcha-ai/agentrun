@@ -76,6 +76,9 @@ const SHOWN = new Set(['user', 'assistant', 'result']);
 export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
+export const COMPACT_REFUSED = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
+export const MCP_REFUSED = "agentrun: the run's tools are set on its agent, so /mcp does nothing here. Nothing was sent";
+export const AGENTS_REFUSED = 'agentrun: /agents does nothing here. Nothing was sent';
 
 /** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
 export interface AttachSource {
@@ -104,9 +107,9 @@ const fromRunner = (submission: string | undefined): boolean => submission !== u
 
 /** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) or words of the harness's own
  *  (AttachTap.said) as a client is shown it: a notice from agentrun, never a prompt the person typed. */
-function notice(uuid: unknown, content: unknown, sessionId: unknown): Frame {
+function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'info' | 'notice' = 'info'): Frame {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => ((block as { type?: unknown; text?: unknown })?.type === 'text' ? String((block as { text?: unknown }).text) : '')).join('\n') : '';
-  return { type: 'system', subtype: 'informational', level: 'info', content: text, uuid, session_id: sessionId };
+  return { type: 'system', subtype: 'informational', level, content: text, uuid, session_id: sessionId };
 }
 
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
@@ -136,6 +139,34 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   };
 }
 
+/** What a history says in place of a text too long for it. */
+const omitted = (size: number): string => `[${size} characters, not shown again here: read them in the console]`;
+
+const wireBytes = (message: Frame): number => Buffer.byteLength(JSON.stringify(message)) + 1;
+
+/** `value` with each string past HISTORY_RESULT_MAX, in its lists and objects too, as its size. */
+function shortValue(value: unknown): unknown {
+  if (typeof value === 'string') return value.length > HISTORY_RESULT_MAX ? omitted(value.length) : value;
+  if (Array.isArray(value)) return value.map(shortValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, shortValue(one)]));
+  return value;
+}
+
+/** Where a block of a message holds its text. */
+const TEXT_FIELD = new Map<unknown, string>([['text', 'text'], ['thinking', 'thinking'], ['tool_use', 'input']]);
+
+/** A message that alone is past HISTORY_MAX, its long texts as their size: it, and what came before it, can be sent. */
+function shortLarge(message: Frame): Frame {
+  const inner = message.message as { content?: unknown } | undefined;
+  const content = Array.isArray(inner?.content)
+    ? (inner.content as Frame[]).map((block) => {
+        const field = TEXT_FIELD.get(block?.type);
+        return field ? { ...block, [field]: shortValue(block[field]) } : block;
+      })
+    : shortValue(inner?.content);
+  return { ...message, message: { ...inner, content } };
+}
+
 /** `message` as a history holds it: each tool result past HISTORY_RESULT_MAX as its size, with the CLI's own copy of it. */
 function shortResults(message: Frame): Frame {
   const inner = message.message as { content?: unknown } | undefined;
@@ -145,7 +176,7 @@ function shortResults(message: Frame): Frame {
     const size = block?.type === 'tool_result' ? JSON.stringify(block.content ?? '').length : 0;
     if (size <= HISTORY_RESULT_MAX) return block;
     cut = true;
-    return { ...block, content: `[${size} characters, not shown again here: read them in the console]` };
+    return { ...block, content: omitted(size) };
   });
   if (!cut) return message;
   const { tool_use_result: _own, ...rest } = message;
@@ -178,6 +209,15 @@ function textOf(content: unknown): string {
       return one.text;
     })
     .join('\n');
+}
+
+/** The words that answer a terminal command the run does not carry out, or undefined for a message. Only the whole text
+ *  counts, the space around it cut: `/mcp`, `/agents`, `/compact`, or `/compact` with words on its line. */
+function commandRefusal(text: string): string | undefined {
+  const whole = text.trim();
+  if (whole === '/mcp') return MCP_REFUSED;
+  if (whole === '/agents') return AGENTS_REFUSED;
+  return /^\/compact(?: .+)?$/.test(whole) ? COMPACT_REFUSED : undefined;
 }
 
 /** A refusal in words for the client, whole: the host redacts the frame, and a cut made before that could leave part of a
@@ -280,7 +320,7 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   said(words: string): void {
-    const message = notice(randomUUID(), words, this.sessionId);
+    const message = notice(randomUUID(), words, this.sessionId, 'notice');
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
@@ -368,7 +408,12 @@ export class ClaudeAttachHub implements AttachTap {
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined).map(shortResults);
       let bytes = 0;
       let from = messages.length;
-      while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
+      while (from > 0) {
+        const at = from - 1;
+        if (wireBytes(messages[at]) > HISTORY_MAX) messages[at] = shortLarge(messages[at]);
+        if ((bytes += wireBytes(messages[at])) > HISTORY_MAX) break;
+        from = at;
+      }
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
       return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
@@ -391,6 +436,8 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'user') {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
+        const refusal = commandRefusal(text);
+        if (refusal !== undefined) throw new Error(refusal);
         const given = event.uuid;
         const id = typeof given === 'string' && UUID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
         // Taken before the door answers: another client's turn under the same id gets one of its own.

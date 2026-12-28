@@ -5,6 +5,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import * as kernel from '@parcha/agentrun-kernel/kernel';
+import * as processKit from '@parcha/agentrun-kernel/process';
 import { FAUX_RECORDS, fauxAdapter, memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const SESSION = 'chat:stop';
@@ -71,8 +73,6 @@ test("a settled turn's end is the kernel's abortedOutcome of the session's own s
 // A prompt the person stopped before the harness placed it is kept for the conversation: settleTurn's withdraw carries
 // its text, and the next prompt or follow-up the harness takes (`pending()`) has it first, then a line saying it was
 // stopped before any work on it began, then its own text. Carried once, in order; a steer never carries.
-const kernel = await import('@parcha/agentrun-kernel/kernel');
-const processKit = await import('@parcha/agentrun-kernel/process');
 const openOn = async (store) => kernel.openDrive({ writer: await store.open('run-carry'), signal: new AbortController().signal });
 const STOPPED_ONE = '(The message above was stopped before any work on it began.)';
 const STOPPED_MANY = '(The messages above were stopped before any work on them began.)';

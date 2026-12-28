@@ -221,10 +221,16 @@ test("a run's first pin of a server whose listing check is refused pins nothing,
   assert.deepEqual((await pinFirst(revision, deps)).srv.tools.map((tool) => tool.name), ["add"]);
   assert.deepEqual(pinned, ["rev-1"]);
 
-  // Its check past its deadline: the listing is refused, so nothing is pinned or written.
-  deadline(t, 1);
+  // Its check never answers, so its deadline passes: the listing is refused, and nothing is pinned or written.
+  const post = Worker.prototype.postMessage;
+  t.after(() => (Worker.prototype.postMessage = post));
+  Worker.prototype.postMessage = function (job, ...rest) {
+    if (!job?.listed) post.call(this, job, ...rest);
+  };
+  deadline(t, 50);
   await assert.rejects(registry.pinListing("srv", revision.body.tools), (error) => error.code === "upstream_failed" && /could not be checked/.test(error.message));
   assert.equal(await pinFirst(revision, deps), undefined);
+  Worker.prototype.postMessage = post;
   listingCheck.ms = LISTING_CHECK_MS;
 
   // The granted tool holding the token across its fields: refused the same way.
@@ -309,7 +315,7 @@ test("the listing worker answers a check that throws by the error's name alone, 
   assert.deepEqual(reply, { id: 7, failed: "TypeError" });
 });
 
-test("a check past the worker's heap is refused by the failure's code, and the next check, in a worker made anew with the heap as it was, is answered", async (t) => {
+test("a check past the worker's heap is refused, and the next check, in a worker made anew with the heap as it was, is answered", async (t) => {
   const heapMb = listingCheck.heapMb;
   const clean = proseListing(64 * 2 ** 10, 8);
   // The worker there is let go (a check past a 1 ms deadline), so the next is made with the small heap.
@@ -321,7 +327,7 @@ test("a check past the worker's heap is refused by the failure's code, and the n
   const listed = escapedListing(3.8 * 2 ** 20, 8);
   assert.ok(listed.tools.every((tool) => bytesOf(tool) <= MAX_CHECKED_TOOL_BYTES));
   const { error } = await onTheLoop(() => unechoedOff(listed, SENT));
-  assert.equal(error?.message, "The MCP server's listing could not be checked: its worker failed (ERR_WORKER_OUT_OF_MEMORY). Try again.");
+  assert.equal(error?.message, "The MCP server's listing could not be checked: its worker stopped. Try again.");
   listingCheck.heapMb = heapMb;
   assert.ok((await unechoedOff(clean, SENT)) === clean, "answered as listed");
 });

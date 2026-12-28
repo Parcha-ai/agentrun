@@ -42,8 +42,8 @@ export function triedOf(error: ComputerError): Tried {
 const AGE = `f() { s=$(cat "$1") && s=\${s##*) } && set -- $s && echo "\${20}"; }; a=$(f /proc/1/stat) && b=$(f /proc/self/stat) && echo "$a $b"`;
 
 /** Whether the machine started again within the last `sinceMs`: true, false, or undefined when it does not say. */
-async function startedSince(client: ComputerClient, sinceMs: number, signal: AbortSignal): Promise<Result<boolean | undefined>> {
-  const ran = await client.call("exec.run", { argv: ["/bin/sh", "-c", AGE], timeoutMs: 5_000 }, { signal });
+async function startedSince(client: ComputerClient, shell: string, sinceMs: number, signal: AbortSignal): Promise<Result<boolean | undefined>> {
+  const ran = await client.call("exec.run", { argv: [shell, "-c", AGE], timeoutMs: 5_000 }, { signal });
   if (!ran.ok) return ran;
   const said = /^(\d+) (\d+)\s*$/.exec(Buffer.from(ran.value.stdout, "base64").toString("utf8"));
   if (ran.value.exitCode !== 0 || !said) return { ok: true, value: undefined };
@@ -61,22 +61,46 @@ export type Line = {
   /** From here a computer that dials in is reached on its checked connection alone (ComputerConnection.stay): after a
    *  redial no call of any caller's is sent until reconnect has read the machine as the same one. */
   stay(): void;
+  /** Which end the last connection to end by itself had (ComputerConnection.endedBy), once known. */
+  endedBy(): "connection" | "program" | undefined;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
+  /** Has the provider open a new way to the computer (ComputerProvider.renewLine), where it can. */
+  renew?(signal: AbortSignal): Promise<Result<void>>;
   /** One try to connect again. Nothing is replaced once `signal` has aborted: a connection that comes late is closed. */
   reconnect(signal: AbortSignal): Promise<Tried>;
 };
+
+/** One try to reach a computer its last runner handed over (dial-handover.ts): back only when the provider still has it as
+ *  this server's and it has not started again since that runner let it go, `awayMs` ago. The connection made for the
+ *  asking is closed again. */
+export async function dialedBack(provider: ComputerProvider, ref: ComputerRef, awayMs: () => number, signal: AbortSignal): Promise<Tried> {
+  const connected = await provider.connect(ref);
+  if (!connected.ok) return triedOf(connected.error);
+  try {
+    const { hello, client } = connected.value;
+    const restarted = await startedSince(client, hello.os === "android" ? "/system/bin/sh" : "/bin/sh", awayMs(), signal);
+    if (!restarted.ok) return { is: "again", error: restarted.error };
+    if (restarted.value === undefined) return { is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } };
+    return restarted.value ? { is: "lost", error: { code: "stale", message: "the computer started again since its last runner let it go" } } : { is: "back" };
+  } finally {
+    await connected.value.close().catch(() => undefined);
+  }
+}
 
 /** The codes a client gives a call itself, when no answer came. */
 const UNHEARD: ReadonlySet<string> = new Set(["gone", "timeout", "aborted", "limit"]);
 
 /** `first`, the connection to `ref` of `provider`, as a Line. */
 export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: ComputerConnection, now: () => number = Date.now): Line {
+  // Android keeps its shell in /system/bin, and promises no /bin.
+  const shell = first.hello.os === "android" ? "/system/bin/sh" : "/bin/sh";
   let current = first;
   let heard = now();
   let turns = 0;
   let closed = false;
   let mount: string | undefined;
+  let last: "connection" | "program" | undefined;
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       const answered = await current.client.call(method, params, options);
@@ -98,9 +122,11 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     stay() {
       current.stay?.();
     },
+    endedBy: () => current.endedBy?.() ?? last,
     readAs(read) {
       mount = JSON.stringify(read);
     },
+    ...(provider.renewLine ? { renew: (signal: AbortSignal) => provider.renewLine!(ref, { signal }) } : {}),
     async reconnect(signal) {
       const connected = await provider.connect(ref);
       if (!connected.ok) return triedOf(connected.error);
@@ -116,7 +142,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       let answered = heard;
       const [attached, restarted] = await Promise.all([
         provider.attach({ id: ref.id }, { signal }),
-        startedSince(fresh.client, now() - heard, signal)
+        startedSince(fresh.client, shell, now() - heard, signal)
           .catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } }))
           .finally(() => (answered = now())),
       ]);
@@ -124,9 +150,12 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
       if (!restarted.ok) return leave({ is: "again", error: restarted.error });
-      if (restarted.value !== false) return leave({ is: "lost", error: { code: "stale", message: restarted.value ? "the computer started again since it last answered" : "the computer does not say whether it started again" } });
+      // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
+      if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
+      if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });
       if (closed || signal.aborted) return leave(late);
       const old = current;
+      last = old.endedBy?.();
       current = fresh;
       turns += 1;
       // When it answered, not when the slower of the two was done: a restart in between is found by the next check.
@@ -136,6 +165,13 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     },
   };
 }
+
+/** How many tries in a row a computer's way in turns away (ComputerError.refusal connection) before it gets a new one. */
+export const RENEW_AFTER = 3;
+
+/** What asking for a new way in came to. on: there is one, and whether it answers the next try says. none: the old one is
+ *  gone and no new one came. failed: nothing is known to have changed. */
+export type Renewed = "on" | "none" | "failed";
 
 /** How the wait for a computer ended. gaveUp: its time passed. */
 export type Ended = { readonly is: "back" | "stopped" } | { readonly is: "lost" | "foreign"; readonly error: ComputerError; readonly gaveUp?: true };
@@ -159,17 +195,21 @@ export async function within<T>(work: Promise<T>, signals: readonly (AbortSignal
 /**
  * Waits for `line`'s computer: tries until one says it is back, lost or not this claim's, or until bounds.withinMs passed
  * since the wait began. A paused one is attached, which runs it again; an attach that fails says of the computer what a
- * failed try does, so one that fails for the moment is made again. Past its time it is lost, save where the last answer
+ * failed try does, so one that fails for the moment is made again. One whose way in took none of RENEW_AFTER tries in a
+ * row gets a new one, once in the whole wait and inside its time (line.renew); a renewal that left it none is its loss.
+ * Past its time it is lost, save where the last answer
  * was a refusal that gave no reason: that may be a machine held by someone else, so it is left alone. `asked`: told each
  * answer, with how long it took. `resume`: the attach of a paused one.
  */
-export async function comeBack(line: Pick<Line, "reconnect">, given: { readonly bounds: ReconnectBounds; readonly signal: AbortSignal; readonly resume: (signal: AbortSignal) => Promise<Result<unknown>>; readonly asked?: (tried: Tried, ms: number) => void }): Promise<Ended> {
-  const { bounds, signal, resume, asked } = given;
+export async function comeBack(line: Pick<Line, "reconnect" | "renew">, given: { readonly bounds: ReconnectBounds; readonly signal: AbortSignal; readonly resume: (signal: AbortSignal) => Promise<Result<unknown>>; readonly asked?: (tried: Tried, ms: number) => void; readonly renewed?: (how: Renewed, ms: number) => void }): Promise<Ended> {
+  const { bounds, signal, resume, asked, renewed } = given;
   const over = new AbortController();
   const timer = setTimeout(() => over.abort(), bounds.withinMs);
   const cut = AbortSignal.any([signal, over.signal]);
   let last: ComputerError = { code: "timeout", message: "the computer did not answer" };
   let resumed = false;
+  let refused = 0;
+  let renew = line.renew;
   try {
     for (let n = 0; !cut.aborted; n += 1) {
       const at = Date.now();
@@ -179,6 +219,17 @@ export async function comeBack(line: Pick<Line, "reconnect">, given: { readonly 
       if (tried.is === "back") return { is: "back" };
       last = tried.error;
       if (tried.is === "lost" || tried.is === "foreign") return { is: tried.is, error: last };
+      refused = tried.is === "again" && last.refusal === "connection" ? refused + 1 : 0;
+      if (refused >= RENEW_AFTER && renew) {
+        const from = Date.now();
+        const asking = renew;
+        renew = undefined;
+        const got = await within(asking(cut).catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } })), [cut]);
+        if (got === undefined) break;
+        renewed?.(got.ok ? "on" : got.error.standing === "failed" ? "none" : "failed", Date.now() - from);
+        if (got.ok) continue;
+        if (got.error.standing === "failed") return { is: "lost", error: got.error };
+      }
       if (tried.is === "paused") {
         const from = Date.now();
         const ran = await within(resume(cut).catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } })), [cut]);

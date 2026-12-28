@@ -90,7 +90,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Press Esc in the middle of a turn. | The turn stops. The run does not. The next message is its next turn. |
 | Send a message, then press Esc before it is read. | The message runs as the next turn. |
 | Press Esc while idle. | Nothing happens. |
-| Stop the run from the API or the console. | The terminal closes, says the run was stopped and prints how to continue it. |
+| Stop the run from the API or the console. | The terminal says the run was stopped. It stays, and the next message goes on with the run, as in `agentrun claude`; or it closes and prints how to continue it. |
 
 ### Approvals
 

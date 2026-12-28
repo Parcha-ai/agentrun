@@ -21,7 +21,7 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSy
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
-import { childless } from "./childless.js";
+import { childOf } from "./childless.js";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -87,7 +87,7 @@ export interface LocalMachineOptions {
    *  from the harness. */
   proxy: {
     hooks: ModelProxyHooks;
-    /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
+    /** What the window has left since the last answer (CodexHarnessOptions.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
     /** What the window has left for the results since the last answer (CodexPolicyOptions.resultRoom). */
     resultRoom?: () => number | undefined;
@@ -509,7 +509,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       return view;
     };
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
-    const inflightListeners: ((open: number) => void)[] = [];
+    const inflightListeners: ((open: number, own: number) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
     // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
@@ -536,9 +536,11 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
-        onInflight: (open) => {
-          for (const listener of inflightListeners) listener(open);
+        onInflight: (open, own) => {
+          for (const listener of inflightListeners) listener(open, own);
         },
+        // Codex names a spawned thread's parent on each of its requests: what the main thread asks (its summaries too) has none.
+        ofSubagent: (headers) => headers["x-codex-parent-thread-id"] !== undefined,
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
         ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
         // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
@@ -591,7 +593,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onModelInflight: (listener) => void inflightListeners.push(listener),
       hostGone: async () => {
         const pid = await codexPid;
-        return pid !== undefined && childless(pid);
+        const child = pid === undefined ? "unknown" : await childOf(pid);
+        if (child !== "none") options.proxy.log?.(child === "running" ? "codex: a process is still under Codex, so its code-mode host is not known to be gone" : "codex: it could not be told whether Codex's code-mode host is gone");
+        return child === "none";
       },
       openTurn: () => proxy.openTurn(),
       message: () => proxy.message(),

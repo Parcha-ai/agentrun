@@ -68,29 +68,28 @@ test("a read while the agent store is held exclusively waits, then answers once 
   assert.ok(slowest < 200, `GET /capabilities took ${slowest} ms while the read waited`);
 });
 
-// SKIP (follow-up #2058): a message to a run that completed or was stopped answers 409 not_continuable: the store does not open the run again
-test.skip("a follow-up to a stopped run is taken while another connection holds the agent store, and runs; taken or refused, never both", { timeout: 120_000 }, async (t) => {
-  const { api, data } = await serve(t);
+test("a follow-up to a stopped run, sent while another connection holds the agent store, is refused home_busy and not kept; sent again once the store is free, it runs once", { timeout: 120_000 }, async (t) => {
+  const { api, data, store } = await serve(t);
   const { run_id } = await startRun(api, "slow", "Take your time.");
-  for (const end = Date.now() + 30_000; ; await sleep(50)) {
-    const { status, state } = (await api("GET", `/runs/${run_id}`)).body;
-    if (status === "working" && state === "working") break;
-    assert.ok(Date.now() < end, `the run works: last ${status}/${state}`);
-  }
+  await follow(api, run_id, ["working"], { done: (_, page) => page.state === "working" });
   assert.equal((await api("POST", `/runs/${run_id}/stop`)).body.stopped, true);
   await follow(api, run_id, ["input_required"]);
-  // No reader gets through: a message that reads the store waits about 2 s, then answers home_busy.
+  const messages = async () => (await store.commands(run_id, 0)).filter((command) => command.kind === "steer").length;
+  const send = () => api("POST", `/runs/${run_id}/messages`, { content: "Go on." });
+  // No reader gets through: the message waits about 2 s for the store, then is refused.
   const release = await hold(t, data, "EXCLUSIVE");
-  const sent = await api("POST", `/runs/${run_id}/messages`, { content: "Go on." });
+  const refused = await send();
   await release();
-  // Taken or refused, never both: a refusal for a message the run took anyway (it runs) invites a retry that sends it
-  // twice. Taken, the run no longer reads stopped (its message waits its turn, or has run); refused, it does.
-  const after = (await api("GET", `/runs/${run_id}`)).body;
-  const taken = !(after.status === "input_required" && after.state === "idle");
-  assert.equal(taken, sent.status === 202, `answered ${sent.status} ${sent.body.error?.code ?? sent.body.mode}, and the run ${taken ? `took it (${after.status}/${after.state})` : "did not take it"}: taken or refused, never both`);
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable], [409, "home_busy", true], JSON.stringify(refused.body));
+  // A refusal for a message the run took anyway would invite a retry that sends it twice.
+  assert.equal(await messages(), 0);
+  const { status, state } = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([status, state], ["input_required", "idle"]);
+  const sent = await send();
   assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
   const { rows } = await follow(api, run_id, ["completed"]);
-  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.summary), ["You: Take your time.", "You: Go on."], "it ran, once");
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.summary), ["You: Take your time.", "You: Go on."]);
+  assert.equal(await messages(), 1);
 });
 
 test("a run's start is answered 202 even when the agent store turns busy right after the run is written; taken or refused, never both", { timeout: 120_000 }, async (t) => {

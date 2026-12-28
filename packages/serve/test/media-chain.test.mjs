@@ -170,6 +170,35 @@ test("changing the outstanding input on restart cannot poll or resubmit the orig
   assert.equal(f.bookings.length, 2);
 });
 
+// The input field is the model's own and is named; nothing is staged, held, sent or journaled as a job.
+for (const [what, frame] of [["an empty value", '""'], ["an http address", '"http://private.example/a.png"'], ["an unknown object", '{asset:"private"}'], ["a disk reference with no path", '{disk_path:""}']]) {
+  test(`${what} as a model's file input ends by name, with nothing held, sent or charged`, async () => {
+    const f = fixture();
+    await assert.rejects(f.claim(`return await media.run({model:"demo/edit",input:{frame:${frame}}})`), (error) => {
+      assert.deepEqual(error.reason, { kind: "input_file", why: "form", field: "frame" }, error.message);
+      assert.match(error.message, /^The input frame is empty or not in a form .* \{ file_id \}, .* public https:\/\/ address .* nothing was charged for this call\./);
+      assert.doesNotMatch(error.message, /private/);
+      return true;
+    });
+    assert.deepEqual([f.uploads, f.submits, f.bookings, f.history.filter((e) => e.type === "job")], [[], [], [], []]);
+  });
+}
+
+// What the service answers for a file reference: about the file, the caller's; about itself, ours.
+for (const [status, why] of [[404, "unreadable"], [422, "unreadable"], [413, "too_large"], [400, undefined], [401, undefined], [403, undefined], [429, undefined], [503, undefined], [504, undefined]]) {
+  test(`a file reference the service answers ${status} ends ${why ? "by name" : "as this server's failure"}, with nothing held or sent`, async () => {
+    const f = fixture();
+    const fetch = f.host.gateway.fetch;
+    f.host.gateway.fetch = async (url, init) => new URL(url).pathname === "/grep/fal/upload" ? new Response("private words", { status }) : fetch(url, init);
+    await assert.rejects(f.claim('return await media.run({model:"demo/edit",input:{frame:{file_id:"photo"}}})'), (error) => {
+      assert.deepEqual(error.reason, why ? { kind: "input_file", why, field: "frame" } : undefined, error.message);
+      assert.doesNotMatch(error.message, /private words/);
+      return true;
+    });
+    assert.deepEqual([f.submits, f.bookings], [[], []]);
+  });
+}
+
 test("revoking access while staging stops the job before admission", async () => {
   const f = fixture();
   f.host.allow = async () => { if (f.uploads.length) throw new Error("access revoked"); };
@@ -408,7 +437,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     controller = new AbortController();
     const first = Promise.withResolvers();
     const deps = { store, data: dir, sealKey, env,
-      ...(admission ? { mediaOutcomeHost, mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}), ...runner };
+      ...(admission ? { mediaOutcomeHost, mediaTools: (_claim, _launch, gateway) => admission(store, claim, launch, clock, gateway) } : {}), ...(log ? { log } : {}), ...runner };
     const factory = (grants || defaultTools) && claim.epoch > 1
       ? await (await import("../dist/runner/harness-loops.js")).resolveRunnerLoop(deps, { keysCounted: true })("pi", launch, id)
       : createMediaLoop(launch, launch.mediaProgram, deps);
@@ -1287,6 +1316,128 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
   assert.match(logs.join(" "), /receipt sink/);
   assert.deepEqual(f.calls, []);
   assert.ok(!(await f.entries()).some(e => e.data?.type === "job"));
+});
+
+// An address whose host can't answer for now: no kind, as any failed download. The runner's next claim asks it again, and
+// the job is made and booked once.
+for (const status of [408, 425, 429, 500, 503, 504]) {
+  test(`an input's address that answers ${status} ends as a failed download, and a later claim sends and books once`, async () => {
+    const f = fixture();
+    const code = 'return (await media.run({model:"demo/edit",input:{frame:"https://cdn.example/files/cat.png"}})).files[0].mime';
+    const guard = f.host.gateway.guard;
+    f.host.gateway.guard = { ...guard, fetchImpl: async () => new Response("later", { status }) };
+    await assert.rejects(f.claim(code), (error) => {
+      assert.deepEqual([error.reason, error.message], [undefined, "Cannot read this media source. Check access and the 50 MiB file limit."]);
+      return true;
+    });
+    assert.deepEqual([f.uploads, f.submits, f.bookings, f.history.filter((e) => e.type === "job")], [[], [], [], []]);
+    f.host.gateway.guard = guard;
+    const parked = await f.claim(code);
+    assert.equal(parked.state, "parked");
+    assert.equal((await f.claim(code, parked.wakeAt)).output, mime);
+    assert.equal(f.submits.length, 1);
+    assert.deepEqual(f.bookings.map(([action]) => action), ["admit", "settle"]);
+  });
+}
+
+// A protected run journals the call before it reads its input, so its job list has an entry for a file it then refuses.
+async function protectedMedia(t, frame, address) {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { mediaJobsOf } = await import("../dist/store-reads/media-jobs.js");
+  const asked = [], sent = [];
+  const { toolOutcome } = receiptHost(e => Response.json({ call_id: e.call_id, sequence: e.sequence }));
+  const f = await durable(t, 1, {
+    mediaOutcomeHost: { toolOutcome }, code: `return (await media.run({model:"demo/edit",input:{frame:${JSON.stringify(frame)}}})).data.text`,
+    admission(store, claim, launch, clock, gateway) {
+      gateway.guard = { lookup: async () => ["93.184.216.40"], fetchImpl: async () => address() };
+      const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch, turn_id: "first" };
+      const until = new Date(clock.now + 60000).toISOString();
+      return {
+        key, journal: store.toolAdmissions, runner: runnerLedger(store, claim, 1), now: () => clock.now, roomRevision: () => 1,
+        read: async () => ({ turnId: "first", stopped: false, complete: true, usageSequence: 1, capRemainingMicros: 1000000, validUntil: until }),
+        host: { toolOutcome, assessTool: async c => {
+          asked.push(c.decision_id);
+          return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: "fit", rated_cost_micros: 125000,
+            rated_cash_micros: 125000, covered_provider_micros: 0, provider_ceiling_micros: 125000, reserved_provider_micros: 125000 };
+        } },
+        adapter: {
+          preflight: async (k, model) => ({ call_id: k.call_id, carrier: "fal", provider: "fal", operation: model, route: "gateway",
+            input_digest: "a".repeat(64), quote_id: "quote-one", quote_basis: "live", provider_micros: 125000, estimated: false, valid_until: until }),
+          async dispatchTool(c) {
+            sent.push({ ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest, quote_id: c.quote_id,
+              outcome: "accepted", provider_request_id: "provider-01", record_id: "accept" });
+            return sent;
+          },
+          lookup: async () => [],
+        },
+      };
+    },
+  });
+  // The run's own upload of a staged file; every other request is the fixture's.
+  const rest = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => new URL(url).pathname === "/grep/fal/upload"
+    ? Response.json({ url: "https://cdn.fal.media/1.png", content_type: mime, size_bytes: PNG.length }) : rest(url, init));
+  const schema = t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ schema: input_schema }));
+  return { ...f, asked, sent, schema,
+    jobs: async () => mediaJobsOf(await f.entries()).map(({ row }) => [row.status, row.reason]),
+    // Nothing assessed, held, sent or booked for the call, and nothing left open.
+    async untouched() {
+      assert.deepEqual([asked, sent], [[], []]);
+      assert.deepEqual((await f.store.settings.get("runner-ledger.run-1"))?.open ?? {}, {});
+      assert.equal(await f.store.toolAdmissions.hasUnsettledTools("run-1"), false);
+      assert.ok(!f.calls.some(s => s.includes("/fal-submit/")));
+      assert.ok(reportedTurns(await f.entries()).every(e => !e.data.usd));
+    },
+  };
+}
+
+for (const restart of [false, true]) {
+  test(`a protected run's wrong file input lists its call as refused${restart ? ", also when the runner was lost before it read the input" : ""}`, async t => {
+    const f = await protectedMedia(t, "");
+    if (restart) {
+      f.schema.mock.mockImplementationOnce(async () => { f.abort(); throw new Error("runner lost"); });
+      assert.equal((await f.start()).state, "interrupted");
+      const [entry, ...others] = (await f.entries()).filter(e => e.data?.type === "job");
+      assert.deepEqual([others, entry.data.job.decision_id, entry.data.job.request_id], [[], undefined, undefined]);
+      assert.deepEqual(await f.jobs(), [["running", undefined]]);
+      f.clock.now += 61000;
+    }
+    const end = await f.start();
+    assert.equal(end.state, "failed");
+    assert.match(end.error.message, /^The input frame is empty .* No job was made and nothing was charged for this call\./);
+    assert.deepEqual(await f.jobs(), [["refused", "input_file"]]);
+    await f.untouched();
+  });
+}
+
+test("a protected run's input address that answers 503 is no wrong input", async t => {
+  const f = await protectedMedia(t, "https://cdn.example/files/cat.png", () => new Response("later", { status: 503 }));
+  const end = await f.start();
+  assert.deepEqual([end.state, end.error.cause], ["failed", "internal"]);
+  assert.doesNotMatch(end.error.message, /input/);
+  assert.deepEqual(await f.jobs(), [["unknown", undefined]]);
+  await f.untouched();
+});
+
+test("a protected run whose runner is lost while its input's address is busy sends and books the job once", async t => {
+  let lost = false;
+  const f = await protectedMedia(t, "https://cdn.example/files/cat.png", () => {
+    if (lost) return new Response(PNG, { headers: { "content-type": mime } });
+    lost = true;
+    f.abort();
+    return new Response("later", { status: 503 });
+  });
+  assert.equal((await f.start()).state, "interrupted");
+  await f.untouched();
+  f.clock.now += 61000;
+  await f.release(await f.start());
+  assert.deepEqual([f.asked.length, f.sent.length], [1, 1]);
+  await f.start();
+  assert.deepEqual([f.asked.length, f.sent.length, (await f.jobs()).length], [1, 1, 1]);
+  // One decision in the ledger, taken by the one job, and no hold of the first claim's beside it.
+  const history = await f.store.toolAdmissions.history(f.sent[0]);
+  assert.deepEqual(history.map(e => [e.decision_id, e.outcome]), [[f.asked[0], "accepted"]]);
+  assert.deepEqual(Object.keys((await f.store.settings.get("runner-ledger.run-1")).open).filter(id => !id.startsWith(f.asked[0])), []);
 });
 
 for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",

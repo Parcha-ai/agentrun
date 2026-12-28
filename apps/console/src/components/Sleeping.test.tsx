@@ -1,0 +1,172 @@
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LiveRun } from "./LiveRun";
+import { RunHeader } from "./RunHeader";
+import { RunsList } from "./RunsList";
+import { ClientError } from "@/lib/client";
+import { when } from "@/lib/format";
+import type { Run, TimelinePage } from "@/lib/v2";
+import type { Wake } from "@/lib/wake";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let root: ReturnType<typeof createRoot> | undefined;
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
+
+const AT = "2036-11-18T06:02:03Z";
+const WAKE: Wake = { trigger_id: "t1", why: "Check that the old link is refused", at: AT };
+const MISSED = "2026-11-18T06:02:03Z";
+const base: Run = {
+  sha: null, updated_at: "2026-11-18T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
+  run_id: "r1", agent_id: "fixer", agent_version: 2, revision: "rv2", kind: "agentic", status: "completed", state: "idle", title: "Sign-in links never die",
+  created_at: "2026-11-18T06:00:00Z", ended_at: "2026-11-18T06:00:03Z", result: null, error: null, cost: { usd: 0.002, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null,
+};
+type Sleeper = Run & { wake?: Wake | null };
+const run = (more: Partial<Sleeper> = {}): Sleeper => ({ ...base, ...more });
+const words = (html: string) => { const div = document.createElement("div"); div.innerHTML = html; return div.textContent ?? ""; };
+const header = (r: Run) => words(renderToStaticMarkup(createElement(RunHeader, { run: r, agentName: "Fixer" })));
+const list = (r: Run) => words(renderToStaticMarkup(createElement(RunsList, { runs: [r], agentName: () => "Fixer", onOpen: () => {} })));
+const REVIEW = { kind: "needs_evidence", node: "n1", reason: "The bill has no date." } as unknown as Run["review"];
+
+describe.each([["the run page", header], ["the runs list", list]])("where %s says a run's state", (_name, shown) => {
+  it("a completed run that will wake reads Sleeping, until when and why, never Completed", () => {
+    const text = shown(run({ wake: WAKE }));
+    expect(text).toContain("Sleeping");
+    expect(text).toContain(`Until ${when(AT)}: Check that the old link is refused`);
+    expect(text).not.toContain("Completed");
+  });
+  it("one that waits for its pull request names no time", () => {
+    expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until its pull request changes: Check that the old link is refused");
+  });
+  it("once its time has come it says that it wakes now, never a time that is past", () => {
+    const text = shown(run({ wake: { ...WAKE, at: "2026-11-18T06:02:03Z" } }));
+    expect(text).toContain("Waking now: Check that the old link is refused");
+    expect(text).not.toContain("Until ");
+  });
+  it("a run that needs a person says that, not Sleeping", () => {
+    const text = shown(run({ wake: WAKE, review: REVIEW }));
+    expect(text).toContain("Needs review");
+    expect(text).not.toContain("Sleeping");
+    expect(text).not.toContain("Until ");
+  });
+  it.each([["no wake", { wake: null }, "Completed"], ["a server that knows no wakes", {}, "Completed"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Cancelled"]] as const)("%s: as before", (_case, more, label) => {
+    const text = shown(run(more as Partial<Sleeper>));
+    expect(text).toContain(label);
+    expect(text).not.toContain("Sleeping");
+    expect(text).not.toContain("Until ");
+  });
+
+  it("a wake that came to nothing is told, with when and why", () => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason: "The run failed: no wake goes on with it." } }));
+    expect(text).toContain("Completed");
+    expect(text).toContain(`Its wake at ${when(MISSED)}: The run failed: no wake goes on with it.`);
+  });
+  it("one that nobody can speak for is never said not to have run", () => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason: "Nobody can say whether the run heard this: the wake may have been missed." } }));
+    expect(text).toContain(`Its wake at ${when(MISSED)}: Nobody can say whether the run heard this: the wake may have been missed.`);
+    expect(text).not.toContain("didn't run");
+  });
+  it.each(["wakes_off", "http_409", "cap_spent"])("a refusal's bare code (%s) is never shown", (reason) => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason } }));
+    expect(text).toContain("didn't run. It couldn't be woken.");
+    expect(text).not.toContain(reason);
+  });
+  it("one that missed a wake and has another to come says both", () => {
+    const text = shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }));
+    expect(text).toContain("Sleeping");
+    expect(text).toContain(`Until ${when(AT)}`);
+    expect(text).toContain(`Its wake at ${when(MISSED)} didn't run.`);
+  });
+  it("a run at work again says nothing of a wake it missed", () => {
+    expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("Its wake at");
+  });
+});
+
+it("the run page says that a person can still write to a run whose wake didn't run", () => {
+  expect(header(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. You can still write to it.");
+});
+
+describe("a sleeping run's page", () => {
+  const files = { run_id: "r1", files: [], complete: true, truncated: false };
+  const page = (r: Run, text: string | null): TimelinePage => ({
+    cost: r.cost, run_id: "r1", status: r.status, state: r.state, drop: [], reset: true, unchanged: false, final: r.status === "completed", has_more: false, next_after: 1,
+    rows: text === null ? [] : [{ id: "e1", seq: 1, kind: "assistant_message", summary: text, text, timestamp: AT, created_at: AT, agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null }],
+  } as unknown as TimelinePage);
+
+  async function open(first: Sleeper, more: Record<string, unknown> = {}) {
+    vi.useFakeTimers();
+    const held = { run: first, said: null as string | null, reads: 0, follows: 0 };
+    const v2 = {
+      getRun: async () => { held.reads++; return held.run; },
+      listFiles: async () => files,
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: async (_id: string, { after }: { after?: number }) => { if (after === undefined) held.follows++; return page(held.run, held.said); },
+      runUsage: async () => ({ lines: [] }),
+      ...more,
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => { root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Fixer" })); });
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const press = (label: string) => act(async () => {
+      const button = [...document.body.querySelectorAll("button")].filter((b) => b.textContent?.trim() === label).at(-1);
+      expect(button, label).toBeDefined();
+      button!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    await pass(300);
+    return { held, host, pass, press };
+  }
+
+  it("shows the wake's turn by itself, with nobody at the page", async () => {
+    const t = await open(run({ wake: WAKE }));
+    expect(t.host.textContent).toContain("Sleeping");
+    t.held.run = run({ status: "working", state: "working", ended_at: null });
+    await t.pass(10_000);
+    expect(t.host.textContent).toContain("Working");
+    expect(t.host.textContent).not.toContain("Sleeping");
+    expect(t.held.follows).toBeGreaterThan(1);
+  });
+  it("shows a turn that began and ended between two reads", async () => {
+    const t = await open(run({ wake: WAKE }));
+    t.held.said = "The old link is refused.";
+    t.held.run = run({ ended_at: "2026-11-18T06:02:09Z" });
+    await t.pass(10_000);
+    expect(t.host.textContent).toContain("Completed");
+    expect(t.held.follows).toBe(2);
+    const reads = t.held.reads;
+    await t.pass(60_000);
+    expect(t.held.reads, "an ended run is read no more").toBe(reads);
+  });
+  it("a completed run with no wake is not read again", async () => {
+    const t = await open(run());
+    const reads = t.held.reads;
+    await t.pass(60_000);
+    expect(t.held.reads).toBe(reads);
+  });
+  it("a person removes the wake, once it asked", async () => {
+    const deleteTrigger = vi.fn(async () => { t.held.run = run(); return { deleted: true }; });
+    const t = await open(run({ wake: WAKE }), { deleteTrigger });
+    await t.press("Remove wake");
+    expect(deleteTrigger).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Remove this wake?");
+    await t.press("Remove");
+    expect(deleteTrigger).toHaveBeenCalledExactlyOnceWith("t1");
+    expect(t.host.textContent).toContain("Completed");
+    expect(t.host.textContent).not.toContain("Sleeping");
+  });
+  it("a wake that is gone already is no error; one that could not be removed says so and stays", async () => {
+    let answer = new ClientError(404, "not_found", "No such trigger.");
+    const t = await open(run({ wake: WAKE }), { deleteTrigger: async () => { if (answer.status === 404) t.held.run = run(); throw answer; } });
+    answer = new ClientError(403, "forbidden", "Only an editor may remove it.");
+    await t.press("Remove wake"); await t.press("Remove");
+    expect(t.host.textContent).toContain("Only an editor may remove it.");
+    expect(t.host.textContent).toContain("Sleeping");
+    answer = new ClientError(404, "not_found", "No such trigger.");
+    await t.press("Remove wake"); await t.press("Remove");
+    expect(t.host.textContent).toContain("Completed");
+    expect(t.host.textContent).not.toContain("No such trigger.");
+    expect(t.host.textContent).not.toContain("Only an editor may remove it.");
+  });
+});

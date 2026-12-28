@@ -9,57 +9,28 @@ const command = "agentrun:command:12";
 const input = requestId => ({ type: "input", requestId });
 const other = { type: "tool", requestId: command };
 
-for (const outcome of ["placed", "refused"]) {
-  test("an idle steer observes the original promise immediately and is taken once, " + outcome, async () => {
-    const messages = createTurnMessages({});
-    const steering = Promise.withResolvers();
-    const receivers = [];
-    const then = steering.promise.then;
-    steering.promise.then = function (yes, no) {
-      receivers.push(this);
-      return then.call(this, yes, no);
-    };
-    messages.rememberIdle(command, steering.promise);
-    assert.equal(receivers.length, 1);
-    assert.equal(receivers[0], steering.promise);
-    const early = messages.takeIdle();
-    assert.equal(early.requestId, command);
-    assert.equal(messages.takeIdle(), undefined);
-    const seen = [];
-    early.placed.then(value => seen.push(value));
-    if (outcome === "placed") steering.resolve();
-    else steering.reject(new Error("not placed"));
-    queueMicrotask(() => seen.push("one"));
-    await drain();
-    assert.deepEqual(seen, ["one", outcome === "placed"]);
-    assert.equal(messages.takeIdle(), undefined);
-  });
-}
-
-test("a late placement cannot consume a new answer and another claim never sees either", async () => {
-  const one = createTurnMessages({});
-  const two = createTurnMessages({});
-  const first = Promise.withResolvers();
-  one.rememberIdle("first", first.promise);
-  const taken = one.takeIdle();
-  one.rememberIdle("second", Promise.resolve());
-  first.resolve();
-  assert.equal(await taken.placed, true);
-  assert.equal(two.takeIdle(), undefined);
-  assert.equal(one.takeIdle().requestId, "second");
-  assert.equal(one.takeIdle(), undefined);
-});
-
-test("an unconsumed idle steer is replaced, even when its placement finishes last", async () => {
-  const messages = createTurnMessages({});
-  const old = Promise.withResolvers();
-  messages.rememberIdle("old", old.promise);
-  messages.rememberIdle("new", Promise.resolve());
-  old.reject(new Error("old"));
-  const latest = messages.takeIdle();
-  assert.equal(latest.requestId, "new");
-  assert.equal(await latest.placed, true);
-  assert.equal(messages.takeIdle(), undefined);
+test("a question's answer is the person's oldest waiting message, taken once and only as it is sent, never a trigger's or the runner's own", async () => {
+  const live = {};
+  const messages = createTurnMessages(live);
+  const none = createTurnMessages({});
+  const trigger = { requestId: "trigger", commandId: 1, answersNothing: true };
+  const own = { requestId: "own" };
+  messages.afterTurn.push(trigger, own, { requestId: "first", commandId: 2 }, { requestId: "second", commandId: 3 });
+  live.stopped = true;
+  assert.equal(messages.answerHeld({}, root), undefined);
+  assert.equal(messages.afterTurn.length, 4);
+  live.stopped = false;
+  // Looked for twice, taken by neither look: a stop or a cancel finds it where it was.
+  assert.equal(typeof messages.answerHeld({}, root), "function");
+  const first = messages.answerHeld({}, root);
+  assert.equal(messages.afterTurn.length, 4);
+  // There is no session here to send it on.
+  await assert.rejects(async () => first());
+  assert.deepEqual(messages.afterTurn.map((one) => one.requestId), ["trigger", "own", "second"]);
+  await assert.rejects(async () => messages.answerHeld({}, root)());
+  assert.equal(messages.answerHeld({}, root), undefined);
+  assert.deepEqual(messages.afterTurn, [trigger, own]);
+  assert.equal(none.answerHeld({}, root), undefined);
 });
 
 test("a sealed gate defers the steer without reading the error", () => {

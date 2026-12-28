@@ -52,6 +52,8 @@ export type BeforeRequest = (request: {
   /** The node's `budget_usd`, if it set one, and what its session has spent so far: a request whose cost is unknown at
    *  the figure its host held for it (`holdUsd`), and null when one has no such figure. */
   budgetUsd?: number; spentUsd: number | null;
+  /** `spentUsd` counts a request booked at the most it can have cost: a refusal's words say "at most". */
+  spentAtMost?: true;
   /** On a run with allowances (runBooking's `charges`), the part of `spentUsd` each provider charged, by the provider
    *  its runner.request names (`charged_by`); the rest of it names none. Absent: none of it is told apart. */
   spentByUsd?: Readonly<Record<string, number>>;
@@ -63,6 +65,10 @@ export type BeforeRequest = (request: {
   /** The most input tokens this request can be billed for (the body's UTF-8 bytes plus what the provider adds, as the
    *  model proxy measured it), undefined when it was not measured: a budget treats that input as unknown, never 0. */
   inputTokensMax?: number;
+  /** What its input is counted at where the run's records have the bill of the request it grew from (stopBases
+   *  countedInput), never above `inputTokensMax`: for what a host tells the model and keeps back, never for what it admits
+   *  or holds. Absent: count `inputTokensMax`. */
+  inputTokensCounted?: number;
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (ModelRequest.inputTokensCached):
    *  what a budget that prices "expected" prices at the cache-read rate. Absent: none expected. */
   inputTokensCached?: number;
@@ -422,8 +428,9 @@ type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; ho
  *  those this process writes (`learn`). Numbers and ids, never text. */
 function stopBases(records: readonly SessionRecord[]) {
   const asked = new Map<number, SizedRequest>();
-  /** Each answered turn: the input its provider billed and when it was booked, none where it is no bill to go by. */
-  const answers = new Map<number, { billed: number; at: number } | undefined>();
+  /** Each answered turn: the input and output its provider billed and when it was booked, none where it is no bill to go
+   *  by. */
+  const answers = new Map<number, { billed: number; output: number; at: number } | undefined>();
   const numbered = new Map<SessionRecord, number>();
   metersOf(records, numbered);
   const learn = (added: readonly SessionRecord[]) => {
@@ -433,14 +440,55 @@ function stopBases(records: readonly SessionRecord[]) {
         const turn = numbered.get(record) ?? (data.turn as number);
         if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), at: Date.parse(String(data.at)) });
       } else if (record.kind === RUNNER_RECORDS.turn && typeof data.turn === "number" && !answers.has(data.turn)) {
-        const usage = data.usage as { input?: number; cacheRead?: number; cacheWrite?: number } | undefined;
+        const usage = data.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
         const billed = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
         const none = data.rule === STOPPED_RULE || data.stopped === true || data.cut === true || data.free === true || data.givenBack === true || data.unsent === true;
-        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, at: Date.parse(String(data.at)) } : undefined);
+        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
       }
     }
   };
   learn(records);
+  /** The requests earlier processes recorded. */
+  const inherited = [...asked.keys()];
+
+  /** The most output the provider billed for an answer of the session's own that an earlier process recorded, on this
+   *  model, conversation and thread: one of a request with a recorded size, on the turn, with a bill to go by. None where
+   *  the records have none. What a process that has no answer of its own yet knows its model to write (ModelPort.
+   *  outputMost). */
+  const outputMost = (request: { model: unknown; conversation: unknown; thread: unknown }): number | undefined => {
+    let most: number | undefined;
+    for (const turn of inherited) {
+      const e = asked.get(turn)!;
+      const answer = answers.get(turn);
+      if (!answer || !e.size || e.side || e.unanswered || e.host !== undefined || e.model !== request.model || e.conversation !== request.conversation || e.thread !== request.thread) continue;
+      if (Number.isSafeInteger(answer.output) && answer.output > (most ?? 0)) most = answer.output;
+    }
+    return most;
+  };
+
+  /** The last answered and billed request that `request` grew from: of the same model, conversation, thread, side and
+   *  host, with a size of the same kind, before `turn`. None for one that is no answer of the turn and names no
+   *  conversation: it could be any helper's. */
+  const baseOf = (request: Omit<SizedRequest, "at" | "size"> & { size: InputSize }, turn = Infinity) => {
+    if (request.unanswered && request.conversation === undefined) return undefined;
+    let last: { turn: number; n: number; billed: number; at: number } | undefined;
+    for (const [t, e] of asked) {
+      if (t >= turn || e.model !== request.model || e.conversation !== request.conversation || e.host !== request.host || e.side !== request.side) continue;
+      const answer = answers.get(t);
+      if (answer && e.size?.by === request.size.by && e.thread === request.thread && e.unanswered === request.unanswered && (!last || t > last.turn)) last = { turn: t, n: e.size.n, billed: answer.billed, at: answer.at };
+    }
+    return last;
+  };
+
+  /** The input a request about to leave is counted at, from its base's bill: that bill and four times what its recorded
+   *  size grew by, and 4; a size no larger is the bill itself. A size is an estimate in tokens, so four times its growth
+   *  is no less than the bytes added. None with no size or no base. */
+  const countedInput = (request: Omit<SizedRequest, "at" | "size"> & { size: unknown }): number | undefined => {
+    const size = inputSizeOf(request.size);
+    const last = size && baseOf({ ...request, size });
+    if (!last) return undefined;
+    return size.n <= last.n ? last.billed : last.billed + 4 * (size.n - last.n) + 4;
+  };
 
   /** The input a stopped request's own cost counts, or undefined: what its path said stands. */
   const usedInput = (turn: number, ended: Extract<Ended, { end: "stopped" }>, bound: number | undefined, share: number | undefined): InputRead | undefined => {
@@ -452,15 +500,7 @@ function stopBases(records: readonly SessionRecord[]) {
     const earlier = [...asked].filter(([t, e]) => t < turn && e.model === request.model && e.conversation === request.conversation && e.host === request.host && e.side === request.side);
     // Requests an older engine recorded without sizes: the stop counts its bound, as it did then.
     if (earlier.length > 0 && earlier.every(([, e]) => e.size === undefined)) return undefined;
-    // A request that is no answer of the turn and names no conversation could be any helper's: it has no base.
-    const alone = request.unanswered && request.conversation === undefined;
-    let last: { turn: number; n: number; billed: number; at: number } | undefined;
-    if (!alone) {
-      for (const [t, e] of earlier) {
-        const answer = answers.get(t);
-        if (answer && e.size?.by === size.by && e.thread === request.thread && e.unanswered === request.unanswered && (!last || t > last.turn)) last = { turn: t, n: e.size.n, billed: answer.billed, at: answer.at };
-      }
-    }
+    const last = baseOf({ ...request, size }, turn);
     const tokens = counted ? counted.input + (counted.cacheWrite ?? 0) : stoppedInputOf({ size: size.n, bound, ...(last ? { base: last } : {}) });
     if (tokens === undefined) return undefined;
     // A cached part only for a request that grew from its base: what this process expected, else the policy's share
@@ -476,7 +516,7 @@ function stopBases(records: readonly SessionRecord[]) {
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
   };
-  return { learn, usedInput };
+  return { learn, usedInput, countedInput, outputMost };
 }
 
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
@@ -485,6 +525,10 @@ function stopBases(records: readonly SessionRecord[]) {
 export async function modelPortFor(writer: SessionWriter, options: ModelPortOptions): Promise<ModelBooking> {
   return bookingFor(writer, { ...options, records: options.records ?? (await writer.read()) });
 }
+
+/** Whether the spend `records` say counts a request booked at the most it can have cost (turnCostOf's `atMost`), as one
+ *  cut with no answer is. */
+export const countsAtMost = (records: readonly SessionRecord[]): boolean => records.some((r) => r.kind === RUNNER_RECORDS.turn && turnCostOf((r.data ?? {}) as Parameters<typeof turnCostOf>[0]).atMost);
 
 /** What a session's runner records say: the turn of each paid request that left, in order (`turns`), what its host held
  *  for each (`held`), the label of each the host sent beside the harness's own (`hosts`), which were answered, and the
@@ -724,10 +768,16 @@ const handoffDone = (scope: string) => {
 function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records: readonly SessionRecord[] }): ModelBooking {
   const node = { key: options.key, label: options.label ?? options.key, ...(options.executionPath === undefined ? {} : { executionPath: options.executionPath }) };
   const limit = options.maxTurns ?? null;
-  const append = options.append ?? ((records: SessionRecord[]) => writer.append(records));
+  const appendRows = options.append ?? ((records: SessionRecord[]) => writer.append(records));
+  const append = async (records: SessionRecord[]) => {
+    await appendRows(records);
+    if (countsAtMost(records)) spentAtMost = true;
+  };
   const emit = (event: ModelPortEvent) => options.onEvent?.({ ...event, ...node });
   // What this session's records say when it opens (sessionSpendOf).
   const read = sessionSpendOf(options.records);
+  /** The session's spend counts a request booked at the most it can have cost (countsAtMost). */
+  let spentAtMost = countsAtMost(options.records);
   const inherited = read.turns;
   const hosts = read.hosts;
   let turns = inherited.length;
@@ -882,10 +932,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (stopped) throw stopped;
     const pausing = options.draining?.();
     if (pausing) throw pausing;
+    const counted = paid || measured === undefined ? undefined : bases.countedInput({ model, conversation, thread, host, side: side === true, unanswered: unanswered === true, size: inputSize });
     if (limit !== null && turns >= limit) throw end("turn_limit");
     // A host that makes the request wait for room (runBooking) lets it go at its client's abort or the booking's own stop.
     const halted = () => options.stopped?.(host === undefined ? {} : { host }) ?? failed ?? options.draining?.();
-    const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
+    const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, ...(spentAtMost ? { spentAtMost: true as const } : {}), inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(counted === undefined ? {} : { inputTokensCounted: Math.min(counted, measured!) }), ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
       ...(conversation === undefined ? {} : { conversation }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
     if (verdict && "refuse" in verdict) throw end("refused", verdict.refuse, typeof verdict.code === "string" ? verdict.code : undefined);
     const turn = turns + 1;
@@ -893,7 +944,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (reservation) reservations.set(turn, reservation);
     // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
     try {
-      return await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns });
+      const ticket = await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns });
+      return counted === undefined ? ticket : { ...ticket, inputTokensCounted: Math.min(counted, measured!) };
     } catch (error) {
       if (reservation) await settleReservation(turn, 0);
       throw error;
@@ -994,7 +1046,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     return { turn, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(withoutNote ? { noteDropped: true as const } : {}), ...(capCut ? { capCut } : {}) };
   };
   const models: ModelPort = {
-    ...(options.note ? { note: options.note } : {}),
+    outputMost: (model: string, of: { conversation?: string; thread?: string }) => bases.outputMost({ model, conversation: of.conversation, thread: of.thread }),
+    // The note is taken before its request is admitted, so what its input is counted at is read here too.
+    ...(options.note ? { note: (model: string, request?: NoteRequest) => {
+      const counted = request?.inputTokensMax === undefined ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });
+      return options.note!(model, counted === undefined ? request : { ...request, inputTokensCounted: Math.min(counted, request!.inputTokensMax!) });
+    } } : {}),
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
     ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
     ...(options.keySpent ? { keySpent: options.keySpent } : {}),

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { ApiError } from "../dist/errors.js";
 import { Triggers } from "../dist/triggers.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
-import { fakeClock } from "./trigger-support.mjs";
+import { armed, fakeClock } from "./trigger-support.mjs";
 
 const START = new Date(T0).toISOString();
 /** Until `check()` holds, letting the engine's promises and the store's worker run: at most 10 s. */
@@ -15,9 +15,22 @@ async function until(check, what) {
   for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 5))) if (await check()) return;
   assert.fail(`never: ${what}`);
 }
-/** Until the engine's one timer is armed for `at` or sooner: its last turn done, so moving the fake clock to `at` fires it
- *  (a move made before it re-arms fires nothing, and its tick would then wait for a move that never comes). */
-const armed = (clock, at) => until(async () => clock.timer !== null && clock.timer.at <= at, `the timer armed by ${new Date(at).toISOString()}`);
+/** `store`, each firing's settle written at once and answered 50 ms later: the engine still has the firing in hand once a
+ *  test reads what it wrote. */
+const settlesLate = (store) => ({
+  ...store,
+  triggers: new Proxy(store.triggers, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key !== "settle") return value;
+      return async (...args) => {
+        const answer = await value.apply(target, args);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return answer;
+      };
+    },
+  }),
+});
 
 /** The engine on a store with agent-1 and run-1, its deps recording each start and message; `act` answers them. */
 async function engineOn(t, act = {}) {
@@ -98,7 +111,7 @@ test("every failed firing counts toward auto-pause, a thrown error included: fiv
 
 test("a retryable failure is a failed try, no failure in the streak until its firing fails: past the backoff table the firing fails, one failure however many tries it took", async (t) => {
   const { store, open, calls } = await engineOn(t, { start: () => Promise.reject(unavailable()) });
-  const { engine, clock } = open();
+  const { engine, clock } = open(fakeClock(START), settlesLate);
   await engine.start();
   const trigger = await engine.create(runNow());
   await engine.fire(trigger.id, "idem-1");

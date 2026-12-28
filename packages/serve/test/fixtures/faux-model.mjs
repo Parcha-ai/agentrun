@@ -175,8 +175,9 @@ function replyTo(context, faux) {
     const since = context.messages.length - 1 - context.messages.findLastIndex((m) => m.role === "user" && !isReminder(m));
     return since === 0 ? faux.message(faux.toolCall("web_fetch", { url: "http://public.example/" }), { stopReason: "toolUse" }) : faux.message("Fetched again.");
   }
-  // Runs monid's /slow, which holds until it is stopped; then, or on a follow-up (the run stopped), says so.
-  if (first.includes("Run monid's /slow.")) return results === 0 && users.length === 1 ? faux.message(faux.toolCall("monid__faux__slow", { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
+  // Runs monid's /slow, or /used (which bills what it used), each held until it is stopped; then, or on a follow-up (the run stopped), says so.
+  const untilStopped = /Run monid's \/(slow|used)\./.exec(first)?.[1];
+  if (untilStopped) return results === 0 && users.length === 1 ? faux.message(faux.toolCall(`monid__faux__${untilStopped}`, { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
   // Searches the web once for what follows "Search the web for ", then answers with the search's answer.
   if (first.includes("Search the web for ")) {
     const query = first.slice(first.indexOf("Search the web for ") + "Search the web for ".length).replace(/\.$/, "");

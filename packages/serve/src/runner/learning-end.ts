@@ -30,7 +30,7 @@ import { type EntryLike, isMessageRow, isPersonShellRow, rootAnswerRow, type Tim
 import { shownMessage } from "../timeline/timeline.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
-import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult, purgedSinceRead } from "../learn/commit.js";
 import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
 import { repickSiteOf } from "../learn/check.js";
@@ -204,6 +204,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       }
       return runnerSecrets(env, [...(deps.handed ?? []), ...stored, ...pointers.refs.filter((ref) => ref.length >= MIN_SECRET)]);
     },
+    // The merge's own question, over the saves `commit` below gives it.
+    purgedSinceRead: ({ runId, agentId, round: at, base }) => purgedSinceRead(learningOf(deps.store, agentId), { runId, round: at, seed, ...(mustHold ? { mustHold } : {}), ...(base ? { bases: [base] } : {}) }),
     // A draft is checked against the seed the run was laid from (its conflict base: the merge refuses a file main changed
     // since); a workflow the compile turn revised from main's text (`revised`) against the commit its first ask read it
     // at (kept with that ask, so a restart that replays its answer never reads main again).
@@ -954,10 +956,13 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
 }
 
 /** Whether a correction merged into agent `agentId`'s learning after `since`: a time (ms), or a save (`seed`, a run's
- *  start: null, the empty seed before any save). A correction is a run's or a person's save that changed corrections.md,
- *  read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since` (that save itself). */
-export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number | { readonly seed: string | null }): Promise<boolean> {
-  const reached = (save: { readonly at: number; readonly id: string }) => (typeof since === "number" ? save.at <= since : save.id === since.seed);
+ *  start: null, the empty seed before any save), or a save's `version`, which finds its place in the saves' order also
+ *  once a purge hid that save (0: before any save). A correction is a run's or a person's save that changed
+ *  corrections.md, read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since` (that save
+ *  itself). */
+export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number | { readonly seed: string | null } | { readonly version: number }): Promise<boolean> {
+  const reached = (save: { readonly at: number; readonly id: string; readonly version: number }) =>
+    typeof since === "number" ? save.at <= since : "version" in since ? save.version <= since.version : save.id === since.seed;
   for (let before: number | undefined; ;) {
     const { saves, more } = await store.learning.saves(agentId, { limit: CORRECTED_SAVES, ...(before !== undefined ? { before } : {}) });
     for (const save of saves) {

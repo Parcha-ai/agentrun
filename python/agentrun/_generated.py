@@ -209,6 +209,8 @@ __all__ = [
     "CreateTriggerResponseDisabled3",
     "CreateTriggerResponseDisabled4",
     "CreateTriggerResponseDisabled5",
+    "CreateTriggerResponseDisabled6",
+    "CreateTriggerResponseDisabled7",
     "CreateTriggerResponseLastCheck",
     "CreateTriggerResponseLastFiring",
     "CreateTriggerResponseLastFiringError",
@@ -247,6 +249,7 @@ __all__ = [
     "CreateTriggerResponseTarget1LimitsAllowancesItem",
     "CreateTriggerResponseTarget2",
     "CreateTriggerResponseTarget2Input",
+    "CreateTriggerResponseTarget2Wake",
     "Definition",
     "DefinitionCliLearning",
     "DefinitionComputer",
@@ -291,6 +294,7 @@ __all__ = [
     "DefinitionInputToolSettingsPhone",
     "DefinitionInputToolSettingsRead",
     "DefinitionInputToolSettingsSubagent",
+    "DefinitionInputToolSettingsWake",
     "DefinitionInputToolSettingsWebFetch",
     "DefinitionInputToolSettingsWebSave",
     "DefinitionInputToolSettingsWebSearch",
@@ -329,6 +333,7 @@ __all__ = [
     "DefinitionToolSettingsPhone",
     "DefinitionToolSettingsRead",
     "DefinitionToolSettingsSubagent",
+    "DefinitionToolSettingsWake",
     "DefinitionToolSettingsWebFetch",
     "DefinitionToolSettingsWebSave",
     "DefinitionToolSettingsWebSearch",
@@ -705,6 +710,8 @@ __all__ = [
     "GetTriggerResponseDisabled3",
     "GetTriggerResponseDisabled4",
     "GetTriggerResponseDisabled5",
+    "GetTriggerResponseDisabled6",
+    "GetTriggerResponseDisabled7",
     "GetTriggerResponseLastCheck",
     "GetTriggerResponseLastFiring",
     "GetTriggerResponseLastFiringError",
@@ -743,6 +750,7 @@ __all__ = [
     "GetTriggerResponseTarget1LimitsAllowancesItem",
     "GetTriggerResponseTarget2",
     "GetTriggerResponseTarget2Input",
+    "GetTriggerResponseTarget2Wake",
     "GetUsageResponse",
     "GetWebhookResponse",
     "GetWebhookResponseObject1",
@@ -1057,6 +1065,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemDisabled3",
     "ListTriggersResponseTriggersItemDisabled4",
     "ListTriggersResponseTriggersItemDisabled5",
+    "ListTriggersResponseTriggersItemDisabled6",
+    "ListTriggersResponseTriggersItemDisabled7",
     "ListTriggersResponseTriggersItemLastCheck",
     "ListTriggersResponseTriggersItemLastFiring",
     "ListTriggersResponseTriggersItemLastFiringError",
@@ -1095,6 +1105,7 @@ __all__ = [
     "ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem",
     "ListTriggersResponseTriggersItemTarget2",
     "ListTriggersResponseTriggersItemTarget2Input",
+    "ListTriggersResponseTriggersItemTarget2Wake",
     "ListWebhookDeliveriesResponse",
     "ListWebhookDeliveriesResponseAttemptsItem",
     "ListWorkspaceDiskFilesResponse",
@@ -1177,6 +1188,7 @@ __all__ = [
     "PutToolSettingsBodyPhone",
     "PutToolSettingsBodyRead",
     "PutToolSettingsBodySubagent",
+    "PutToolSettingsBodyWake",
     "PutToolSettingsBodyWebFetch",
     "PutToolSettingsBodyWebSave",
     "PutToolSettingsBodyWebSearch",
@@ -1422,12 +1434,16 @@ __all__ = [
     "RunSummarySdk2Usage",
     "RunSummarySdkUsage",
     "RunSummaryTrigger",
+    "RunSummaryWake",
+    "RunSummaryWakeMissed",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
     "RunWaiting",
+    "RunWake",
+    "RunWakeMissed",
     "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -1698,6 +1714,8 @@ __all__ = [
     "UpdateTriggerResponseDisabled3",
     "UpdateTriggerResponseDisabled4",
     "UpdateTriggerResponseDisabled5",
+    "UpdateTriggerResponseDisabled6",
+    "UpdateTriggerResponseDisabled7",
     "UpdateTriggerResponseLastCheck",
     "UpdateTriggerResponseLastFiring",
     "UpdateTriggerResponseLastFiringError",
@@ -1736,6 +1754,7 @@ __all__ = [
     "UpdateTriggerResponseTarget1LimitsAllowancesItem",
     "UpdateTriggerResponseTarget2",
     "UpdateTriggerResponseTarget2Input",
+    "UpdateTriggerResponseTarget2Wake",
     "UploadFileResponse",
     "Usage",
     "UsageAccount",
@@ -2060,6 +2079,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     email_send: DefinitionToolSettingsEmailSend
     email_file: DefinitionToolSettingsEmailFile
     calendar_events: DefinitionToolSettingsCalendarEvents
+    wake: DefinitionToolSettingsWake
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2139,6 +2159,10 @@ class DefinitionToolSettingsEmailFile(TypedDict, total=False):
 
 
 class DefinitionToolSettingsCalendarEvents(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionToolSettingsWake(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -2609,6 +2633,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     email_send: DefinitionInputToolSettingsEmailSend
     email_file: DefinitionInputToolSettingsEmailFile
     calendar_events: DefinitionInputToolSettingsCalendarEvents
+    wake: DefinitionInputToolSettingsWake
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2688,6 +2713,10 @@ class DefinitionInputToolSettingsEmailFile(TypedDict, total=False):
 
 
 class DefinitionInputToolSettingsCalendarEvents(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionInputToolSettingsWake(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -3977,6 +4006,8 @@ class _RunSummaryRequired(TypedDict):
 
 class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
+    wake: RunSummaryWake
+    wake_missed: RunSummaryWakeMissed
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4083,6 +4114,17 @@ class CostPlan(TypedDict):
     requests: int
     tokens: int
     on: Literal["chatgpt", "claude_code"]
+
+
+class RunSummaryWake(TypedDict):
+    trigger_id: str
+    why: str
+    at: str | None
+
+
+class RunSummaryWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -4299,7 +4341,7 @@ class PersonAction(TypedDict):
 
 
 class _RunErrorDetailsRequired(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "rate_limited", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "internal"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "rate_limited", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "internal"]
 
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
@@ -4925,6 +4967,7 @@ class _CallHeldComputerBodyRequired(TypedDict):
 
 class CallHeldComputerBody(_CallHeldComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallHeldComputerResponse: TypeAlias = "CallHeldComputerResponseObject1 | CallHeldComputerResponseObject2"
@@ -7967,6 +8010,8 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    wake: RunWake
+    wake_missed: RunWakeMissed
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8215,6 +8260,17 @@ class RunPlanLimit(_RunPlanLimitRequired, total=False):
     limit: str
     used_percent: float
     resets_at: str
+
+
+class RunWake(TypedDict):
+    trigger_id: str
+    why: str
+    at: str | None
+
+
+class RunWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
@@ -10297,6 +10353,7 @@ class _CallRunComputerBodyRequired(TypedDict):
 
 class CallRunComputerBody(_CallRunComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallRunComputerResponse: TypeAlias = "CallRunComputerResponseObject1 | CallRunComputerResponseObject2"
@@ -11276,8 +11333,10 @@ class TimelineRow(_TimelineRowRequired, total=False):
     sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
+    interrupted: Literal[True]
+    reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -11569,7 +11628,7 @@ class GetRunUsageResponseBrowserSends(TypedDict):
     refused: int
 
 
-class GetRunUsageResponseComputerIntervalsItem(TypedDict):
+class _GetRunUsageResponseComputerIntervalsItemRequired(TypedDict):
     provider: str
     provider_id: str
     kind: str | None
@@ -11583,6 +11642,10 @@ class GetRunUsageResponseComputerIntervalsItem(TypedDict):
     booked_seconds: float
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseComputerIntervalsItem(_GetRunUsageResponseComputerIntervalsItemRequired, total=False):
+    connected_at: str | None
 
 
 class GetRunUsageResponseComputerIntervalsItemGpu(TypedDict):
@@ -11850,6 +11913,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     message_check: bool
     run_onepassword: bool
+    empty_run_secrets: bool
     github_operator: bool
     model_login: bool
     model_login_move: bool
@@ -11871,6 +11935,7 @@ class Features(_FeaturesRequired, total=False):
     harness_keys: FeaturesHarnessKeys
     mcp_client: FeaturesMcpClient
     tool_permissions: bool
+    sealed_computer_calls: bool
     push_devices: bool
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
@@ -11912,6 +11977,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     files: bool
+    durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool
@@ -13452,6 +13518,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     email_send: PutToolSettingsBodyEmailSend
     email_file: PutToolSettingsBodyEmailFile
     calendar_events: PutToolSettingsBodyCalendarEvents
+    wake: PutToolSettingsBodyWake
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -13523,6 +13590,10 @@ class PutToolSettingsBodyEmailFile(TypedDict, total=False):
 
 
 class PutToolSettingsBodyCalendarEvents(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyWake(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -13858,7 +13929,7 @@ class _CreateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | None
+    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | CreateTriggerResponseDisabled6 | CreateTriggerResponseDisabled7 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -14099,40 +14170,64 @@ class CreateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class CreateTriggerResponseTarget2(TypedDict):
+class _CreateTriggerResponseTarget2Required(TypedDict):
     kind: Literal["message_run"]
     run_id: str
     input: CreateTriggerResponseTarget2Input
+
+
+class CreateTriggerResponseTarget2(_CreateTriggerResponseTarget2Required, total=False):
+    wake: CreateTriggerResponseTarget2Wake
 
 
 class CreateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
+class _CreateTriggerResponseTarget2WakeRequired(TypedDict):
+    by: Literal["run"]
+    reason: str
+
+
+class CreateTriggerResponseTarget2Wake(_CreateTriggerResponseTarget2WakeRequired, total=False):
+    until: str
+
+
 class CreateTriggerResponseDisabled1(TypedDict):
+    at: str
+    reason: Literal["wake_rests"]
+    detail: str
+
+
+class CreateTriggerResponseDisabled2(TypedDict):
+    at: str
+    reason: Literal["turned_off_by_person"]
+
+
+class CreateTriggerResponseDisabled3(TypedDict):
     at: str
     reason: Literal["auto_paused"]
 
 
-class CreateTriggerResponseDisabled2(TypedDict):
+class CreateTriggerResponseDisabled4(TypedDict):
     at: str
     reason: Literal["source_unreadable"]
     detail: str
 
 
-class CreateTriggerResponseDisabled3(TypedDict):
+class CreateTriggerResponseDisabled5(TypedDict):
     at: str
     reason: Literal["agent_archived"]
     detail: str
 
 
-class CreateTriggerResponseDisabled4(TypedDict):
+class CreateTriggerResponseDisabled6(TypedDict):
     at: str
     reason: Literal["connection_lost"]
     detail: str
 
 
-class CreateTriggerResponseDisabled5(TypedDict):
+class CreateTriggerResponseDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
     detail: str
@@ -14242,7 +14337,7 @@ class _GetTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | None
+    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | GetTriggerResponseDisabled6 | GetTriggerResponseDisabled7 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -14481,40 +14576,64 @@ class GetTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class GetTriggerResponseTarget2(TypedDict):
+class _GetTriggerResponseTarget2Required(TypedDict):
     kind: Literal["message_run"]
     run_id: str
     input: GetTriggerResponseTarget2Input
+
+
+class GetTriggerResponseTarget2(_GetTriggerResponseTarget2Required, total=False):
+    wake: GetTriggerResponseTarget2Wake
 
 
 class GetTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
+class _GetTriggerResponseTarget2WakeRequired(TypedDict):
+    by: Literal["run"]
+    reason: str
+
+
+class GetTriggerResponseTarget2Wake(_GetTriggerResponseTarget2WakeRequired, total=False):
+    until: str
+
+
 class GetTriggerResponseDisabled1(TypedDict):
+    at: str
+    reason: Literal["wake_rests"]
+    detail: str
+
+
+class GetTriggerResponseDisabled2(TypedDict):
+    at: str
+    reason: Literal["turned_off_by_person"]
+
+
+class GetTriggerResponseDisabled3(TypedDict):
     at: str
     reason: Literal["auto_paused"]
 
 
-class GetTriggerResponseDisabled2(TypedDict):
+class GetTriggerResponseDisabled4(TypedDict):
     at: str
     reason: Literal["source_unreadable"]
     detail: str
 
 
-class GetTriggerResponseDisabled3(TypedDict):
+class GetTriggerResponseDisabled5(TypedDict):
     at: str
     reason: Literal["agent_archived"]
     detail: str
 
 
-class GetTriggerResponseDisabled4(TypedDict):
+class GetTriggerResponseDisabled6(TypedDict):
     at: str
     reason: Literal["connection_lost"]
     detail: str
 
 
-class GetTriggerResponseDisabled5(TypedDict):
+class GetTriggerResponseDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
     detail: str
@@ -14564,7 +14683,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | None
+    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | ListTriggersResponseTriggersItemDisabled6 | ListTriggersResponseTriggersItemDisabled7 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -14803,40 +14922,64 @@ class ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class ListTriggersResponseTriggersItemTarget2(TypedDict):
+class _ListTriggersResponseTriggersItemTarget2Required(TypedDict):
     kind: Literal["message_run"]
     run_id: str
     input: ListTriggersResponseTriggersItemTarget2Input
+
+
+class ListTriggersResponseTriggersItemTarget2(_ListTriggersResponseTriggersItemTarget2Required, total=False):
+    wake: ListTriggersResponseTriggersItemTarget2Wake
 
 
 class ListTriggersResponseTriggersItemTarget2Input(TypedDict):
     content: str
 
 
+class _ListTriggersResponseTriggersItemTarget2WakeRequired(TypedDict):
+    by: Literal["run"]
+    reason: str
+
+
+class ListTriggersResponseTriggersItemTarget2Wake(_ListTriggersResponseTriggersItemTarget2WakeRequired, total=False):
+    until: str
+
+
 class ListTriggersResponseTriggersItemDisabled1(TypedDict):
+    at: str
+    reason: Literal["wake_rests"]
+    detail: str
+
+
+class ListTriggersResponseTriggersItemDisabled2(TypedDict):
+    at: str
+    reason: Literal["turned_off_by_person"]
+
+
+class ListTriggersResponseTriggersItemDisabled3(TypedDict):
     at: str
     reason: Literal["auto_paused"]
 
 
-class ListTriggersResponseTriggersItemDisabled2(TypedDict):
+class ListTriggersResponseTriggersItemDisabled4(TypedDict):
     at: str
     reason: Literal["source_unreadable"]
     detail: str
 
 
-class ListTriggersResponseTriggersItemDisabled3(TypedDict):
+class ListTriggersResponseTriggersItemDisabled5(TypedDict):
     at: str
     reason: Literal["agent_archived"]
     detail: str
 
 
-class ListTriggersResponseTriggersItemDisabled4(TypedDict):
+class ListTriggersResponseTriggersItemDisabled6(TypedDict):
     at: str
     reason: Literal["connection_lost"]
     detail: str
 
 
-class ListTriggersResponseTriggersItemDisabled5(TypedDict):
+class ListTriggersResponseTriggersItemDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
     detail: str
@@ -14873,8 +15016,12 @@ class ListTriggersResponseTriggersItemLastCheck(TypedDict):
     message: str
 
 
-class ReleaseTriggerFiringBody(TypedDict):
+class _ReleaseTriggerFiringBodyRequired(TypedDict):
     error: str
+
+
+class ReleaseTriggerFiringBody(_ReleaseTriggerFiringBodyRequired, total=False):
+    reason: Literal["failed", "cancelled"]
 
 
 class _ReleaseTriggerFiringResponseRequired(TypedDict):
@@ -15176,7 +15323,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | None
+    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | UpdateTriggerResponseDisabled6 | UpdateTriggerResponseDisabled7 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -15416,40 +15563,64 @@ class UpdateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class UpdateTriggerResponseTarget2(TypedDict):
+class _UpdateTriggerResponseTarget2Required(TypedDict):
     kind: Literal["message_run"]
     run_id: str
     input: UpdateTriggerResponseTarget2Input
+
+
+class UpdateTriggerResponseTarget2(_UpdateTriggerResponseTarget2Required, total=False):
+    wake: UpdateTriggerResponseTarget2Wake
 
 
 class UpdateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
+class _UpdateTriggerResponseTarget2WakeRequired(TypedDict):
+    by: Literal["run"]
+    reason: str
+
+
+class UpdateTriggerResponseTarget2Wake(_UpdateTriggerResponseTarget2WakeRequired, total=False):
+    until: str
+
+
 class UpdateTriggerResponseDisabled1(TypedDict):
+    at: str
+    reason: Literal["wake_rests"]
+    detail: str
+
+
+class UpdateTriggerResponseDisabled2(TypedDict):
+    at: str
+    reason: Literal["turned_off_by_person"]
+
+
+class UpdateTriggerResponseDisabled3(TypedDict):
     at: str
     reason: Literal["auto_paused"]
 
 
-class UpdateTriggerResponseDisabled2(TypedDict):
+class UpdateTriggerResponseDisabled4(TypedDict):
     at: str
     reason: Literal["source_unreadable"]
     detail: str
 
 
-class UpdateTriggerResponseDisabled3(TypedDict):
+class UpdateTriggerResponseDisabled5(TypedDict):
     at: str
     reason: Literal["agent_archived"]
     detail: str
 
 
-class UpdateTriggerResponseDisabled4(TypedDict):
+class UpdateTriggerResponseDisabled6(TypedDict):
     at: str
     reason: Literal["connection_lost"]
     detail: str
 
 
-class UpdateTriggerResponseDisabled5(TypedDict):
+class UpdateTriggerResponseDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
     detail: str

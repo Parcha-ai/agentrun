@@ -1180,10 +1180,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
             // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
-            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more.
+            // else, and goes on: a joined terminal is told each time, the run's timeline of a failure alone, and the turn ends
+            // once the CLI tries no more.
             if (m.type === 'system' && m.subtype === 'status') {
               const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
-              if (summary === 'success') failedSummaries = 0;
+              if (summary === 'success') {
+                failedSummaries = 0;
+                if (!ctx.signal.aborted) options.attach?.said(SUMMARISED);
+              }
               // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
               else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
                 const over = ++failedSummaries >= SUMMARY_TRIES;
@@ -1388,7 +1392,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           if (!input.closed) input.end();
           q.close();
           const p = proc as SessionProcess | undefined;
-          if (p?.alive()) await Promise.race([p.exited, new Promise((r) => setTimeout(r, 2000))]);
+          if (p?.alive()) await atMost(p.exited, 2000);
         }
       } finally {
         ctx.signal.removeEventListener('abort', stop);
@@ -1412,6 +1416,9 @@ export class LoginRestart extends Restart {}
 
 /** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
 const SUMMARY_TRIES = 3;
+
+/** What a joined terminal reads when the CLI summarised the conversation. */
+const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
 
 /** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
  *  turn ends here. */
@@ -1480,13 +1487,15 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
 
 /**
  * The harness's recovery note, as the resuming drive's system prompt carries it, or undefined with no turn to recover:
- * only the harness's own words. Each tool call of the cut-off turn by its name, its id and its status, and never its
- * input, output or error text: those can hold what a file or a web page said, and the system prompt would give that the
- * harness's authority. Nor do they go in the user's turn, which would give it the user's.
- * `shown`: the tool uses whose result the transcript holds. A completed or failed call among them is told as in the
- * conversation, never as not shown: told so, the model runs it again (a call parked for approval, then run once on the
- * resume, was). A call made inside one (`<tool_use id>/<key>`: codemode, tools_call) is told as done inside a call whose
- * output is there, never that its own result is: a script returns what it chooses, not each call's result.
+ * only the harness's own words. A tool call of the cut-off turn is named by its name, its id and its status, and never by
+ * its input, output or error text: those can hold what a file or a web page said, and the system prompt would give that
+ * the harness's authority. Nor do they go in the user's turn, which would give it the user's.
+ * `shown`: the tool uses whose result the transcript holds. The conversation says how those ended, so they are only
+ * counted: every request until the turn ends carries this note, and a line for each would grow with the turn. They are
+ * told as in the conversation, never as not shown: told so, the model runs one again (a call parked for approval, then
+ * run once on the resume, was). The completed calls made inside one (`<tool_use id>/<key>`: codemode, tools_call) are
+ * counted too, as done inside calls whose output is there, never that their own results are: a script returns what it
+ * chooses, not each call's result. One that failed there keeps its line, as the script may not have said so.
  * `theirs`: the calls of sub-agents (children.ts), left out.
  */
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), theirs: ReadonlySet<string> = new Set()): string | undefined {
@@ -1496,7 +1505,6 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   const done = (c: (typeof note.calls)[number]) => c.status === 'completed' || c.status === 'failed';
   const own = (c: (typeof note.calls)[number]) => done(c) && shown.has(c.callId);
   const inside = (c: (typeof note.calls)[number]) => done(c) && !own(c) && c.callId.includes('/') && shown.has(c.callId.split('/')[0]!);
-  const carried = (c: (typeof note.calls)[number]) => own(c) || inside(c);
   const lines = [
     'The harness, not the user, adds this about the turn before this one:',
     '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
@@ -1504,28 +1512,24 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   ];
   if (note.calls.length === 0) lines.push('No tool call had started in that turn.');
   else {
-    lines.push('What the log records about the tool calls since that turn began (none was run again):');
-    for (const c of note.calls) lines.push(`- ${c.name}, call ${c.callId}: ${own(c) ? RECOVERY_SHOWN[c.status as 'completed' | 'failed'] : inside(c) ? RECOVERY_INSIDE[c.status as 'completed' | 'failed'](c.callId.split('/')[0]!) : RECOVERY_STATUS[c.status]}`);
-    const unshown = note.calls.filter((c) => !carried(c)).length;
-    if (unshown === note.calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
-    else if (unshown > 0) lines.push('', 'The output of the other calls is not shown here. Check the actual state before relying on it.');
+    const kept = note.calls.filter(own).length;
+    const nested = note.calls.filter((c) => inside(c) && c.status === 'completed').length;
+    const listed = note.calls.filter((c) => !own(c) && !(inside(c) && c.status === 'completed'));
+    if (kept) lines.push(`${counted(kept)} of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again.`);
+    if (nested) lines.push(`${counted(nested)} completed inside a call whose output is in the conversation above (it may not include each one's result). What was done there is done: do not run it again.`);
+    if (listed.length) {
+      if (kept || nested) lines.push('');
+      lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
+      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : RECOVERY_STATUS[c.status]}`);
+      if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
+    }
   }
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
 
-/** What the note says of a call whose outcome the conversation holds: where it is, so the model reads it there. */
-const RECOVERY_SHOWN = {
-  completed: 'completed. Its result is in the conversation above: use it, do not run the call again.',
-  failed: 'failed. Its error is in the conversation above.',
-} as const;
-
-/** What the note says of a call made inside a call whose output the conversation holds: the outer call's output is there,
- *  which shows what its script chose to return, not necessarily this call's result. */
-const RECOVERY_INSIDE = {
-  completed: (outer: string) => `completed inside call ${outer}, whose output is in the conversation above (it may not include this call's result). Its effect is done: do not run it again.`,
-  failed: (outer: string) => `failed inside call ${outer}, whose output is in the conversation above.`,
-} as const;
+/** A count of calls, as a sentence of the note begins. */
+const counted = (n: number): string => (n === 1 ? '1 tool call' : `${n} tool calls`);
 
 /** What the note says of a call in each status the log can give it (the shared note's words, harness-process 010). */
 const RECOVERY_STATUS: Record<NonNullable<ReturnType<typeof recoveryNote>>['calls'][number]['status'], string> = {
@@ -1611,13 +1615,20 @@ function errorResult(text: string) {
   return { content: [{ type: 'text' as const, text }], isError: true };
 }
 
+/** What `promise` answers, or 'timeout' once `ms` passed. The timer is cleared as soon as either is in. */
+function atMost<T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'timeout'>((ok) => (timer = setTimeout(() => ok('timeout'), ms)));
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 /** Read the iterator to its end (or until `ms` passed). */
 async function drain(it: AsyncIterator<unknown>, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
   for (;;) {
     const left = deadline - Date.now();
     if (left <= 0) return;
-    const r = await Promise.race([it.next().catch(() => ({ done: true as const, value: undefined })), new Promise<'timeout'>((ok) => setTimeout(() => ok('timeout'), left))]);
+    const r = await atMost(it.next().catch(() => ({ done: true as const, value: undefined })), left);
     if (r === 'timeout' || r.done) return;
   }
 }

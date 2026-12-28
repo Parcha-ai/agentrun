@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, ChildTurns, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
@@ -496,14 +496,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const tools: HostTool[] = skills.length ? [...spec.tools, hostedTool(io, readSkillFileTool(join(dir, "plugin", "skills"), skills.map((skill) => ({ name: skill.name, files: Object.keys(skill.files) }))))] : spec.tools;
 
       const calls = new CallsInFlight();
-      // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
-      // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
+      // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's bound).
       // The pinned CLI works in 200K tokens on Opus 4.6 and Sonnet 4.6, whatever it is told: so are their results held.
       const window = spec.contextWindow ?? options.contextWindow;
       const contextWindow = window && /claude-(?:opus|sonnet)-4[.-]6\b/.test(modelFor(spec)) ? Math.min(window, 200_000) : window;
-      // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
+      // The CLI summarises by itself and gives up when it must do so again and again: on a window up to 200,000 a turn's
+      // results together take a part of what is left, which the proxy reads from each answer. A larger one needs no such bound.
       const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
-      const budget = windowBudget(contextWindow, spec.system, share);
+      const budget = share < 1 ? windowBudget(contextWindow, spec.system, share) : eachResultBudget(contextWindow);
       // A sub-agent summarises and gives up as the main conversation does, on the same window (env.ts contextWindow).
       const childTurns = options.subagents && share < 1 ? new ChildTurns(share) : undefined;
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
@@ -744,6 +744,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       let opening: Promise<void> | undefined;
+      /** The stopped turn's calls with no answer, its sub-agents' too, answered as stopped in the CLI's transcript. */
+      const answerStopped = async (transcript: JournalSessionStore) => {
+        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+      };
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
@@ -861,9 +865,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
-          if (options.stopped) for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+          if (options.stopped) await answerStopped(transcript);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
+          await ready();
+          await answerStopped(new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() }));
         },
         async turnEnd() {
           if (session.running) return session.running;

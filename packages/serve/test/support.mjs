@@ -474,8 +474,10 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // A test's harness table reaches the runner with or without the faux model (fauxEnvOf hands it either way): a CLI
   // harness's run on a gateway or a vendor's fake runs on the table's harness, never on the real CLI.
   // `fauxVendorApi` (a test's): the module whose default export is the fetch the runner's own sign-in calls to a vendor
-  // (a context or profile made at a launch, tools.ts) go through; the check fakes (fauxBrowserbase, fauxKernel) are the server's.
-  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}), ...envWith };
+  // (a context or profile made at a launch, tools.ts) go through; when a test hands only a server check fake
+  // (`fauxBrowserbase`, `fauxKernel`), the runner gets it too so signed-in runs use the same stand-in vendor.
+  const vendorApi = fauxVendorApi ?? switches.fauxBrowserbase ?? switches.fauxKernel;
+  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(vendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(vendorApi) } : {}), ...envWith };
   let seal;
   try {
     seal = await bootSealKey(store, data, { role: "runner" });

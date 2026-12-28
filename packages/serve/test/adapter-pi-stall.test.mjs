@@ -19,7 +19,7 @@ const STALL_MS = 1_000;
 /** How long a run is given to end before the case reads it as still running: well past one bound, far short of a retry's. */
 const ENDS_WITHIN_MS = 60_000;
 /** The proxy's words for a request it stopped at the bound (the kernel's stalledWords). */
-const WORDS = "the model sent nothing for 1 s, so the request was stopped";
+const WORDS = "the model sent nothing for 1 s, so the request was stopped. Try again in a few minutes";
 
 const sse = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 /** A provider that takes each request and then sends nothing, ever: `headers` true, its 200 and its first event first;

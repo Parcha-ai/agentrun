@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { COMPUTER_OP_TOOL, COMPUTER_OPS } from "@parcha/agentrun-kernel/kernel";
 import { localWorkspace, runTools } from "../dist/workspace/index.js";
@@ -30,11 +30,21 @@ const PATH = { path: "/workspace/notes.txt" };
  *  opened on neither, as it reads its config from the user's home. */
 const GUI_REACH = "Input ops on a computer with a terminal app or a GUI file manager, and apps.open with a URL or a path, can do what a shell or the file ops do, whatever bash's, read's or write's setting; where write is granted, apps.open can do what a shell does even with no URL or path, since an app reads its config from the user's home.";
 
+/** The stores the gates of one test share, by the `approvers` set in them. A gate reads its store again at each call, so
+ *  the stores stay open until the test's end: a pair for each gate held up to 71 of Postgres' connections at once. */
+const pairs = new Map();
+beforeEach(() => pairs.clear());
+const pairWith = async (approvers) => {
+  const pair = await stores({ runners: 1 });
+  if (approvers !== undefined) await pair.server.settings.put("approvers", { approvers });
+  return pair;
+};
+
 /** The run's gate for an agent on a desktop; `tools` null: the agent names no tools list at all; `approvers` false: no
  *  one can approve an ask on this server. */
 const gateOf = async ({ tools = ["read", "write"], toolSettings = {}, shell = "none", approvals = "ask", approvers } = {}) => {
-  const { server, runners } = await stores({ runners: 1 });
-  if (approvers !== undefined) await server.settings.put("approvers", { approvers });
+  if (!pairs.has(approvers)) pairs.set(approvers, await pairWith(approvers));
+  const { runners } = pairs.get(approvers);
   return adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals, computer: { kind: "desktop", provider: "faux-desktop" }, ...(tools === null ? {} : { tools }), toolSettings } }, root(), shell, { facts: undefined });
 };
 

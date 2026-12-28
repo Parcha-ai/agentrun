@@ -11,7 +11,10 @@ import { agent, serve } from "./support.mjs";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
 import { suggestionsFor } from "./fixtures/faux-scout.mjs";
 import { fakeClock, schedule, until } from "./trigger-support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
+const { lateReads } = await import("../dist/late-reads.js");
+const { WITHHELD_TITLE } = await import("../dist/run-view.js");
 const { redacted, redactedAnswer, redactedCall, withheldWhole, heldNumber } = await import("../dist/key-refusal.js");
 const { cutRowsOffLoop, memoryNow, ROW_CUT_INLINE_CHARS, ROW_CUT_MOST_CHARS, ROW_CUT_THREAD_CHARS, rowCutBudget, rowCutMemory, rowCutsSent } = await import("../dist/row-cut-pool.js");
 const { listingOverStore, momentOverStore, runViewOverStore, viewOverStore } = await import("../dist/store-view.js");
@@ -323,6 +326,41 @@ async function completeWith(store, id, answer, endedAt = Date.now()) {
   await journal.close();
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Read.", costUsd: 0.01, endedAt });
 }
+
+async function noticeRun(t, log) {
+  const hook = await receiver(t);
+  const { api, store, stop } = await serve(t, { ...PRIVATE_OK, runner: false, listerIdleMs: Infinity, log });
+  assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  assert.equal((await api("POST", "/agents", agent("reader"))).status, 201);
+  const id = (await api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
+  const titles = async () => {
+    await hook.when(1);
+    await stop();
+    return ofType(hook.got, "run.ended").map((post) => JSON.parse(post.body).data.title);
+  };
+  return { store, id, titles };
+}
+
+test("an end notice reads the summary again and sends the run's title once", async (t) => {
+  const { ms } = rowCutBudget;
+  const { againMs } = lateReads;
+  t.after(() => { rowCutBudget.ms = ms; lateReads.againMs = againMs; });
+  const { store, id, titles } = await noticeRun(t, (line) => {
+    if (line.includes("condition=run_notice_unread")) rowCutBudget.ms = ms;
+  });
+  lateReads.againMs = 0;
+  rowCutBudget.ms = 0;
+  await completeWith(store, id, prose(4 * ROW_CUT_INLINE_CHARS));
+  assert.deepEqual(await titles(), ["Read the notes."]);
+  assert.equal(rowCutBudget.ms, ms, "the first summary could not be served");
+});
+
+test("an end notice still withholds the title when the run's sign-in cannot be read", async (t) => {
+  const { store, id, titles } = await noticeRun(t);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
+  await store.runs.update(claim, { signInHanded: ["f".repeat(64)], state: "ended", outcome: "completed", endedAt: Date.now() });
+  assert.deepEqual(await titles(), [WITHHELD_TITLE]);
+});
 
 test("over HTTP with every cut refused: a start, a start sent again and a message are answered, the message written once; the run's read and its timeline are 503, and the next reads are whole", { timeout: 120_000 }, async (t) => {
   const { ms } = rowCutBudget;

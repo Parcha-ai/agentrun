@@ -176,7 +176,7 @@ export async function grokAgentHost(pid: number, rt: string, script: string, wai
   return undefined;
 }
 
-export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes">, Omit<GrokProxyOptions, "log" | "caller"> {
+export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes" | "turnShare">, Omit<GrokProxyOptions, "log" | "caller"> {
   /** The grok binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Grok
    *  process, and it is never run for the check. */
   binary: string;
@@ -197,7 +197,7 @@ async function refuseWritable(rt: string): Promise<void> {
 /** Grok Build as a harness adapter (id `grok`): its pinned binary and runtime checked, its recipe for the run's model,
  *  and a Messages model proxy of its own for each Grok process, on the session's booking, admitting its agent host. */
 export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
-  const { binary, runtime, contextWindow, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
+  const { binary, runtime, contextWindow, model, provider, price, maxOutputTokens, stepFailingMs, fetch, ...rest } = options;
   const release = GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
   if (!release?.runtime || !acpPlatform()) throw unpinned("Grok Build", GROK_PIN.version);
   verifyPinnedBinary(binary, release.sha256);
@@ -207,6 +207,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     ...rest,
     ...(contextWindow ? { contextWindow } : {}),
     resultMaxBytes: RESULT_MAX_BYTES,
+    turnShare: false,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command, start) => {
@@ -216,6 +217,6 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
       await refuseWritable(rt);
       await placeGrokSessions(start.home, start.work, recipe.env!.GROK_AGENT!, start.signal);
     },
-    proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
+    proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(stepFailingMs === undefined ? {} : { stepFailingMs }), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });
 }

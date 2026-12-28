@@ -452,16 +452,20 @@ export function createIdempotency({
     if (turnAction && !key) throw new ApiError("bad_request", "A turn command requires an Idempotency-Key.");
     const answer = (body.expect_mode === undefined || body.expect_mode === "answer") && body.question_asked_at !== undefined;
     const guarded = answer || body.expect_mode === "steer" || body.follow_up_after !== undefined;
+    // A message that names after_message_id (null: none yet) can be looked up too (durable_after_message). Unguarded by
+    // mode, it keeps its first answer as any message does: the store's receipt says the run as it was before the write.
+    const recoverable = guarded || body.after_message_id !== undefined;
     if (body.follow_up_after !== undefined && !key) throw new ApiError("bad_request", "follow_up_after requires an Idempotency-Key");
-    if (resolveOnly !== undefined && (!key || resolveOnly !== true || !guarded)) {
-      throw new ApiError("bad_request", "resolve_only requires a keyed steer, conditional answer or guarded follow-up and must be true when supplied");
+    if (resolveOnly !== undefined && (!key || resolveOnly !== true || !recoverable)) {
+      throw new ApiError("bad_request", "resolve_only requires a keyed steer, conditional answer, guarded follow-up or message naming after_message_id, and must be true when supplied");
     }
     if (!key) return write();
     const identity: MutationKey = {
       scope: turnAction ? turnScope(runId) : messageScope(runId),
       key: sha256Hex(scopedSlot(slotOf(path, key))),
       fingerprint: "v1:" + fingerprintOf(stable(turnAction ? { action: turnAction, input } : input)),
-      lifetimeMs: turnAction ? null : (hosted && guarded ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
+      // One lifetime for all of a run's messages: a write clears the run's receipts older than its own (reserveReceipt).
+      lifetimeMs: turnAction ? null : (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
     const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: answer ? "question_not_pending" : "mode_not_expected" } });
     const replay = (saved: MutationResult) => {

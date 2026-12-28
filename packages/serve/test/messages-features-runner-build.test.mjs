@@ -30,7 +30,7 @@ async function messages(api) {
 }
 
 /** features.messages with `said`, `learn`, `expect_mode` and `files` as given (expect_mode, messagemode/1, from
- *  EXPECT_MODE_FLOOR, 0.1.0-beta.570; files, messagefiles/1, from MESSAGE_FILES_FLOOR, 0.1.0-beta.1400: false for every
+ *  EXPECT_MODE_FLOOR, 0.1.0-beta.570; files, messagefiles/1, from MESSAGE_FILES_FLOOR, 0.1.0-beta.1600: false for every
  *  runner below it), the rest as always. */
 const want = (said, learn, expectMode = false, files = false) => ({ ...OTHERS, said, learn, expect_mode: expectMode, files });
 
@@ -72,8 +72,8 @@ test("a server with runners of their own (--no-runner): said and learn are true 
   await store.runners.put({ ...NEW, version: "0.1.0-beta.570" });
   assert.deepEqual(await messages(api), want(true, true, true), "0.1.0-beta.570 knows those three, not files");
   // The first release whose runner puts a message's files into the run (MESSAGE_FILES_FLOOR).
-  await store.runners.put({ ...NEW, version: "0.1.0-beta.1400" });
-  assert.deepEqual(await messages(api), want(true, true, true, true), "0.1.0-beta.1400 knows all four");
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.1600" });
+  assert.deepEqual(await messages(api), want(true, true, true, true), "0.1.0-beta.1600 knows all four");
 });
 
 test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {

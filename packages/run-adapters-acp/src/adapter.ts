@@ -11,9 +11,9 @@ import { join } from "node:path";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
-import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { acpHarness, answerStoppedCalls, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
@@ -50,6 +50,9 @@ export interface AcpAdapterOptions {
    *  resultMaxChars), under HOST_RESULT_MAX_CHARS. A session's own (SessionSpec.contextWindow) wins. Absent, and none on
    *  the session: the host's bound alone. */
   contextWindow?: number;
+  /** Whether a turn's results together are held to what the window has left (the kernel's TurnBudget). Default true;
+   *  false for an agent that sums its conversation up by itself: each result has its own bound alone. */
+  turnShare?: boolean;
   /** The most UTF-8 bytes of one tool result the agent hands its model (ResultBudget.maxBytes). Absent: no such bound. */
   resultMaxBytes?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
@@ -80,11 +83,11 @@ export interface AcpProxySession {
 
 /** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `files`: written into
  *  the agent's HOME once the proxy is up, for an agent that reads the proxy's address from a file (Muse's settings.json).
- *  `begin`: a turn begins, with the count kept of one that goes on (FailingStep.begin).
- *  `nothing`: why a turn its agent calls complete is not, its last answer having given nothing (FailingStep.nothing).
- *  `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
+ *  `failed`: why the last request of the turn got no whole answer, in our words. `begin`: a turn begins, with the count
+ *  kept of one that goes on (FailingStep.begin). `nothing`: why a turn its agent calls complete is not, its last answer
+ *  having given nothing (FailingStep.nothing). `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
  *  is spawned. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {
@@ -134,8 +137,9 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       const instructions = spec.system.join("\n\n");
       let control: DriveControl | undefined;
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
-      // bound), and a turn's results to what it has left, which a proxy reads from each answer.
-      const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
+      // bound), and, with `turnShare`, a turn's results to what it has left, which a proxy reads from each answer.
+      const window = spec.contextWindow ?? options.contextWindow;
+      const budget = options.turnShare === false ? eachResultBudget(window) : windowBudget(window, spec.system);
       const turn = budget.resultBudget?.turn;
       // The cap's cut of the turn's last answer request: the agent says only that its answer stopped at max_tokens, so a
       // turn whose answer the run's cap limited says the cap's figures on its turn_end, as the CLI adapters' do.
@@ -249,6 +253,11 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(settle.opening === undefined ? {} : { host: settle.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("acp: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive);
         },
         turnEnd: session.turnEnd,
         async interrupt() {

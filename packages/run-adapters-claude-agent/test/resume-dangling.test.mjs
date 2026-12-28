@@ -86,7 +86,7 @@ test('a call the gate parked runs on the resume, once, under its own id, and its
   // The resumed turn's note tells the model the result it holds is there: told it is not shown, it ran the call again.
   const [resuming] = systems;
   assert.ok(resuming?.resumed, 'the resume launches the CLI on the session');
-  assert.match(resuming.sent, new RegExp(`- lookup, call ${asked[0]}: completed\\. Its result is in the conversation above: use it, do not run the call again\\.`));
+  assert.match(resuming.sent, /1 tool call of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again\./);
   assert.doesNotMatch(resuming.sent, /not shown/, 'never that its output is missing');
 });
 

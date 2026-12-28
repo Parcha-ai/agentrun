@@ -48,6 +48,8 @@ import { builtInWebOn } from "./monid-run.js";
 import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
+import { ownUserRefusal, type RunsKept, userKept } from "../harness-own-user.js";
+import { IMAGE_ENV } from "../place-offers.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
 /** Whether a revision runs on the workflow loop (the runner's dispatch picks it by the revision's kind): a workflow
@@ -71,6 +73,17 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
   if (personStarted(launch)) return;
   const recipe = planRecipeOf(deps.env ?? {}, harness);
   if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY, { failure: "harness_signin" });
+}
+
+/** Refuses at its claim a run whose harness needs a user of its own (harness-own-user.ts) where it would run as `kept`
+ *  says, in AgentRun's image: on every claim, a woken or recovered run's too, before its process, folder or keys. A
+ *  launch that starts no program of its harness here is not refused (checkCliConfinement's: a computer's terminal, a
+ *  media program, a remote session, a backend SDK's, a session's learning, a workflow). */
+export async function refuseSharedUser(deps: Pick<AdapterSpecDeps, "store" | "claimRead" | "env">, harness: string, launch: RunLaunch, runId: string, kept: RunsKept, image = (deps.env ?? process.env)[IMAGE_ENV] === "1"): Promise<void> {
+  const why = ownUserRefusal(harness, kept, image);
+  if (why === undefined || launch.pane !== undefined || launch.mediaProgram || launch.native?.remote || launch.sdk || launch.cli_learning) return;
+  const { revision } = await runAndRevision(deps, runId);
+  if (!revision || !isWorkflowRevision(revision)) throw new ClaimRefused(notAllowedEnd(why));
 }
 
 /** A prefix alone has no way to restrict a CLI's descendants to this claim's ports.
@@ -129,12 +142,17 @@ export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" |
  *  process (run-child-host.ts staysInRunner). The process's store lists no rows (STORE_CALLS has no sealedKeys.all), so
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened.
  *  Nor does it ask again whether its harness is offered (refuseHarnessOff): its runner asked first, with its server's
- *  facts, before it made the process. */
-export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): DispatchDeps["resolve"] {
+ *  facts, before it made the process.
+ *  `notUser`: in a run's own process whose harness needs a user of its own, its runner's user: the user this process
+ *  really has is held against it, whatever the runner meant to give it. */
+export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean; readonly notUser?: number } = {}): DispatchDeps["resolve"] {
   return async (harness, launch, runId, claim) => {
     await checkCliConfinement(given, harness, launch, runId);
+    if (options.notUser !== undefined) await refuseSharedUser(given, harness, launch, runId, userKept(process.getuid?.(), options.notUser), true);
     if (!options.keysCounted) {
       await refuseHarnessOff(given, harness);
+      // A claim that runs in its runner's process runs as its runner's user.
+      await refuseSharedUser(given, harness, launch, runId, "process");
       // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
       if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);

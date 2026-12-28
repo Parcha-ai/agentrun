@@ -32,7 +32,7 @@ function answersOf(questions) {
 }
 
 /**
- * @param {{ observe?: (body: any) => void, unknown?: boolean, omitUsage?: boolean, inputTokens?: number, cost?: number, keys?: string[], exhausted?: string[], exhaustedStatus?: number, rateLimited?: boolean, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
+ * @param {{ observe?: (body: any) => void, unknown?: boolean, omitUsage?: boolean, inputTokens?: number, cost?: number, keys?: string[], exhausted?: string[], exhaustedStatus?: number, exhaustedError?: object, rateLimited?: boolean, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
  * @returns {Promise<{ url: string, requests: { method: string, path: string, bearer: string | undefined, doc: unknown, model: unknown }[], release(): void, close(): Promise<void> }>}
  */
 export async function startTypesafeGateway(options = {}) {
@@ -60,7 +60,7 @@ export async function startTypesafeGateway(options = {}) {
       if ("typesafe-danger-zone-long-context" in req.headers) return json(400, { error: { message: "gateway requires standard context" } });
       if (options.redirectTo) return res.writeHead(307, { location: options.redirectTo }).end();
       if (options.rateLimited) return json(429, { error: { type: "rate_limit", message: "Try later" } });
-      if (options.exhausted?.includes(bearer)) return json(options.exhaustedStatus ?? 400, { ...BUDGET_EXCEEDED, error: { ...BUDGET_EXCEEDED.error, code: String(options.exhaustedStatus ?? 400) } });
+      if (options.exhausted?.includes(bearer)) return json(options.exhaustedStatus ?? 400, { ...BUDGET_EXCEEDED, error: { ...BUDGET_EXCEEDED.error, code: String(options.exhaustedStatus ?? 400), ...options.exhaustedError } });
       if (options.keys && !options.keys.includes(bearer)) return json(401, { error: { message: "invalid key" } });
       if (options.hold?.(request)) await released;
       options.observe?.(body);

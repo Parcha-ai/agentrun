@@ -37,17 +37,25 @@ for (const approved of [true, false]) {
   test(`a journal answer of ${approved} stands over a contrary command without waiting for delivery`, async () => {
     const { live, approvedOf } = claim([answer("other", !approved), answer("a", approved)]);
     live.inbox.push(command(approved ? "deny" : "approve", "a"));
-    Object.defineProperty(live, "delivered", { get: () => assert.fail("already answered") });
+    Object.defineProperty(live, "delivery", { get: () => assert.fail("already answered") });
     assert.equal(await approvedOf("a"), approved);
     assert.equal(live.inbox.length, 1);
   });
 }
 
+test("once the run stops no command approves a call", async () => {
+  const { live, approvedOf } = claim([ask("a")]);
+  live.inbox.push(command("approve", "a"));
+  assert.equal(await approvedOf("a"), true);
+  live.reason = { kind: "command", commandId: 9 };
+  assert.equal(await approvedOf("a"), false);
+});
+
 test("without a journal answer the first matching command after delivery wins", async () => {
   const { live, approvedOf } = claim([ask("a"), answer("other", true)]);
   const waiting = Promise.withResolvers();
   const delivery = Promise.withResolvers();
-  Object.defineProperty(live, "delivered", {
+  Object.defineProperty(live, "delivery", {
     get() {
       waiting.resolve();
       return delivery.promise;

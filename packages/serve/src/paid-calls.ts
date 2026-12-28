@@ -17,6 +17,7 @@
 // each host tool call by the adapter loop's `bookedIn`, around a workflow call node's tool by its own (workflow-spec.ts),
 // and narrowed to the tool's own call by `booking`, where the web tools are bound (tools.ts). The client deep inside a
 // tool books without the ledger passed down to it.
+import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
 import { itemsOf, type Candidate, type ToolAdmissions, type ToolDecision } from "./store/tool-admission.js";
@@ -32,6 +33,8 @@ import { SPEND_CAP_REACHED } from "./cap.js";
 /** Where a paid request is booked: the call it is booked under, and the run's one ledger. */
 export type Ledger = {
   call: string;
+  /** This one execution of the call, made where its work begins (bookedIn): a model may give two calls of a run one id. */
+  execution?: string;
   /** The run's one ledger (the kernel cap's paid tool calls, the adapter loop's): a paid request is admitted and settled
    *  there, in the run's runner records. With none, a paid request is refused unsent. */
   paid?: PaidBooking;
@@ -141,7 +144,7 @@ export const unbookedRefusal = (name: string): string => `${name} was not sent: 
  *  sent and settled there; none outside one. */
 export const ledgerOf = (call: string): Ledger => {
   const outer = ledgers.getStore();
-  return { call, ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
+  return { call, ...(outer?.execution !== undefined && outer.call === call ? { execution: outer.execution } : {}), ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
 };
 
 /** `tool` with each call's paid requests booked under it: its execute runs with the call's ledger set. */
@@ -151,7 +154,7 @@ export function booking<T extends ToolRegistration>(tool: T): T {
 
 /** `work` with its paid requests booked in `ledger` (a host tool call's, a workflow call node's); with none, outside any
  *  call's ledger, where a paid request is refused. */
-export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run({ ...ledger }, work) : work());
+export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run({ ...ledger, execution: ledger.execution ?? randomUUID() }, work) : work());
 
 /** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid), as
  *  web's Pay: admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the
@@ -201,9 +204,10 @@ export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  const { paid, call, pause, raises, refused } = ledger;
+  const { paid, call, execution, pause, raises, refused } = ledger;
   return {
     call,
+    ...(execution !== undefined ? { execution } : {}),
     ...(paid ? { paid: {
       admit: (request) => paid.admit(request),
       settle: (id, usd, options) => paid.settle(id, usd, options),
@@ -228,18 +232,20 @@ const carriedBookings = new WeakMap<PaidBooking, { runner: object; child: PaidBo
  *  run's cap and what the runner itself has spent for the run; with no `own`, it is not used, and a paid request is
  *  refused unsent. What does not read as a carried ledger runs outside any ledger, where a paid request is refused. */
 export const withinCarried = (carried: unknown, run: () => unknown, own?: { over(child: PaidBooking): PaidBooking }): unknown => {
-  const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
+  const given = carried as { call?: unknown; execution?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
   if (paid && own) carriedBookings.set(paid, { runner: own, child: given.paid as PaidBooking });
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   const refused = typeof given.refused === "function" ? (given.refused as Ledger["refused"]) : undefined;
-  return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
+  return ledgers.run({ call: given.call, ...(typeof given.execution === "string" ? { execution: given.execution } : {}), ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
 };
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
 export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.paid;
 export const paidCallId = (): string | undefined => ledgers.getStore()?.call;
+/** The one execution of that call the current work is of (Ledger.execution). */
+export const callExecution = (): string | undefined => ledgers.getStore()?.execution;
 
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the

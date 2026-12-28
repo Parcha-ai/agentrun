@@ -775,6 +775,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
   assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
+  assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.equal(out.caps.woken.match(/❯ hello after the pause/g).length, 1, "typed in the pause: once");
   assert.doesNotMatch(out.caps.woken, /Couldn't send|unresponsive/);
@@ -879,7 +880,7 @@ test("a paused run woken straight to its cap: the cap is said once however often
     if (waits) throw Object.assign(new Error("no session yet"), { status: 404 });
     return attach();
   };
-  const { shim, post, events } = await shimOf(t, hub, { capped: async () => waits });
+  const { shim, post, events } = await shimOf(t, hub, { state: async () => (waits ? { cap: waits } : {}) });
   hub.sockets.at(-1).close(1000, "the run is paused");
   await until(() => shim.paused);
   waits = "is paused at its cap. To go on: agentrun runs amend run-7, then send it again";
@@ -914,7 +915,7 @@ test("a run that pauses before a lost connection's history is back: said paused,
   assert.doesNotMatch(said, /connection to the run was lost/);
 });
 
-test("a run that paused while the connection was lost: the refused dial is told as the pause, and a turn typed wakes it; refused and not paused, it is final", async (t) => {
+test("a run that paused while the connection was lost: the refused dial is told as the pause, and a turn typed wakes it; refused with the run over, it is final", async (t) => {
   const hub = standIn();
   const asked = [];
   const attach = hub.attach;
@@ -925,7 +926,7 @@ test("a run that paused while the connection was lost: the refused dial is told 
     if (status) throw Object.assign(new Error("refused"), { status });
     return attach();
   };
-  const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, idlePaused: async () => paused });
+  const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, state: async () => (paused ? { paused: true } : { over: true }) });
   paused = true;
   hub.drop(1006);
   await until(() => shim.paused);
@@ -937,10 +938,10 @@ test("a run that paused while the connection was lost: the refused dial is told 
   hub.send({ ack: hub.got[0].ack });
   assert.equal((await answered).status, 200);
   assert.deepEqual(asked, [false, false, true]);
-  // Final, in the refusal's words: no session with the run not paused, and access taken away though it is.
+  // Final, in the refusal's words: no session with the run over, and access taken away though it is paused.
   for (const [status, idle] of [[404, false], [403, true]]) {
     const refused = standIn();
-    const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(Object.assign(new Error("refused"), { status })) : refused.attach(options)), idlePaused: async () => idle });
+    const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(Object.assign(new Error("refused"), { status })) : refused.attach(options)), state: async () => (idle ? { paused: true } : { over: true }) });
     refused.drop(1006);
     assert.equal((await other.closed).error.message, "refused", `${status}`);
   }
@@ -950,4 +951,257 @@ test("a run that paused while the connection was lost: the refused dial is told 
   hub.refuse = 403;
   void post({ type: "user", uuid: "typed-2", message: { role: "user", content: "again" } }).catch(() => {});
   assert.equal((await shim.closed).error.message, "refused");
+});
+
+/** A shim whose run loses its session: `run.now` is what a read says of it (`state`), and its dials find none (404) from
+ *  `run.leave()` to `run.back(...messages)`, whose history has these after the first one. `run.posts`: what went to the
+ *  run without a session, answered by `run.answers` in turn, else taken. */
+async function sessionLost(t, now, options = {}) {
+  const hub = standIn();
+  const run = { now, gone: false, dials: 0, posts: [], to: [], answers: [] };
+  const attach = hub.attach;
+  hub.attach = async () => {
+    run.dials += 1;
+    if (run.gone) throw Object.assign(new Error("Attaching a terminal to this run was refused (404)."), { status: 404 });
+    return attach();
+  };
+  const post = async (content, key, was) => {
+    run.posts.push({ content, key });
+    run.to.push(was.id ?? was.ended); // what it was written for: that question, or that end
+    const { now: reads, ...refused } = run.answers.shift() ?? {};
+    if (reads) run.now = reads;
+    // An ended run goes on with the message at once.
+    if (!refused.refused && !refused.moved && run.now.ended) run.now = {};
+    return refused.refused || refused.moved ? refused : { id: `message-${run.posts.length}` };
+  };
+  const made = await shimOf(t, hub, { awayMs: 10, state: async () => run.now, post, ...options });
+  run.leave = (code = 1006, reason = "") => ((run.gone = true), hub.sockets.at(-1).close(code, reason));
+  run.back = (...messages) => ((hub.history = { history: [...fixture("history.jsonl"), ...messages], open: false }), (run.gone = false));
+  let over = false;
+  void made.shim.closed.then(() => (over = true));
+  /** The run's words in the TUI, oldest first; `drawn`, the texts of its user and assistant messages past the first history's. */
+  const shown = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).slice(6);
+  const notices = async () => (await shown()).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
+  const drawn = async () => (await shown()).filter((payload) => payload.type === "user" || payload.type === "assistant").map((payload) => [payload.type, typeof payload.message.content === "string" ? payload.message.content : payload.message.content.map((block) => block.text).join("")]);
+  const type = (uuid, content) => made.post({ type: "user", uuid, message: { role: "user", content } });
+  const dialed = async (times = 5) => (times += run.dials, until(() => run.dials >= times));
+  return { ...made, run, shown, notices, drawn, type, dialed, isOver: () => over };
+}
+const userSaid = (uuid, content) => ({ type: "user", uuid, message: { role: "user", content } });
+const modelSaid = (uuid, text) => ({ type: "assistant", uuid, message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "text", text }] } });
+const ASKS = { asks: "Which color?", id: "2026-01-01T00:00:00.000Z", at: "2026-01-01T00:00:00.000Z" };
+const ASKED = "agentrun: the run asks you: Which color? Your next message here is the answer.";
+const ENDED = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const STOPPED = "agentrun: the run was stopped from outside this terminal. Its conversation is kept, and your next message here goes on with it.";
+
+test("a run that waits on its question: the TUI stays, the question is said once however often it is dialed, and the next message is its answer, sent once and drawn once", async (t) => {
+  // The run's copy of the answer comes under another uuid; the first message of a new day with a line above it, in the server's own zone.
+  for (const copy of ["green", "Today is Monday 28 December 2026 (UTC).\n\ngreen", "Today is Sunday 27 December 2026 (America/Los_Angeles).\n\ngreen"]) {
+    const { run, notices, shown, drawn, type, dialed, isOver, shim } = await sessionLost(t, ASKS);
+    run.leave();
+    await dialed();
+    assert.deepEqual(await notices(), [ASKED]);
+    assert.equal((await shown()).at(-1).type, "result", "the TUI waits for no reply");
+    assert.equal(isOver(), false);
+    assert.equal((await type("typed-1", "green")).status, 200);
+    // A read from before the answer names the question once more.
+    await dialed();
+    assert.deepEqual(await notices(), [ASKED]);
+    assert.notEqual((await type("typed-2", "blue")).status, 200, "one answer to one question");
+    run.back(userSaid("copy-1", copy), modelSaid("reply-1", "Green it is."));
+    for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(run.posts, [{ content: "green", key: "typed-1" }]);
+    assert.deepEqual(await drawn(), [["assistant", "Green it is."]], "the typed words stand once, as the TUI drew them");
+    shim.close();
+  }
+});
+
+test("a run's next question is said and answered as the first was", async (t) => {
+  const { run, notices, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  await type("typed-1", "green");
+  run.now = { asks: "Which color?", id: "2026-01-01T00:01:00.000Z" };
+  await dialed();
+  assert.deepEqual(await notices(), [ASKED, ASKED]);
+  assert.equal((await type("typed-2", "blue")).status, 200);
+  assert.deepEqual(run.posts.map((one) => one.key), ["typed-1", "typed-2"]);
+});
+
+test("a run that waits for an approval: said once, a message typed meanwhile is refused in words and goes nowhere, and the TUI is back by itself once the run goes on", async (t) => {
+  const { run, hub, notices, drawn, type, dialed, isOver } = await sessionLost(t, { waits: "waits for your approval of deploy in the console" });
+  run.leave();
+  await dialed();
+  assert.deepEqual(await notices(), ["agentrun: the run waits for your approval of deploy in the console"]);
+  const refused = await type("typed-1", "go on");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /your message was not sent: the run waits for your approval of deploy in the console/);
+  assert.deepEqual([run.posts, hub.got], [[], []]);
+  run.now = {};
+  run.back(modelSaid("reply-1", "Deployed."));
+  for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(await drawn(), [["assistant", "Deployed."]]);
+  assert.equal(isOver(), false);
+});
+
+test("a run that ended, or was stopped from outside: the TUI stays, the end is said once and nothing dials, and the next message goes on with it; the same words typed again later are shown", async (t) => {
+  for (const [ended, words] of [["completed", ENDED], ["stopped", STOPPED]]) {
+    for (const [code, reason] of [[1006, ""], [1000, "the run ended"]]) {
+      const { run, shim, notices, drawn, type, isOver } = await sessionLost(t, { ended });
+      run.leave(code, reason);
+      await until(() => shim.paused);
+      const before = run.dials;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(run.dials, before, "an ended run is not dialed");
+      assert.deepEqual([await notices(), isOver()], [[words], false]);
+      run.back(userSaid("copy-1", "go on"), modelSaid("reply-1", "On it."), userSaid("later-1", "go on"));
+      assert.equal((await type("typed-1", "go on")).status, 200);
+      await until(() => !shim.paused);
+      for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(run.posts, [{ content: "go on", key: "typed-1" }]);
+      assert.deepEqual(await drawn(), [["assistant", "On it."], ["user", "go on"]]);
+      shim.close();
+    }
+  }
+});
+
+test("an ended run that a message from elsewhere woke is dialed again, and all of it is shown", async (t) => {
+  const { run, shim, drawn } = await sessionLost(t, { ended: "completed" });
+  run.leave();
+  await until(() => shim.paused);
+  run.now = {};
+  shim.woken();
+  await until(() => !shim.paused);
+  run.back(userSaid("other-1", "one more"), modelSaid("reply-1", "Done too."));
+  for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
+});
+
+test("a paused run that went on without this terminal: its end or its question is said; what was typed for the wake goes on with the ended run, and never answers a question it was not typed for", async (t) => {
+  const { run, shim, notices, drawn, type } = await sessionLost(t, { ended: "completed", answer: "Done elsewhere." });
+  run.leave(1000, "the run is paused");
+  await until(() => shim.paused);
+  assert.equal((await type("typed-1", "go on")).status, 200);
+  assert.deepEqual([run.posts, (await notices()).slice(1), await drawn(), shim.ended], [[{ content: "go on", key: "typed-1" }], [ENDED], [["assistant", "Done elsewhere."]], false]);
+
+  const asks = await sessionLost(t, ASKS);
+  asks.run.leave(1000, "the run is paused");
+  await until(() => asks.shim.paused);
+  const refused = await asks.type("typed-1", "go on");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /your message was not sent: the run asks you: Which color\?/);
+  assert.deepEqual([asks.run.posts, (await asks.notices()).slice(1)], [[], [ASKED]]);
+  assert.equal((await asks.type("typed-2", "green")).status, 200);
+  assert.deepEqual(asks.run.posts, [{ content: "green", key: "typed-2" }]);
+});
+
+test("a message sent without a session and refused is said in the run's words, and the question stands; one with no answer goes again under its key", async (t) => {
+  const { run, notices, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  run.answers.push({ refused: "this run's budget is spent" }, { refused: "someone else answered" }, { refused: "the server did not answer", unsure: true });
+  for (const [uuid, words] of [["typed-1", /this run's budget is spent/], ["typed-2", /someone else answered/], ["typed-3", /the server did not answer/]]) {
+    const refused = await type(uuid, "green");
+    assert.notEqual(refused.status, 200);
+    assert.match(refused.body, words);
+  }
+  await dialed();
+  assert.deepEqual(await notices(), [ASKED], "said once, and it stands");
+  assert.equal((await type("typed-4", "green")).status, 200);
+  assert.deepEqual(run.posts.map((one) => one.key), ["typed-1", "typed-2", "typed-3", "typed-3"]);
+});
+
+test("a message is written for what the terminal said alone: a run past it takes nothing, the terminal reads it again at once, and a key goes again to the same question only", async (t) => {
+  const next = { ...ASKS, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z" };
+  const asks = await sessionLost(t, ASKS);
+  asks.run.leave();
+  await asks.dialed();
+  // Answered elsewhere, and asked the next question, before this terminal read it.
+  asks.run.answers.push({ moved: true, now: next });
+  const refused = await asks.type("typed-1", "green");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /your message was not sent: the run has gone on meanwhile/);
+  await asks.dialed();
+  assert.deepEqual(await asks.notices(), [ASKED, ASKED], "the next question is said");
+  asks.run.answers.push({ refused: "the server did not answer", unsure: true });
+  await asks.type("typed-2", "green");
+  // The answer had arrived all the same, and the run asks once more: the same words are a new message.
+  asks.run.now = ASKS;
+  await asks.dialed();
+  assert.equal((await asks.type("typed-3", "green")).status, 200);
+  assert.deepEqual([asks.run.posts.map((one) => one.key), asks.run.to], [["typed-1", "typed-2", "typed-3"], [ASKS.id, next.id, ASKS.id]]);
+
+  const over = await sessionLost(t, { ended: "completed" });
+  over.run.leave();
+  await until(() => over.shim.paused);
+  over.run.answers.push({ refused: "the server did not answer", unsure: true });
+  await over.type("typed-1", "go on");
+  await until(() => over.shim.paused);
+  // At a question by now, with that message or without: the server would take the words for its answer, so they are not sent.
+  over.run.now = ASKS;
+  assert.match((await over.type("typed-2", "go on")).body, /your message was not sent a second time: the run has gone on meanwhile/);
+  await over.dialed(1);
+  for (const end = Date.now() + 3_000; (await over.notices()).length < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await over.notices(), over.run.to], [[ENDED, ASKED], ["completed"]]);
+  const elsewhere = await sessionLost(t, { ended: "completed" });
+  elsewhere.run.leave();
+  await until(() => elsewhere.shim.paused);
+  elsewhere.run.now = ASKS;
+  assert.match((await elsewhere.type("typed-1", "go on")).body, /your message was not sent: the run has gone on meanwhile/);
+  assert.deepEqual(elsewhere.run.to, []);
+});
+
+test("the run refuses later a message sent without a session: it is named by its words", async (t) => {
+  const { run, shim, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  await type("typed-1", "green");
+  assert.deepEqual(shim.refusedHere([{ message_id: "message-1", reason: "the run was stopped" }, { message_id: "message-9", reason: "another's" }]), ['your message "green": the run was stopped']);
+});
+
+test("a turn that ended while the line was cut: its answer is shown from the run's read, once, before the words on the end; one drawn before the cut is not shown again", async (t) => {
+  const { run, hub, shim, shown, drawn, type } = await sessionLost(t, { ended: "completed", answer: "All 12 pass.\n" });
+  run.leave();
+  await until(() => shim.paused);
+  assert.deepEqual((await shown()).map((payload) => payload.message?.content[0].text ?? payload.content ?? payload.type), ["All 12 pass.", ENDED, "result"]);
+  run.back(modelSaid("reply-1", "All 12 pass."), userSaid("copy-1", "thanks"), modelSaid("reply-2", "Any time."));
+  await type("typed-1", "thanks");
+  await until(() => !shim.paused);
+  for (const end = Date.now() + 3_000; (await drawn()).length < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(await drawn(), [["assistant", "All 12 pass."], ["assistant", "Any time."]]);
+  // Drawn live, then the end: nothing to show.
+  run.now = { ended: "completed", answer: "Bye." };
+  hub.send({ message: modelSaid("reply-3", "Bye.\n") });
+  run.leave();
+  await until(() => shim.paused);
+  assert.equal((await drawn()).filter(([, text]) => text.trim() === "Bye.").length, 1);
+});
+
+test("the session closes for the run's end before the run's record says so: the TUI stays, and the end is said once a later read has it", async (t) => {
+  const { run, shim, notices, dialed, isOver } = await sessionLost(t, {});
+  run.leave(1000, "the run ended");
+  await dialed();
+  assert.deepEqual([await notices(), isOver()], [[], false]);
+  run.now = { ended: "stopped" };
+  await until(() => shim.paused);
+  assert.deepEqual([await notices(), isOver()], [[STOPPED], false]);
+});
+
+test("a run that is over, by the read at its close or after a lost connection, closes the TUI", async (t) => {
+  for (const [code, reason] of [[1000, "the run ended"], [1006, ""]]) {
+    const { run, shim } = await sessionLost(t, { over: true });
+    run.leave(code, reason);
+    const how = await shim.closed;
+    assert.equal(how.code ?? how.error.status, code === 1000 ? 1000 : 404);
+  }
+});
+
+test("a message with a picture where the run takes words alone: refused in words, and nothing is sent", async (t) => {
+  const { run, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  const refused = await type("typed-1", [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }]);
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
+  assert.deepEqual(run.posts, []);
 });

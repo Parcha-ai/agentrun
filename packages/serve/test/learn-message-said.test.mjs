@@ -207,7 +207,7 @@ test("learn: false with said is refused, 422 input_invalid not_allowed at learn,
 
 /** A file of the caller's, for a message's file_ids, on a server whose runner takes them. */
 async function noteFile({ api, store }, baseUrl, token) {
-  for (const row of await store.runners.live(30_000)) await store.runners.put({ ...row, version: "0.1.0-beta.1400" });
+  for (const row of await store.runners.live(30_000)) await store.runners.put({ ...row, version: "0.1.0-beta.1600" });
   const answer = await fetch(`${baseUrl}/files?path=note.txt`, { method: "POST", body: "note", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
   const body = await answer.json();
   assert.equal(answer.status, 201, JSON.stringify(body));

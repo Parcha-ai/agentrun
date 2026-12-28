@@ -6,7 +6,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { raw } from "./store-target.mjs";
+import { KINDS } from "../dist/runner/journal-kinds.js";
 import { agent, FAST_BEATS, follow, scratch, serve, startRun, storeRun } from "./support.mjs";
 
 test("a failed run takes no follow-up, and archiving closes a completed one: an archived run, or a run of an archived agent, is 409 not_continuable", async (t) => {
@@ -100,57 +100,46 @@ test("a follow-up to a completed run and new starts sent together under one plac
   }
 });
 
-// SKIP (follow-up #2058): a follow-up to a completed run is refused not_continuable on the runner; the one-door message() PR replaces this case
-test.skip("a follow-up sent while a completed run's end is still being written waits for it, then continues the run", { timeout: 60_000 }, async (t) => {
-  const { api, data } = await serve(t);
-  const { run_id } = await startRun(api, "calc", "What is six times seven?");
-  // Another writer holds the agent store, so the run's carry back waits: it reads completed before its end is written.
-  const store = await raw(join(data, "store.sqlite"));
-  t.after(() => store.close().catch(() => {}));
-  await store.exec("BEGIN IMMEDIATE");
-  for (let i = 0; (await api("GET", `/runs/${run_id}`)).body.status !== "completed"; i++) {
-    assert.ok(i < 300, "the run answers");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.equal(storeRun(data, run_id).state, "running", "its end is not written yet");
-  // Sent under a key: a probe under the same key, with a body the route refuses before it does anything, is
-  // idempotency_mismatch only once the server holds the message.
-  let answered = false;
-  const sent = api("POST", `/runs/${run_id}/messages`, { content: "go on" }, { "idempotency-key": "go-on" }).finally(() => (answered = true));
-  for (let i = 0; (await api("POST", `/runs/${run_id}/messages`, {}, { "idempotency-key": "go-on" })).body.error?.code !== "idempotency_mismatch"; i++) {
-    assert.ok(i < 400 && !answered, "the server holds the message");
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  assert.equal(answered, false, "it waits for the run's end to be written");
-  await store.exec("ROLLBACK");
-  await store.close();
-  const answer = await sent;
-  assert.equal(answer.status, 202, JSON.stringify(answer.body));
-  assert.equal(answer.body.mode, "follow_up");
-  const { rows } = await follow(api, run_id, ["completed"]);
-  assert.deepEqual(rows.filter((r) => r.kind === "user_message").map((r) => r.text), ["What is six times seven?", "go on"]);
-});
+// Holds the runner's write of a run's end back, so the server reads and writes the store as it always does.
+async function atEnd(t) {
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(release.resolve);
+  const { api, store } = await serve(t, {
+    watchRunnerStore(opened) {
+      const journal = opened.journal.bind(opened);
+      opened.journal = (...args) => {
+        const own = journal(...args);
+        const commit = own.commit.bind(own);
+        own.commit = async (batches, ...rest) => {
+          if (batches.flat().some((write) => write.value?.kind === KINDS.end)) {
+            reached.resolve();
+            await release.promise;
+          }
+          return commit(batches, ...rest);
+        };
+        return own;
+      };
+    },
+  });
+  const { run_id } = await startRun(api, "calc", "Begin.");
+  await reached.promise;
+  return { api, store, run_id, release: release.resolve };
+}
 
-// SKIP (follow-up #2058): a follow-up to a completed run is refused not_continuable on the runner; the one-door message() PR replaces this case
-test.skip("a follow-up to a completed run whose end the store has not taken yet is 503 unavailable, to try again; once the end is written it continues the run", { timeout: 60_000 }, async (t) => {
-  // One carry back try, then a try every 2 s: with the store held, the run ends here before its row does.
-  const { api, data } = await serve(t);
-  const { run_id } = await startRun(api, "calc", "What is six times seven?");
-  const store = await raw(join(data, "store.sqlite"));
-  t.after(() => store.close().catch(() => {}));
-  await store.exec("BEGIN IMMEDIATE");
-  await follow(api, run_id, ["completed"]);
-  await store.exec("ROLLBACK");
-  await store.close();
-  assert.equal(storeRun(data, run_id).state, "running", "its end is not in the store yet");
-  const early = await api("POST", `/runs/${run_id}/messages`, { content: "go on" });
-  assert.deepEqual([early.status, early.body.error?.code, early.body.error?.retryable], [503, "unavailable", true], JSON.stringify(early.body));
-  assert.equal(typeof early.body.error.retry_after_ms, "number");
-  for (let i = 0; storeRun(data, run_id).state !== "completed"; i++) {
-    assert.ok(i < 100, "the end is written on a later try");
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  const next = await api("POST", `/runs/${run_id}/messages`, { content: "go on" });
-  assert.equal(next.status, 202, JSON.stringify(next.body));
-  await follow(api, run_id, ["completed"]);
+test("a follow-up sent while a run's end is still being written is taken before that write, and runs once; sent again under its key it is the same message", { timeout: 60_000 }, async (t) => {
+  const { api, store, run_id, release } = await atEnd(t);
+  const send = () => api("POST", `/runs/${run_id}/messages`, { content: "go on" }, { "idempotency-key": "go-on" });
+  const sent = await send();
+  assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
+  assert.equal((await store.runs.get(run_id)).state, "running", "its end is not written yet");
+  const again = await send();
+  assert.deepEqual([again.status, again.body], [sent.status, sent.body]);
+  release();
+  const { rows } = await follow(api, run_id, ["completed"], { done: (rows) => rows.some((row) => row.text === "On go on: done.") });
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => [row.kind, row.text]), [
+    ["user_message", "Begin."], ["final_answer", "On Begin.: done."],
+    ["user_message", "go on"], ["final_answer", "On go on: done."],
+  ]);
+  assert.equal((await store.commands(run_id, 0)).filter((command) => command.kind === "steer").length, 1);
 });

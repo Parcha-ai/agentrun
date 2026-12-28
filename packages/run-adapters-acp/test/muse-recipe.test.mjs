@@ -67,6 +67,8 @@ test("its settings: the proxy's URL with its key as the bearer, the run's model 
   assert.deepEqual(settings.run.toolset, ['mcp__ar0a1b2c__*']);
   assert.deepEqual(Object.values(settings.run.reminder_observers), Array(6).fill({ enabled: false }));
   assert.deepEqual([settings.telemetry, settings.tui, settings.tools, settings.contributor_mode_enabled], [{ enabled: false }, { feedback_enabled: false }, { web_search: { mode: 'off' }, web_fetch: { enabled: false } }, false]);
+  assert.deepEqual(settings.skills, { activation: { default: 'off' } }, 'no tool of a run loads one of its bundled skills');
+  assert.equal('plugins' in settings, false, "its built-in rules come with its plugins: they stay as Muse has them");
   assert.equal('permissions' in settings, false, 'its default mode: each call asks, and only ours is allowed');
   assert.equal(JSON.parse(museSettings({ model: 'muse-spark-1.3', baseUrl: 'x', server: 's', contextLimit: 2000 })).model_catalog[0].context_limit, 2000);
 });

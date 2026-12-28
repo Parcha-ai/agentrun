@@ -140,11 +140,12 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
+      const how = room?.ending ? { last: true as const } : undefined;
       const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
       const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final.provider, deadlineMs, told, harness)));
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
-        await copyHook(() => final.sync(), final, told, spare, leftOf(final), say)(harness, under);
+        await copyHook(() => final.sync(how), final, told, spare, leftOf(final), say)(harness, under);
       } finally {
         if (waiting === mine) waiting = undefined;
       }
@@ -174,7 +175,8 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
   };
 }
 
-/** A claim's computer's part of the run's release: its synced folder's final sync on the spec's beforeRelease, a copy of
+/** A claim's computer's part of the run's release: the wait for the syncs behind commands answered early (beforeEnd,
+ *  before any of the copies below, whose bounds then start), its synced folder's final sync on the spec's beforeRelease, a copy of
  *  that folder before a job's end is kept for the run's look-back (beforeJobEnd: every reader serves the run as ended
  *  from then, and its final sync comes only after the look-back, so a run read as ended says a copy that failed), the note
  *  of a final sync the release's cut left (releaseCut), and its
@@ -182,11 +184,17 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
   const { finalSync, settle, ending } = computer;
   if (finalSync) {
+    if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());
     const spare: Spare = { ms: SPARE_MS };
-    register.beforeJobEnd(copyHook(() => finalSync.copy(), finalSync, told, spare, leftOf(finalSync)));
+    // A copy that left only files refused until they change says nothing: the final sync comes after it, and tries them.
+    const copy = async () => {
+      const copied = await finalSync.copy();
+      return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
+    };
+    register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
     const final = finalSyncHooks(finalSync, told, spare);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);

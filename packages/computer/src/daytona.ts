@@ -413,6 +413,8 @@ class DaytonaHost implements MachineHost {
 			id: sb.id,
 			labels: { ...(sb.labels ?? {}) },
 			state: stateOf(sb),
+			// A failed one asked to be destroyed is still failed: its delete is asked again.
+			...(!FAILED.has(sb.state ?? "") && stateOf(sb) === "gone" ? { deleting: true as const } : {}),
 			...(made ? { createdAt: made } : {}),
 			...(endsAt ? { endsAt } : {}),
 			...resourcesOf(sb),

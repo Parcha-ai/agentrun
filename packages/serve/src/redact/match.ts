@@ -103,7 +103,7 @@ const BLOCK = 4;
 const WINDOW_LEAST = 8;
 const WINDOW_MOST = 16;
 /** The fewest needles looked for together: one pass costs about what this many searches for one needle each do. */
-const TOGETHER_LEAST = 24;
+const TOGETHER_LEAST = 8;
 /** The bits blockAt's hash keeps, so the most places a table of blocks has. */
 const TABLE_BITS = 20;
 const blockAt = (text: string, at: number, mask: number): number =>
@@ -879,9 +879,9 @@ export function cutAt(text: string, spans: readonly Span[]): string {
  *  text a cut covers. */
 /** `marked`, where a terminal control is in the text: its units (the characters viewOf's decoders and its copy handed
  *  on, in order) as they came. */
-type View = { readonly text: string; readonly covered: readonly Span[]; readonly marked?: string };
-/** Which of a text's units a terminal shows (`shown`), and how many it hides before each unit (`hiddenBefore`). */
-type Screen = { readonly shown: Uint8Array; readonly hiddenBefore: Int32Array; readonly struckBefore: boolean };
+type View = { readonly text: string; readonly covered: readonly Span[]; readonly marked?: Uint16Array };
+/** Which of a text's units a terminal shows (`shown`, 1 for each). `struckBefore`: screenOf. */
+type Screen = { readonly shown: Uint8Array; readonly struckBefore: boolean };
 
 const HEX = only("0123456789abcdefABCDEF");
 const BLANKS = /[\t-\r ]+/y;
@@ -953,7 +953,8 @@ type Decoder = { readonly name: DecoderName; readonly trigger: string; readonly 
 /** Each decoder the views read through: percent-encoded UTF-8, "+" as a space, JSON's escapes twice (an escaped quote
  *  as nothing, or as a quote) or once, HTML's character references, and Python's escapes at one level or two. */
 type DecoderName = "percent" | "plus" | "json" | "json-quoted" | "json-once" | "entity" | "python" | "python-twice";
-type Sink = (char: string, from: number, to: number) => void;
+/** `python`: the character is one of Python's own escapes (pythonEscape), decoded. */
+type Sink = (char: string, from: number, to: number, python?: boolean) => void;
 
 /** A run of percent-encoded bytes, decoded as UTF-8 (decoded). */
 const PERCENT: Decoder = {
@@ -1058,7 +1059,7 @@ const pythonEscape = (levels: 1 | 2, json: Decoder): Decoder => ({
   decode(text, at, unit) {
     const found = pythonEscapeAt(text, at, levels);
     if (!found) return json.decode(text, at, unit);
-    unit(found.char, at, found.end);
+    unit(found.char, at, found.end, true);
     return found.end;
   },
 });
@@ -1223,6 +1224,60 @@ export const VIEW_COUNT = VIEWS.length;
  *  two value strings with nothing but whitespace and such runs around it, joining them in code (`"ab" + "cd+ef"`). */
 type Part = { from: number; to: number; name: boolean; joins?: boolean };
 
+/** Hands an array's memory back now, not when it is next collected: for a large one of its own nothing reads again. Never
+ *  one cut from a pool (Buffer.from's small ones). */
+const giveBack = (array: Uint8Array | Uint16Array | Uint32Array): void => void (array.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
+
+/** Parts in the order they are read, eight bytes each: a long text has a part every few characters. A part is told by
+ *  its place here. */
+class Parts {
+  private units = new Uint32Array(0);
+  count = 0;
+
+  /** Adds text [from, to), and returns its place. */
+  add(from: number, to: number, name: boolean): number {
+    const at = 2 * this.count;
+    if (at === this.units.length) {
+      const longer = (this.units.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(Math.max(256, 8 * Math.ceil(0.75 * at)));
+      this.units = new Uint32Array(longer);
+    }
+    this.units[at] = from;
+    this.units[at + 1] = to * 4 + (name ? 1 : 0);
+    return this.count++;
+  }
+
+  /** The part is an operator that joins two strings (Part `joins`). */
+  joinsTwo(place: number): void {
+    this.units[2 * place + 1]! |= 2;
+  }
+
+  from(place: number): number {
+    return this.units[2 * place]!;
+  }
+
+  to(place: number): number {
+    return this.units[2 * place + 1]! >>> 2;
+  }
+
+  name(place: number): boolean {
+    return (this.units[2 * place + 1]! & 1) !== 0;
+  }
+
+  joins(place: number): boolean {
+    return (this.units[2 * place + 1]! & 2) !== 0;
+  }
+
+  list(): Part[] {
+    return Array.from({ length: this.count }, (_, place) => ({ from: this.from(place), to: this.to(place), name: this.name(place), ...(this.joins(place) ? { joins: true } : {}) }));
+  }
+
+  done(): void {
+    giveBack(this.units);
+    this.units = new Uint32Array(0);
+    this.count = 0;
+  }
+}
+
 /** The runs that join two strings in code: "+", Python's line continuation "\" (before the "+" on the next line, or
  *  with none), and the two together as Python takes them, "+" then "\" before a line break ("\+" is no code). */
 const OPERATORS: ReadonlySet<string> = new Set(["+", "\\", "+\\"]);
@@ -1287,7 +1342,7 @@ function unitAt(text: string, at: number, to: number, level: 0 | 1): { char: str
  *  apostrophe opens a string, closed by the next one only, and no operator `joins`. Returns how main's reading reads it
  *  otherwise (OPERATES, PAIRS; 0 with `main`). Each character is read at most three times (at level 0, at level 1, and
  *  in the whitespace after a string looking for a ":"). */
-function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part[], kind: JoinKind = "nested", written?: Span[], main = false): number {
+function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Parts, kind: JoinKind = "nested", written?: Parts, main = false): number {
   let bare = -1;
   // How main's reading would read this text otherwise (OPERATES, PAIRS).
   let differs = 0;
@@ -1296,7 +1351,7 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
   // or JSON's punctuation, ends them).
   let lone = "";
   let string = false;
-  let operators: Part[] = [];
+  let operators: number[] = [];
   // The character before this one at this level (after a string, its quote); the word that ends there (its first three
   // characters; "" when no word ends there), whether it is all digits, and the character before it.
   let last = "";
@@ -1305,8 +1360,7 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
   let beforeWord = "";
   const endBare = (end: number) => {
     if (bare >= 0) {
-      const part: Part = { from: bare, to: end, name: false };
-      out.push(part);
+      const part = out.add(bare, end, false);
       if (string && OPERATORS.has(lone)) operators.push(part);
       else [string, operators] = [false, []];
     }
@@ -1345,6 +1399,22 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       // each unit is itself, but an escape at level 1, and the quoted join's apostrophes and words are left to the loop.
       if (bare >= 0 && lone === "" && kind !== "quoted") {
         for (let code = text.charCodeAt(at); at < to && !endsRun(code, level); code = text.charCodeAt(++at)) scanned.chars++;
+      } else if (bare >= 0 && lone === "") {
+        // The quoted join's: to the next character that is not ASCII or could open a string or end the run, the word
+        // that ends there read as the loop reads it.
+        const start = at;
+        let stop = start - 1;
+        for (let code = text.charCodeAt(at); at < to && code < 128 && code !== 0x27 && !endsRun(code, level); code = text.charCodeAt(++at)) if (!ASCII_WORD(code)) stop = at;
+        scanned.chars += at - start;
+        if (!main && at > start) {
+          if (stop >= start) [word, last] = ["", text[stop]!];
+          if (stop + 1 < at) {
+            if (word === "") [beforeWord, digits] = [last, true];
+            word += text.slice(stop + 1, stop + 4 - word.length > at ? at : stop + 4 - word.length);
+            for (let k = stop + 1; k < at && digits; k++) digits = isDigit(text.charCodeAt(k));
+            last = text[at - 1]!;
+          }
+        }
       }
       continue;
     }
@@ -1387,14 +1457,14 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     }
     // The operators before it join two values; before a name, none.
     if (next !== ":" && !main && before.length > 0) {
-      for (const operator of before) operator.joins = true;
+      for (const operator of before) out.joinsTwo(operator);
       differs |= OPERATES;
     }
-    if (next === ":") out.push({ from: end, to: close, name: true });
+    if (next === ":") out.add(end, close, true);
     else if (level === 0 && kind === "nested") differs |= partsOf(text, end, close, 1, out, kind, undefined, main);
     else {
-      out.push({ from: end, to: close, name: false });
-      if (level === 0 && char === '"') written?.push([end, close]);
+      out.add(end, close, false);
+      if (level === 0 && char === '"') written?.add(end, close, false);
     }
     at = after;
   }
@@ -1414,50 +1484,61 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
  *  join is the same for every view that reads it: holds builds each kind once per text. With `main`, its parts are read
  *  as main's reading reads them (partsOf); its `differs`, how main's reading reads the text otherwise. */
 function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false, propertyNamesOnly = false): Join {
-  const parts: Part[] = [];
+  const parts = new Parts();
   let differs: number;
   if (kind === "again") {
     // The quoted join's values written in quotes, each read one level down, in the text's order.
-    const written: Span[] = [];
-    differs = partsOf(text, 0, text.length, 0, [], "quoted", written, main);
-    for (const [start, end] of written) differs |= partsOf(text, start, end, 1, parts, "quoted", undefined, main);
+    const [outer, written] = [new Parts(), new Parts()];
+    differs = partsOf(text, 0, text.length, 0, outer, "quoted", written, main);
+    outer.done();
+    for (let place = 0; place < written.count; place++) differs |= partsOf(text, written.from(place), written.to(place), 1, parts, "quoted", undefined, main);
+    written.done();
   } else differs = partsOf(text, 0, text.length, 0, parts, kind, undefined, main);
-  const pieces: string[] = [];
   const moved: Span[] = [];
   let length = 0;
   // The values' pass leaves out the operators that join two strings (partsOf `joins`), so a held value split across
   // them reads whole; the pass over all of them reads them as they stand. Where it left one out and main's reading
   // pairs the quotes as this one does, a fourth pass reads the values as main's does, with the operators: all main's
   // reading reads, without a second join (holds).
-  const names = (part: Part) => part.name;
-  const passes = propertyNamesOnly ? [names] : [(part: Part) => !part.name && !part.joins, names, () => true];
-  if (!propertyNamesOnly && differs === OPERATES) passes.push((part) => !part.name);
+  const names = (place: number) => parts.name(place);
+  const passes = propertyNamesOnly ? [names] : [(place: number) => !parts.name(place) && !parts.joins(place), names, () => true];
+  if (!propertyNamesOnly && differs === OPERATES) passes.push((place) => !parts.name(place));
+  // Each pass's parts, a space after each, and its SEPARATOR, written as UTF-16 units.
+  let most = passes.length;
+  for (const pass of passes) for (let place = 0; place < parts.count; place++) if (pass(place)) most += parts.to(place) - parts.from(place) + 1;
+  const written = new Uint16Array(most);
+  const bytes = Buffer.from(written.buffer);
   for (const pass of passes) {
     let cut = 0;
-    for (const part of parts) {
-      if (!pass(part)) continue;
+    for (let place = 0; place < parts.count; place++) {
+      if (!pass(place)) continue;
+      const [start, end] = [parts.from(place), parts.to(place)];
       scanned.chars++;
       if (cuts) {
-        while (cut < cuts.length && cuts[cut]![1] <= part.from) {
+        while (cut < cuts.length && cuts[cut]![1] <= start) {
           cut++;
           scanned.chars++;
         }
-        for (let k = cut; k < cuts.length && cuts[k]![0] < part.to; k++) {
+        for (let k = cut; k < cuts.length && cuts[k]![0] < end; k++) {
           scanned.chars++;
-          const start = Math.max(part.from, cuts[k]![0]);
-          const end = Math.min(part.to, cuts[k]![1]);
-          if (start < end) moved.push([length + start - part.from, length + end - part.from]);
+          const [from, to] = [Math.max(start, cuts[k]![0]), Math.min(end, cuts[k]![1])];
+          if (from < to) moved.push([length + from - start, length + to - start]);
         }
       }
-      pieces.push(text.slice(part.from, part.to), " ");
-      length += part.to - part.from + 1;
+      if (end - start >= COPY_LEAST) {
+        bytes.write(text.slice(start, end), 2 * length, "utf16le");
+        length += end - start;
+      } else for (let at = start; at < end; at++) written[length++] = text.charCodeAt(at);
+      written[length++] = 0x20;
     }
-    pieces.push(SEPARATOR);
-    length++;
+    written[length++] = 0xffff;
   }
   // The join written once.
   scanned.chars += length;
-  return { text: pieces.join(""), ...(cuts ? { cuts: moved } : {}), differs };
+  parts.done();
+  const join = bytes.toString("utf16le");
+  giveBack(written);
+  return { text: join, ...(cuts ? { cuts: moved } : {}), differs };
 }
 
 /** How main's reading of a text's quotes (as at 712b392: every apostrophe opens a string, closed by the next, and no
@@ -1501,6 +1582,7 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
   // where a terminal control is among them. With `screen`, a unit it does not show is skipped as a control is.
   let units = 0;
   const record: string[] = [];
+  const hiddenBefore = screen && hiddenBeforeOf(screen);
   const cover = (from: number, to: number) => {
     const last = covered.at(-1);
     if (last && last[1] === from) last[1] = to;
@@ -1605,7 +1687,7 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
       const index = units;
       units += stop - at;
       if (!screen) record.push(text.slice(at, stop));
-      if (screen && screen.hiddenBefore[units] !== screen.hiddenBefore[index]) {
+      if (screen && hiddenBefore![units] !== hiddenBefore![index]) {
         // Some of the run a terminal does not show: each character of it read alone, the ones it hides skipped.
         scanned.chars += stop - at;
         for (let k = at; k < stop; k++) {
@@ -1638,7 +1720,7 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
       const index = units;
       units += run;
       if (!screen) record.push(text.slice(stop, BLANKS.lastIndex));
-      if (!screen || screen.hiddenBefore[units]! - screen.hiddenBefore[index]! < run) {
+      if (!screen || hiddenBefore![units]! - hiddenBefore![index]! < run) {
         flushGroup();
         flushHeld();
         held = { char: text[BLANKS.lastIndex - 1]!, from: BLANKS.lastIndex - 1, to: BLANKS.lastIndex };
@@ -1660,7 +1742,17 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
   if (!marked) return { text: out.join(""), covered };
   const recorded = record.join("");
   scanned.chars += recorded.length;
-  return { text: out.join(""), covered, marked: recorded };
+  const units16 = new Uint16Array(recorded.length);
+  for (let k = 0; k < recorded.length; k++) units16[k] = recorded.charCodeAt(k);
+  return { text: out.join(""), covered, marked: units16 };
+}
+
+/** How many of a screen's units it hides before each unit, and in all (viewOf reads a run of units at once by it). */
+function hiddenBeforeOf({ shown }: Screen): Int32Array {
+  const before = new Int32Array(shown.length + 1);
+  for (let k = 0; k < shown.length; k++) before[k + 1] = before[k]! + (shown[k] ? 0 : 1);
+  scanned.chars += shown.length;
+  return before;
 }
 
 const isHigh = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
@@ -1673,22 +1765,24 @@ const ZERO_WIDTH = /^(?![\u115f\u3164\uffa0])[\p{Default_Ignorable_Code_Point}\p
  *  character (C0, tab to carriage return, DEL, C1) or a character of zero width. "The views drop it" is not this: a
  *  space, a no-break space, the braille blank, a private use character and a noncharacter each take a cell (a blank,
  *  a box or a glyph), as does half of a surrogate pair. */
-const placeless = (code: number, char: string): boolean =>
-  (isControl(code) && !isTerminal(code)) || (code >= 0x09 && code <= 0x0d) || (code >= 0xa0 && !isHigh(code) && !isLow(code) && ZERO_WIDTH.test(char));
+const placeless = (code: number): boolean =>
+  (isControl(code) && !isTerminal(code)) || (code >= 0x09 && code <= 0x0d) || (code >= 0xa0 && !isHigh(code) && !isLow(code) && zeroWidth(code));
+/** ZERO_WIDTH of each UTF-16 unit, tested once each: 0 where not yet, 1 where not, 2 where it is. */
+const WIDTHS = new Uint8Array(0x10000);
+const zeroWidth = (code: number): boolean => (WIDTHS[code] ||= ZERO_WIDTH.test(String.fromCharCode(code)) ? 2 : 1) === 2;
 /** Whether a terminal passes over a unit inside a sequence without ending it: a NUL or a DEL (ignored), any other C0
  *  control but ESC, CAN and SUB (run: a backspace moves back), a BEL but where it ends an OSC, a C1 control but the
  *  8-bit CSI, ST and OSC, and a character of zero width (placeless). */
-const passedIn = (code: number, char: string, osc: boolean): boolean =>
+const passedIn = (code: number, osc: boolean): boolean =>
   code === 0x18 || code === 0x1a || code === 0x1b || code === 0x9b || code === 0x9c || code === 0x9d || code === 0x20 || (osc && code === 0x07)
     ? false
-    : code < 0x20 || placeless(code, char);
+    : code < 0x20 || placeless(code);
 
-/** Units a terminal sequence is read over, at places up to `end`: each unit's code and text, and the place after it
+/** Units a terminal sequence is read over, at places up to `end`: each unit's code, and the place after it
  *  (screenOf reads a view's units, one place each). */
 type SequenceUnits = {
   readonly end: number;
   readonly code: (at: number) => number;
-  readonly char: (at: number) => string;
   readonly next: (at: number) => number;
 };
 
@@ -1710,7 +1804,7 @@ function sequenceAt(units: SequenceUnits, intro: number, from: number): { end: n
     for (; k < units.end; k = units.next(k)) {
       read++;
       const code = units.code(k);
-      if (!passedIn(code, units.char(k), osc)) return code;
+      if (!passedIn(code, osc)) return code;
       if (code === 0x08) backspaces++;
     }
     ranOut = true;
@@ -1752,105 +1846,618 @@ function sequenceAt(units: SequenceUnits, intro: number, from: number): { end: n
   return ended ? { end: units.next(k), backspaces } : ranOut ? "open" : undefined;
 }
 
-/** The text of viewOf(text, spec, cuts, separates), whatever `cuts`, built with no account of where each character comes
- *  from; or undefined where a terminal control is in it (viewOf's `marked`), which is read twice (readingsOf). Most texts
- *  hold no held value in any view, so holds reads this first and builds the view itself only where this is undefined or
- *  a needle stands in it. It reads each character as viewOf does: whitespace, a control character and a SEPARATOR that
- *  is not the join's are nothing, and each stretch of non-ASCII characters is squeezed with the ASCII character before
- *  it, whitespace too. */
-function textOf(text: string, spec: ViewSpec, separates: boolean): string | undefined {
-  const squeezed = squeezeOnce();
-  // The text read once; what the decoders read and what is squeezed are counted as they are read.
-  scanned.chars += text.length;
-  const { decoderAt } = spec;
-  // The ASCII characters of the view since the last of `pieces`: never more than the text's, as each decoder makes at
-  // most one unit of each character it reads.
-  const bytes = Buffer.allocUnsafe(text.length);
-  const pieces: string[] = [];
-  let count = 0;
-  let marked = false;
+/** What a view's build writes as it reads: its text, and the same text in ASCII lowercase with its separators (SEPARATORS)
+ *  left out, which every hex and folded needle in the text stands in (`flat`; NO_NEEDLE where it holds a character no
+ *  such needle does). Each is written a character at a time into a buffer of its own; what the cuts cover of each is
+ *  kept beside it. A caller's own over the views of one text, one after another (Seen), so the buffers are made once. */
+class Writer {
+  bytes: Buffer = NO_BYTES;
+  flat: Buffer = NO_BYTES;
+  count = 0;
+  flatCount = 0;
+  marked = false;
   // The last ASCII character read, whitespace too (-1 for none), which a stretch of non-ASCII ones takes as its lead,
   // and that stretch ("" for none).
-  let held = -1;
-  let group = "";
-  const flushBytes = () => {
-    if (count > 0) pieces.push(bytes.toString("latin1", 0, count));
-    count = 0;
-  };
-  // A stretch that squeezes to Latin-1 characters no more than its own (an accented Latin letter squeezes to its ASCII
-  // letter) goes on in `bytes`, which then never holds more than the characters read; any other is a piece of its own.
-  const flushGroup = () => {
-    scanned.chars += group.length;
-    const out = squeezed(group);
-    const made = group.length;
-    group = "";
-    if (out.length <= made && latin1(out)) {
-      for (let k = 0; k < out.length; k++) bytes[count++] = out.charCodeAt(k);
-      return;
+  held = -1;
+  group = "";
+  // The cut each was read from (-1 for none): the last ASCII character, the stretch's lead (-2 where it has none), and
+  // the first and the last of its other characters. `afterHeld`: the cut the text right after the last ASCII character
+  // is in, which its caller says before a stretch takes it as its lead.
+  heldCut = -1;
+  afterHeld = -1;
+  private leadCut = -2;
+  private firstCut = -1;
+  private lastCut = -1;
+  // The lengths of the text and of `flat` before the buffers.
+  private before = 0;
+  private flatBefore = 0;
+  private covered: Span[] | undefined;
+  private flatCovered: Span[] | undefined;
+  private sections: string[] = [];
+  private pieces: string[] = [];
+  private flats: string[] = [];
+  private squeezed = squeezeOnce();
+
+  /** Ready for a view of a text of `length` characters: what its buffers hold is never more, as each decoder makes at
+   *  most one unit of each character it reads, and what squeezes to more is a piece of its own (write). */
+  start(length: number, covers: boolean): void {
+    if (this.bytes.length < length) {
+      if (this.bytes.length > 0) for (const old of [this.bytes, this.flat]) giveBack(old);
+      [this.bytes, this.flat] = [Buffer.allocUnsafeSlow(length), Buffer.allocUnsafeSlow(length)];
     }
-    flushBytes();
-    pieces.push(out);
-  };
-  const read = (code: number) => {
+    this.count = this.flatCount = this.before = this.flatBefore = 0;
+    this.marked = false;
+    this.held = this.heldCut = -1;
+    this.group = "";
+    [this.sections, this.pieces, this.flats] = [[], [], []];
+    [this.covered, this.flatCovered] = covers ? [[], []] : [undefined, undefined];
+    this.squeezed = squeezeOnce();
+  }
+
+  /** Covers what was written since the buffers held `count` and `flatCount` characters. */
+  cover(count: number, flatCount: number): void {
+    coverTo(this.covered!, this.before + count, this.before + this.count);
+    coverTo(this.flatCovered!, this.flatBefore + flatCount, this.flatBefore + this.flatCount);
+  }
+
+  /** One unit of the view, from inside cut number `cut` (-1 for none): whitespace, a control character and a SEPARATOR
+   *  that is not the join's are nothing, and each stretch of non-ASCII characters is squeezed with the ASCII character
+   *  before it, whitespace too. */
+  read(code: number, cut: number): void {
     if (code >= 128) {
       if (isControl(code) || code === 0xffff) {
-        if (isTerminal(code)) marked = true;
+        if (isTerminal(code)) this.marked = true;
         return;
       }
-      if (group === "" && held >= 0) {
-        // The lead is the last of `bytes`, unless it is whitespace, which is never there.
-        if (!isSpace(held)) count--;
-        group = String.fromCharCode(held);
+      if (this.group === "") {
+        this.leadCut = -2;
+        this.firstCut = cut;
+        if (this.held >= 0) {
+          // The lead is the last of the buffers, unless it is whitespace, which is never there.
+          if (KEEPS[this.held]) {
+            this.count--;
+            this.flatCount -= FLAT_KEEPS[this.held]!;
+            if (this.covered && this.heldCut >= 0) {
+              uncover(this.covered, this.before + this.count);
+              uncover(this.flatCovered!, this.flatBefore + this.flatCount);
+            }
+          }
+          this.group = String.fromCharCode(this.held);
+          this.leadCut = this.heldCut;
+          this.firstCut = this.afterHeld;
+        }
       }
-      held = -1;
-      group += String.fromCharCode(code);
+      this.held = -1;
+      this.group += String.fromCharCode(code);
+      this.lastCut = cut;
       return;
     }
     if (isControl(code)) {
-      if (isTerminal(code)) marked = true;
+      if (isTerminal(code)) this.marked = true;
       return;
     }
-    if (group !== "") flushGroup();
-    held = code;
-    if (!isSpace(code)) bytes[count++] = code;
-  };
-  const unit: Sink = (char) => read(char.charCodeAt(0));
-  for (let at = 0; at < text.length && !marked; ) {
-    const code = text.charCodeAt(at);
-    // A printable ASCII character no decoder starts at, the common one, is copied.
-    if (code > 0x20 && code < 0x7f && decoderAt[code] === undefined) {
-      if (group !== "") flushGroup();
-      held = code;
-      bytes[count++] = code;
-      at++;
-      continue;
-    }
-    const end = code < 128 ? (decoderAt[code]?.decode(text, at, unit) ?? -1) : -1;
-    if (end >= 0) {
-      at = end;
-      continue;
-    }
-    if (separates && code === 0xffff) {
-      if (group !== "") flushGroup();
-      flushBytes();
-      pieces.push(SEPARATOR);
-      held = -1;
-    } else read(code);
-    at++;
+    if (this.group !== "") this.flushGroup();
+    this.held = code;
+    this.heldCut = cut;
+    if (!KEEPS[code]) return;
+    this.bytes[this.count++] = code;
+    this.flat[this.flatCount] = FLAT[code]!;
+    this.flatCount += FLAT_KEEPS[code]!;
+    if (cut >= 0) this.cover(this.count - 1, this.flatCount - FLAT_KEEPS[code]!);
   }
-  if (marked) return undefined;
-  if (group !== "") flushGroup();
-  flushBytes();
-  return pieces.length === 1 ? pieces[0]! : pieces.join("");
+
+  /** The join's own SEPARATOR, from inside cut number `cut`. */
+  separator(cut: number): void {
+    if (this.group !== "") this.flushGroup();
+    this.endSection();
+    this.flat[this.flatCount++] = NO_NEEDLES;
+    this.before++;
+    if (cut >= 0) {
+      coverTo(this.covered!, this.before - 1, this.before);
+      coverTo(this.flatCovered!, this.flatBefore + this.flatCount - 1, this.flatBefore + this.flatCount);
+    }
+    this.held = -1;
+  }
+
+  /** The view's text, cut at each separator, and `flat`; and what the cuts cover of each. */
+  end(): Reading {
+    if (this.group !== "") this.flushGroup();
+    this.endSection();
+    this.flushFlat();
+    const { sections, covered, flatCovered } = this;
+    return { sections, flat: joined(this.flats), ...(covered && flatCovered ? { covered, flatCovered } : {}) };
+  }
+
+  private flushBytes(): void {
+    if (this.count > 0) this.pieces.push(this.bytes.toString("latin1", 0, this.count));
+    this.before += this.count;
+    this.count = 0;
+  }
+
+  private flushFlat(): void {
+    if (this.flatCount > 0) this.flats.push(this.flat.toString("latin1", 0, this.flatCount));
+    this.flatBefore += this.flatCount;
+    this.flatCount = 0;
+  }
+
+  private endSection(): void {
+    this.flushBytes();
+    this.sections.push(joined(this.pieces));
+    this.pieces = [];
+  }
+
+  /** What a stretch of `most` characters squeezed to. One of no more Latin-1 characters than its own (an accented Latin
+   *  letter squeezes to its ASCII letter) goes on in the buffers, which then never hold more than the characters read;
+   *  any other is a piece of its own. */
+  private write(out: string, most: number, covers: boolean): void {
+    if (out.length <= most && latin1(out)) {
+      const [count, flatCount] = [this.count, this.flatCount];
+      for (let k = 0; k < out.length; k++) {
+        const code = out.charCodeAt(k);
+        this.bytes[this.count++] = code;
+        this.flat[this.flatCount] = FLAT[code]!;
+        this.flatCount += FLAT_KEEPS[code]!;
+      }
+      if (covers) this.cover(count, flatCount);
+      return;
+    }
+    this.flushBytes();
+    this.flushFlat();
+    let flat = "";
+    for (let k = 0; k < out.length; k++) {
+      const code = out.charCodeAt(k);
+      if (code > 0xff) flat += NO_NEEDLE;
+      else if (FLAT_KEEPS[code]) flat += String.fromCharCode(FLAT[code]!);
+    }
+    this.pieces.push(out);
+    this.flats.push(flat);
+    this.before += out.length;
+    this.flatBefore += flat.length;
+    if (covers) this.cover(-out.length, -flat.length);
+  }
+
+  flushGroup(): void {
+    const { group, leadCut, firstCut, lastCut, squeezed } = this;
+    scanned.chars += group.length;
+    const out = squeezed(group);
+    this.group = "";
+    if (this.covered && leadCut !== -2 && out !== "") {
+      // Where nothing composed onto the lead, it comes from itself alone, as viewOf reads it.
+      const lead = squeezed(group[0]!);
+      const rest = squeezed(group.slice(1));
+      scanned.chars += group.length;
+      if (out === lead + rest) {
+        if (lead !== "") this.write(lead, 1, leadCut >= 0);
+        if (rest !== "") this.write(rest, group.length - 1, firstCut >= 0 && firstCut === lastCut);
+        return;
+      }
+    }
+    const from = leadCut === -2 ? firstCut : leadCut;
+    this.write(out, group.length, this.covered !== undefined && from >= 0 && from === lastCut);
+  }
+}
+/** `covered`, a view's covered stretches in order, with [from, to) after them. */
+function coverTo(covered: Span[], from: number, to: number): void {
+  if (from === to) return;
+  const last = covered.at(-1);
+  if (last && last[1] === from) last[1] = to;
+  else covered.push([from, to]);
+}
+/** `covered` with nothing at or after `end`, one character before its last one's end or that end itself. */
+function uncover(covered: Span[], end: number): void {
+  const last = covered.at(-1);
+  if (!last || last[1] <= end) return;
+  last[1] = end;
+  if (last[0] === end) covered.pop();
+}
+/** The characters the decoders are triggered by. */
+const TRIGGERS = "%+\\&";
+/** The shortest text made ready (Ready), and the shortest run of one copied whole. */
+const READY_LEAST = 4096;
+const COPY_LEAST = 64;
+/** A long text made ready for its views: what every view reads the same is worked out once. `kept` and `flat`: what
+ *  Writer's two buffers get of each ASCII character that is no control character, in order; how many of each come before
+ *  a place is counted from `keeps` and `flats`, a bit a character, and the count before each 32 (`keptTo`, `flatTo`).
+ *  `stops`: a bit for each character no view copies (a control character, one past ASCII), then for each of TRIGGERS. A
+ *  view copies each run up to its next stop whole, and reads the stops itself. */
+class Ready {
+  private readonly kept: Buffer;
+  private readonly flat: Buffer;
+  private readonly keeps: Uint32Array;
+  private readonly flats: Uint32Array;
+  private readonly keptTo: Uint32Array;
+  private readonly flatTo: Uint32Array;
+  private readonly stops: readonly Uint32Array[];
+
+  /** `last`: one no longer used, whose arrays this one takes where they are long enough. */
+  constructor(readonly text: string, last?: Ready) {
+    scanned.chars += text.length;
+    const words = (text.length >>> 5) + 1;
+    const spare = last && last.kept.length >= text.length ? last : undefined;
+    if (last && !spare) for (const old of [last.kept, last.flat, last.keeps, last.flats, last.keptTo, last.flatTo, ...last.stops]) giveBack(old);
+    const [kept, flat] = spare ? [spare.kept, spare.flat] : [Buffer.allocUnsafeSlow(text.length), Buffer.allocUnsafeSlow(text.length)];
+    const [keeps, flats, keptTo, flatTo] = spare ? [spare.keeps, spare.flats, spare.keptTo, spare.flatTo] : [new Uint32Array(words), new Uint32Array(words), new Uint32Array(words), new Uint32Array(words)];
+    const stops = spare?.stops ?? Array.from({ length: 1 + TRIGGERS.length }, () => new Uint32Array(words));
+    for (let k = 1; k < stops.length; k++) stops[k]!.fill(0, 0, words);
+    const hard = stops[0]!;
+    let count = 0;
+    let flatCount = 0;
+    for (let word = 0, at = 0; word < words; word++) {
+      keptTo[word] = count;
+      flatTo[word] = flatCount;
+      let keep = 0;
+      let flatKeep = 0;
+      let stop = 0;
+      const end = Math.min(at + 32, text.length);
+      for (let bit = 1; at < end; at++, bit <<= 1) {
+        const code = text.charCodeAt(at);
+        const kind = code < 128 ? KINDS[code]! : 0;
+        if (kind === PLAIN_KIND) {
+          kept[count++] = code;
+          flat[flatCount++] = FLAT[code]!;
+          keep |= bit;
+          flatKeep |= bit;
+        } else if (kind === 0) stop |= bit;
+        else {
+          if (kind & 1) {
+            kept[count++] = code;
+            keep |= bit;
+          }
+          if (kind & 2) {
+            flat[flatCount++] = FLAT[code]!;
+            flatKeep |= bit;
+          }
+          if (kind > 7) stops[kind >> 3]![word]! |= bit;
+        }
+      }
+      keeps[word] = keep;
+      flats[word] = flatKeep;
+      hard[word] = stop;
+    }
+    [this.kept, this.flat, this.keeps, this.flats, this.keptTo, this.flatTo, this.stops] = [kept, flat, keeps, flats, keptTo, flatTo, stops];
+  }
+
+  /** The stops of a view that reads through `decoderAt`. */
+  stopsOf(decoderAt: ViewSpec["decoderAt"]): readonly Uint32Array[] {
+    return this.stops.filter((_, index) => index === 0 || decoderAt[TRIGGERS.charCodeAt(index - 1)] !== undefined);
+  }
+
+  /** The first place in [at, end) one of `stops` marks, or `end`. */
+  next(stops: readonly Uint32Array[], at: number, end: number): number {
+    let word = at >>> 5;
+    let mask = -1 << (at & 31);
+    for (; word * 32 < end; word++) {
+      let bits = 0;
+      for (let k = 0; k < stops.length; k++) bits |= stops[k]![word]!;
+      bits &= mask;
+      if (bits !== 0) return Math.min(end, word * 32 + 31 - Math.clz32(bits & -bits));
+      mask = -1;
+    }
+    return end;
+  }
+
+  /** Text [from, to), a run with no stop in it, written to `out`'s buffers. */
+  copy(out: Writer, from: number, to: number): void {
+    const [start, end] = [countTo(this.keptTo, this.keeps, from), countTo(this.keptTo, this.keeps, to)];
+    this.kept.copy(out.bytes, out.count, start, end);
+    out.count += end - start;
+    const [flatStart, flatEnd] = [countTo(this.flatTo, this.flats, from), countTo(this.flatTo, this.flats, to)];
+    this.flat.copy(out.flat, out.flatCount, flatStart, flatEnd);
+    out.flatCount += flatEnd - flatStart;
+  }
+
+}
+/** How many bits of `bits` are set before place `at`, those before each 32 counted in `before`. */
+function countTo(before: Uint32Array, bits: Uint32Array, at: number): number {
+  const word = at >>> 5;
+  let left = at & 31 ? bits[word]! & ((1 << (at & 31)) - 1) : 0;
+  left -= (left >>> 1) & 0x55555555;
+  left = (left & 0x33333333) + ((left >>> 2) & 0x33333333);
+  return before[word]! + (Math.imul((left + (left >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24);
+}
+/** `text` made ready, where it is long enough to be worth it: the last one made is kept in `seen`. */
+const readyOf = (seen: Seen, text: string): Ready | undefined =>
+  text.length < READY_LEAST ? undefined : seen.ready?.text === text ? seen.ready : (seen.ready = new Ready(text, seen.ready));
+
+const NO_BYTES = Buffer.alloc(0);
+const joined = (pieces: readonly string[]): string => (pieces.length === 1 ? pieces[0]! : pieces.join(""));
+/** A character no hex or folded needle holds (they are ASCII letters and digits). */
+const NO_NEEDLES = 0xff;
+const NO_NEEDLE = String.fromCharCode(NO_NEEDLES);
+/** What each character is in `flat`, and how many characters it is there: none for a separator and for whitespace. */
+const FLAT = Uint8Array.from({ length: 256 }, (_, code) => (code >= 0x41 && code <= 0x5a ? code + 0x20 : code));
+const FLAT_KEEPS = Uint8Array.from({ length: 256 }, (_, code) => (isSeparator(code) || (code < 128 && isSpace(code)) ? 0 : 1));
+/** How many characters of a view's text each ASCII character read as it stands is: none for whitespace. */
+const KEEPS = Uint8Array.from({ length: 128 }, (_, code) => (isSpace(code) ? 0 : 1));
+/** What Ready keeps of each ASCII character: 0 for a control character, else 4, with 1 where a view's text keeps it, 2
+ *  where its `flat` does, and the number of its trigger (TRIGGERS, from 1) times 8. */
+const KINDS = Uint8Array.from({ length: 128 }, (_, code) => (isControl(code) ? 0 : 4 | KEEPS[code]! | (FLAT_KEEPS[code]! << 1) | ((TRIGGERS.indexOf(String.fromCharCode(code)) + 1) << 3)));
+/** KINDS of a character both keep, and no decoder's trigger. */
+const PLAIN_KIND = 7;
+/** The ASCII characters each set of decoders reads as they stand: all but control characters and their triggers. */
+const standsOf = (decoderAt: ViewSpec["decoderAt"]): Uint8Array => Uint8Array.from({ length: 128 }, (_, code) => (isControl(code) || decoderAt[code] !== undefined ? 0 : 1));
+/** The ASCII characters that are no control character. */
+const PLAIN = standsOf([]);
+const STANDS = new WeakMap<ViewSpec, Uint8Array>();
+
+/** A caller's own over the views of one text: whether one of them held a terminal control, so the next is not read up
+ *  to its first for nothing; and what each view's build writes to (`units`: textsOf). */
+type Seen = { controls: boolean; readonly writer: Writer; readonly units: Units; ready?: Ready };
+const seenNone = (): Seen => ({ controls: false, writer: new Writer(), units: { codes: new Uint16Array(0), count: 0, breaks: [], cuts: [], afters: [], runs: [] } });
+
+/** One reading of a view (readingsOf): its text, cut at each of the join's own separators (`sections`), and Writer's
+ *  `flat`; with cuts, what they cover of each. */
+type Reading = { readonly sections: readonly string[]; readonly flat: string; readonly covered?: readonly Span[]; readonly flatCovered?: readonly Span[] };
+
+/** A view's units as readInto kept them (`codes`, the first `count`); how many came before each of the join's own
+ *  separators, which are none of them, and the cut each separator is from (`breaks`); and the runs of units from inside
+ *  one cut: from and to which unit, and the cut (`cuts`); and, the same way, of those whose end in the text is in a cut
+ *  (`afters`), a run of whitespace as it stands ending where its last character does. */
+type Units = { codes: Uint16Array; count: number; breaks: [unit: number, cut: number][]; cuts: UnitCut[]; afters: UnitCut[]; runs: UnitRun[] };
+/** A run of units copied whole, and where it starts in the text (Units `runs`, in order). */
+type UnitRun = [from: number, to: number, at: number];
+type UnitCut = [from: number, to: number, cut: number];
+
+/** Reads `text` through `spec` into `out`, as viewOf reads it (viewOf's `separates` and `cuts`), a character code at a
+ *  time: for a whole text, where viewOf's pieces cost many times as much. `units`: where its units are kept; without
+ *  it, the reading ends at the first terminal control. `escapes`: where the Python escapes it decoded are kept (tailsHold). */
+function readInto(out: Writer, text: string, spec: ViewSpec, separates: boolean, cuts: readonly Span[] | undefined, ready: Ready | undefined, units?: Units, escapes?: Span[]): void {
+  if (escapes) escapes.length = 0;
+  const stops = ready?.stopsOf(spec.decoderAt);
+  // The text read once; what the decoders read and what is squeezed are counted as they are read.
+  scanned.chars += text.length;
+  const { decoderAt } = spec;
+  let stands = STANDS.get(spec);
+  if (!stands) STANDS.set(spec, (stands = standsOf(decoderAt)));
+  out.start(text.length, cuts !== undefined);
+  const { bytes, flat } = out;
+  const codes = units?.codes;
+  let unit = 0;
+  // The cut a place in the text is in or comes before: the cursor only goes forward, so each cut is passed once.
+  let cut = 0;
+  const cutAfter = (at: number): Span | undefined => {
+    while (cut < cuts!.length && cuts![cut]![1] <= at) {
+      cut++;
+      scanned.chars++;
+    }
+    return cuts![cut];
+  };
+  /** The cut text [from, to) is inside of, or -1. */
+  const cutOf = (from: number, to: number): number => {
+    const next = cuts && cutAfter(from);
+    return next && next[0] <= from && to <= next[1] ? cut : -1;
+  };
+  /** The cut the text at `at` is in, at or after the cursor's, or -1. */
+  const cutAt = (at: number): number => {
+    let next = cut;
+    while (next < cuts!.length && cuts![next]![1] <= at) next++;
+    return next < cuts!.length && cuts![next]![0] <= at ? next : -1;
+  };
+  // Where the last ASCII character ends.
+  let heldTo = 0;
+  const read = (code: number, from: number, to: number) => {
+    const of = cuts ? cutOf(from, to) : -1;
+    if (codes) codes[unit] = code;
+    unit++;
+    if (cuts) {
+      if (units) {
+        keepCut(units.cuts, unit - 1, unit, of);
+        keepCut(units.afters, unit - 1, unit, cutAt(to));
+      }
+      if (code < 128) {
+        if (!isControl(code)) heldTo = to;
+      } else if (out.group === "" && out.held >= 0) out.afterHeld = cutAt(heldTo);
+    }
+    out.read(code, of);
+  };
+  const sink: Sink = (char, from, to, python) => {
+    if (python) escapes?.push([from, to]);
+    read(char.charCodeAt(0), from, to);
+  };
+  for (let at = 0; at < text.length; ) {
+    let code = text.charCodeAt(at);
+    // A run of ASCII characters that stand for themselves, the common ones, is copied, up to where a cut starts or ends.
+    if (code < 128 && stands[code]) {
+      if (out.group !== "") out.flushGroup();
+      const next = cuts && cutAfter(at);
+      const inside = next !== undefined && next[0] <= at;
+      const end = next ? Math.min(text.length, inside ? next[1] : next[0]) : text.length;
+      const [countBefore, flatBefore, unitBefore] = [out.count, out.flatCount, unit];
+      let count = countBefore;
+      let flatCount = flatBefore;
+      let held = code;
+      const stop = ready && end - at >= COPY_LEAST ? ready.next(stops!, at, end) : at;
+      if (stop - at >= COPY_LEAST) {
+        ready!.copy(out, at, stop);
+        [count, flatCount] = [out.count, out.flatCount];
+        if (units) {
+          Buffer.from(units.codes.buffer).write(text.slice(at, stop), 2 * unit, "utf16le");
+          units.runs.push([unit, unit + stop - at, at]);
+        }
+        unit += stop - at;
+        at = stop;
+        held = text.charCodeAt(stop - 1);
+      } else do {
+        held = code;
+        bytes[count] = code;
+        count += KEEPS[code]!;
+        flat[flatCount] = FLAT[code]!;
+        flatCount += FLAT_KEEPS[code]!;
+        if (codes) codes[unit] = code;
+        unit++;
+        if (++at >= end) break;
+        code = text.charCodeAt(at);
+      } while (code < 128 && stands[code]);
+      out.count = count;
+      out.flatCount = flatCount;
+      out.held = held;
+      out.heldCut = inside ? cut : -1;
+      if (inside) out.cover(countBefore, flatBefore);
+      if (cuts) {
+        heldTo = at;
+        if (units) {
+          const of = inside ? cut : -1;
+          keepCut(units.cuts, unitBefore, unit, of);
+          // The units that end where a cut starts or ends: the last, and with it the whitespace before it.
+          let [last, blanks] = [unit - 1, at];
+          if (isSpace(held)) {
+            while (last > unitBefore && isSpace(codes![last - 1]!)) last--;
+            while (blanks < text.length && text.charCodeAt(blanks) < 128 && isSpace(text.charCodeAt(blanks))) blanks++;
+          }
+          keepCut(units.afters, unitBefore, last, of);
+          keepCut(units.afters, last, unit, cutAt(blanks));
+        }
+      }
+      continue;
+    }
+    const end = code < 128 ? (decoderAt[code]?.decode(text, at, sink) ?? -1) : -1;
+    if (end >= 0) at = end;
+    else {
+      if (separates && code === 0xffff) {
+        const of = cuts ? cutOf(at, at + 1) : -1;
+        out.separator(of);
+        units?.breaks.push([unit, of]);
+      } else read(code, at, at + 1);
+      at++;
+    }
+    if (!units && out.marked) return;
+  }
+  if (units) units.count = unit;
 }
 
-/** Each view's text of `text` as textOf reads it and as viewOf does (undefined where viewOf marks it), for the test that
- *  holds the two to one reading. */
-export const viewTexts = (text: string, separates: boolean): { shown: string | undefined; view: string | undefined }[] =>
-  VIEWS.map((spec) => {
-    const view = viewOf(text, spec, undefined, separates);
-    return { shown: textOf(text, spec, separates), view: view.marked === undefined ? view.text : undefined };
-  });
+/** Units [from, to) kept in `runs` as cut number `cut`'s, after those there; none with -1. */
+function keepCut(runs: UnitCut[], from: number, to: number, cut: number): void {
+  if (cut < 0 || from === to) return;
+  const last = runs.at(-1);
+  if (last && last[2] === cut && last[1] === from) last[1] = to;
+  else runs.push([from, to, cut]);
+}
+
+/** What a terminal shows (`shown`) of the units readInto kept, read into `out` as it read them all: the same text and
+ *  cuts, not decoded again. */
+function readShown(out: Writer, { codes, count: units, breaks, cuts, afters, runs }: Units, shown: Uint8Array, covers: boolean, ready: Ready | undefined): void {
+  // The run of `runs` a unit is in or comes before, and the first unit hidden at or after it.
+  let run = 0;
+  let hidden = -1;
+  const flags = Buffer.from(shown.buffer, shown.byteOffset, shown.length);
+  scanned.chars += units;
+  out.start(units + breaks.length, covers);
+  const { bytes, flat } = out;
+  let unit = 0;
+  let cut = 0;
+  // The last ASCII unit shown, and the run of `afters` it is in or comes before.
+  let held = 0;
+  let after = 0;
+  for (let next = 0; next <= breaks.length; next++) {
+    const last = next < breaks.length ? breaks[next]![0] : units;
+    while (unit < last) {
+      // The cut this unit is from, and how far the units from it, or from none, go on.
+      while (cut < cuts.length && cuts[cut]![1] <= unit) cut++;
+      const inside = cut < cuts.length && cuts[cut]![0] <= unit;
+      const end = cut < cuts.length ? Math.min(last, cuts[cut]![inside ? 1 : 0]) : last;
+      const of = inside ? cuts[cut]![2] : -1;
+      while (unit < end) {
+        let code = codes[unit]!;
+        if (!shown[unit]) {
+          unit++;
+          continue;
+        }
+        if (code >= 128 || !PLAIN[code]) {
+          if (covers && code >= 128 && out.group === "" && out.held >= 0) {
+            while (after < afters.length && afters[after]![1] <= held) after++;
+            out.afterHeld = after < afters.length && afters[after]![0] <= held ? afters[after]![2] : -1;
+          }
+          out.read(code, of);
+          unit++;
+          continue;
+        }
+        // A run of ASCII characters, copied as readInto copies one.
+        if (out.group !== "") out.flushGroup();
+        const [countBefore, flatBefore] = [out.count, out.flatCount];
+        let count = countBefore;
+        let flatCount = flatBefore;
+        let last = code;
+        while (run < runs.length && runs[run]![1] <= unit) run++;
+        let stop = unit;
+        // Read one by one up to the next run, or, in one too short by here, to its end.
+        const to = run < runs.length ? Math.min(end, runs[run]![runs[run]![0] <= unit ? 1 : 0]) : end;
+        if (run < runs.length && runs[run]![0] <= unit) {
+          if (hidden < unit) hidden = flags.indexOf(0, unit);
+          if (hidden < 0) hidden = units;
+          stop = Math.min(end, runs[run]![1], hidden);
+        }
+        if (stop - unit >= COPY_LEAST) {
+          const at = runs[run]![2] + unit - runs[run]![0];
+          ready!.copy(out, at, at + stop - unit);
+          [count, flatCount] = [out.count, out.flatCount];
+          unit = stop;
+          held = stop - 1;
+          last = codes[held]!;
+        } else do {
+          last = code;
+          held = unit;
+          bytes[count] = code;
+          count += KEEPS[code]!;
+          flat[flatCount] = FLAT[code]!;
+          flatCount += FLAT_KEEPS[code]!;
+          if (++unit >= to) break;
+          code = codes[unit]!;
+        } while (code < 128 && PLAIN[code] && shown[unit]);
+        out.count = count;
+        out.flatCount = flatCount;
+        out.held = last;
+        out.heldCut = of;
+        if (inside) out.cover(countBefore, flatBefore);
+      }
+    }
+    if (next < breaks.length) out.separator(breaks[next]![1]);
+  }
+}
+
+/** Each of readingsOf's readings, in its order. `escapes`: where the Python escapes decoded are kept (readInto). */
+function* textsOf(text: string, spec: ViewSpec, separates: boolean, seen: Seen, cuts?: readonly Span[], escapes?: Span[]): Generator<Reading> {
+  const { writer, units } = seen;
+  const ready = readyOf(seen, text);
+  if (!seen.controls) {
+    readInto(writer, text, spec, separates, cuts, ready, undefined, escapes);
+    if (!writer.marked) {
+      yield writer.end();
+      return;
+    }
+    seen.controls = true;
+  }
+  if (units.codes.length < text.length) {
+    giveBack(units.codes);
+    units.codes = new Uint16Array(text.length);
+  }
+  [units.breaks, units.cuts, units.afters, units.runs] = [[], [], [], []];
+  readInto(writer, text, spec, separates, cuts, ready, units, escapes);
+  const { marked } = writer;
+  yield writer.end();
+  if (!marked) return;
+  readShown(writer, units, screenOf(units.codes.subarray(0, units.count), false, units.runs).shown, cuts !== undefined, ready);
+  yield writer.end();
+}
+
+/** A reading as viewOf gives it. */
+const viewOfReading = ({ sections, covered = [] }: Reading): View => ({ text: sections.join(SEPARATOR), covered });
+
+/** Each view's readings of each of `texts`, as textsOf reads them one text after another (`fast`: with the text's `cuts`,
+ *  and without) and as viewOf does (`views`), for the test that holds the two to one reading: the text, what the cuts
+ *  cover of it, and both of its `flat`. */
+export const viewTexts = (texts: readonly { text: string; cuts: readonly Span[] }[], separates: boolean): { fast: (View & { flat: View })[]; bare: string[][]; views: (View & { flat: View })[] }[][] => {
+  const [seen, bare] = [seenNone(), seenNone()];
+  return texts.map(({ text, cuts }) =>
+    VIEWS.map((spec) => ({
+      fast: [...textsOf(text, spec, separates, seen, cuts)].map((reading) => ({ ...viewOfReading(reading), flat: { text: reading.flat, covered: reading.flatCovered! } })),
+      bare: [...textsOf(text, spec, separates, bare)].map((reading) => [viewOfReading(reading).text, reading.flat]),
+      views: readingsOf(text, spec, cuts, separates).map(({ text: view, covered }) => {
+        const flat = flatOf({ text: asciiLower(view), covered });
+        return { text: view, covered, flat: { text: flat.text.replace(/[^\u0000-\u00ff]/g, NO_NEEDLE), covered: flat.covered } };
+      }),
+    })),
+  );
+};
 
 /** The readings of a text through `spec`: its view, or, where a terminal control is in it (`marked`), that view (the
  *  terminal controls dropped, as any control is: an ESC and the letter after it read as text) and the view of the text
@@ -1875,28 +2482,72 @@ function readingsOf(text: string, spec: ViewSpec, cuts: readonly Span[] | undefi
  *  `recorded` is a stretch cut from a longer text (shownIn): a sequence that runs to its end hides every unit from its
  *  opener on, as it could be ended past the stretch, where a terminal would hide all of it. `struckBefore`: a backspace
  *  found nothing left to strike out, so it strikes out what stands before `recorded`. */
-function screenOf(recorded: string, cut = false): Screen {
+function screenOf(recorded: Uint16Array, cut = false, runs: readonly UnitRun[] = []): Screen {
+  // The run of `runs` a unit is in or comes before: none of its units is a control character.
+  let run = 0;
   const units = recorded.length;
   const shown = new Uint8Array(units);
-  // The shown units a backspace can strike out, in order.
-  const stack: number[] = [];
+  // The shown units before this one, as runs with nothing hidden inside them, each starting at one a backspace can
+  // strike out: where each run starts and ends.
+  const starts: number[] = [];
+  const ends: number[] = [];
   let struckBefore = false;
-  // A backspace strikes out a whole character: one past U+FFFF goes with both its halves.
+  // A backspace strikes out a whole character: one past U+FFFF goes with both its halves. A unit that takes no place
+  // is passed over for good: the next backspace goes on before it.
   const strike = () => {
-    const last = stack.pop();
-    if (last === undefined) {
+    const run = ends.length - 1;
+    if (run < 0) {
       struckBefore = true;
       return;
     }
+    const start = starts[run]!;
+    let last = ends[run]! - 1;
+    while (last > start && placeless(recorded[last]!)) {
+      scanned.chars++;
+      last--;
+    }
     shown[last] = 0;
-    if (isLow(recorded.charCodeAt(last)) && stack.at(-1) === last - 1 && isHigh(recorded.charCodeAt(last - 1))) shown[stack.pop()!] = 0;
+    if (last > start && isLow(recorded[last]!) && isHigh(recorded[last - 1]!)) shown[--last] = 0;
+    if (last > start) ends[run] = last;
+    else {
+      starts.pop();
+      ends.pop();
+    }
   };
-  const read: SequenceUnits = { end: units, code: (at) => recorded.charCodeAt(at), char: (at) => recorded[at]!, next: (at) => at + 1 };
+  const read: SequenceUnits = { end: units, code: (at) => recorded[at]!, next: (at) => at + 1 };
   for (let i = 0; i < units; ) {
-    const code = recorded.charCodeAt(i);
+    const code = recorded[i]!;
     if (!isTerminal(code)) {
+      while (run < runs.length && runs[run]![1] <= i) run++;
+      if (run < runs.length && runs[run]![0] <= i && !placeless(code)) {
+        // A run of units copied whole, from one that has a place: each is shown, as the ones after it are read below.
+        const to = runs[run]![1];
+        shown.fill(1, i, to);
+        if (ends.length > 0 && ends[ends.length - 1] === i) ends[ends.length - 1] = to;
+        else {
+          starts.push(i);
+          ends.push(to);
+        }
+        i = to;
+        continue;
+      }
       shown[i] = 1;
-      if (!placeless(code, recorded[i]!)) stack.push(i);
+      // A run of printable ASCII characters, the common ones: each is shown, and has a place.
+      if (code > 0x20 && code < 0x7f) {
+        const from = i;
+        while (++i < units && recorded[i]! >= 0x20 && recorded[i]! < 0x7f) shown[i] = 1;
+        if (ends.length > 0 && ends[ends.length - 1] === from) ends[ends.length - 1] = i;
+        else {
+          starts.push(from);
+          ends.push(i);
+        }
+        continue;
+      }
+      if (ends.length > 0 && ends[ends.length - 1] === i) ends[ends.length - 1] = i + 1;
+      else if (!placeless(code)) {
+        starts.push(i);
+        ends.push(i + 1);
+      }
       i++;
       continue;
     }
@@ -1914,10 +2565,8 @@ function screenOf(recorded: string, cut = false): Screen {
     // A sequence not ended, a BEL or a U+009C: gone alone, and the reading goes on from the next unit.
     i++;
   }
-  const hiddenBefore = new Int32Array(units + 1);
-  for (let k = 0; k < units; k++) hiddenBefore[k + 1] = hiddenBefore[k]! + (shown[k] ? 0 : 1);
-  scanned.chars += 2 * units;
-  return { shown, hiddenBefore, struckBefore };
+  scanned.chars += units;
+  return { shown, struckBefore };
 }
 
 // ---- What the views show of a stretch cut from a longer text: key-refusal.ts's read past a call's stop.
@@ -1938,15 +2587,20 @@ const STARTS: Readonly<Record<Exclude<JoinKind, "both">, readonly string[]>> = {
  *  one level down, as joinOf's again join reads it, and each other part of the quoted join as it stands, where the
  *  again join reads none: a stretch that leaves a value written in quotes counts what follows as the quoted join does. */
 function partsFor(text: string, kind: Exclude<JoinKind, "both">, main = false): { parts: Part[]; differs: number } {
+  const read = new Parts();
+  if (kind !== "again") {
+    const differs = partsOf(text, 0, text.length, 0, read, kind, undefined, main);
+    return { parts: read.list(), differs };
+  }
+  const written = new Parts();
   const parts: Part[] = [];
-  if (kind !== "again") return { parts, differs: partsOf(text, 0, text.length, 0, parts, kind, undefined, main) };
-  const outer: Part[] = [];
-  const written: Span[] = [];
-  let differs = partsOf(text, 0, text.length, 0, outer, "quoted", written, main);
+  let differs = partsOf(text, 0, text.length, 0, read, "quoted", written, main);
   let next = 0;
-  for (const part of outer) {
-    if (written[next]?.[0] === part.from && written[next]?.[1] === part.to) {
-      differs |= partsOf(text, part.from, part.to, 1, parts, "quoted", undefined, main);
+  for (const part of read.list()) {
+    if (next < written.count && written.from(next) === part.from && written.to(next) === part.to) {
+      const inner = new Parts();
+      differs |= partsOf(text, part.from, part.to, 1, inner, "quoted", undefined, main);
+      parts.push(...inner.list());
       next++;
     } else parts.push(part);
   }
@@ -2242,7 +2896,7 @@ export function marksOf(text: string): Marks {
       return end;
     };
     const ends = (kind: number, code: number, char: string): "after" | "at" | undefined => {
-      if (passedIn(code, char, kind === OPEN_OSC)) return undefined;
+      if (passedIn(code, kind === OPEN_OSC)) return undefined;
       if (kind === OPEN_OSC) return code === 0x07 || code === 0x9c || code === 0x18 || code === 0x1a ? "after" : code === 0x1b || code === 0x9b || code === 0x9d ? "at" : undefined;
       if (kind === OPEN_CSI && (code <= 0x3f && code >= 0x20 || code >= 0xa0)) return undefined;
       if (kind === OPEN_ESCAPE && code >= 0x20 && code <= 0x2f) return undefined;
@@ -2253,7 +2907,7 @@ export function marksOf(text: string): Marks {
     const step = (code: number, char: string, from: number, to: number, foreign: boolean, dropped: boolean): void => {
       if (code === 0x08 && !foreign) (decoder === undefined ? raw : to - from > 1 ? backspaces : []).push(from);
       if (pending >= 0) {
-        if (!foreign && passedIn(code, char, false)) return;
+        if (!foreign && passedIn(code, false)) return;
         const start = pending;
         // A character a join may drop: the ESC may be read before it (a space: an escape's intermediate byte), or
         // before what comes after it.
@@ -2467,7 +3121,7 @@ function coveringFrom(covered: readonly Span[], from: number, start: number): nu
 }
 
 /** Whether `view` holds one of `needles` outside its covered stretches (with no `covered`, anywhere). */
-function holdsIn(view: string, covered: readonly Span[] | undefined, needles: readonly string[]): boolean {
+function holdsIn(view: string, covered: readonly Span[] | undefined, needles: readonly string[], from = 0): boolean {
   for (const needle of maybeIn(view, needles)) {
     if (!needle) continue;
     if (!covered) {
@@ -2476,9 +3130,373 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
     }
     let stretch = -1;
     for (let at = find(view, needle, 0); at >= 0; at = find(view, needle, at + 1)) {
-      stretch = coveringFrom(covered, stretch, at);
-      if (stretch < 0 || covered[stretch]![1] < at + needle.length) return true;
+      stretch = coveringFrom(covered, stretch, from + at);
+      if (stretch < 0 || covered[stretch]![1] < from + at + needle.length) return true;
     }
+  }
+  return false;
+}
+
+// ---- A held value that starts inside a Python escape.
+
+/** Whether the tails of the Python escapes a view decoded are read too (tailsHold): where no other view reads the same
+ *  text through JSON's escapes alone. One does for the text itself where a held value has a backslash of its own, for
+ *  the `quoted` join always (`both`, once), and for each of them where the text holds none of JSON's escapes: what
+ *  starts inside an escape there is found in that view. */
+const readsTails = (spec: ViewSpec, has: Families): boolean =>
+  spec.decoders.includes(PYTHON_ESCAPE_TWICE) && has.escape && (spec.join !== undefined || !has.ownBackslash);
+
+/** Needles in order, so those that begin alike stand together; and how a view's text is read for them: as it is
+ *  (`plain`), in lowercase (`hex`), or in lowercase with its separators gone (`fold`). */
+type Sorted = { readonly as: "plain" | "hex" | "fold"; readonly needles: readonly string[] };
+/** The needles with a backslash of their own as one tree, so those that begin alike are read for together. A place in it
+ *  is the characters from the root (0) to it: `next` has the place one character on (stepOf), `back` the longest other
+ *  place those characters end with, and `longest` the length of the longest needle they end with, or 0. */
+type Backed = { readonly next: ReadonlyMap<number, number>; readonly back: readonly number[]; readonly longest: readonly number[] };
+/** The needles tailsHold looks for, and by its code whether one of `lists` starts with an ASCII character. Those with a
+ *  backslash of their own are apart (`backed`): only they can go on through the next escape. */
+type TailNeedles = { readonly lists: readonly Sorted[]; readonly starts: Uint8Array; readonly backed: Backed | undefined };
+const TAIL_NEEDLES = new WeakMap<Needles, Map<string, TailNeedles>>();
+function tailNeedlesOf(needles: Needles, fold: boolean, join: boolean): TailNeedles {
+  let made = TAIL_NEEDLES.get(needles);
+  if (!made) TAIL_NEEDLES.set(needles, (made = new Map()));
+  const key = `${fold} ${join}`;
+  let out = made.get(key);
+  if (!out) {
+    const sorted = (as: Sorted["as"], list: readonly string[]): Sorted => ({ as, needles: list.filter((needle) => needle !== "").sort() });
+    const plain = [...needles.plain, ...((join && needles.joined) || [])];
+    const lists = [sorted("plain", plain.filter((needle) => !needle.includes("\\"))), sorted("hex", needles.hexes), sorted("fold", fold ? needles.folds : [])].filter((list) => list.needles.length > 0);
+    const starts = new Uint8Array(128);
+    for (const list of lists) {
+      scanned.chars += list.needles.length;
+      for (const needle of list.needles) {
+        const code = needle.charCodeAt(0);
+        if (code >= 128) continue;
+        starts[code] = 1;
+        if (list.as !== "plain") starts[needle[0]!.toUpperCase().charCodeAt(0)] = 1;
+      }
+    }
+    made.set(key, (out = { lists, starts, backed: backedOf(plain.filter((needle) => needle.includes("\\"))) }));
+  }
+  return out;
+}
+
+const stepOf = (place: number, unit: number): number => place * 0x10000 + unit;
+
+function backedOf(needles: readonly string[]): Backed | undefined {
+  if (needles.length === 0) return undefined;
+  const next = new Map<number, number>();
+  const back = [0];
+  const longest = [0];
+  // Each place's own step and the place it is from, by its depth: a place's `back` is less deep than it is.
+  const levels: { place: number; from: number; unit: number }[][] = [];
+  for (const needle of needles) {
+    scanned.chars += needle.length;
+    let from = 0;
+    for (let at = 0; at < needle.length; at++) {
+      const unit = needle.charCodeAt(at);
+      let place = next.get(stepOf(from, unit));
+      if (place === undefined) {
+        place = back.length;
+        next.set(stepOf(from, unit), place);
+        back.push(0);
+        longest.push(0);
+        (levels[at] ??= []).push({ place, from, unit });
+      }
+      from = place;
+    }
+    longest[from] = needle.length;
+  }
+  for (const level of levels.slice(1)) {
+    for (const { place, from, unit } of level) {
+      const to = stepBacked(next, back, back[from]!, unit);
+      back[place] = to;
+      longest[place] ||= longest[to]!;
+    }
+  }
+  return { next, back, longest };
+}
+
+/** The place in a Backed tree after `place` and one more character. */
+function stepBacked(next: Backed["next"], back: Backed["back"], place: number, unit: number): number {
+  for (;;) {
+    scanned.chars++;
+    const to = next.get(stepOf(place, unit));
+    if (to !== undefined) return to;
+    if (place === 0) return 0;
+    place = back[place]!;
+  }
+}
+
+/** The needles of a Sorted list that begin with the characters read so far (`step`), from the first to before the last. */
+class Narrowing {
+  private from = 0;
+  private to: number;
+  private depth = 0;
+  constructor(private readonly list: Sorted) {
+    this.to = list.needles.length;
+  }
+
+  /** The next character of a view's text, a UTF-16 unit. False once no needle begins with those read. */
+  step(unit: number): boolean {
+    scanned.chars++;
+    const { as, needles } = this.list;
+    if (as === "fold" && isSeparator(unit)) return true;
+    const code = as !== "plain" && unit >= 0x41 && unit <= 0x5a ? unit + 0x20 : unit;
+    // Those that begin alike go on together: only where they part is each side of `code` searched for.
+    if (needles[this.from]!.charCodeAt(this.depth) !== code) this.from = this.first(code);
+    if (this.from < this.to && needles[this.to - 1]!.charCodeAt(this.depth) !== code) this.to = this.first(code + 1);
+    this.depth++;
+    return this.from < this.to;
+  }
+
+  /** Whether one of them has been read whole: the shortest comes first. */
+  whole(): boolean {
+    return this.list.needles[this.from]!.length === this.depth;
+  }
+
+  /** Leaves out those read whole. False once none is left. */
+  pass(): boolean {
+    while (this.from < this.to && this.whole()) this.from++;
+    return this.from < this.to;
+  }
+
+  /** The first of them whose next character is `code` or after it. */
+  private first(code: number): number {
+    let [low, high] = [this.from, this.to];
+    while (low < high) {
+      scanned.chars++;
+      const mid = (low + high) >> 1;
+      if (this.list.needles[mid]!.charCodeAt(this.depth) < code) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+}
+
+/** The text from a Python escape on as JSON's escapes alone read it (JSON_ESCAPE_QUOTED), squeezed as Writer squeezes a
+ *  view, read only as far as it is asked for (`at`). With `screen`, a terminal's sequences are gone whole (sequenceAt). */
+class TailText {
+  /** Whether a terminal control was read. */
+  marked = false;
+  /** Of each place of the text up to the escape's end, how many characters come before the one read from there. */
+  readonly places = new Map<number, number>();
+  private readonly units: { code: number; from: number; to: number }[] = [];
+  private readonly codes: number[] = [];
+  private readonly covers: boolean[] = [];
+  private readonly ends: number[] = [];
+  private unit = 0;
+  private asked = 0;
+  private ended = false;
+  // The last ASCII character and the non-ASCII ones after it, not yet squeezed (Writer), and the cut each is from.
+  private held = -1;
+  private heldCut = -1;
+  private heldTo = 0;
+  private group = "";
+  private firstCut = -1;
+  private lastCut = -1;
+  private lastTo = 0;
+
+  constructor(private readonly text: string, private next: number, private readonly end: number, private readonly separates: boolean, private readonly cuts: readonly Span[], private cut: number, private readonly screen: boolean, private readonly squeezed: (text: string) => string) {}
+
+  /** The character at `index`, whether it comes from inside a cut, and where what it is read from ends; undefined past
+   *  the last. */
+  at(index: number): { code: number; covered: boolean; to: number } | undefined {
+    while (this.codes.length <= index && !this.ended) this.read();
+    return index < this.codes.length ? { code: this.codes[index]!, covered: this.covers[index]!, to: this.ends[index]! } : undefined;
+  }
+
+  /** Where the text is read up to. */
+  get upTo(): number {
+    return this.next;
+  }
+
+  /** Reads the units up to `count` of them, or to the end of the text or of the join's section. */
+  private load(count: number): boolean {
+    const { text, units } = this;
+    while (units.length < count && this.next < text.length) {
+      const at = this.next;
+      const code = text.charCodeAt(at);
+      scanned.chars++;
+      if (this.separates && code === 0xffff) break;
+      const end = code === 0x5c ? JSON_ESCAPE_QUOTED.decode(text, at, (char, from, to) => units.push({ code: char.charCodeAt(0), from, to })) : -1;
+      if (end < 0) units.push({ code, from: at, to: at + 1 });
+      this.next = end < 0 ? at + 1 : end;
+    }
+    return units.length >= count;
+  }
+
+  /** The cut text [from, to) is inside of, or -1. */
+  private cutOf(from: number, to: number): number {
+    const { cuts } = this;
+    while (this.cut < cuts.length && cuts[this.cut]![1] <= from) {
+      this.cut++;
+      scanned.chars++;
+    }
+    return this.cut < cuts.length && cuts[this.cut]![0] <= from && to <= cuts[this.cut]![1] ? this.cut : -1;
+  }
+
+  private read(): void {
+    if (!this.load(this.unit + 1)) {
+      this.flush();
+      this.ended = true;
+      return;
+    }
+    const { code, from, to } = this.units[this.unit++]!;
+    if (code === 0xffff || isControl(code)) {
+      if (!isTerminal(code)) return;
+      this.marked = true;
+      if (!this.screen || (code !== 0x1b && code !== 0x9b && code !== 0x9d)) return;
+      this.asked = this.unit;
+      const { units } = this;
+      const load = () => (this.load(this.asked + 1), units.length);
+      const sequence = sequenceAt(
+        {
+          get end() {
+            return load();
+          },
+          code: (at) => units[at]!.code,
+          next: (at) => (this.asked = at + 1),
+        },
+        code,
+        this.unit,
+      );
+      if (typeof sequence === "object") this.unit = sequence.end;
+      return;
+    }
+    const cut = this.cutOf(from, to);
+    if (code >= 128) {
+      if (this.group === "") this.firstCut = cut;
+      this.group += String.fromCharCode(code);
+      this.lastCut = cut;
+      this.lastTo = to;
+      return;
+    }
+    this.flush();
+    if (from < this.end) this.places.set(from, this.codes.length);
+    this.held = code;
+    this.heldCut = cut;
+    this.heldTo = to;
+  }
+
+  /** Squeezes what waits for its next character, as Writer.flushGroup does. */
+  private flush(): void {
+    const { held, heldCut, heldTo, group, firstCut, lastCut, lastTo } = this;
+    this.held = -1;
+    this.group = "";
+    const lead = held < 0 ? "" : String.fromCharCode(held);
+    if (group === "") {
+      if (held >= 0 && KEEPS[held]) this.put(lead, heldCut >= 0, heldTo);
+      return;
+    }
+    scanned.chars += 2 * group.length + 1;
+    const [whole, first, rest] = [this.squeezed(lead + group), this.squeezed(lead), this.squeezed(group)];
+    const covered = firstCut >= 0 && firstCut === lastCut;
+    if (whole === first + rest) {
+      this.put(first, heldCut >= 0, heldTo);
+      this.put(rest, covered, lastTo);
+    } else this.put(whole, covered && (held < 0 || heldCut === firstCut), lastTo);
+  }
+
+  private put(out: string, covered: boolean, to: number): void {
+    for (let k = 0; k < out.length; k++) {
+      this.codes.push(out.charCodeAt(k));
+      this.covers.push(covered);
+      this.ends.push(to);
+    }
+  }
+}
+
+/** Whether a held value starts inside one of `escapes`, the Python escapes a view decoded in `text` (in order): the view
+ *  reads an escape as one character, so a value whose first characters are the escape's own last ones is not in it. For
+ *  each place in an escape only the needles that can start there are tried, against the escape as it stands and the text
+ *  after it as JSON's escapes alone read them (TailText), up to the first character none of them goes on with. A value
+ *  whose every character comes from inside `cuts` is not held, as in holds. */
+function tailsHold(text: string, escapes: readonly Span[], { lists, starts, backed }: TailNeedles, separates: boolean, cuts: readonly Span[]): boolean {
+  const squeezed = squeezeOnce();
+  let cut = 0;
+  for (const [at, end] of escapes) {
+    let plain: TailText | undefined;
+    let screen: TailText | undefined;
+    for (let start = at; start < end; start++) {
+      scanned.chars++;
+      // Two backslashes are one character (JSON_ESCAPE_QUOTED), read from the first.
+      const twice = text[at + 1] === "\\";
+      if (!starts[text.charCodeAt(start)] || (twice && start === at + 1)) continue;
+      for (const list of lists) {
+        // Most go on no further than the escape: it is read as it stands before anything after it is.
+        const tail = new Narrowing(list);
+        let from = twice && start === at ? at + 1 : start;
+        while (from < end && tail.step(text.charCodeAt(from)) && tail.pass()) from++;
+        if (from < end) continue;
+        while (cut < cuts.length && cuts[cut]![1] <= at) {
+          cut++;
+          scanned.chars++;
+        }
+        plain ??= new TailText(text, at, end, separates, cuts, cut, false, squeezed);
+        if (startsAt(plain, start, list)) return true;
+        // Where a terminal control is in what was read, it is read as a terminal shows it too (readingsOf).
+        if (!plain.marked) continue;
+        screen ??= new TailText(text, at, end, separates, cuts, cut, true, squeezed);
+        if (startsAt(screen, start, list)) return true;
+      }
+    }
+  }
+  if (!backed) return false;
+  const found = backedHolds(text, escapes, backed, separates, cuts, false, squeezed);
+  return found === "marked" ? backedHolds(text, escapes, backed, separates, cuts, true, squeezed) === true : found;
+}
+
+/** tailsHold for the needles with a backslash of their own, which can go on through the escapes after the one they
+ *  start in: they are read for together, from an escape on until none of their beginnings is left, then from the next
+ *  escape past that, so no stretch is read twice however many escapes or needles there are. "marked" where none is
+ *  found and a terminal control was read. */
+function backedHolds(text: string, escapes: readonly Span[], { next: steps, back, longest }: Backed, separates: boolean, cuts: readonly Span[], screen: boolean, squeezed: (text: string) => string): boolean | "marked" {
+  let marked = false;
+  let cut = 0;
+  for (let next = 0; next < escapes.length; ) {
+    const [at, end] = escapes[next]!;
+    scanned.chars++;
+    while (cut < cuts.length && cuts[cut]![1] <= at) {
+      cut++;
+      scanned.chars++;
+    }
+    const read = new TailText(text, at, end, separates, cuts, cut, screen, squeezed);
+    let place = 0;
+    let open = -1;
+    for (let index = 0; ; index++) {
+      const unit = read.at(index);
+      if (!unit) {
+        while (next < escapes.length && escapes[next]![0] < read.upTo) next++;
+        break;
+      }
+      place = stepBacked(steps, back, place, unit.code);
+      if (!unit.covered) open = index;
+      if (longest[place]! > 0 && open > index - longest[place]!) return true;
+      if (place > 0) continue;
+      // Inside an escape another beginning can still follow.
+      while (next < escapes.length && escapes[next]![1] <= unit.to) next++;
+      if (next === escapes.length || escapes[next]![0] >= unit.to) break;
+    }
+    marked ||= read.marked;
+  }
+  return marked && "marked";
+}
+
+/** Whether one of `list` stands in `read` from place `start` of its text on, not all of it from inside cuts. */
+function startsAt(read: TailText, start: number, list: Sorted): boolean {
+  // Read up to the character from `start`, which its place is known with.
+  for (let index = 0; !read.places.has(start) && read.at(index); index++);
+  let index = read.places.get(start);
+  if (index === undefined) return false;
+  const left = new Narrowing(list);
+  let open = false;
+  for (let unit = read.at(index); unit; unit = read.at(++index)) {
+    if (!left.step(unit.code)) return false;
+    if (list.as === "fold" && isSeparator(unit.code)) continue;
+    open ||= !unit.covered;
+    if (open && left.whole()) return true;
+    if (!left.pass()) return false;
   }
   return false;
 }
@@ -2489,10 +3507,18 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
  *  (`joined`). With `cuts`, a value whose every character the view read comes from inside the cuts is not held: it is
  *  cut in place. `propertyNamesOnly` reads the property-name pass of each join. A U+FFFF in `text` is nothing to the
  *  views (SEPARATOR); with `separated`, each one is the caller's
- *  mark and separates there in every view. */
-export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean } = {}): boolean {
+ *  mark and separates there in every view. `tailCuts`: the cuts the tails of Python's escapes are read with (tailsHold),
+ *  where they are other than `cuts`; with `tails` false, no tail is read. */
+export function holds(text: string, needles: Needles, reads: HoldsReads = {}): boolean {
+  return heldBy(text, needles, reads) !== undefined;
+}
+
+type HoldsReads = { fold?: boolean; cuts?: readonly Span[]; tailCuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean; tails?: boolean };
+/** What finds a held value in `text`, as holds reads it: a view, or only the tail of a Python escape (tailsHold). With
+ *  `apart`, a find in a tail doesn't end the read, so "tail" says that no view finds one. */
+function heldBy(text: string, needles: Needles, { fold = true, cuts, tailCuts, separated = false, propertyNamesOnly = false, tails = true }: HoldsReads, apart = false): "view" | "tail" | undefined {
   const folds = fold ? needles.folds : [];
-  if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
+  if (!needles.plain.length && !needles.hexes.length && !folds.length) return undefined;
   const has = familiesOf(text, needles);
   // What the joins read: the text with each U+FFFF it brought read as a NUL (SEPARATOR), so the only one in a join is
   // the one joinOf puts after each pass; with `separated`, the text as it is. Read once, on the first join.
@@ -2511,9 +3537,10 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
     return join;
   };
-  // Whether a view's text is read before the view (textOf): until one does not settle it (a terminal control, a value a
-  // cut covers), as the views after it mostly would not either. So a text costs at most one such read for nothing.
-  let textFirst = true;
+  const tailCutsIn = (kind: Exclude<JoinKind, "both">, main: boolean): readonly Span[] | undefined => joinOf(joinText(), kind, tailCuts, main, propertyNamesOnly).cuts;
+  // Whether a view's text held a terminal control: the views after it mostly do too (textsOf).
+  const seen = seenNone();
+  let inTail = false;
   for (const spec of VIEWS) {
     if ((propertyNamesOnly && !spec.join) || !spec.when(has)) continue;
     // A join is read as this reading reads it and, where main's reading pairs its quotes otherwise (PAIRS), as main's
@@ -2523,20 +3550,31 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     const reads = !join ? [undefined] : [join, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join!]).filter((kind) => joinFor(kind).differs & PAIRS).map((kind) => joinFor(kind, true))];
     for (const read of reads) {
       const [from, spans, separates] = read ? [read.text, read.cuts, true] : [text, cuts, separated];
-      // The view's text alone says most views hold nothing. One that holds a needle holds a value unless a cut covers
-      // it, which only the view itself says.
-      if (textFirst) {
-        const shown = textOf(from, spec, separates);
-        if (shown !== undefined) {
-          if (!holdsView({ text: shown, covered: [] }, spec, false)) continue;
-          if (!spans?.length) return true;
-        }
-        textFirst = false;
-      }
-      for (const view of readingsOf(from, spec, spans, separates)) if (holdsView(view, spec, cuts !== undefined)) return true;
+      // Most views hold nothing, or what a cut covers.
+      const escapes: Span[] | undefined = tails && !inTail && readsTails(spec, has) ? [] : undefined;
+      for (const reading of textsOf(from, spec, separates, seen, spans?.length ? spans : undefined, escapes)) if (mayHold(reading, spec) && holdsView(viewOfReading(reading), spec, reading.covered !== undefined)) return "view";
+      if (!escapes?.length) continue;
+      // The same join with the other cuts has the same text.
+      const tailSpans = !tailCuts ? spans : !spec.join || spec.join === "both" ? tailCuts : tailCutsIn(spec.join, read !== join);
+      if (!tailsHold(from, escapes, tailNeedlesOf(needles, fold, spec.join !== undefined), separates, tailSpans ?? [])) continue;
+      if (!apart) return "tail";
+      inTail = true;
     }
+    // A join no later view reads is let go.
+    const later = VIEWS.slice(VIEWS.indexOf(spec) + 1).filter((next) => next.join && next.when(has)).flatMap(({ join }) => (join === "both" ? ["both", "quoted", "again"] : [join!]));
+    for (const key of joins.keys()) if (!later.includes(key.split(" ")[0]!)) joins.delete(key);
   }
-  return false;
+  return inTail ? "tail" : undefined;
+  /** False only where holdsView is: no needle holds a SEPARATOR, and each hex and folded one in a view's text, whose
+   *  characters are ASCII letters and digits, stands in its `flat` too, covered there where it is in the text. */
+  function mayHold({ sections, covered, flat, flatCovered }: Reading, spec: ViewSpec): boolean {
+    let from = 0;
+    for (const section of sections) {
+      if (holdsIn(section, covered, needles.plain, from) || (spec.join && needles.joined?.length && holdsIn(section, covered, needles.joined, from))) return true;
+      from += section.length + 1;
+    }
+    return holdsIn(flat, flatCovered, needles.hexes) || holdsIn(flat, flatCovered, folds);
+  }
   function holdsView(view: View, spec: ViewSpec, covers: boolean): boolean {
     const covered = covers ? view.covered : undefined;
     if (holdsIn(view.text, covered, needles.plain)) return true;
@@ -2553,7 +3591,7 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
 
 /** The views holds reads a text through, of each of `texts`: for each view (VIEWS) holds would read of their text
  *  together (its `when`, of their families together), each text's readings in it (a join's, and main's reading of it
- *  where that pairs its quotes otherwise, as holds reads them; textOf first, as holds reads it, and as a terminal shows
+ *  where that pairs its quotes otherwise, as holds reads them; and as a terminal shows
  *  it where a terminal control is in it), each cut at each SEPARATOR: `fields[i]`, the pieces of `texts[i]`, any one of
  *  which may stand for it. `join`: the view reads a join, where the `joined` needles are read too. So a caller can read
  *  a held value whose pieces stand in several of the texts in each view holds reads one text in (mcp-wire.ts echoedIn). */
@@ -2571,14 +3609,14 @@ export function viewsOfTexts(texts: readonly string[], needles: Needles): { inde
     return join;
   };
   const out: { index: number; join: boolean; fields: string[][] }[] = [];
+  const seen = seenNone();
   VIEWS.forEach((spec, index) => {
     if (!spec.when(has)) return;
     const fields = sources.map((text, at) => {
       const reads = !spec.join ? [text] : [joinFor(at, spec.join).text, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join]).filter((kind) => joinFor(at, kind).differs & PAIRS).map((kind) => joinFor(at, kind, true).text)];
       const pieces = new Set<string>();
       for (const read of reads) {
-        const shown = textOf(read, spec, spec.join !== undefined);
-        for (const view of shown !== undefined ? [shown] : readingsOf(read, spec, undefined, spec.join !== undefined).map((one) => one.text)) for (const piece of view.split(SEPARATOR)) if (piece.length > 0) pieces.add(piece);
+        for (const { sections } of textsOf(read, spec, spec.join !== undefined, seen)) for (const piece of sections) if (piece.length > 0) pieces.add(piece);
       }
       return [...pieces];
     });
@@ -2612,9 +3650,21 @@ export function cutSpans(text: string, needles: Needles, shapes: readonly Shape[
  *  4. what is left is read again, for a value or a shape the cut made (a value whose rest the cut joined, a shape whose
  *     guard the cut removed), and withholds the text if it holds one. */
 export function planCut(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = []): { spans: Span[]; out: string } | "whole" {
+  const cut = planCutApart(text, needles, shapes, held, false);
+  return cut === "whole" || cut.tail ? "whole" : { spans: cut.spans, out: cut.out };
+}
+
+/** planCut, and `tail` where the text must be withheld whole only for a value that starts in the tail of a Python escape
+ *  (tailsHold): what the views alone cut it to is kept beside it, for a reader of a text in pieces, whose pass over all
+ *  of them reads each piece with those cuts (key-refusal.ts). Without `apart`, no view is read after such a find, and
+ *  the spans and the text beside it are not all the views cut. */
+export function planCutApart(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = [], apart = true): { spans: Span[]; out: string; tail: boolean } | "whole" {
   const spans = cutSpans(text, needles, shapes, held);
-  if (holds(text, needles, { cuts: spans })) return "whole";
+  const first = heldBy(text, needles, { cuts: spans }, apart);
+  if (first === "view") return "whole";
+  if (first === "tail" && !apart) return { spans, out: "", tail: true };
   const out = spans.length ? cutAt(text, spans) : text;
-  if (spans.length && (holds(out, needles) || shapeKinds(out, shapes).length > 0)) return "whole";
-  return { spans, out };
+  const second = spans.length ? heldBy(out, needles, {}, apart) : undefined;
+  if (second === "view" || (spans.length && shapeKinds(out, shapes).length > 0)) return "whole";
+  return { spans, out, tail: first === "tail" || second === "tail" };
 }

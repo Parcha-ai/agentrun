@@ -224,7 +224,8 @@ export type RunUsage = {
  *  (its provider's own figures where it gave them, else what its create asked; null where neither says), when it was made,
  *  when its provider's delete answered ok (`ended_at`, null while none did: still running, or its delete failed or was
  *  never asked), whether the run's park kept it past its claim, and how much of its time a claim of the run booked
- *  (`booked_seconds`; the rest is time no claim held). */
+ *  (`booked_seconds`; the rest is time no claim held). `connected_at`: when the server's connection to it first stood, null
+ *  while none has; left out of a computer a build that did not keep it made. */
 export type ComputerIntervalLine = {
   provider: string;
   provider_id: string;
@@ -237,6 +238,7 @@ export type ComputerIntervalLine = {
   ended_at: string | null;
   kept: boolean;
   booked_seconds: number;
+  connected_at?: string | null;
   /** The attempt whose claim made the computer, and whether that attempt is billable (RunUsageLine). */
   attempt: number | null;
   billable: boolean;
@@ -257,6 +259,7 @@ export function computerIntervalsOf(rows: readonly ComputerIntervalRow[], attemp
     ended_at: row.endedAt === null ? null : new Date(row.endedAt).toISOString(),
     kept: row.kept,
     booked_seconds: row.bookedMs / 1000,
+    ...(row.connectedAt === undefined ? {} : { connected_at: row.connectedAt === null ? null : new Date(row.connectedAt).toISOString() }),
     ...tags.atTime(row.startedAt),
   }));
 }

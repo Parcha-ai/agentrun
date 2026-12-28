@@ -4,6 +4,7 @@
 import type { AdapterFacts } from "@parcha/agentrun-kernel";
 import { MCP_SERVER, START_SERVER } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
+import { saysNotAnswering } from "./host/failing-step.js";
 import { musePolicy } from "./host/muse-proxy.js";
 import { MUSE_PIN } from "./pinned-binary.js";
 
@@ -40,6 +41,7 @@ export const museFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   // Installed by its owner, never on first use: the binary the pin names, its sha256 checked (serve's harness-archive.ts).
   install: Object.freeze({ npmLine: MUSE_INSTALL, spec: `muse@${MUSE_PIN.version}`, codes: Object.freeze({ install: MUSE_NOT_INSTALLED, pins: ACP_CODES.binaryMismatch }) }),
+  modelNotAnswering: saysNotAnswering,
   hostName: (given: string) => OURS.exec(given)?.[1] ?? given,
   policy: (options) => musePolicy({ model: options.model, tools: options.tools, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}) }),
 });

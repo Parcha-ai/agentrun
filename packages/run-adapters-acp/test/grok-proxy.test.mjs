@@ -15,7 +15,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, GROK_UNREAD_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -81,6 +81,12 @@ async function rawProxy(origin, booking, { check, stallMs } = {}) {
   return { env: { [GROK_PROXY_ENV.url]: `${server.url}/v1`, [GROK_PROXY_ENV.key]: server.key }, close: () => server.close() };
 }
 
+/** Grok's recorded step as the `n`th of its session, each a step of its own of the same size. */
+const stepNo = (n) => {
+  const body = recorded('turn');
+  body.messages.at(-1).content.push({ type: 'text', text: `step ${String(n).padStart(4, '0')}` });
+  return body;
+};
 /** One answer through a proxy as Grok reads it, and its booking: `left` when Grok left once it read `leaveAt`, `broken`
  *  when the answer broke, else its status; how it ended, its usage as booked, and what the cap counted for it. */
 async function answerOnce(s, leaveAt) {
@@ -90,7 +96,7 @@ async function answerOnce(s, leaveAt) {
   let outcome;
   let text = '';
   try {
-    const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(recorded('turn')), signal: leave.signal });
+    const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(stepNo(count)), signal: leave.signal });
     const decoder = new TextDecoder();
     for await (const piece of response.body) {
       text += decoder.decode(piece, { stream: true });
@@ -826,9 +832,10 @@ test('the stream check never passes what it did not read: a call whose block nev
   // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
   assert.match(hosted.text, /^:\n\n: withheld 13 0 [\d.]+\nevent: ping\n/);
   assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
-  for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
+  // An input that ended before its JSON did was cut on its way: it reaches Grok as a call that never came whole.
+  for (const [json, name] of [[['{"server":"agentrun",'], GROK_UNREAD_TOOL], [['[1]'], GROK_REFUSED_TOOL], [['"x"'], GROK_REFUSED_TOOL]]) {
     const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
-    assert.deepEqual(callsIn(text), [{ name: GROK_REFUSED_TOOL, input: {} }], json[0]);
+    assert.deepEqual(callsIn(text), [{ name, input: {} }], json[0]);
     assert.equal(refused.length, 1);
   }
   const otherPiece = toolStream('GetMcpTools', ['{}']).replace('"type":"input_json_delta","partial_json":"{}"', '"type":"text_delta","text":"x"');
@@ -1162,6 +1169,30 @@ test('under a cap, a step is admitted with its output limited to what is left, a
   assert.equal(origin.messages().length, 1, 'the refused request never reached the provider');
   assert.equal(ends.length, 1);
   assert.equal(booking.spentUsd(), ends[0].usd);
+});
+
+test('a large result meets a cap with little left: the step that carries it is refused unsent and unbooked, on a hold of the whole result', async (t) => {
+  const withResult = (text) => {
+    const body = recorded('turn');
+    const block = resultBlock(body);
+    if (Array.isArray(block.content)) block.content[0].text = text;
+    else block.content = text;
+    return body;
+  };
+  // What the first step leaves of the cap holds a short result's step, not one of 100,000 characters.
+  const { origin, post, booking, ends } = await started(t, { cap: 0.12, usage: { input_tokens: 0, output_tokens: 4000 } });
+  assert.equal((await post(withResult('short'))).status, 200);
+  const spent = booking.spentUsd();
+  const large = withResult('word '.repeat(20_000));
+  const refused = await post(large);
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /spend_cap_reached/);
+  const needed = Number(/needs at least \$(\d+\.\d+)/.exec(refused.text)?.[1]);
+  const input = (JSON.stringify(large).length / 4) * RATES.input / 1e6;
+  assert.ok(needed >= input, `held for $${needed}, its input alone is $${input}: ${refused.text}`);
+  assert.equal(origin.messages().length, 1, 'the provider never sees it');
+  assert.deepEqual([ends.length, booking.spentUsd()], [1, spent], 'and nothing is booked for it');
+  assert.equal((await post(withResult('short'))).status, 200, 'a step with a short result still fits');
 });
 
 test('the policy: routes, the key read either way Grok sends it, no beta, max_tokens clamped, and the calls an answer may hold', () => {

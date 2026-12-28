@@ -158,7 +158,7 @@ function descriptors(pid) {
 function canaries() {
   for (const name of READ) assert.ok(SECRET_NAMES.includes(name), `${name} is on the launcher's list of secrets`);
   // Each its own. The tokens' are the API's, 32 characters or more.
-  const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
+  const canary = `nak-${String(process.pid).padStart(4, "0")}-${Date.now().toString(36)}`;
   // The seal key's must be a key the server takes (43 base64url characters: it never starts on a bad one), and is still a
   // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
   // The relay signing key's is an Ed25519 PEM led by its canary.

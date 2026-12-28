@@ -3,6 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
 import { type OpenTurn, openTurn } from './records.js';
+import { clip } from './tools.js';
 
 export { type OpenTurn, openTurn };
 
@@ -176,10 +177,6 @@ function describe(c: RecoveryCall): string[] {
 const text = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? String(v));
 const quote = (t: string) => t.split('\n').map((l) => `> ${l}`).join('\n');
 const indent = (t: string) => t.split('\n').map((l) => `    ${l}`);
-
-function clip(t: string, max: number): string {
-  return t.length <= max ? t : `${t.slice(0, max)}… [${t.length - max} more characters]`;
-}
 
 /**
  * The live event a harness sends as it resumes a turn a crash cut off,

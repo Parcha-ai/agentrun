@@ -9,6 +9,7 @@ import { ScheduleChip } from "@/components/ScheduleChip";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
+import { ConfirmDialog } from "@/components/ui/dialog";
 import { pageToolbarClass } from "@/components/ui/toolbar";
 import { cn } from "@/lib/utils";
 import { goBack } from "@/lib/back";
@@ -18,11 +19,12 @@ import { NO_MESSAGES, runState } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
+import { missedWakeOf, missedWords, sleepWords, wakeOf } from "@/lib/wake";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 
 /** `onRaiseCap`: raises the run's spend cap (PATCH /v2/runs/{id}) and reads the run again; offered on a capped agentic
  *  run that has not ended, here and beside a budget pause's banner. */
-export type RunActions = { onStop?: () => void; onCancel?: () => void; onArchive?: () => void; onRaiseCap?: (usd: number) => Promise<RaiseAnswer>; busy?: "stop" | "cancel" | "archive" | null };
+export type RunActions = { onStop?: () => void; onCancel?: () => void; onArchive?: () => void; onRaiseCap?: (usd: number) => Promise<RaiseAnswer>; onRemoveWake?: (triggerId: string) => void; busy?: "stop" | "cancel" | "archive" | "wake" | null };
 
 /** The cost's hover note: how a known cost was reached (a local estimate is not a bill; a reported one is the provider's
  *  or gateway's own figure; nothing priced says so); a cost known so far is not the whole cost. */
@@ -51,9 +53,12 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const sdk = backendSdkOf(run);
   const cli = cliRunOf(run);
   const ranIn = cli ? "your CLI" : sdk ? "your backend" : runPlaceWords(run.place);
-  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer);
+  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, !!wakeOf(run));
   const view = sdk || cli ? { ...state, canStop: false, canCancel: false } : state;
   const [confirming, setConfirming] = useState(false);
+  const wake = wakeOf(run), missed = missedWakeOf(run);
+  // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
+  const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
   const cap = run.cost?.cap_usd;
@@ -112,6 +117,16 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             <ScheduleChip run={run} />
           </div>
           {run.status === "completed" && run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">Needs review: {run.review.reason}</p>}
+          {wake && (
+            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
+              <p className="min-w-0 break-words">{sleepWords(wake)}</p>
+              {actions.onRemoveWake && <Button size="xs" onClick={() => setToRemove(wake.trigger_id)} disabled={!!actions.busy}>Remove wake</Button>}
+              <ConfirmDialog open={toRemove === wake.trigger_id} title="Remove this wake?" confirm="Remove" onConfirm={() => { setToRemove(null); actions.onRemoveWake?.(wake.trigger_id); }} onCancel={() => setToRemove(null)}>
+                The run won't wake itself for this any more. You can still write to it.
+              </ConfirmDialog>
+            </div>
+          )}
+          {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)} You can still write to it.</p>}
         </div>
         {(view.canStop || view.canCancel || actions.onArchive || raisable) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">

@@ -1,15 +1,29 @@
 // Codex's own sub-agents in a hosted session: the actual pinned Codex, its model a scripted fetch behind the local proxy.
 // No provider credentials, external network or paid request.
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { AppServer } from '../dist/app-server.js';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { BROKEN_CALLS } from '@parcha/agentrun-kernel/host';
 import { agent, binary, CLASSIC, CODE, kept, lookupBy, outputs, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
+
+/** SIGTERM to each Codex this process started, as a platform sends it to a whole container: how many got it. None where
+ *  the machine can't hold a stop signal back from Codex (host/machine.ts holdStops). */
+const termCodex = () => {
+  if (process.platform !== 'linux' || spawnSync('/usr/bin/env', ['--block-signal=TERM', 'true']).status !== 0) return 0;
+  const parents = execFileSync('ps', ['-eo', 'pid=,ppid=']).toString().trim().split('\n').map((row) => row.trim().split(/\s+/).map(Number));
+  const under = (pid) => parents.filter(([, parent]) => parent === pid).flatMap(([child]) => [child, ...under(child)]);
+  const codex = under(process.pid).filter((pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes('app-server'); } catch { return false; } });
+  for (const pid of codex) process.kill(pid, 'SIGTERM');
+  assert.ok(codex.length > 0, 'a Codex runs');
+  return codex.length;
+};
 
 for (const model of [CODE, CLASSIC]) {
   test(`${model}: sub-agents are told, gated and booked apart, wake the main thread, and go on after a restart`, { skip, timeout: 120_000 }, async (t) => {
@@ -61,7 +75,7 @@ for (const model of [CODE, CLASSIC]) {
     await b.close();
   });
 
-  test(`${model}: a sub-agent's call waits for its approval, runs once, and the cut sub-agent is named to the main thread`, { skip, timeout: 120_000 }, async (t) => {
+  for (const replay of ['never', 'safe']) for (const deploy of [false, true]) test(`${model}, ${replay}: a sub-agent's call waits for its approval${deploy ? ' over a deploy' : ''}, runs once, and the cut sub-agent is named to the main thread`, { skip, timeout: 120_000 }, async (t) => {
     let parked;
     const wasParked = new Promise((resolve) => (parked = resolve));
     const w = world(t, model, async (who, k, body) => {
@@ -72,17 +86,24 @@ for (const model of [CODE, CLASSIC]) {
         return told ? [words('all done')] : [agent('wait_agent', { timeout_ms: 60_000 })];
       }
       return k < 2 ? [lookupBy(model, ['x', 'y'][k])] : [words('child done')];
-    }, { gate: async () => (parked(), { park: true }) });
+    }, { replay, gate: async () => (parked(), { park: true }) });
     const stop = new AbortController();
     const a = await w.open_(stop.signal);
     await a.send('go');
     await wasParked;
     const { id } = w.children().get('child_a');
     assert.equal(w.gated[0].conversation, id);
-    stop.abort();
+    // A runner told to end lets its session go this way; a park, or a claim it lost, by the signal.
+    if (deploy) {
+      const termed = termCodex();
+      t.diagnostic(`SIGTERM sent to ${termed} Codex`);
+      if (termed > 0) await new Promise((resolve) => setTimeout(resolve, 300));
+      await a.interrupt();
+    } else stop.abort();
     await a.turnEnd().catch(() => undefined);
     await a.close();
     assert.deepEqual(w.ran, []);
+    assert.ok(!(await kept(w)).some((item) => item?.type === 'turn_aborted'), 'waiting for an approval ends no turn: its call is still to run');
 
     const b = await w.open_(undefined, async () => 'allow');
     assert.equal(b.state, 'open_turn');
@@ -129,7 +150,7 @@ for (const model of [CODE, CLASSIC]) {
     assert.deepEqual(w.ran, ['parent'], 'the parent\'s call is not run again for a fork of it');
     const note = w.bodies.at(-1).body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished'));
     assert.equal(note.length, 1);
-    assert.match(JSON.stringify(note[0]), /\/root\/child_a.*\/root\/child_b/);
+    assert.deepEqual(JSON.stringify(note[0]).match(/\/root\/child_\w/g).toSorted(), ['/root/child_a', '/root/child_b'], 'each is named once, in the order Codex was heard to tell of them');
     await a.close();
   });
 }
@@ -236,6 +257,60 @@ for (const model of [CODE, CLASSIC]) for (const cut of ['after', 'during']) {
   });
 }
 
+test("a sub-agent's answer cut before its token count was written gets the count before the sub-agent goes on", { skip, timeout: 120_000 }, async (t) => {
+  // Codex writes an answer's token count once its calls are over, and the second call never is.
+  // MUTATION: without lostTokenCount in children.ts restore() the stored rollout has no count for that answer.
+  let crashed = false;
+  let reached;
+  const there = new Promise((resolve) => (reached = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who === ROOT) {
+      if (k === 0) return [spawn('child_a')];
+      if (!crashed) return [agent('wait_agent', { timeout_ms: 60_000 })];
+      const told = JSON.stringify(body.input).includes('interrupted before they finished');
+      return told && !w.followed ? ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })]) : [words('all done')];
+    }
+    return k < 2 ? [lookupBy(CLASSIC, ['x', 'y'][k])] : [words('child done')];
+  }, { call: async ({ q }, io) => (q === 'x' ? 'found' : (reached(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true })))) });
+  /** The sub-agent's stored rollout, and where in it the lines of a kind are. */
+  const stored = async () => {
+    const stream = `rollout:${w.children().get('child_a').id}`;
+    const lines = journalRecords(foldSession('s1', await w.store.read('s1'))).filter((one) => one.stream === stream).map((one) => JSON.parse(one.data));
+    return { lines, at: (kind) => lines.flatMap((line, i) => (line.type === kind || (line.type === 'event_msg' && line.payload.type === kind) ? [i] : [])) };
+  };
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await there;
+  // The call may begin before the answer's usage is in the log.
+  await until(async () => (await stored()).at('token_usage_record').length === 2);
+  crashed = true;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const before = await stored();
+  const cut = before.at('token_usage_record')[1];
+  assert.equal(before.at('token_usage_record').length, 2);
+  assert.deepEqual(before.at('token_count').filter((i) => i > cut), [], 'Codex had not written the count when it was stopped');
+
+  const b = await w.open_();
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  await b.close();
+  const { lines, at } = await stored();
+  const [began] = at('task_started').filter((i) => i > cut);
+  const [next] = at('token_usage_record').filter((i) => i > cut);
+  assert.ok(began < next, 'the sub-agent went on, and answered again');
+  const counts = at('token_count').filter((i) => i > cut && i < next);
+  assert.equal(counts.length, 1, 'one token_count for the answer that was cut');
+  assert.ok(counts[0] < began, 'before anything of its next answer');
+  const { usage, thread_token_usage: total } = lines[cut].payload;
+  assert.notDeepEqual(usage, total, 'the two can be told apart');
+  const { info } = lines[counts[0]].payload;
+  assert.deepEqual(info.last_token_usage, usage);
+  assert.deepEqual(info.total_token_usage, total);
+});
+
 test('a message that comes while the main thread rests reaches it, and the turn ends after its sub-agent', { skip, timeout: 60_000 }, async (t) => {
   let finish;
   const work = new Promise((resolve) => (finish = resolve));
@@ -304,6 +379,7 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   const root = (await ask('thread/resume')).result.thread.id;
   await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  await until(() => w.children().get('child_a'));
   const { id } = w.children().get('child_a');
   for (const filter of [{ ancestorThreadId: root }, { parentThreadId: root }, { sourceKinds: ['subAgentThreadSpawn'] }]) assert.deepEqual((await ask('thread/list', filter)).result.data.map((one) => one.id), [id]);
   assert.deepEqual((await ask('thread/list', { parentThreadId: id })).result.data, []);
@@ -345,6 +421,7 @@ test('Esc in an attached terminal stops the main thread alone, which takes a mes
   await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
   assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
   await new Promise((r) => setTimeout(r, 500));
+  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
@@ -368,6 +445,28 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose answer is
   assert.equal(w.bodies.filter((one) => one.who !== ROOT).length, 2, 'the cut answer, and the work it was sent after');
   assert.equal(w.asked.filter((id) => id !== undefined).length, 2, 'no other request is admitted');
   await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent's call that waits as the main thread's answer is cut at the output limit is not run, nor with the next message`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => {
+    if (w.next) return [words('done')];
+    if (who !== ROOT) return [lookupBy(model, 'x')];
+    if (k === 0) return [spawn('child_a')];
+    await until(() => w.gated.length > 0);
+    return Object.assign([words('half an ans')], { cut: true });
+  }, { gate: async () => (await until(() => w.children().get('child_a')?.state === 'idle'), 'allow') });
+  const a = await w.open_();
+  await a.send('go');
+  await a.turnEnd();
+  await a.close();
+  w.next = true;
+  const b = await w.open_();
+  await b.send('and then');
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.deepEqual([w.ran, w.gated.length], [[], 1]);
+  const ends = (await kept(w)).filter((item) => /_call_output$/.test(item?.type) && !JSON.stringify(item.output).includes('task_name'));
+  assert.equal(ends.length, 1, 'the call is answered once');
+  await b.close();
 });
 
 for (const model of [CODE, CLASSIC]) test(`${model}: the turn does not end before the main thread is asked with its sub-agent's answer, however late Codex is heard`, { skip, timeout: 60_000 }, async (t) => {
@@ -434,7 +533,8 @@ test("a sub-agent the main thread interrupts in a script fails nothing", { skip,
   const end = await a.turnEnd();
   assert.equal(end.status, 'completed', JSON.stringify(end));
   assert.equal(w.children().get('child_a').state, 'idle');
-  assert.ok((await w.store.read('s1')).some((r) => JSON.stringify(r).includes('aborted by user')), 'Codex wrote the script as stopped');
+  // Codex gives a stopped script a short while to write its own end, and on a slow machine drops it: the turn's end is always written.
+  await until(async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
   await a.close();
 });
 
@@ -485,10 +585,17 @@ test('a call of a sub-agent interrupted while the gate looks at it is not run', 
   await a.close();
 });
 
-test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
-  // The rollouts are not read by themselves (every 2 s): what the log holds at the crash is what the interrupt put there.
+/** The rollouts are not read by themselves (harness.ts ROLLOUT_LOOK_MS) until `on`: the log holds what a call, an interrupt or a turn's
+ *  end put there, in that order on every machine. The returned count shows that a look was held back. */
+const noLooks = (t) => {
   const every = globalThis.setInterval;
-  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 2000 ? () => {} : work, ms, ...args));
+  const looks = { held: 0 };
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 200 ? (looks.held++, () => looks.on && work()) : work, ms, ...args));
+  return looks;
+};
+
+test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
+  const looks = noLooks(t);
   let calling;
   const called = new Promise((resolve) => (calling = resolve));
   const lookups = async () => (await kept(w)).flatMap((item) => (item?.type === 'function_call' && item.name === 'lookup' ? [item.call_id] : []));
@@ -501,10 +608,13 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   const a = await w.open_(stop.signal);
   await a.send('go');
   await until(() => w.children().get('child_a')?.state === 'idle');
-  // The crash comes once the log holds the end of both calls. One before that finds a sub-agent still at work, and its calls go on.
+  assert.ok(looks.held > 0, 'the look is held back');
+  // The crash comes once the log holds the end of both calls, or of their turn. One before that finds a sub-agent still at work, and its calls go on.
+  // What Codex writes after the one read at the turn's end comes in with the next look.
+  looks.on = true;
   await until(async () => {
     const [items, calls] = [await kept(w), await lookups()];
-    return calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
+    return items.some((item) => item?.type === 'turn_aborted') || calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
   });
   w.crashed = true;
   stop.abort();
@@ -518,23 +628,47 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
 });
 
 /** The log of `w` as a crash leaves it at the first record after which `there` holds of its rollout lines. */
+const logOf = (records) => {
+  const state = foldSession('s1', records);
+  return { state, lines: journalRecords(state).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [data] : [])) };
+};
 const cutWhere = async (w, there) => {
   const records = await w.store.read('s1');
-  const lines = (n) => journalRecords(foldSession('s1', records.slice(0, n))).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [data] : []));
-  const n = records.findIndex((_, i) => there(lines(i + 1))) + 1;
+  const n = records.findIndex((_, i) => { const { state, lines } = logOf(records.slice(0, i + 1)); return there(lines, state); }) + 1;
   assert.ok(n > 0, 'the log holds it');
-  return { records: records.slice(0, n), lines: lines(n) };
+  return { records: records.slice(0, n), lines: logOf(records.slice(0, n)).lines };
 };
 const interruptedIn = (lines) => lines.some((line) => line.includes('"kind":"interrupted"'));
+/** The log of `w` as a crash leaves it when one thread's lines had not all come into it. `short` 'main': the main thread's from
+ *  its word of the interrupt on; 'call': from its call that interrupts on; 'child': the sub-agent's from its own end of a call or
+ *  of the turn on, or from that word on if it is stamped earlier. Codex writes each thread's file by itself, so either can come first. */
+const cutAtWord = async (w, short) => {
+  const records = structuredClone(await w.store.read('s1'));
+  const others = new Set([...w.children().values()].map(({ id }) => `rollout:${id}`));
+  const child = `rollout:${w.children().get('child_a').id}`;
+  const isMain = (stream) => stream.startsWith('rollout:') && !others.has(stream);
+  const ends = journalRecords(foldSession('s1', records)).filter(({ stream, data }) => (stream === child ? /"turn_aborted"|_call_output"/.test(data) : isMain(stream) && interruptedIn([data])));
+  const at = ends.map(({ data }) => JSON.parse(data).timestamp).toSorted()[0];
+  // The main thread's by place: its call and its word can have one timestamp.
+  let over = false;
+  const gone = ({ data }) => (over ||= short === 'call' ? data.includes('"interrupt_agent"') : interruptedIn([data]));
+  for (const { data } of records) for (const [stream, rollout] of Object.entries(data?.input?.streams ?? {})) {
+    if (short === 'child' ? stream === child : isMain(stream)) rollout.entries = rollout.entries.filter((one) => (short === 'child' ? JSON.parse(one.data).timestamp < at : !gone(one)));
+  }
+  return { records, lines: journalRecords(foldSession('s1', records)).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [data] : [])) };
+};
+const CUT = { main: ", its own end in the log before the main thread's word", call: ", its own end in the log before the main thread's call" };
 
 for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'never']]) {
-  for (const more of [false, true]) {
-    test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it`, { skip, timeout: 60_000 }, async (t) => {
+  for (const [more, short] of [[false, 'child'], [false, 'main'], [false, 'call'], [true]]) {
+    test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it${CUT[short] ?? ''}`, { skip, timeout: 60_000 }, async (t) => {
+      const looks = noLooks(t);
       const inLog = (q) => async () => JSON.stringify(await kept(w)).includes(q);
       const script = async (who, k) => {
+        if (who === '/root/child_b') return [words('b is done')];
         if (who !== ROOT) return w.more ? [lookupBy(model, 'new-x'), lookupBy(model, 'new-y')] : [lookupBy(model, 'old-x'), lookupBy(model, 'old-y')];
-        if (k === 0) return [spawn('child_a')];
-        if (k === 1) return await until(() => w.ran.length > 0), await until(inLog('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+        if (k === 0) return [spawn('child_a'), ...(short === 'call' ? [spawn('child_b')] : [])];
+        if (k === 1) return await until(() => w.ran.length > 0 && (short !== 'call' || w.children().get('child_b')?.state === 'idle')), await until(inLog('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
         if (k === 2 && more) return (w.more = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })];
         return new Promise(() => {});
       };
@@ -542,13 +676,19 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
       const stop = new AbortController();
       const a = await w.open_(stop.signal);
       await a.send('go');
-      await until(more ? inLog('new-y') : async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
-      const { records, lines } = await cutWhere(w, more ? (all) => all.some((line) => line.includes('new-y')) : interruptedIn);
+      await until(more ? inLog('new-y') : inLog('"turn_aborted"'));
+      // The main thread's own file may be behind.
+      looks.on = true;
+      await until(async () => {
+        const lines = (await kept(w)).map((item) => JSON.stringify(item));
+        return interruptedIn(lines) && lines.some((line) => line.includes(more ? 'new-y' : '"turn_aborted"'));
+      });
+      assert.ok(looks.held > 0, 'the look is held back');
+      const { records, lines } = await (more ? cutWhere(w, (all) => interruptedIn(all) && all.some((line) => line.includes('new-y'))) : cutAtWord(w, short));
       stop.abort();
       await a.turnEnd().catch(() => undefined);
       await a.close();
-      assert.ok(interruptedIn(lines));
-      if (!more) assert.ok(!lines.some((line) => line.includes('"turn_aborted"')), 'the main thread says it before the sub-agent does');
+      assert.deepEqual([interruptedIn(lines), lines.some((line) => line.includes('"turn_aborted"'))], [short !== 'main' && short !== 'call', short !== 'child'], 'who said it');
 
       const b = world(t, model, async () => [words('done')], { replay });
       await (await b.store.open('s1')).append(records);
@@ -557,13 +697,123 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
       assert.equal((await again.turnEnd()).status, 'completed');
       await again.close();
       assert.ok(!b.ran.some((q) => q.startsWith('old')), 'none of the interrupted work');
+      if (!more) {
+        const told = (one) => one.body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished'));
+        const last = JSON.stringify(b.bodies.at(-1).body.input);
+        // Its call is in the log: the answer to that call says it, and nothing else does.
+        if (short === 'main') assert.match(last, /the session stopped while this call ran. It may have taken effect: check list_agents/, 'the main thread hears of it');
+        else assert.match(last, /interrupted before they finished, and are not running now: \/root\/child_a\. /, 'the main thread hears of it');
+        if (short === 'call') assert.match(last, /finished, and their last answer did not reach you: \/root\/child_b\./, 'one that ended well is not called interrupted');
+        const once = short === 'main' ? 0 : 1;
+        assert.equal(told(b.bodies.at(-1)).length, once, 'told once');
+        const c = await b.open_();
+        await c.send('and then');
+        assert.equal((await c.turnEnd()).status, 'completed');
+        await c.close();
+        assert.equal(told(b.bodies.at(-1)).length, once, 'and not again after another restart');
+        assert.ok(b.bodies.every((one) => one.who === ROOT), 'no sub-agent is asked for anything');
+        assert.deepEqual(b.ran, [], 'no call runs');
+      }
       if (model === CLASSIC) {
         assert.equal(b.ran.includes('new-y'), more);
         const answered = (await kept(b)).filter((item) => item?.type === 'function_call_output' && /agentrun: (not run|stopped)/.test(JSON.stringify(item.output)));
-        assert.equal(answered.length, more ? 0 : 2);
+        // Each old call the log holds open is answered.
+        const items = lines.map((line) => JSON.parse(line).payload);
+        const open = items.filter((p) => p?.type === 'function_call' && p.arguments.includes('old-') && !items.some((end) => end?.type === 'function_call_output' && end.call_id === p.call_id));
+        assert.equal(answered.length, open.length);
+        if (short === 'child') assert.equal(open.length, 2);
       }
     });
   }
+}
+
+for (const heard of [true, false]) {
+  test(`a main turn Codex completed, its end not in the log, beside an interrupted sub-agent${heard ? ' it interrupted by the log: a restart asks the model nothing' : ' the log does not say it knows of: a restart asks one request more, and none after another'}`, { skip, timeout: 60_000 }, async (t) => {
+    // The call that runs as its sub-agent is interrupted ends by itself: the session's turn waits for that.
+    let over;
+    const ended = new Promise((resolve) => (over = resolve));
+    const w = world(t, CLASSIC, async (who, k) => {
+      if (who !== ROOT) return [lookupBy(CLASSIC, 'old-x')];
+      if (k === 1) await until(() => w.ran.length > 0);
+      if (k > 1) over('found');
+      return [[spawn('child_a')], [agent('interrupt_agent', { target: '/root/child_a' })]][k] ?? [words('main done')];
+    }, { call: () => ended });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await a.close();
+    const child = `rollout:${w.children().get('child_a').id}`;
+    const has = (lines, type) => lines.some((line) => line.includes(`"${type}"`));
+    const { records } = await cutWhere(w, (lines) => has(lines, 'task_complete') && has(lines, 'turn_aborted'));
+    const left = structuredClone(records);
+    if (!heard) {
+      const call = logOf(left).lines.map((line) => JSON.parse(line).payload).find((p) => p?.name === 'interrupt_agent').call_id;
+      for (const { data } of left) for (const [stream, rollout] of Object.entries(data?.input?.streams ?? {})) {
+        if (stream.startsWith('rollout:') && stream !== child) rollout.entries = rollout.entries.filter((one) => !interruptedIn([one.data]) && !one.data.includes(`"${call}"`));
+      }
+    }
+    const b = world(t, CLASSIC, async () => [words('done')]);
+    await (await b.store.open('s1')).append(left);
+    const again = await b.open_();
+    assert.equal(again.state, 'open_turn', 'the end is not in the log');
+    await again.recover();
+    assert.equal((await again.turnEnd()).status, 'completed');
+    await again.close();
+    const more = heard ? 0 : 1;
+    assert.deepEqual([b.bodies.length, b.asked.length, b.booked.length], [more, more, more], 'each sent and booked once');
+    const told = () => b.bodies.map(({ body }) => body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('not running now: /root/child_a.')).length);
+    assert.deepEqual(told(), heard ? [] : [1]);
+    const c = await b.open_();
+    assert.equal(c.state, 'idle');
+    await c.close();
+    assert.equal(b.bodies.length, more, 'none after another restart');
+    assert.deepEqual(b.ran, [], 'no call runs');
+  });
+}
+
+// Codex ends an interrupted call itself, "cancelled", and the look has that in the log within a fraction of a second. On a
+// slow machine it ends the turn first, and then writes no end for a call that had none yet: `cut` leaves that many of the two.
+for (const replay of ['never', 'safe']) for (const cut of [2, 1, 0]) {
+  test(`${replay}: a restart runs no call of an interrupted sub-agent that Codex has ended itself, and keeps Codex's one answer to it${cut < 2 ? `, ${cut} of the two in the log` : ''}`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, CLASSIC, async (who, k) => {
+      if (who !== ROOT) return [lookupBy(CLASSIC, 'old-x'), lookupBy(CLASSIC, 'old-y')];
+      if (k === 0) return [spawn('child_a')];
+      if (k === 1) return await until(async () => w.ran.length > 0 && JSON.stringify(await kept(w)).includes('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+      return new Promise(() => {});
+    }, { replay, call: (_args, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+    const answers = (items) => {
+      const asked = items.flatMap((item) => (item?.type === 'function_call' && item.name === 'lookup' ? [item.call_id] : []));
+      return asked.map((id) => items.filter((item) => item?.type === 'function_call_output' && item.call_id === id).map((item) => JSON.stringify(item.output)));
+    };
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
+    let { records, lines } = await cutWhere(w, (all) => {
+      const each = answers(all.map((line) => JSON.parse(line).payload));
+      return each.length === 2 && (each.every((one) => one.length === 1) || all.some((line) => line.includes('"turn_aborted"')));
+    });
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const ended = () => answers(lines.map((line) => JSON.parse(line).payload));
+    t.diagnostic(`Codex ended ${ended().flat().length} of 2 calls`);
+    if (ended().flat().length > cut) lines = logOf((records = withoutEnds(records, lines, cut ? 'old-y' : 'old-'))).lines;
+    const before = ended();
+    assert.ok(before.flat().length <= cut);
+    assert.ok(before.flat().every((one) => one.includes('cancelled')), `Codex's own words: ${JSON.stringify(before)}`);
+
+    const b = world(t, CLASSIC, async () => [words('done')], { replay });
+    await (await b.store.open('s1')).append(records);
+    const again = await b.open_();
+    await again.recover();
+    assert.equal((await again.turnEnd()).status, 'completed');
+    await again.close();
+    assert.deepEqual(b.ran, [], 'neither call runs');
+    const after = answers(await kept(b));
+    assert.deepEqual(after.map((one) => one.length), [1, 1], 'one answer each');
+    assert.deepEqual(after.map((one, i) => (before[i].length ? one : [])), before, 'the one it had');
+  });
 }
 
 test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
@@ -694,19 +944,120 @@ test('a main conversation that keeps sending a broken call ends its turn after f
     return [{ type: 'function_call', name: 'lookup', arguments: '{"q":"never' }];
   });
   const session = await w.open_();
-  const failed = async (count) => {
+  // A message that comes as Codex sends a request cuts it: Codex asks it again, the message added. Both are sent and booked.
+  const said = ({ body }) => JSON.stringify(body).split('a waiting message').length - 1;
+  const cuts = () => w.bodies.filter((one, i) => {
+    const next = w.bodies[i + 1];
+    const more = next?.body.input.slice(one.body.input.length);
+    return more?.length === 1 && more[0].role === 'user' && said(one) === 0 && said(next) === 1
+      && isDeepStrictEqual(next.body.input.slice(0, one.body.input.length), one.body.input);
+  }).length;
+  const failed = async (count, cut = 0) => {
     const end = await session.turnEnd();
     assert.equal(end.status, 'failed', JSON.stringify(end));
     assert.ok(end.error.includes(BROKEN_CALLS), end.error);
     await new Promise((r) => setTimeout(r, 1_000));
-    assert.deepEqual([w.bodies.length, w.asked.length], [count, count], 'five sent and booked for each message, and none after the refusal');
+    const sent = cut === 1 && w.bodies.length === count + 1 && cuts() === 1 ? count + 1 : count;
+    assert.deepEqual([w.bodies.length, w.asked.length, w.booked.length], [sent, sent, sent], 'five for each message, one more only for a request the message cut, each booked and settled once, and none after the refusal');
   };
   await session.send('go');
   await failed(5);
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
-  await failed(15);
-  assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
+  await failed(15, 1);
+  const first = w.bodies.findIndex((one) => said(one) > 0);
+  assert.ok(first >= 0, 'the model has the waiting message');
+  assert.ok(w.bodies.slice(first).every((one) => said(one) === 1), 'and has it once, in every request from there on');
   assert.deepEqual(w.ran, []);
   await session.close();
 });
+
+// A sub-agent was interrupted and given new work, and the log holds its earlier calls open.
+/** One answer that asks for `a` and `b`. Of a script model's, one script: with two live, either call may be refused, and asked again. */
+const lookupsBy = (model, a, b) => (model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: `text(await Promise.all([${[a, b].map((q) => `tools.lookup({ q: ${JSON.stringify(q)} })`)}]))` }] : [lookupBy(model, a), lookupBy(model, b)]);
+/** `records` without the outputs of the calls that asked for `q`, a script's or the model's own. */
+const withoutEnds = (records, lines, q, also = () => false) => {
+  const payload = (line) => { try { return JSON.parse(line).payload; } catch { return undefined; } };
+  const calls = new Set(lines.map(payload).filter((p) => /^(function|custom_tool)_call$/.test(p?.type) && String(p.arguments ?? p.input).includes(q)).map((p) => p.call_id));
+  const isEnd = (p) => (/_call_output$/.test(p?.type) && calls.has(p.call_id)) || (p?.type === 'item_completed' && p.item?.type === 'DynamicToolCall' && String(p.item.arguments?.q).startsWith(q)) || also(p);
+  const strip = (v) => (Array.isArray(v) ? v.filter((one) => !isEnd(payload(one?.data))).map(strip) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, one]) => [k, strip(one)])) : v);
+  const left = strip(records);
+  assert.equal(calls.size, q === 'old-' && !lines.some((line) => line.includes('Promise.all')) ? 2 : 1);
+  assert.ok(!journalRecords(foldSession('s1', left)).some(({ data }) => isEnd(payload(data))), 'no end of theirs is left');
+  return left;
+};
+/** The arguments of the calls the scripts of `records` made. */
+const scripted = (records) => journalRecords(records).flatMap(({ stream, data }) => (stream.startsWith('codex.nested:') ? [data.args.q] : []));
+for (const [model, replay, held] of [[CLASSIC, 'never', false], [CLASSIC, 'safe', false], [CLASSIC, 'never', true], [CODE, 'never', false], [CODE, 'safe', false], [CODE, 'never', true]]) {
+  test(`${model}, ${replay}: a restart goes on with a sub-agent's new work alone, not with a call${held ? ' that waited for an approval' : ''} of its interrupted turn`, { skip, timeout: 60_000 }, async (t) => {
+    const inLog = (q) => async () => JSON.stringify(await kept(w)).includes(q);
+    const stop = new AbortController();
+    const w = world(t, model, async (who, k) => {
+      if (who !== ROOT) return lookupsBy(model, ...(w.more ? ['new-x', 'new-y'] : ['old-x', 'old-y']));
+      if (k === 0) return [spawn('child_a')];
+      if (k === 1) return await until(() => (held ? w.gated : w.ran).length > 0), await until(inLog('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+      if (k === 2) return (w.more = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })];
+      return new Promise(() => {});
+    }, { replay, gate: async (call) => (held ? new Promise((_, no) => (stop.signal.aborted ? no(stop.signal.reason) : stop.signal.addEventListener('abort', () => no(stop.signal.reason), { once: true }))) : 'allow'), call: (_args, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    const newWork = (state, lines) => lines.some((line) => line.includes('new-y')) && (model === CLASSIC || scripted(state).some((q) => q.startsWith('new')));
+    await until(async () => { const { state, lines } = logOf(await w.store.read('s1')); return newWork(state, lines); });
+    const { records, lines } = await cutWhere(w, (all, state) => newWork(state, all));
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+
+    const b = world(t, model, async () => [words('done')], { replay });
+    await (await b.store.open('s1')).append(withoutEnds(records, lines, 'old-'));
+    const again = await b.open_();
+    await again.recover();
+    assert.equal((await again.turnEnd()).status, 'completed');
+    await again.close();
+    assert.deepEqual([...b.ran, ...b.gated.map((call) => call.args.q)].filter((q) => q.startsWith('old')), [], 'none of the interrupted work runs or is asked about');
+    const state = foldSession('s1', records);
+    const begun = replay === 'never' ? [...state.effects.values()].map((e) => e.input?.q) : [];
+    const waiting = (model === CLASSIC ? ['new-x', 'new-y'] : scripted(state).filter((q) => q.startsWith('new'))).filter((q) => !begun.includes(q));
+    assert.ok(waiting.length > 0);
+    assert.deepEqual(b.ran.toSorted(), waiting.toSorted(), 'the new work goes on, each call once');
+    const ends = (await kept(b)).filter((item) => /_call_output$/.test(item?.type) && lines.some((line) => line.includes('old-') && line.includes(`"${item.call_id}"`)));
+    assert.equal(ends.length, model === CODE ? 1 : 2, 'each old call is answered once');
+    const said = ends.map((item) => item.output).join('\n');
+    assert.equal(/may have (run|taken effect)|did not report a result/.test(said), w.ran.some((q) => q.startsWith('old')) || (held && model === CODE), said);
+  });
+}
+
+// Codex writes each thread's file by itself: a crash can leave the end of the sub-agent's turn in the log and not yet the main
+// thread's word that it interrupted it.
+for (const model of [CLASSIC, CODE]) for (const replay of ['never', 'safe']) for (const parked of [undefined, 'before', 'after']) {
+  test(`${model}, ${replay}: a restart runs no call${parked ? ` parked for an approval ${parked} the interrupt` : ''} of a sub-agent whose own log alone says it was interrupted`, { skip, timeout: 60_000 }, async (t) => {
+    const stop = new AbortController();
+    const untilStopped = (signal) => new Promise((_, no) => (signal.aborted ? no(signal.reason) : signal.addEventListener('abort', () => no(signal.reason), { once: true })));
+    const aborted = async () => (await kept(w)).some((item) => item?.type === 'turn_aborted');
+    const w = world(t, model, async (who, k) => {
+      if (who !== ROOT) return lookupsBy(model, 'old-x', 'old-y');
+      if (k === 0) return [spawn('child_a')];
+      if (k === 1) return await until(async () => (parked ? w.gated : w.ran).length > 0 && JSON.stringify(await kept(w)).includes('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+      return new Promise(() => {});
+    }, { replay, gate: async () => (parked ? (parked === 'after' && (await until(aborted)), { park: true }) : 'allow'), call: (_args, { signal }) => untilStopped(signal) });
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(aborted);
+    const { records, lines } = await cutWhere(w, (all) => all.some((line) => line.includes('"turn_aborted"')));
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+
+    const b = world(t, model, async () => [words('done')], { replay });
+    const left = withoutEnds(records, lines, 'old-', (p) => p?.type === 'item_completed' && p.item?.kind === 'interrupted');
+    assert.ok(!interruptedIn(logOf(left).lines), "the main thread's word is not in the log");
+    await (await b.store.open('s1')).append(left);
+    const again = await b.open_();
+    await again.recover();
+    assert.equal((await again.turnEnd()).status, 'completed');
+    await again.close();
+    assert.deepEqual([b.ran, b.gated], [[], []], 'none of the interrupted work runs or is asked about');
+    const ends = (await kept(b)).filter((item) => /_call_output$/.test(item?.type) && lines.some((line) => line.includes('old-') && line.includes(`"${item.call_id}"`)));
+    assert.equal(ends.length, model === CODE ? 1 : 2, 'each call is answered once');
+  });
+}

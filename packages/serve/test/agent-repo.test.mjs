@@ -235,7 +235,8 @@ test("Mode 1: a file of the clone's the workspace already holds is compared in b
   assert.equal(localFolderOf(workspace), folder, "still the local Workspace: Mode 1");
   const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
   assert.equal(made.cloned, true, made.note);
-  assert.deepEqual(ranges, [["main.txt", 0, "base 1\n".length]], "read in a bounded range, never whole");
+  const range = ["main.txt", 0, "base 1\n".length];
+  assert.deepEqual(ranges, [range, range], "read in a bounded range, never whole: at the first look, and where the clone's own is not made");
   assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
 });
 
@@ -247,7 +248,7 @@ test("Mode 2 as root (Archil's exec): every file and folder the clone writes, it
   await mkdir(join(folder, "notes"));
   writeFileSync(join(folder, "notes", "mine.md"), "the agent's own notes\n");
   const state = join(dir, "fakeroot.state");
-  spyExec(t, (argv, options, exec) => exec([FAKEROOT, "-u", "-s", state, "--", ...argv], options));
+  spyExec(t, (argv, options, exec) => exec([FAKEROOT, "-u", ...(existsSync(state) ? ["-i", state] : []), "-s", state, "--", ...argv], options));
   const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
   assert.equal(made.cloned, true, made.note);
   const asRoot = (...argv) => execFileSync(FAKEROOT, ["-u", "-i", state, "--", ...argv], { encoding: "utf8" });

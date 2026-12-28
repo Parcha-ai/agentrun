@@ -127,10 +127,11 @@ test('a SQLite store that keeps moving while the mirror reads it is left as last
     moved.writeUInt32BE(++salt, 16);
     return moved;
   });
+  writeFileSync(join(dir, 'usage.json'), '{"turns":2}');
   mirror.take(j);
   restore();
-  const held = j.records.slice(first);
-  assert.ok(!held.some((r) => typeof r.path === 'string' && (r.path === '.agent/store.db' || r.path === '.agent/store.db-wal')), JSON.stringify(held.map((r) => r.path)));
+  assert.deepEqual(j.records.slice(first), [], 'nor is its other file taken without it');
+  assert.equal(mirror.settled, false);
   assert.ok(logged.some((m) => /kept changing/.test(m)), logged.join('\n'));
   mirror.take(j);
   const next = join(scratch(), 'home');
@@ -139,6 +140,7 @@ test('a SQLite store that keeps moving while the mirror reads it is left as last
   try {
     assert.equal(again.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     assert.equal(again.prepare('SELECT count(*) AS n FROM turns').get().n, 2, 'the next take records it');
+    assert.equal(fs.readFileSync(join(next, '.agent', 'usage.json'), 'utf8'), '{"turns":2}');
   } finally {
     again.close();
   }

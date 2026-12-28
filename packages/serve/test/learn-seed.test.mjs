@@ -3,7 +3,7 @@
 // save: its corrections whole in its instructions under `# Learned`, cut of the server's secrets, on pi, claude-agent and
 // codex alike. Learning is off unless the agent says so, and the server's switch turns it off for all.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { agentFolderOf, homeKey } from "../dist/files.js";
@@ -183,27 +183,51 @@ test("a correction holding a value made one of the server's secrets after it was
   assert.ok(!JSON.stringify(await pinOf({ data }, runId)).includes(value), "nor the pin");
 });
 
-// Waits on the switch (tl-untangle): a message to a run that ended on the runner answers 409, so the run is never
-// continued here.
-const CONTINUE_TODO = "the switch (tl-untangle): a run that ended on the runner is continued by a message";
-test("the pin: a run keeps the save it was made from when the learning moves on, through a continue in a new process", { timeout: 120_000, skip: CONTINUE_TODO }, async (t) => {
-  const { api, data } = await serve(t, { faux: SYSTEM });
-  const sha = await learned(api, data, "pinned", { instructions: "Answer the question." });
-  const { runId, prompt } = await ran(api, "pinned");
+/** Once agent `id`'s newest save is run `runId`'s own, of its round `round`: that save. */
+async function savedBy(data, id, runId, round) {
+  const end = Date.now() + 30_000;
+  for (;;) {
+    const at = await newestOf(data, id);
+    if (at.by?.run === runId && at.by.round === round) return at;
+    assert.ok(Date.now() < end, `round ${round} of ${runId} saves its learning: the newest is ${JSON.stringify(at)}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// What is pinned is the run's own start (its launch's `learning`: the seed, and the text under # Learned), from the run's
+// first turn on, through every later claim of it. runner/learning-reseed.ts, its header: "Only before the run's first turn
+// (its journal empty, its start still naming `after`): a claim after one (a crash, a lost claim) keeps the start it ran on,
+// since its round merges against that seed."; and reseededLaunchOf: "A run that took a turn already keeps the start it ran
+// on, whatever its body still names." The agent's newest save is not pinned: the continued run ends with a round of its own,
+// which keeps the person's message as a correction on top of what was learned since (runner/learning-end.ts).
+test("the pin: a run keeps the save it was made from when the learning moves on, through a continue in a new process", { timeout: 120_000 }, async (t) => {
+  const first = await serve(t, { faux: SYSTEM });
+  const { data } = first;
+  const sha = await learned(first.api, data, "pinned", { instructions: "Answer the question." });
+  const { runId, prompt } = await ran(first.api, "pinned");
   const pin = JSON.stringify(await pinOf({ data }, runId));
   assert.equal(JSON.parse(pin).seed, sha);
   const later = await saveOn(data, "pinned", { "corrections.md": `${CORRECTIONS}- A rule main learned after the run was made.\n` });
   assert.notEqual(later, sha);
+  // The new process: the server, and the runner beside it, started again on the same data.
+  await first.stop();
+  const { api } = await serve(t, { data, faux: SYSTEM });
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "and again?" })).status, 202);
-  await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
+  await follow(api, runId, ["completed"], { deadlineMs: 55_000, done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
   const again = await answer(api, runId);
   assert.equal(JSON.stringify(await pinOf({ data }, runId)), pin, "the pin is never written again");
   assert.equal(learnedIn(again), learnedIn(prompt));
   assert.ok(!again.includes("main learned after"), again);
-  // A run made now starts from the new save.
+  // The continued run's own round saves the message as a correction, on top of `later`; its pin stays as it was.
+  const newest = await savedBy(data, "pinned", runId, 2);
+  assert.ok(![sha, later].includes(newest.id), "a save of its own");
+  await learningEnded(api, runId);
+  assert.equal(JSON.stringify(await pinOf({ data }, runId)), pin, "nor written by its own round");
+  // A run made now starts from the newest save, which holds both.
   const next = await ran(api, "pinned");
-  assert.equal((await pinOf({ data }, next.runId)).seed, later);
+  assert.equal((await pinOf({ data }, next.runId)).seed, newest.id);
   assert.match(learnedIn(next.prompt), /A rule main learned after the run was made\./, next.prompt);
+  assert.match(learnedIn(next.prompt), /^- and again\?$/m, next.prompt);
 });
 
 test("two runs of a new agent made at once: one save made, the host's, and both runs seeded from it", { timeout: 120_000 }, async (t) => {
@@ -248,19 +272,27 @@ async function linkTarget(t) {
   return target;
 }
 
-// Waits on the switch's start (tl-untangle): a run is queued before any folder is made, so its start refuses nothing for
-// its agent's folder; the runner's claim makes the run's folder.
-const RUN_FOLDER_LINK_TODO = "the switch's start (tl-untangle): a run whose agent's folder is a link is refused at its start";
-test("a symbolic link at disk/agents/<key>, the agent's folder, there before its first run: the run is refused at its start, since its own folder would be made through the link, and nothing is made where the link points", { timeout: 120_000, skip: RUN_FOLDER_LINK_TODO }, async (t) => {
-  const { api, data } = await serve(t, { faux: SYSTEM });
+test("a symbolic link at disk/agents/<key>, the agent's folder, there before its first run: the run ends at its claim, since its own folder would be made through the link, and nothing is made where the link points", { timeout: 120_000 }, async (t) => {
+  const { api, data, store } = await serve(t, { faux: SYSTEM });
   const target = await linkTarget(t);
+  chmodSync(target, 0o751);
   assert.equal((await api("POST", "/agents", agent("linked", { learning: true, instructions: "Answer the question." }))).status, 201);
   const before = readdirSync(target).sort();
   mkdirSync(dirname(agentFolderOf(data, "linked")), { recursive: true });
   symlinkSync(target, agentFolderOf(data, "linked"));
-  const run = await api("POST", "/agents/linked/runs", { input: { content: "hi" } });
-  assert.equal(run.status, 422, JSON.stringify(run.body));
-  assert.match(JSON.stringify(run.body), /disk\/agents\/linked-[0-9a-f]{16} is a symbolic link, and a run's folder is never made through one/);
-  assert.ok(!JSON.stringify(run.body).includes(target), "the refusal names the link, not its target");
+  const started = await api("POST", "/agents/linked/runs", { input: { content: "hi" }, max_cost_usd: 1 });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  const { body: run } = await api("GET", `/runs/${runId}`);
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  assert.match(run.error.message, /^disk\/agents\/linked-[0-9a-f]{16} is a symbolic link, and a run's folder is never made through one$/);
+  assert.ok(!JSON.stringify(run).includes(target), "the refusal names the link, not its target");
   assert.deepEqual(readdirSync(target).sort(), before, "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal((await store.runAttempts.forRun(runId)).length, 1, "claimed once");
+  assert.ok(!(await store.claim(runId, "runner-after")), "final: no claim takes it again");
+  const { body: usage } = await api("GET", `/runs/${runId}/usage`);
+  assert.deepEqual([run.cost.usd ?? 0, usage.total.usd, usage.lines], [0, 0, []], "nothing spent, nothing held under its cap");
 });

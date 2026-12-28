@@ -14,6 +14,14 @@ const bytes = PNG.length;
 const schema = { properties: { image_url: { type: "string" }, prompt: { type: "string" } } };
 const photo = { file_id: "photo" };
 const publicUrl = "https://cdn.example/files/cat.png";
+/** The run's own named end for a file it was given: why, and the declared field it was given in. */
+const fault = (why, field) => (error) => {
+  assert.deepEqual(error.reason, { kind: "input_file", why, ...(field ? { field } : {}) }, error.message);
+  assert.match(error.message, /No job was made and nothing was charged for this call\./);
+  if (field) assert.ok(error.message.startsWith(`The input ${field} `), error.message);
+  assert.doesNotMatch(error.message, /cdn\.example|photo|guess|callback|YQ==/);
+  return true;
+};
 const receipt = { url: "https://cdn.fal.media/new.png", content_type: mime, size_bytes: bytes };
 
 async function fixture(t) {
@@ -75,8 +83,8 @@ test("a reclaimed input rechecks access and content before staging its snapshot"
   const { deps, calls } = await fixture(t);
   const file = await mediaAssets(deps).upload(photo);
   const input = { image_url: file };
-  await assert.rejects(mediaAssets({ ...deps, resolve: async () => { throw new Error("gone"); } }).stage(input, schema));
-  await assert.rejects(mediaAssets({ ...deps, resolve: async () => ({ bytes: new Uint8Array(3), mime }) }).stage(input, schema));
+  await assert.rejects(mediaAssets({ ...deps, resolve: async () => { throw new Error("gone"); } }).stage(input, schema), (error) => error.reason === undefined);
+  await assert.rejects(mediaAssets({ ...deps, resolve: async () => ({ bytes: new Uint8Array(3), mime }) }).stage(input, schema), fault("changed", "image_url"));
   assert.equal(calls.length, 1);
 });
 
@@ -104,19 +112,30 @@ test("only the host resolves owned sources and distinct references with the same
   await assert.rejects(mediaAssets({ ...deps, resolve: undefined }).upload({ attachment_id: "new" }), /unavailable/);
 });
 
-test("bad inline fields fail before any resolution, transfer or checkpoint", async (t) => {
+test("a wrong inline file ends by name with its field, before any resolution, transfer or checkpoint", async (t) => {
   const { deps, calls, reads } = await fixture(t);
   const media = mediaAssets(deps);
   for (const image_url of [
-    "file:///x", "data:image/png;base64,abc", "https://user@cdn.example/a", "http://cdn.example/a",
-    "aGVsbG8=", [1, 2], { bytes: [1] }, { ...photo, attachment_id: "a" }, { file_id: "" },
-    { context_path: "/x" }, { disk_path: "../x" }, { run_id: "run", path: "a/../x" }, { ref: "guess", bytes, mime },
-  ]) await assert.rejects(media.stage({ image_url }, schema));
-  for (const input of [
-    { other: photo }, { image_url: photo, prompt: photo }, { prompt: "data:image/png;base64,a" },
-    { callback_url: photo }, { undeclared_url: publicUrl }, { prompt: publicUrl }, { nested: { ref: "guess" } },
-    { bytes: [1, 2, 3] }, { image_base64: "YQ==" }, { audio_url: "YQ==" }, { video_urls: [1, 2] },
-  ]) await assert.rejects(media.stage(input, { properties: { ...schema.properties, callback_url: { type: "string" } } }));
+    "", " ", 7, {}, { url: publicUrl }, { id: "photo" },
+    "file:///x", "data:image/png;base64,abc", "https://user@cdn.example/a", "http://cdn.example/a", "https://cdn.example:8443/a",
+    "aGVsbG8=", { bytes: [1] }, { ...photo, attachment_id: "a" }, { file_id: "" },
+    { context_path: "/x" }, { disk_path: "../x" }, { run_id: "run", path: "a/../x" },
+  ]) await assert.rejects(media.stage({ image_url }, schema), (error) => {
+    fault("form", "image_url")(error);
+    // It says every form a call takes.
+    for (const form of ["file_id", "attachment_id", "context_path", "run_id, path", "public https://"]) assert.ok(error.message.includes(form), form);
+    return true;
+  });
+  await assert.rejects(media.stage({ image_url: { ref: "guess", bytes, mime } }, schema), fault("asset", "image_url"));
+  await assert.rejects(media.stage({ image_url: [1, 2] }, schema), fault("undeclared", "image_url"));
+  for (const [input, field] of [
+    // A field the schema does not declare is never named: its name is the program's own.
+    [{ other: photo }], [{ callback: photo }], [{ undeclared_url: publicUrl }], [{ nested: { ref: "guess" } }],
+    [{ bytes: [1, 2, 3] }], [{ image_base64: "YQ==" }], [{ audio_url: "YQ==" }], [{ video_urls: [1, 2] }],
+    [{ image_url: photo, prompt: photo }, "prompt"], [{ prompt: "data:image/png;base64,a" }, "prompt"], [{ prompt: publicUrl }, "prompt"],
+  ]) await assert.rejects(media.stage(input, schema), fault("undeclared", field), JSON.stringify(input));
+  const urls = { properties: { image_urls: { type: "array", items: { type: "string" } } } };
+  await assert.rejects(media.stage({ image_urls: Array(21).fill(photo) }, urls), fault("too_many"));
   assert.deepEqual([calls, reads, deps.pins], [[], [], []]);
 });
 
@@ -134,17 +153,31 @@ test("guarded public downloads pin once across a lost gateway reply and process 
   assert.equal(calls.length, 1);
 });
 
-test("public downloads reject redirects, private addresses, oversized responses and unsupported bytes", async (t) => {
+test("a public address that can't be used ends by name, and a connection that failed does not", async (t) => {
   const { deps, calls } = await fixture(t);
-  await assert.rejects(mediaAssets(deps).upload("https://cdn.example/r/cat"));
+  await assert.rejects(mediaAssets(deps).upload("https://cdn.example/r/cat"), fault("unreadable"));
   let dialled = false;
   deps.guard.fetchImpl = async () => { dialled = true; return new Response(PNG); };
-  await assert.rejects(mediaAssets(deps).upload("https://127.0.0.1/image.png"));
+  await assert.rejects(mediaAssets(deps).upload("https://127.0.0.1/image.png"), fault("unreadable"));
+  const missing = { ...deps, guard: { ...deps.guard, lookup: async () => { throw Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }); } } };
+  await assert.rejects(mediaAssets(missing).stage({ image_url: publicUrl }, schema), fault("unreadable", "image_url"));
   assert.equal(dialled, false);
+  for (const status of [401, 403, 404, 410]) {
+    deps.guard.fetchImpl = async () => new Response("gone", { status });
+    await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("unreadable"), String(status));
+  }
   deps.guard.fetchImpl = async () => new Response(PNG, { headers: { "content-length": String(50 * 1024 * 1024 + 1) } });
-  await assert.rejects(mediaAssets(deps).upload(publicUrl));
+  await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("too_large"));
   deps.guard.fetchImpl = async () => new Response("plain text", { headers: { "content-type": mime } });
-  await assert.rejects(mediaAssets(deps).upload(publicUrl), /Unrecognized/);
+  await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("type"));
+  // A connection that failed may be this server's: it keeps no kind, so it stays ours to look at.
+  deps.guard.fetchImpl = async () => { throw new TypeError("fetch failed"); };
+  await assert.rejects(mediaAssets(deps).upload(publicUrl), (error) => error.reason === undefined && /Cannot read this media source/.test(error.message));
+  // An address whose host can't answer for now says nothing of the file: no kind, so it never reads as a wrong input.
+  for (const status of [408, 425, 429, 500, 503, 504]) {
+    deps.guard.fetchImpl = async () => new Response("later", { status });
+    await assert.rejects(mediaAssets(deps).upload(publicUrl), (error) => error.reason === undefined && /Cannot read this media source/.test(error.message), String(status));
+  }
   assert.deepEqual([calls, deps.pins], [[], []]);
 });
 

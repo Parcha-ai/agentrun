@@ -1,20 +1,21 @@
 // The message check (message-check.ts, messagecheck/1): on a server with a launch hook and AGENTRUN_MESSAGE_CHECK=1, a
 // person's message is put to the hook's host before it is written, signed as the hook's other asks are. Every turn a
-// Codex client sends on a run's session is asked, and every POST /runs/{id}/messages a console key or session sends; a
+// Codex or Claude client sends on a run's session is asked, and every POST /runs/{id}/messages a console key or session sends; a
 // server token's message never is. A refusal is 403 message_refused in the host's words; an answer that never comes, or
 // one that is not a verdict, is 503 unavailable (message_check_unanswered); nothing is written either way. A member's
 // attach (a person a server token names, whose role is not owner or staff) is refused on a server with a launch hook
 // unless the check is on and its host answers a probe. With no switch, nothing changes. The Codex stand-in and a model
-// gateway on loopback; no key, no network.
+// gateway on loopback, and Claude Code against a fake Anthropic; no key, no network.
 import assert from "node:assert/strict";
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
+import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, call, client, cookieOf, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
@@ -95,6 +96,16 @@ async function gateway(t) {
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
+/** A launch hook whose host answers each message check with `host(sent)`, as checkedServe's does. */
+async function checkingHost(t, host, bound) {
+  const secret = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    const said = sent.kind === "message_check" ? await host(sent) : { status: 200, body: {} };
+    if (said) answer(res, said.status, said.body);
+  });
+  return { hook, secret, launchHook: { url: hook.url, secret, ...(bound ? { bound: () => AbortSignal.timeout(bound) } : {}) } };
+}
+
 /** A server whose launch hook's host answers each message check with `host(sent)` ({ status, body }, or none to never
  *  answer; or a promise of either), checked (`check`) or not, a Codex agent `coder` on the stand-in. `bound`: how long an ask may wait. */
 async function checkedServe(t, { host = () => ({ status: 200, body: { verdict: "allow" } }), check = true, bound, more = {} } = {}) {
@@ -112,12 +123,7 @@ async function checkedServe(t, { host = () => ({ status: 200, body: { verdict: "
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
     AGENT_MODEL_PRICE: "1,2,0.5",
   }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-  const secret = mintSecret();
-  const hook = await hookServer(t, async (res, sent) => {
-    const said = sent.kind === "message_check" ? await host(sent) : { status: 200, body: {} };
-    if (said) answer(res, said.status, said.body);
-  });
-  const launchHook = { url: hook.url, secret, ...(bound ? { bound: () => AbortSignal.timeout(bound) } : {}) };
+  const { hook, secret, launchHook } = await checkingHost(t, host, bound);
   const server = await serve(t, { faux: undefined, launchHook, ...(check ? { messageCheck: true } : {}), ...more });
   await runnersAtFloor(server.store);
   assert.equal((await server.api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
@@ -211,6 +217,86 @@ test("a TUI turn whose check fails is not written: the host answering 404 or 500
     assert.equal(refused.error.data.error.retryable, true, why);
   }
   assert.equal(server.gw.seen.length, 0, "no turn ran");
+});
+
+// The same for a Claude client: a claude-agent run, its turns through the attach route.
+
+const CLAUDE_MODEL = "claude-sonnet-5-5";
+const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
+
+/** A checked server (its host as checkedServe's) and a claude-agent run on it started with no input, a client attached
+ *  once its session handed its front over. */
+async function claudeRun(t, { host, bound, more = {} }) {
+  const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${CLAUDE_MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const { hook, secret, launchHook } = await checkingHost(t, host, bound);
+  const server = await serve(t, { faux: undefined, launchHook, messageCheck: true, ...more });
+  await runnersAtFloor(server.store);
+  assert.equal((await server.api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${CLAUDE_MODEL}` }))).status, 201);
+  const run = await server.api("POST", "/agents/claude/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+  const got = [];
+  let ws;
+  await until(async () => {
+    ws = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${id}/attach/claude`, { headers: { authorization: `Bearer ${server.token}` }, handshakeTimeout: 60_000 });
+    const dialed = ws;
+    t.after(() => dialed.terminate());
+    dialed.on("message", (data) => got.push(JSON.parse(String(data))));
+    return new Promise((resolve) => (dialed.once("open", () => resolve(true)), dialed.once("error", () => resolve(false))));
+  }, "the route takes the client", 60_000);
+  await until(() => got.some((frame) => Array.isArray(frame.history)), "its history first");
+  /** A prompt sent as Claude Code sends one, and what it is answered under its ack. */
+  const say = async (ack, words) => {
+    ws.send(JSON.stringify({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: words }] } }, ack }));
+    await until(() => got.some((frame) => frame.ack === ack), `an answer to ${ack}`, 60_000);
+    return got.find((frame) => frame.ack === ack);
+  };
+  return { server, fake, hook, secret, id, got, say, ended: () => got.filter((frame) => frame.message?.type === "result").length };
+}
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a Claude client's turn the host refuses is never written, starts no turn and is answered in the host's words; one it allows runs`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+    const host = (sent) => ({ status: 200, body: sent.text === "say something unkind" ? { verdict: "refuse", message: "Not here.", category: "abuse" } : { verdict: "allow" } });
+    const { server, fake, hook, secret, id, got, say, ended } = await claudeRun(t, { more, host });
+    const refused = await say("a1", "say something unkind");
+    assert.match(refused.error?.message ?? "", /Not here\./, JSON.stringify(refused));
+    assert.equal(refused.error.data?.error?.code, "message_refused", JSON.stringify(refused));
+    // The allowed turn after it is the run's first: nothing of the refused one is left to run before it, or beside it.
+    const allowed = await say("a2", "say something kind");
+    assert.equal(allowed.error, undefined, JSON.stringify(allowed));
+    await until(() => ended() >= 1, "the allowed turn ends", 120_000);
+    assert.equal(ended(), 1, "one turn ran");
+    const asked = checks(hook);
+    assert.deepEqual(asked.map(({ sent }) => [sent.source, sent.run_id, sent.agent_id, sent.text]), [["attach", id, "claude", "say something unkind"], ["attach", id, "claude", "say something kind"]]);
+    for (const one of asked) {
+      assert.equal(verify(secret, one.headers, one.body, Date.now()), undefined, "signed with the launch hook's secret");
+      assert.match(one.sent.caller ?? "", /^token:/, "the person the server named at the attach");
+    }
+    const requests = JSON.stringify(fake.messages());
+    assert.ok(!requests.includes("say something unkind") && requests.includes("say something kind"), "the allowed turn alone reached the model");
+    const written = JSON.stringify(await server.store.commands(id, 0));
+    assert.ok(!written.includes("say something unkind") && written.includes("say something kind"), "the refused turn was never written; the allowed one was");
+    assert.ok(!JSON.stringify(got).includes("say something unkind"), "nor shown as the run's");
+  });
+}
+
+test("a Claude client's turn whose check fails is not written and starts no turn: the host answering 404 or 500, a body that is no verdict, or no answer in time", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  const answers = [{ status: 404, body: { error: "unknown_kind" } }, { status: 500, body: { error: "down" } }, { status: 200, body: { ok: true } }, undefined];
+  let n = 0;
+  const { server, fake, hook, id, say, ended } = await claudeRun(t, { bound: 1_000, host: () => answers[n++] });
+  for (const [i, why] of ["a 404", "a 500", "no verdict", "no answer"].entries()) {
+    const refused = await say(`a${i}`, `turn ${i}`);
+    assert.match(refused.error?.message ?? "", /was not sent/, `${why}: ${JSON.stringify(refused)}`);
+    assert.equal(refused.error.data?.error?.code, "unavailable", why);
+    assert.equal(refused.error.data.error.details?.reason, "message_check_unanswered", why);
+  }
+  assert.equal(checks(hook).length, 4, "each was asked once");
+  assert.equal(fake.messages().length, 0, "nothing reached the model");
+  assert.equal(ended(), 0, "no turn ran");
+  assert.ok(!/turn \d/.test(JSON.stringify(await server.store.commands(id, 0))), "none was written");
 });
 
 test("with no switch the launch hook's host is never asked: a TUI turn and a console key's message are written as before, and capabilities say false", { timeout: 240_000 }, async (t) => {

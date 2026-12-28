@@ -5,8 +5,10 @@
 //
 // - The new process: the TUI is run from a link of its own to the pinned program, removed as soon as the TUI has started.
 //   A process starts itself again by its own path, which names nothing then.
-// - Inside itself: only when its connection to the command's socket fails. This process holds Grok's listener open
-//   too (LISTENER), so a TUI whose command is gone waits for an answer, and is killed waiting.
+// - Inside itself: when its connection to the command's socket fails, or ends before the command has answered on it. This
+//   process holds Grok's listener open too (LISTENER), so a TUI that connects once its command is gone waits for an answer,
+//   and is killed waiting. One whose connection ended unanswered is killed before it is an agent: that takes it about a
+//   third of a second (1.0.116).
 //
 // Run as `node tui-guard.mjs JSON`, on the person's terminal: `{ program, link, args, dirs }`, `dirs` the launch's
 // folders, removed here when the command could not. LIFELINE is a socket to the command: `{"pid"}` once the TUI has started and

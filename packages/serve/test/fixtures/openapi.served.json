@@ -420,6 +420,8 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.wake",
+        "Run.wake_missed",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -449,6 +451,8 @@
         "InputIssue.code",
         "InputIssue.example",
         "RunSummary.idle_paused",
+        "RunSummary.wake",
+        "RunSummary.wake_missed",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -480,6 +484,8 @@
         "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
+        "TimelineRow.interrupted",
+        "TimelineRow.reason",
         "TimelineRow.turn_error",
         "TimelineRow.phase",
         "TimelineRow.origin",
@@ -576,6 +582,7 @@
         "Features.tool_quota_check",
         "Features.message_check",
         "Features.run_onepassword",
+        "Features.empty_run_secrets",
         "Features.github_operator",
         "Features.model_login",
         "Features.model_login_move",
@@ -597,6 +604,7 @@
         "Features.harness_keys",
         "Features.mcp_client",
         "Features.tool_permissions",
+        "Features.sealed_computer_calls",
         "Features.push_devices",
         "Features.webhooks",
         "Features.workspaces",
@@ -614,6 +622,7 @@
         "Features.runs.list",
         "Features.runs.kinds",
         "Features.messages.files",
+        "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -2091,7 +2100,7 @@
           "runs"
         ],
         "summary": "Send the run a message",
-        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\n",
+        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -2165,6 +2174,7 @@
           }
         },
         "x-agentrun-serve-changed": {
+          "description": "durablemessage/1",
           "responses": "messagequestion/1"
         },
         "x-agentrun-audience": "customer"
@@ -2182,7 +2192,7 @@
           "runs"
         ],
         "summary": "End the current turn",
-        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA pane run (`agentrun codex`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\nUnder an `Idempotency-Key` a retry answers as the first request did and sends no second stop, so it never ends a turn started since.\n",
+        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA pane run (`agentrun codex`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\nA run that waits for a new model key (`pending` kind `model_key_spent`) has no turn running, yet its stop is kept: it answers `stopped: true` and the run reads `stopped` until a message starts its next turn.\nUnder an `Idempotency-Key` a retry answers as the first request did and sends no second stop, so it never ends a turn started since.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -5387,7 +5397,7 @@
                         "tools": {
                           "type": "array",
                           "maxItems": 20,
-                          "description": "The 20 tools with the most calls, by name on a tie; `errors` counts the calls that failed (an error, a result the tool reads as failed such as a refused fetch, or no result at all).",
+                          "description": "The 20 tools with the most calls, by name on a tie; `errors` counts the calls that failed (an error, a result the tool reads as failed such as a refused fetch, or no result at all), never one refused before it ran or one marked as closed by the run's end; a run that ended on an earlier version keeps the count stored at its end.",
                           "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -8409,6 +8419,15 @@
                             "description": "How much of the computer's time a claim of the run held and booked on the run's ledger. On a provider that bills, the rest of its life is time no claim held (`unheld_quantity` on its `compute_time` lines); on one that bills nothing (Docker) both are 0. 0 for one whose provider has no price set.",
                             "x-agentrun-serve": "runusage/4"
                           },
+                          "connected_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time",
+                            "description": "When this server's connection to the computer first stood, on this server's clock; a later reconnection never moves it. Null while none has: the computer was made and no call could reach it. Absent on a computer made by a build of the server that did not keep it.",
+                            "x-agentrun-serve": "runusage/14"
+                          },
                           "attempt": {
                             "type": [
                               "integer",
@@ -9454,6 +9473,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -16140,6 +16166,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -32107,6 +32140,7 @@
                           "email_send",
                           "email_file",
                           "calendar_events",
+                          "wake",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -32353,6 +32387,7 @@
                         "email_send",
                         "email_file",
                         "calendar_events",
+                        "wake",
                         "browser",
                         "subagent",
                         "pdf_pages",
@@ -32590,6 +32625,20 @@
                     }
                   },
                   "calendar_events": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "ask",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
+                  "wake": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -32871,6 +32920,7 @@
                           "email_send",
                           "email_file",
                           "calendar_events",
+                          "wake",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -36351,7 +36401,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
+                      "description": "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. A run that kept rounds of learning and that a message opened again after it answered is left out of both sides, as the time between is waiting; a run opened again only by a grade or a correction counts, at the time to its first answer. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
                       "x-agentrun-serve": "learning/2"
                     }
                   }
@@ -39281,7 +39331,7 @@
           "agents"
         ],
         "summary": "Forget one of the agent's saved sign-ins",
-        "description": "Deletes the browser vendor's object the sign-in points to (a Browserbase context, a Kernel profile), then the sealed pointer this server kept; GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run holds its save lease (`details.held_by`), and while a run it was handed is still going, its lease let go or not (`details.handed_to`: one waiting for its person, say), until that run ends: what that run says could repeat the pointer, and once it is forgotten a restarted server could not cut it from what the run shows. The message names the run, never the pointer.",
+        "description": "Moves the sealed pointer this server kept out of the agent's sign-ins, then deletes the browser vendor's object it points to (a Browserbase context, a Kernel profile); GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -39656,7 +39706,7 @@
             }
           }
         ],
-        "description": "Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, `{to, title: \"AgentRun\", body: \"A run needs your answer.\", data: {run_id}}` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked or its secret changes, when the device gets nothing more. A device hears of every run on the server, whoever started it, but only of questions asked after it was registered. A device Expo reports as not registered is removed. At most 100 devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).",
+        "description": "Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, `{to, title: \"AgentRun\", body: \"A run needs your answer.\", data: {run_id}}` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked or its secret changes, when the device gets nothing more. A push token belongs to its last registration: one under another device_id, by any credential, removes the earlier one. A device hears of every run on the server, whoever started it, but only of questions asked after it was registered. A device Expo reports as not registered is removed. At most 100 devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).",
         "requestBody": {
           "required": true,
           "content": {
@@ -42256,6 +42306,30 @@
                                       }
                                     },
                                     "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                                  },
+                                  "wake": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "by",
+                                      "reason"
+                                    ],
+                                    "properties": {
+                                      "by": {
+                                        "const": "run"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "description": "The run's own note, read back to it in a block marked untrusted."
+                                      },
+                                      "until": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "description": "The last time it may wake the run; absent when the run named none."
+                                      }
+                                    },
+                                    "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                                    "x-agentrun-serve": "runwake/1"
                                   }
                                 }
                               }
@@ -42284,6 +42358,45 @@
                           },
                           "disabled": {
                             "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "at",
+                                  "reason",
+                                  "detail"
+                                ],
+                                "properties": {
+                                  "at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "reason": {
+                                    "const": "wake_rests"
+                                  },
+                                  "detail": {
+                                    "type": "string",
+                                    "description": "Why its run can't be woken by it."
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "at",
+                                  "reason"
+                                ],
+                                "properties": {
+                                  "at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "reason": {
+                                    "const": "turned_off_by_person"
+                                  }
+                                }
+                              },
                               {
                                 "type": "object",
                                 "additionalProperties": false,
@@ -42466,7 +42579,7 @@
                                       "failed",
                                       "missed"
                                     ],
-                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                                   },
                                   "at": {
                                     "type": "string",
@@ -42530,7 +42643,7 @@
                                   "start_by": {
                                     "type": "string",
                                     "format": "date-time",
-                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                                   },
                                   "catch_up": {
                                     "const": true,
@@ -44658,6 +44771,30 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run; absent when the run named none."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -44686,6 +44823,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -44868,7 +45044,7 @@
                                 "failed",
                                 "missed"
                               ],
-                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                             },
                             "at": {
                               "type": "string",
@@ -44932,7 +45108,7 @@
                             "start_by": {
                               "type": "string",
                               "format": "date-time",
-                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                             },
                             "catch_up": {
                               "const": true,
@@ -46035,6 +46211,30 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run; absent when the run named none."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -46063,6 +46263,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -46245,7 +46484,7 @@
                                 "failed",
                                 "missed"
                               ],
-                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                             },
                             "at": {
                               "type": "string",
@@ -46309,7 +46548,7 @@
                             "start_by": {
                               "type": "string",
                               "format": "date-time",
-                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                             },
                             "catch_up": {
                               "const": true,
@@ -48419,6 +48658,30 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run; absent when the run named none."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -48447,6 +48710,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -48629,7 +48931,7 @@
                                 "failed",
                                 "missed"
                               ],
-                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                              "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                             },
                             "at": {
                               "type": "string",
@@ -48693,7 +48995,7 @@
                             "start_by": {
                               "type": "string",
                               "format": "date-time",
-                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                              "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                             },
                             "catch_up": {
                               "const": true,
@@ -48968,7 +49270,7 @@
                         "failed",
                         "missed"
                       ],
-                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                     },
                     "at": {
                       "type": "string",
@@ -49032,7 +49334,7 @@
                     "start_by": {
                       "type": "string",
                       "format": "date-time",
-                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                     },
                     "catch_up": {
                       "const": true,
@@ -49093,7 +49395,7 @@
                         "failed",
                         "missed"
                       ],
-                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                     },
                     "at": {
                       "type": "string",
@@ -49157,7 +49459,7 @@
                     "start_by": {
                       "type": "string",
                       "format": "date-time",
-                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                     },
                     "catch_up": {
                       "const": true,
@@ -49443,7 +49745,7 @@
                             "failed",
                             "missed"
                           ],
-                          "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                          "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                         },
                         "at": {
                           "type": "string",
@@ -49507,7 +49809,7 @@
                         "start_by": {
                           "type": "string",
                           "format": "date-time",
-                          "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                          "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                         },
                         "catch_up": {
                           "const": true,
@@ -49596,7 +49898,7 @@
                         "failed",
                         "missed"
                       ],
-                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                     },
                     "at": {
                       "type": "string",
@@ -49660,7 +49962,7 @@
                     "start_by": {
                       "type": "string",
                       "format": "date-time",
-                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                     },
                     "catch_up": {
                       "const": true,
@@ -49786,7 +50088,7 @@
                               "failed",
                               "missed"
                             ],
-                            "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                            "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                           },
                           "at": {
                             "type": "string",
@@ -49850,7 +50152,7 @@
                           "start_by": {
                             "type": "string",
                             "format": "date-time",
-                            "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                            "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                           },
                           "catch_up": {
                             "const": true,
@@ -49966,7 +50268,7 @@
                         "failed",
                         "missed"
                       ],
-                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                     },
                     "at": {
                       "type": "string",
@@ -50030,7 +50332,7 @@
                     "start_by": {
                       "type": "string",
                       "format": "date-time",
-                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                     },
                     "catch_up": {
                       "const": true,
@@ -50168,7 +50470,7 @@
           "local"
         ],
         "summary": "The launch hook's host releases a firing it took and will start no run for",
-        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off, as any failed firing does. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them; any other failed firing counts in the same streak. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long, or a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
+        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off, as any failed firing does. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them; any other failed firing counts in the same streak. When the host's job was cancelled rather than failed, the release says so with `reason` `cancelled`: the firing is `skipped` instead, `error.code` is `cancelled` and `error.message` the host's words, its room is free the same way, no trigger.failed goes out, and the failures in a row stay as they are, neither added to nor reset. `reason` left out is `failed`. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words or its `reason`: the first release stands. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long; field `reason` with reason `invalid` or `wrong_type` for one that is neither `failed` nor `cancelled`; a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
         "parameters": [
           {
             "name": "trigger_id",
@@ -50205,6 +50507,14 @@
                     "minLength": 1,
                     "maxLength": 500,
                     "description": "Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key."
+                  },
+                  "reason": {
+                    "enum": [
+                      "failed",
+                      "cancelled"
+                    ],
+                    "default": "failed",
+                    "description": "What ended the host's job: `failed`, the default, or `cancelled`, which is no failure of the trigger's."
                   }
                 }
               }
@@ -50213,7 +50523,7 @@
         },
         "responses": {
           "200": {
-            "description": "The firing, released: `failed`, `host_released`.",
+            "description": "The firing, released: `failed` (`host_released`), or `skipped` (`cancelled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -50262,7 +50572,7 @@
                         "failed",
                         "missed"
                       ],
-                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                      "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                     },
                     "at": {
                       "type": "string",
@@ -50326,7 +50636,7 @@
                     "start_by": {
                       "type": "string",
                       "format": "date-time",
-                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                      "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                     },
                     "catch_up": {
                       "const": true,
@@ -55018,7 +55328,7 @@
                                       "failed",
                                       "missed"
                                     ],
-                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                                   },
                                   "at": {
                                     "type": "string",
@@ -55082,7 +55392,7 @@
                                   "start_by": {
                                     "type": "string",
                                     "format": "date-time",
-                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                                   },
                                   "catch_up": {
                                     "const": true,
@@ -55213,7 +55523,7 @@
                                   "failed",
                                   "missed"
                                 ],
-                                "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                                "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                               },
                               "at": {
                                 "type": "string",
@@ -55277,7 +55587,7 @@
                               "start_by": {
                                 "type": "string",
                                 "format": "date-time",
-                                "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                                "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                               },
                               "catch_up": {
                                 "const": true,
@@ -55434,7 +55744,7 @@
                                       "failed",
                                       "missed"
                                     ],
-                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                                    "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                                   },
                                   "at": {
                                     "type": "string",
@@ -55498,7 +55808,7 @@
                                   "start_by": {
                                     "type": "string",
                                     "format": "date-time",
-                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                                    "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                                   },
                                   "catch_up": {
                                     "const": true,
@@ -55603,7 +55913,7 @@
                                   "failed",
                                   "missed"
                                 ],
-                                "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
+                                "description": "`due`: recorded, its run not started yet (a full server, or a launch hook that did not answer, answered 5xx or 429, keeps it due, with `retry_at`). `started`: its run is `run_id`. `sent`: a message_run firing's message reached `run_id`; or, on a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL), the host took the firing and started no run for it here (a run it starts with `trigger_firing`, up to `start_by`, makes the firing `started`; a host that will start none releases it, POST /triggers/{trigger_id}/firings/{firing_id}/release, and it is `failed`, or `skipped` when the host says its job was cancelled); or, with the launch hook, the host took a message firing (a message_run's, a conversation's later event) for `run_id`, which it delivers with `trigger_firing` on POST /runs/{run_id}/messages up to `start_by` (its delivery clears `start_by`). `skipped`: the trigger's last run was still active (working, or waiting on a person), or an earlier firing was still due; `reason` says which. With the launch hook, a message firing its host refused (any answer but a 2xx, a 429 or a 5xx) is `skipped` with the host's `code` as its `reason`, and a firing its host took and released as cancelled is `skipped` with `error` (`cancelled`, the host's words): no failure, so no message and nothing counted. `failed`: the run was refused, the launch hook did not take the firing (`hook_failed`, its answer or its retries run out), or its host took it and released it with no run (`host_released`, the host's words), with `error`; a trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. `missed`: times not fired while the server was down or its timer late (older than the catch-up window, or before the one that caught up), `count` of them from `nominal_at` on."
                               },
                               "at": {
                                 "type": "string",
@@ -55667,7 +55977,7 @@
                               "start_by": {
                                 "type": "string",
                                 "format": "date-time",
-                                "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed` at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
+                                "description": "On a `sent` firing its launch hook's host took with no run: until when the host may still start that run with `trigger_firing`, 10 minutes after its 2xx (whenever the firing reached it: a catch-up, a firing that waited on `max_active_runs`, or one handed again after a restart). Not a retry: the server never hands the firing over again. Until then the firing holds its trigger's room as a run in progress: `max_active_runs` counts it, and the overlap check skips a later firing for it. A start that begins by then holds the room until its run is written: a `start_by` less than a minute away moves to a minute after that start began, and back if the start writes no run. A host that will start no run releases the firing (POST /triggers/{trigger_id}/firings/{firing_id}/release), before or after `start_by`: it is `failed`, or `skipped` when released as cancelled, at once and its room is free, so a firing waiting on it need not wait out `start_by`. On a `sent` message firing (one with `run_id`): until when its host may still deliver its message with `trigger_firing` (POST /runs/{run_id}/messages), 10 minutes after its 2xx; its delivery clears it. A message to a run that has ended opens it again when delivered, so until then that run holds its trigger's room as a run in progress (`max_active_runs` counts it, once however many such messages name it); one to a working run holds none of its own."
                               },
                               "catch_up": {
                                 "const": true,
@@ -63233,7 +63543,7 @@
                   },
                   "handed_to": {
                     "type": "string",
-                    "description": "A run still going that was handed the sign-in (signins/1)."
+                    "description": "A run that was handed the sign-in (signins/1): one still running, or one that ended or parked within the browser vendor's settle window."
                   }
                 }
               },
@@ -65608,8 +65918,13 @@
               },
               "files": {
                 "type": "boolean",
-                "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While `features.message_check` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1400 or later or is this server's own, or while none is there.",
+                "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While `features.message_check` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1600 or later or is this server's own, or while none is there.",
                 "x-agentrun-serve": "messagefiles/1"
+              },
+              "durable_after_message": {
+                "type": "boolean",
+                "description": "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.",
+                "x-agentrun-serve": "durablemessage/1"
               },
               "durable_answer": {
                 "type": "boolean",
@@ -65867,6 +66182,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take `onepassword_token` (RunCreate `onepassword_token`): the run's own 1Password service account token, by default handed to its shell commands as `OP_SERVICE_ACCOUNT_TOKEN`. The runner that claims a run reads it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1089 or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 `unavailable`, nothing written. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "runonepassword/1"
+          },
+          "empty_run_secrets": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`\"\"`) as none of this set: the run is left with none of it from its next claim on, where a field left out keeps what the run holds. True for both together, on every profile. Absent on an earlier server, which refuses them (422).",
+            "x-agentrun-serve": "emptyrunsecrets/1"
           },
           "github_operator": {
             "type": "boolean",
@@ -66167,6 +66487,11 @@
             "type": "boolean",
             "description": "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.",
             "x-agentrun-serve": "providers/1"
+          },
+          "sealed_computer_calls": {
+            "type": "boolean",
+            "description": "Whether a held computer's call and a run's own take `sealed_as`, so that the call's params are stored sealed until its runner opens them. Absent on an earlier server, which refuses the field.",
+            "x-agentrun-serve": "sealedcalls/1"
           },
           "push_devices": {
             "type": "boolean",
@@ -67233,6 +67558,7 @@
                     "email_send",
                     "email_file",
                     "calendar_events",
+                    "wake",
                     "browser",
                     "subagent",
                     "pdf_pages",
@@ -67552,6 +67878,20 @@
                 }
               },
               "calendar_events": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "ask",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  }
+                }
+              },
+              "wake": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -69416,15 +69756,13 @@
           },
           "onepassword_token": {
             "type": "string",
-            "minLength": 8,
             "maxLength": 4096,
-            "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "pattern": "^(?:[\\x21-\\x7e]{8,})?$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "mcp_auth": {
             "type": "object",
-            "minProperties": 1,
             "maxProperties": 8,
             "additionalProperties": {
               "oneOf": [
@@ -69456,7 +69794,7 @@
             "propertyNames": {
               "pattern": "^[a-z][a-z0-9-]{0,31}$"
             },
-            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Each names a saved MCP server that takes that shape: headers for one whose `auth.type` is per_run, a binding for a per-run Composio server (422 at `mcp_auth.<server>` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).",
+            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. An empty object (`{}`) names none: on a start it is as absent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Each names a saved MCP server that takes that shape: headers for one whose `auth.type` is per_run, a binding for a per-run Composio server (422 at `mcp_auth.<server>` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).",
             "x-agentrun-serve": "mcpperrun/1"
           },
           "labels": {
@@ -69997,12 +70335,13 @@
                   "platform",
                   "limit",
                   "no_answer",
+                  "model_not_answering",
                   "internal"
                 ]
               },
               "model": {
                 "type": "string",
-                "description": "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
+                "description": "With `model_error`, `harness_error` or `model_not_answering`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
               "spec": {
                 "const": true,
@@ -70019,7 +70358,7 @@
                 "description": "With `rate_limited`: 429, what the computer provider kept answering. With `model_error` or `harness_error`: the HTTP status the run's model request failed with (its provider's, or a gateway's in front of it), read from where the run's harness puts it at the start of its error (`401: …`, `… API error (404): …`, `API Error: 529 …`, `unexpected status 404 …`), or from AgentRun's own words for a provider's refusal of the run's model, which a CLI harness's run ends on (`the model provider does not serve <model> (HTTP 404): …`), never from the provider's words. Absent when the error starts with none."
               }
             },
-            "description": "Why the run failed, when its code alone does not say: `server_lost_at_launch`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; `server_lost_at_setup`, the server went down after the run was made and before it was set up, so it never started; `capacity`, with `computer_unavailable`, the provider refused to create the run's computer for capacity (retryable); `rate_limited`, with `computer_unavailable`, the provider's rate limit kept refusing the run's computer's start past its waits (retryable: its window resets in seconds): the provider's side, never the run's own failure nor its capacity; `unreached`, with `computer_unavailable`, the run's computer could not be started because its provider was not reached, or the computer was not ready in time, past the start's tries (retryable): never the run's own failure, and never its cap; `start_refused`, with `computer_unavailable`, the run's computer's provider would not start it for any other reason (a key it refused, a setting it rejects), said in the server's words, the provider's own in the server's log (not retryable: the same start fails until its owner changes something); `output_limit`, with `run_failed`, on a run that failed before a cut answer ended a run completed (`result.cut`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. `result.final_answer` holds the text it wrote before the cut. A run fails so now only when the model's output limit cut its answer before it wrote any text (all of its output went to its reasoning): there is no answer to end on, `result.final_answer` is null, and the limit is the model's own, never the platform's; `cap_cut`, with `run_failed`, in the cap's words: the answer the run would end on was cut at the output its spend cap left it (its request was sent with less output than it asked, for the cap, and the model stopped there), so it is unfinished, and a cap at least the one its message names lets it finish. Read from that answer's stop, never from the error's words. `result.final_answer` holds the text it wrote before the cut. The code stays `run_failed`: the cap stopped the answer, not the run's spend (`spend_cap_reached`); `workflow_failed`, with `run_failed`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's. Any other `run_failed` says which part of the run failed, beside its words in `message`: `model_error`, the model's provider answered its request with an error (on a CLI harness too, where its error starts with the status that request failed with, `details.status`); `harness_error`, a CLI harness's turn ended on its own error; `harness_install`, the harness is not installed on the runner, or not the build it is pinned to; `harness_signin`, the sign-in its harness needs was missing or would not read back; `child_exit`, the run's own process exited before its loop ended (its code or signal in the message); `refused`, the run was refused, in words that say why; `setup`, what the run needs before its harness starts failed (its launch, its computer); `protocol`, the runner and the run's process could not go on talking; `platform`, the machine or the store failed, not the run; `limit`, the run passed a limit of its own and ended there; `no_answer`, the model ended its turn with no answer (no text after its last tool call), and again when the server asked it once to go on, so the run delivered nothing; `internal`, any other failure. With `media_failed`, or `output_invalid` for a media program's output path or name, the class of the media call that ended the run: `refused`, the caller's own program or input (a model the agent does not list, input its schema does not take, an argument, an error in its own code, a second media call before the first finished, an output path it gave that is reserved or taken), which fails the same way when run again as it is; `platform`, this server's, its model gateway's or the model catalog's own failure, and any media failure not named the caller's; `limit`, the run's own budget had no room for the step (its message says to raise `max_cost_usd`); a step its provider's allowance and the run's pool could not cover while another provider's allowance still held budget is `platform`, as the run's split refused it. A moderation block of the input names none. A run that failed before this was kept has none.",
+            "description": "Why the run failed, when its code alone does not say: `server_lost_at_launch`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; `server_lost_at_setup`, the server went down after the run was made and before it was set up, so it never started; `capacity`, with `computer_unavailable`, the provider refused to create the run's computer for capacity (retryable); `rate_limited`, with `computer_unavailable`, the provider's rate limit kept refusing the run's computer's start past its waits (retryable: its window resets in seconds): the provider's side, never the run's own failure nor its capacity; `unreached`, with `computer_unavailable`, the run's computer could not be started because its provider was not reached, or the computer was not ready in time, past the start's tries (retryable): never the run's own failure, and never its cap; `start_refused`, with `computer_unavailable`, the run's computer's provider would not start it for any other reason (a key it refused, a setting it rejects), said in the server's words, the provider's own in the server's log (not retryable: the same start fails until its owner changes something); `output_limit`, with `run_failed`, on a run that failed before a cut answer ended a run completed (`result.cut`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. `result.final_answer` holds the text it wrote before the cut. A run fails so now only when the model's output limit cut its answer before it wrote any text (all of its output went to its reasoning): there is no answer to end on, `result.final_answer` is null, and the limit is the model's own, never the platform's; `cap_cut`, with `run_failed`, in the cap's words: the answer the run would end on was cut at the output its spend cap left it (its request was sent with less output than it asked, for the cap, and the model stopped there), so it is unfinished, and a cap at least the one its message names lets it finish. Read from that answer's stop, never from the error's words. `result.final_answer` holds the text it wrote before the cut. The code stays `run_failed`: the cap stopped the answer, not the run's spend (`spend_cap_reached`); `workflow_failed`, with `run_failed`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's. Any other `run_failed` says which part of the run failed, beside its words in `message`: `model_error`, the model's provider answered its request with an error (on a CLI harness too, where its error starts with the status that request failed with, `details.status`); `harness_error`, a CLI harness's turn ended on its own error; `harness_install`, the harness is not installed on the runner, or not the build it is pinned to; `harness_signin`, the sign-in its harness needs was missing or would not read back; `child_exit`, the run's own process exited before its loop ended (its code or signal in the message); `refused`, the run was refused, in words that say why; `setup`, what the run needs before its harness starts failed (its launch, its computer); `protocol`, the runner and the run's process could not go on talking; `platform`, the machine or the store failed, not the run; `limit`, the run passed a limit of its own and ended there; `no_answer`, the model ended its turn with no answer (no text after its last tool call), and again when the server asked it once to go on, so the run delivered nothing; `model_not_answering`, the model's service did not answer a CLI harness's step (its tries kept failing, or it sent nothing); `internal`, any other failure. With `media_failed`, or `output_invalid` for a media program's output path or name, the class of the media call that ended the run: `refused`, the caller's own program or input (a model the agent does not list, input its schema does not take, an argument, an error in its own code, a second media call before the first finished, an output path it gave that is reserved or taken), which fails the same way when run again as it is; `platform`, this server's, its model gateway's or the model catalog's own failure, and any media failure not named the caller's; `limit`, the run's own budget had no room for the step (its message says to raise `max_cost_usd`); a step its provider's allowance and the run's pool could not cover while another provider's allowance still held budget is `platform`, as the run's split refused it. A moderation block of the input names none. A run that failed before this was kept has none.",
             "x-agentrun-serve": "failurecause/1"
           },
           "limit": {
@@ -71541,6 +71880,56 @@
             ],
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
+          },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              }
+            },
+            "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          },
+          "wake_missed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "reason"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the wake was due."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              }
+            },
+            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "x-agentrun-serve": "runwake/1"
           },
           "waiting": {
             "type": "object",
@@ -73735,6 +74124,56 @@
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
           },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              }
+            },
+            "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          },
+          "wake_missed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "reason"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the wake was due."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              }
+            },
+            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "computer": {
             "type": "object",
             "additionalProperties": false,
@@ -75676,6 +76115,31 @@
             "description": "On the `tool_result` row of a call refused before it ran: a tool set to deny, a pin, a person's deny, or a call held for an approval the run stopped or ended without. That call never ran, so it never failed. Also on a `codemode` script's or a `tools_call`'s row that stopped at such a call: there the calls it made before that one ran and may have done their work (their own rows say so), and that call and every call after it did not. Its `summary` reads \"Refused: …\" and its `tool_status` stays `failed` (it did not do its work): a client shows it apart from a call that ran and failed (the console: a neutral Refused chip, never the red Error one). Absent on every other row.",
             "x-agentrun-serve": "refused/1"
           },
+          "interrupted": {
+            "const": true,
+            "description": "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Also on a `final_answer` row whose turn was stopped while the model was writing, determined from the turn's end record (never from text appearance): `kind` stays `final_answer` and `text` keeps the partial answer whole. Never on an answer finished before Stop arrived, cut at the model's output limit (`result.cut`), or on a host-refused turn. Preserved if a later follow-up turn continues the run. Absent on every other row.",
+            "x-agentrun-serve": "interrupted/1"
+          },
+          "reason": {
+            "enum": [
+              "model_error",
+              "harness_error",
+              "harness_install",
+              "harness_signin",
+              "child_exit",
+              "refused",
+              "setup",
+              "protocol",
+              "platform",
+              "limit",
+              "no_answer",
+              "model_not_answering",
+              "workflow_failed",
+              "internal"
+            ],
+            "description": "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
+            "x-agentrun-serve": "errorrowreason/1"
+          },
           "turn_error": {
             "const": true,
             "description": "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",
@@ -75684,9 +76148,29 @@
           "phase": {
             "enum": [
               "runner_claimed",
-              "model_note"
+              "model_note",
+              "computer_starting",
+              "computer_ready",
+              "computer_kept",
+              "computer_replaced",
+              "computer_replaced_folder_kept",
+              "computer_held",
+              "computer_replaced_note",
+              "cap_near",
+              "free_limit_near",
+              "browsers_released",
+              "browsers_unreleased",
+              "folder_sync_failed",
+              "cap_raised",
+              "approval",
+              "handed_back",
+              "output_retry",
+              "continue",
+              "output_continue",
+              "background_ended",
+              "approval_declined"
             ],
-            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person. Absent on every other row. Values may be added: show a row whose value you don't know.",
+            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
             "x-agentrun-serve": "rowphase/1"
           },
           "origin": {
@@ -75913,7 +76397,7 @@
               },
               "reason": {
                 "type": "string",
-                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise."
+                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `input_file`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise."
               },
               "outputs": {
                 "type": "integer",
@@ -76227,7 +76711,7 @@
             "items": {
               "$ref": "#/components/schemas/Id"
             },
-            "description": "Uploaded files (POST /files) sent with this message, checked as a run's own `file_ids` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at `file_ids` or `file_ids[i]` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at `inputs/<message_id>/<path>`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's `refused_messages` says why, and the agent gets none of it. `content` is required as always; an empty list is none. 503 `unavailable`, retryable, nothing written, while a runner of a release before 0.1.0-beta.1400 is there (`features.messages.files` false). 501 `unsupported_here`, nothing written, unless the server was started with AGENTRUN_MESSAGE_FILES=1, and while `features.message_check` is true, unless a server token sends it. Not with `trigger_firing`.",
+            "description": "Uploaded files (POST /files) sent with this message, checked as a run's own `file_ids` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at `file_ids` or `file_ids[i]` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at `inputs/<message_id>/<path>`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's `refused_messages` says why, and the agent gets none of it. `content` is required as always; an empty list is none. 503 `unavailable`, retryable, nothing written, while a runner of a release before 0.1.0-beta.1600 is there (`features.messages.files` false). 501 `unsupported_here`, nothing written, unless the server was started with AGENTRUN_MESSAGE_FILES=1, and while `features.message_check` is true, unless a server token sends it. Not with `trigger_firing`.",
             "x-agentrun-serve": "messagefiles/1"
           },
           "max_cost_usd": {
@@ -76257,7 +76741,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {
@@ -76342,7 +76826,6 @@
           },
           "mcp_auth": {
             "type": "object",
-            "minProperties": 1,
             "maxProperties": 8,
             "additionalProperties": {
               "oneOf": [
@@ -76374,7 +76857,7 @@
             "propertyNames": {
               "pattern": "^[a-z][a-z0-9-]{0,31}$"
             },
-            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Replaces the run's handed credentials in the message's own write (a follow-up that opens an ended run again hands its turn's), so the turn the message starts calls with them. A run handed none calls a per_run server's tools refused, nothing sent.",
+            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. An empty object (`{}`) names none: on a start it is as absent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Replaces the run's handed credentials in the message's own write (a follow-up that opens an ended run again hands its turn's), so the turn the message starts calls with them. An empty object (`{}`) leaves the run with none of them from its next claim on; a message without the field keeps what the run holds (`capabilities.features.empty_run_secrets`). A run handed none calls a per_run server's tools refused, nothing sent.",
             "x-agentrun-serve": "mcpperrun/1"
           },
           "trigger_firing": {
@@ -76400,10 +76883,9 @@
           },
           "onepassword_token": {
             "type": "string",
-            "minLength": 8,
             "maxLength": 4096,
-            "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended.",
+            "pattern": "^(?:[\\x21-\\x7e]{8,})?$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; an empty one (`\"\"`) leaves the run with no token from that claim on (`capabilities.features.empty_run_secrets`), taken whatever runner is there, and the run is then as one started without a token: a self-hosted server reads its 1Password references with the server's own; a message without the field keeps the token the run holds, which is none once the run ended.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "keys": {
@@ -77743,15 +78225,13 @@
           },
           "onepassword_token": {
             "type": "string",
-            "minLength": 8,
             "maxLength": 4096,
-            "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "pattern": "^(?:[\\x21-\\x7e]{8,})?$",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "mcp_auth": {
             "type": "object",
-            "minProperties": 1,
             "maxProperties": 8,
             "additionalProperties": {
               "oneOf": [
@@ -77783,7 +78263,7 @@
             "propertyNames": {
               "pattern": "^[a-z][a-z0-9-]{0,31}$"
             },
-            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Each names a saved MCP server that takes that shape: headers for one whose `auth.type` is per_run, a binding for a per-run Composio server (422 at `mcp_auth.<server>` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).",
+            "description": "What each MCP server this run calls takes from the run, by server name: a per_run server's headers, `{\"<server>\": {\"headers\": {...}}}`, or the Composio account a per-run Composio server's calls run as, `{\"<server>\": {\"composio_user_id\": \"...\", \"connected_account_id\": \"ca_...\"}}` (the account optional). For this run alone, from whoever starts it: the server keeps it sealed for the run's life and redacts its values from what the run shows; a per-run Composio server's row never names a user or an account. A server of either kind that this run hands nothing calls its tools refused, nothing sent. An empty object (`{}`) names none: on a start it is as absent. The API token never binds a per-run Composio server to a Composio user the owner connects here (the user a preset server the owner saved calls as, or `agentrun`): 422 not_allowed at `mcp_auth.<server>.composio_user_id`, nothing written. Each binding is sealed with who handed it (the token or the owner's session), and each claim reads the owner's users again: a token's binding of a user the owner connected since, or one sealed before that mark, has its calls refused unsent until `mcp_auth` is handed again on a message or a new run starts. Each names a saved MCP server that takes that shape: headers for one whose `auth.type` is per_run, a binding for a per-run Composio server (422 at `mcp_auth.<server>` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).",
             "x-agentrun-serve": "mcpperrun/1"
           },
           "labels": {

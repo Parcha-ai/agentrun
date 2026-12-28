@@ -1,12 +1,15 @@
 // Long results asked for several at once, turn after turn, on the pinned Claude CLI. The CLI summarises by itself, and it
 // ends the turn when the context fills again within three turns of the last summary, three times in a row. So a turn's
-// results take half of what the window has left (summarisedTurnShare), and what is cut can be read on. The provider is a
-// local fake that counts four characters a token: no network.
+// results take half of what the window has left (summarisedTurnShare), and what is cut can be read on. On a window past
+// 200,000 it copes by itself, and every result reaches the model whole. The provider is a local fake that counts four
+// characters a token: no network.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { modelPortFor } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
@@ -20,8 +23,13 @@ const WINDOW = 128_000;
 const textOf = (content) => (typeof content === 'string' ? content : (content ?? []).map((block) => block.text ?? '').join(''));
 const tokensOf = (request) => Math.ceil(JSON.stringify(request.body).length / 4);
 
-/** One turn that reads `files` files of `size` characters, `atOnce` in an answer, each to its end when `readOn`. */
-async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn = false }) {
+/** USD per million tokens, for a turn with a cap. */
+const RATES = { input: 5, output: 20, cacheRead: 0.5, cacheWrite: 6.25 };
+const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + u.cacheRead * RATES.cacheRead + (u.cacheWrite ?? 0) * RATES.cacheWrite) / 1e6;
+
+/** One turn that reads `files` files of `size` characters, `atOnce` in an answer, each to its end when `readOn`. With
+ *  `capUsd` each request is held against that cap and booked. */
+async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn = false, window = WINDOW, capUsd }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-turn-share-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const queue = Array.from({ length: files }, (_, i) => ({ file: i + 1, from: 0 }));
@@ -59,14 +67,25 @@ async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn 
   const file = 'word '.repeat(size / 5);
   const tool = { name: 'read', description: 'Reads the next file, from a character on.', inputSchema: { type: 'object', properties: { from: { type: 'number' } } }, replay: 'safe', call: async ({ from = 0 }) => ({ text: file.slice(from) }) };
   const store = memorySessionStore();
-  const spec = { key: 'step:share', label: 'share', system: [`Answer briefly.${' rule'.repeat((fixedTokens * 4) / 5)}`], tools: [tool], context: 'fresh', contextWindow: WINDOW };
-  const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root });
-  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  const spec = { key: 'step:share', label: 'share', system: [`Answer briefly.${' rule'.repeat((fixedTokens * 4) / 5)}`], tools: [tool], context: 'fresh', contextWindow: window };
+  const writer = await store.open(spec.key);
+  const booked = [];
+  const refused = [];
+  const booking = capUsd && await modelPortFor(writer, {
+    key: spec.key,
+    beforeRequest: beforeRequestOf({ capUsd: () => capUsd, modelOf: (id) => ({ id, api: 'anthropic-messages', price: RATES, outputCeiling: 32_000, reasoning: true }) }),
+    onEvent: (event) => { if (event.type === 'request_end') booked.push(event.usage.usd); },
+  });
+  const models = booking
+    ? { ...booking.models, beforeRequest: (request) => booking.models.beforeRequest(request).catch((error) => { refused.push(error.message); throw error; }) }
+    : { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const adapter = claudeAgentAdapter({ model, ...(capUsd ? { price } : {}), provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root });
+  const session = await adapter.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
   t.after(() => session.close());
   await session.send('Read the files.');
   const end = await session.turnEnd();
   t.diagnostic(`${end.status}: ${seen.requests.length} requests, ${seen.summaries} summaries, ${seen.cut} results cut, ${seen.withheld} withheld, largest request ${Math.max(...seen.requests)}`);
-  return { end, unread: queue.length, ...seen };
+  return { end, unread: queue.length, booked, refused, spentUsd: booking ? booking.spentUsd() : undefined, ...seen };
 }
 
 const assertGoesOn = (run) => {
@@ -105,4 +124,26 @@ test('one result longer than a turn may take is cut and read on to its end', opt
   assertGoesOn(run);
   assert.ok(run.cut >= 3, `${run.cut} cuts`);
   assert.equal(run.characters.get(1), 400_000);
+});
+
+test('five results of 100,000 characters at once, 80 in all, on a 400,000 window: every one whole, and the turn ends well over its summaries', options, async (t) => {
+  const run = await reading(t, { model: 'claude-sonnet-5-6', files: 80, size: 100_000, atOnce: 5, window: 400_000 });
+  assert.equal(run.end.status, 'completed', JSON.stringify(run.end));
+  assert.equal(run.unread, 0, 'every file was asked for');
+  assert.deepEqual([run.cut, run.withheld], [0, 0], 'no result was cut or withheld');
+  assert.deepEqual([...run.characters.values()], Array(80).fill(100_000));
+  assert.ok(run.summaries >= 4, `${run.summaries} summaries: more than the three in a row it gives up after`);
+});
+
+test('five results of 100,000 characters at once meet a cap with room for a step without them: the request that carries them is refused, unsent and unbooked', options, async (t) => {
+  // The five are 125,000 tokens, $0.62 as plain input: more than the cap itself.
+  const run = await reading(t, { model: 'claude-sonnet-5-6', files: 5, size: 100_000, atOnce: 5, window: 400_000, capUsd: 0.5 });
+  t.diagnostic(run.refused[0] ?? 'nothing refused');
+  assert.notEqual(run.end.status, 'completed');
+  assert.match(run.refused[0], /spend_cap_reached/);
+  const needed = Number(/needs at least \$(\d+\.\d+)/.exec(run.refused[0])?.[1]);
+  assert.ok(needed >= (5 * 100_000 / 4) * RATES.input / 1e6, `held for $${needed}: the whole results, as they would be sent`);
+  assert.equal(run.characters.size, 0, 'the provider never sees a result');
+  assert.equal(run.booked.length, run.requests.length, 'what was sent is booked, and nothing else');
+  assert.ok(run.spentUsd < 0.5, `spent $${run.spentUsd}`);
 });

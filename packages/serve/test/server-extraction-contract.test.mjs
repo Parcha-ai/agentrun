@@ -319,6 +319,7 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_after_message.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
   assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);

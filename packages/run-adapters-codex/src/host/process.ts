@@ -7,9 +7,9 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, failureText, journalTurn, Mutex, NativeJournal, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls,
 } from "@parcha/agentrun-kernel/process";
-export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry } from "@parcha/agentrun-kernel/process";
+export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 
 /** What a call answered beside its text: its images, and its value (a computer tool's, its images' data left out). */
 export type CallExtras = { readonly images?: readonly ToolImage[]; readonly structured?: JsonValue };
@@ -135,8 +135,9 @@ export interface SessionMachine {
   /** Told each line the rollout's tail reads, as it reads it: the harness's view of code mode follows the log from here. */
   onRolloutLine?(listener: (line: string) => void): void;
   /** Told how many of Codex's requests the model proxy has forwarded and not yet finished, each time that changes: the
-   *  harness counts a request the model is still on as Codex at work, never as its silence (CODEX_IDLE_MS). */
-  onModelInflight?(listener: (open: number) => void): void;
+   *  harness counts a request the model is still on as Codex at work, never as its silence (CODEX_IDLE_MS). `own`: how many
+   *  are the main thread's, which a `turn/steer` would stop (`CodexHarnessOptions.waits`). */
+  onModelInflight?(listener: (open: number, own: number) => void): void;
   /** Told when the model proxy reads that the provider cut the turn's answer at its output limit, before Codex has the
    *  piece that carries the stop (its output tokens, when the answer said them): the harness ends the turn there. */
   onCut?(listener: (stop: { outputTokens?: number; capCut?: CapCut }) => void): void;

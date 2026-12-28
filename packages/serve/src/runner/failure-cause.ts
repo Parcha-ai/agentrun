@@ -17,9 +17,10 @@
  *  - `limit`: the run passed a limit of its own (its cap, its output) and ended there;
  *  - `no_answer`: the model ended its turn of its own accord with no answer (no text after its last call), and again
  *    when the server asked it once to go on: the run delivered nothing;
+ *  - `model_not_answering`: the model's service did not answer a CLI harness's step (its tries kept failing, or it sent nothing);
  *  - `workflow_failed`: a workflow run failed at one of its own nodes (the reason its error already carried);
  *  - `internal`: any other failure: the words say what. */
-export const FAILURE_CAUSES = ["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "workflow_failed", "internal"] as const;
+export const FAILURE_CAUSES = ["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"] as const;
 export type FailureCause = (typeof FAILURE_CAUSES)[number];
 
 /** Whether `value` is one of the classes: a cause read back from a journal or across the channel is served or said only

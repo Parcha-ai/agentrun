@@ -16,10 +16,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
+
+/** The ends a message goes on from, with the conversation as it was. */
+const GOES_ON = new Set(["completed", "stopped"]);
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
  *  hold the Claude Code CLI it bundles, CLAUDE_VERSION (its CLAUDE_CODE_VERSION). A test holds the three equal. */
@@ -129,12 +132,17 @@ export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTAC
   };
 }
 
+/** Whether a close of the run's socket refused the terminal: attaching again would be refused too. A failed redial
+ *  (`error`) is not one. */
+export const refusedClose = ({ code, error }) => !error && [1008, 4401, 4403].includes(code);
+
 /** What the server closes the run's socket with, said once the TUI is gone: the close frame's code and reason, or the
  *  shim's error when its redial failed. The run's end (1000) is said apart. */
-export function closedWords({ code, reason, error }) {
+export function closedWords(closed) {
+  const { code, reason, error } = closed;
   if (error) return printable(error.message).replace(/^agentrun: /, "");
   if (code === 1009) return "a message was too large for the run's connection, so the server closed it. The run goes on.";
-  if ([1008, 4401, 4403].includes(code)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
+  if (refusedClose(closed)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
   return `the server closed the run's connection (${code}${reason ? `: ${printable(reason).slice(0, 300)}` : ""}).`;
 }
 
@@ -142,6 +150,8 @@ export function closedWords({ code, reason, error }) {
  *  closes the session for it, so a run whose session closed so is read again until it says its end, for END_WRITTEN_MS. */
 const END_READ_MS = 2_000;
 const END_WRITTEN_MS = 5_000;
+/** How long a message sent without a session waits for its answer: less than the 30 s the TUI waits. */
+const POST_MS = 20_000;
 
 export const CLAUDE = {
   command: ["claude"],
@@ -193,8 +203,9 @@ export const CLAUDE = {
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.
     const waitRefusal = (status) => status !== 404 && refusal(status);
+    const pace = recordPace();
     try {
-      await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli, target, io, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw error;
@@ -203,10 +214,42 @@ export const CLAUDE = {
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let shim;
     const attaching = new AbortController();
+    // The TUI is open: from here a 429 on a read the shim asks for is waited out, as it says nothing of the run.
+    let open = false;
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
-      const readNow = async () => (await readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
-      shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readNow())?.idle_paused === true, capped: async () => atCap(await readNow(), runId, targetFlags(values), "send your message here"), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
+      const readOnce = () => readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]));
+      const readNow = async () => {
+        while (open && !attaching.signal.aborted) {
+          if (pace.held()) await sleep(Math.min(pace.held(), 60_000), undefined, { signal: attaching.signal }).catch(() => undefined);
+          else {
+            const read = await pace.read(readOnce);
+            if (read?.refused?.status !== 429) return read;
+          }
+        }
+        return await readOnce();
+      };
+      // Why the run has no session, by its read; `{}` while its next one isn't up yet, or no answer came. A run this
+      // terminal may not read, or that is gone, has none to wait for.
+      const awayOf = ({ answer: run, refused } = {}) => {
+        if ([401, 403, 404].includes(refused?.status)) return { over: true };
+        const cap = atCap(run, runId, targetFlags(values), "send your message here");
+        if (cap) return { cap };
+        if (run?.idle_paused === true) return { paused: true };
+        const status = endOf(run);
+        if (status) return GOES_ON.has(status) ? { ended: status, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined } : { over: true };
+        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
+        return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
+      };
+      const post = async (content, key, was) => {
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+        if (said?.answer) return { id: said.answer.message_id };
+        // The run is past the question the person saw: these words never answer another.
+        if (said?.refused?.status === 412) return { moved: true };
+        if (said?.refused?.status < 500) return { refused: printable(said.refused.message) };
+        return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true };
+      };
+      shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state: async () => awayOf(await readNow()), post, started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
@@ -221,6 +264,7 @@ export const CLAUDE = {
     const launch = claudeLaunch(shim, { env });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
+    open = true;
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);
@@ -231,21 +275,29 @@ export const CLAUDE = {
     let closed;
     let left = false;
     let exited = false;
-    const close = () => endChild(tui);
+    // A SIGKILL: at any end it can handle, Claude Code prints `claude --cloud <session>`, which cannot reach the run.
+    const close = () => tui.kill("SIGKILL");
     shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
     const reads = new AbortController();
+    // Calls a stopped turn cut are drawn as interrupted once the run reads idle: the two ticks after it read anyway.
+    let cut = false;
+    let soon = 0;
     const watch = setInterval(async () => {
-      const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      if (shim.cut !== cut) soon = (cut = !cut) ? 2 : 0;
+      if (!pace.due(soon > 0)) return;
+      if (soon) soon--;
+      const answer = (await pace.read(() => readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]))))?.answer;
       const status = endOf(answer);
-      // A paused run a message woke: the shim dials it again, and the TUI shows it.
-      if (!status && shim.paused && wokenOf(answer)) shim.woken();
+      // A paused or ended run a message woke: the shim dials it again, and the TUI shows it, its end too if it was short.
+      if (shim.paused && wokenOf(answer) && !(status && shim.ended)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
-      if (status) return (ended = { status, refused: answer.refused_messages }), close();
+      if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
       for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
-      if (answer.state === "idle") shim.rested();
+      // A completed run cut no call: one with no result here ran, and its end never reached this terminal.
+      if (answer.state === "idle" && status !== "completed") shim.rested();
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
     const { code, signal, unstarted } = await new Promise((resolve) => {
@@ -268,18 +320,27 @@ export const CLAUDE = {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
     }
-    if (signal) terminal?.restore();
+    // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
+    if (signal && terminal) {
+      // The cursor kept: leaving the other screen, when none is open, returns to the last one kept.
+      io.stdout.write("\x1b7");
+      terminal.restore();
+      // Claude Code's own modes off and its title cleared, then the new row.
+      io.stdout.write("\x1b[>4m\x1b[?2031l\x1b[?1016l\x1b[?7h\x1b]0;\x07\r\n\x1b[J");
+    }
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
+    // A person who left with a message typed here gets one read too, as the run may have refused it since the last one; so
+    // does one who left a run with no session, which may have ended.
     // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
     // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const endRead = async () => (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
     const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
-    let read = closed && (await endRead());
+    let read = (closed || (!ended && (shim.typedHere || shim.paused))) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
     for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
-    if (closed && !waits) {
+    if (!waits) {
       const status = endOf(read);
       if (status || runEnded) ended = { status };
     }
@@ -288,7 +349,7 @@ export const CLAUDE = {
       return 0;
     }
     if (closed) {
-      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
+      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);

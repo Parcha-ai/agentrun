@@ -44,19 +44,23 @@ export const suggestedRaise = (cap: number, spentUsd: number, needsUsd: number):
  *  say the run spent nothing. */
 export const spentMoney = (usd: number): string => (usd > 0 && centsMoney(usd) === "$0" ? "less than a cent" : centsMoney(usd));
 
+/** A spend as a refusal says it: the figure (spentMoney), or, where it counts a request booked at the most it can have
+ *  cost (`atMost`), "at most" that, rounded up so that it holds. */
+const spendWords = (usd: number, atMost?: boolean): string => (atMost ? `at most ${leastMoney(usd)}` : spentMoney(usd));
+
 /** What a run has spent of its cap: and what it holds for steps still running, when that is a cent or more. */
-const spentOf = (spent: number, held: number, cap: number): string => {
+const spentOf = (spent: number, held: number, cap: number, atMost?: boolean): string => {
   const holds = centsMoney(held);
-  return holds !== "$0" ? `spent ${spentMoney(spent)} and holds ${holds} for steps still running, of its ${money(cap)} cap` : `spent ${spentMoney(spent)} of its ${money(cap)} cap`;
+  return holds !== "$0" ? `spent ${spendWords(spent, atMost)} and holds ${holds} for steps still running, of its ${money(cap)} cap` : `spent ${spendWords(spent, atMost)} of its ${money(cap)} cap`;
 };
 
 /** A model request what is left cannot buy the least of. */
-export function roomRefusal(cap: number, spent: number, held: number, least: number): { text: string; figures: RefusalFigures } {
+export function roomRefusal(cap: number, spent: number, held: number, least: number, atMost?: boolean): { text: string; figures: RefusalFigures } {
   const leastCapUsd = raiseFigure(cap, spent + held + least);
-  const figures: RefusalFigures = { spentUsd: spent, heldUsd: held, needsUsd: least, leastCapUsd };
+  const figures: RefusalFigures = { spentUsd: spent, heldUsd: held, needsUsd: least, leastCapUsd, ...(atMost ? { spentAtMost: true } : {}) };
   const [need, raise] = [leastMoney(least), `$${leastCapUsd.toFixed(2)}`];
   if (spent === 0 && held === 0) return { text: `${CAP_REFUSAL_CODE}Not sent: the next step needs at least ${need}, and this run's cap is ${money(cap)}. Raise the cap to at least ${raise} to continue.`, figures };
-  return { text: `${CAP_REFUSAL_CODE}Not sent: this run has ${spentOf(spent, held, cap)}, and the next step needs at least ${need}. Raise the cap to at least ${raise} to continue.`, figures };
+  return { text: `${CAP_REFUSAL_CODE}Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step needs at least ${need}. Raise the cap to at least ${raise} to continue.`, figures };
 }
 
 /** A step that does not fit even once the steps in flight settle, so no wait sends it (`figures`, the refusal's as if none
@@ -70,15 +74,15 @@ export function aloneRefusal(cap: number, figures: RefusalFigures): string {
   const [code, needs] = figures.step
     ? [`${SPEND_CAP_REACHED}: `, `the next step, ${figures.step.name}, could cost up to ${money(figures.step.holdUsd)} (${figures.step.basis})`]
     : [CAP_REFUSAL_CODE, `the next step needs at least ${leastMoney(figures.needsUsd)}`];
-  return `${code}Not sent: this run has spent ${spentMoney(figures.spentUsd)} of its ${money(cap)} cap${holding}; ${needs}, more than the cap leaves even once the steps still running settle. Raise the cap to at least $${figures.leastCapUsd.toFixed(2)} to continue.`;
+  return `${code}Not sent: this run has spent ${spendWords(figures.spentUsd, figures.spentAtMost)} of its ${money(cap)} cap${holding}; ${needs}, more than the cap leaves even once the steps still running settle. Raise the cap to at least $${figures.leastCapUsd.toFixed(2)} to continue.`;
 }
 
 /** A paid call what is left cannot hold. */
-export function paidRefusal(cap: number, spent: number, held: number, name: string, holdUsd: number, basis: string): { text: string; figures: RefusalFigures } {
+export function paidRefusal(cap: number, spent: number, held: number, name: string, holdUsd: number, basis: string, atMost?: boolean): { text: string; figures: RefusalFigures } {
   const leastCapUsd = raiseFigure(cap, spent + held + holdUsd);
   return {
-    text: `${SPEND_CAP_REACHED}: Not sent: this run has ${spentOf(spent, held, cap)}, and the next step, ${name}, could cost up to ${money(holdUsd)} (${basis}). Raise the cap to at least $${leastCapUsd.toFixed(2)} to continue.`,
-    figures: { spentUsd: spent, heldUsd: held, needsUsd: holdUsd, leastCapUsd, step: { name, holdUsd, basis } },
+    text: `${SPEND_CAP_REACHED}: Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step, ${name}, could cost up to ${money(holdUsd)} (${basis}). Raise the cap to at least $${leastCapUsd.toFixed(2)} to continue.`,
+    figures: { spentUsd: spent, heldUsd: held, needsUsd: holdUsd, leastCapUsd, step: { name, holdUsd, basis }, ...(atMost ? { spentAtMost: true } : {}) },
   };
 }
 
@@ -137,11 +141,13 @@ function overCapDigits(capUsd: number): number {
 /** An over-cap sentence's figures, at the cap's decimals (overCapDigits): what was spent and the cap to the nearest unit,
  *  and by how much it went over rounded up, so a spend just past the cap never reads $0 over. A cap of whole cents keeps
  *  them in cents. */
-export function overCapFigures(spentUsd: number, capUsd: number): { spent: string; over: string; cap: string } {
+export function overCapFigures(spentUsd: number, capUsd: number, atMost?: boolean): { spent: string; over: string; cap: string } {
   const unit = 10 ** overCapDigits(capUsd);
+  const up = (usd: number): string => money(Math.ceil(usd * unit - 1e-9) / unit);
+  const over = up(spentUsd - capUsd);
   return {
-    spent: money(Math.round(spentUsd * unit) / unit),
-    over: money(Math.ceil((spentUsd - capUsd) * unit - 1e-9) / unit),
+    spent: atMost ? `at most ${up(spentUsd)}` : money(Math.round(spentUsd * unit) / unit),
+    over: atMost ? `at most ${over}` : over,
     cap: money(Math.round(capUsd * unit) / unit),
   };
 }
@@ -149,17 +155,17 @@ export function overCapFigures(spentUsd: number, capUsd: number): { spent: strin
 /** The over-cap row's words, after the usage row whose booked cost `spentUsd` passed `capUsd`: by how much. A request is
  *  held at its worst case, so only a cost its admission never priced passes the cap (an owed charge, a provider that bills
  *  past its list price). None at or under the cap, with no cap, or with no known cost. */
-export function overCapWords(spentUsd: number | null, capUsd: number | undefined): string | undefined {
+export function overCapWords(spentUsd: number | null, capUsd: number | undefined, atMost?: boolean): string | undefined {
   if (capUsd === undefined || typeof spentUsd !== "number" || spentUsd <= capUsd + FIT_TOLERANCE) return undefined;
-  const { spent, over, cap } = overCapFigures(spentUsd, capUsd);
+  const { spent, over, cap } = overCapFigures(spentUsd, capUsd, atMost);
   return `Spent ${spent}, ${over} over the run's cap of ${cap}`;
 }
 
 /** How a run ends whose booked cost `spentUsd` passed `capUsd`: failed, in these words (main's run end), the answer that
  *  crossed it booked. None at or under the cap, with no cap, or with no known cost. */
-export function overCapEnd(spentUsd: number | null, capUsd: number | undefined): string | undefined {
+export function overCapEnd(spentUsd: number | null, capUsd: number | undefined, atMost?: boolean): string | undefined {
   if (capUsd === undefined || typeof spentUsd !== "number" || spentUsd <= capUsd + FIT_TOLERANCE) return undefined;
-  const { spent, over, cap } = overCapFigures(spentUsd, capUsd);
+  const { spent, over, cap } = overCapFigures(spentUsd, capUsd, atMost);
   return `${OVER_CAP_END}${spent}, ${over} over its cap of ${cap}.`;
 }
 

@@ -9,7 +9,9 @@
 // (withRunToken), the way a run's operator GitHub token is handed (runner/operator-github.ts): bash, a background
 // process, a computer's shell op, a pane's commands. The 1Password CLI reads it from there, so `op read` and `op run`
 // sign in as the workspace's service account. Nothing writes it to a file, argv, the image, $HOME or the run's folder.
-// A shell under a bash policy gets none, as with GitHub's token (workspace/run-tools.ts).
+// A shell under a bash policy gets none, as with GitHub's token (workspace/run-tools.ts). Nor does a command that runs at
+// the disk (Mode 2 with no computer that mounts the folder): the token goes to a computer's commands alone
+// (withoutRunToken), and the agent is told so (DISK_TOKEN_NOTE).
 //
 // The claim's 1Password lease (lease.ts) reads with it too: a run that carries a token reads every reference with that
 // token, never the runner's own OP_SERVICE_ACCOUNT_TOKEN or the one saved in Settings.
@@ -27,12 +29,14 @@ export const RUN_TOKEN_FIELD = "onepassword_token";
 export const RUN_TOKEN_MAX = 4096;
 
 /** `value` as a body gives it, checked as every handed secret is (handed-secret.ts): MIN_SECRET to RUN_TOKEN_MAX
- *  characters of visible ASCII. A problem goes to `issues` at the field, never with the value. */
+ *  characters of visible ASCII. Empty text is taken as no token: on a message it leaves the run with none, on a start
+ *  it is as absent. A problem goes to `issues` at the field, never with the value. */
 export function runTokenOf(value: unknown, issues: InputIssue[]): string | undefined {
   if (typeof value !== "string") {
     issues.push({ field: RUN_TOKEN_FIELD, reason: "wrong_type", message: `${RUN_TOKEN_FIELD} is a 1Password service account token, as text.` });
     return undefined;
   }
+  if (value === "") return value;
   const wrong = handedSecretOf(value, RUN_TOKEN_FIELD, RUN_TOKEN_MAX);
   if (wrong) {
     issues.push(wrong);
@@ -49,6 +53,16 @@ export function withRunToken(inner: CommandEnv | undefined, token: string | unde
   return async (env) => ({ ...(inner ? await inner(env) : env), [TOKEN_ENV]: token });
 }
 
+/** `inner` without the run's token: the environment of a command that runs at the disk. What else it adds (the run's
+ *  GitHub token) stays. */
+export function withoutRunToken(inner: CommandEnv | undefined): CommandEnv | undefined {
+  if (inner === undefined) return undefined;
+  return async (env) => {
+    const { [TOKEN_ENV]: _token, ...rest } = await inner(env);
+    return rest;
+  };
+}
+
 /** What a run whose commands get its token is told of it, once, after its instructions. A value the 1Password CLI fetches
  *  is never the runner's to know, so its redactor cannot cut one a command prints: `op run` hands it to the program. */
 export const RUN_TOKEN_NOTE = "When you use 1Password, prefer `op run` to `op read`, and never print, save or repeat a secret value.";
@@ -57,6 +71,16 @@ export const RUN_TOKEN_NOTE = "When you use 1Password, prefer `op run` to `op re
 export function withRunTokenNote(instructions: string, token: string | undefined): string {
   if (token === undefined) return instructions;
   return instructions ? `${instructions}\n\n${RUN_TOKEN_NOTE}` : RUN_TOKEN_NOTE;
+}
+
+/** What a run that holds a token and whose bash runs at the disk is told, once, after its instructions: a failed `op`
+ *  there is no fault to work around. */
+export const DISK_TOKEN_NOTE = "1Password needs a computer: this run's bash commands get no 1Password key, so `op` cannot sign in there.";
+
+/** `instructions` with DISK_TOKEN_NOTE after them; as they are for a run with no `token` withheld from its bash. */
+export function withDiskTokenNote(instructions: string, token: string | undefined): string {
+  if (token === undefined) return instructions;
+  return instructions ? `${instructions}\n\n${DISK_TOKEN_NOTE}` : DISK_TOKEN_NOTE;
 }
 
 /** What reads a run's launch sealed column. */

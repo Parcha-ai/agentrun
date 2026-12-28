@@ -331,7 +331,7 @@ for (const [label, id, parent, expected] of [
   assert.deepEqual(rows.map(row => [row.kind, row.parent_tool_use_id]), [["tool_use", expected], ["tool_result", expected]]);
 });
 
-test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut keeps reading failed", () => {
+test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut reads interrupted too and keeps its status, failed", () => {
   const shaped = piShaped([
     { kind: JOURNAL.callStart, data: { callId: "exec", tool: "exec", input: {}, nests: true } },
     { kind: JOURNAL.callEnd, data: { callId: "exec", status: "interrupted", withRun: true } },
@@ -343,7 +343,7 @@ test("a recorded call the run's end closed (withRun) reads interrupted with no s
   assert.deepEqual([end.tool_status, end.summary, end.refused], [null, "Using tool: exec interrupted", undefined]);
   assert.match(end.tool_result_preview, /^interrupted: /);
   assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "cut").tool_status, "failed");
-  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +failed/);
+  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +interrupted/);
 });
 
 test("a subagent's rows sit under the call that spawned it", () => {
@@ -399,8 +399,8 @@ test("a message after a tool round that ends the turn is the person's next messa
   ]);
   assert.deepEqual(
     rows.filter((r) => r.kind === "user_message").map((r) => r.summary),
-    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You (steer): Yes", "You: Paris, Monday"],
-    "a round that only partly ends the turn goes on, so what comes in it steers; one whose tools all end it does not",
+    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You: Yes", "You: Paris, Monday"],
+    "a round that asked the person ends the turn, whatever calls stood beside the question; one that did not goes on, so what comes in it steers",
   );
 });
 
@@ -824,7 +824,7 @@ test("a snapshot taken mid-run shows its partial answer, its wait, its queue and
     nestedTools: [{ callId: "p/1", parentCallId: "p", parentTaskId: 3, taskId: 4, name: "read", status: "running", arguments: { path: "a.md" } }],
     agent: {},
   }]);
-  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Ran a script"].sort());
+  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Running a script"].sort());
   assert.equal(out.rows.find((row) => row.tool_use_id === "p/1").parent_tool_use_id, "p");
 });
 
@@ -1128,4 +1128,22 @@ test("a computer call in words, as the run page and a movie's caption say it: th
     "Pressed ⌃A, pressed ⌃S",
   ]);
   assert.equal(callWords(call({ method: "ui.act", steps: [{ do: "nav", nav: "back" }, { do: "press", error: "stale" }] })), "Went back, could not press an element");
+});
+
+test("a command at work says so, and says what it ran once its result is in or it was cut off", () => {
+  const summaryOf = (rows) => rows.filter((r) => r.kind === "tool_use").map((r) => r.summary);
+  const asked = assistant([call("a", "bash", { command: "npm test" }), call("b", "codemode", { code: "1" }), call("c", "bash", { command: "make" }), call("d", "read", { path: "x" })], 0);
+  assert.deepEqual(summaryOf(timelineOf([asked])), ["Running `npm test`", "Running a script", "Running `make`", "Read x"]);
+  const ended = [asked, result("a", "bash", "ok", 60), result("b", "codemode", "2", 61)];
+  assert.deepEqual(summaryOf(timelineOf(ended)), ["Ran `npm test`", "Ran a script", "Running `make`", "Read x"]);
+  const settled = timelineOf(ended, { settled: true });
+  assert.deepEqual(summaryOf(settled), ["Ran `npm test`", "Ran a script", "Ran `make`", "Read x"]);
+  assert.equal(settled.find((r) => r.interrupted)?.summary, "Ran `make` interrupted");
+
+  // Live, a client that keeps the rows it was given gets the call's row again with its new words, under the same id.
+  const reducer = timelineReducer({ conversationId: 1 });
+  const first = reducer.apply([{ type: "message_end", entry: asked }]).rows.find((r) => r.tool_use_id === "c");
+  assert.equal(first.summary, "Running `make`");
+  const then = reducer.apply([{ type: "tool_execution_end", toolCallId: "c", toolName: "bash" }]).rows;
+  assert.deepEqual(then.filter((r) => r.tool_use_id === "c").map((r) => [r.kind, r.id === first.id, r.summary]), [["tool_use", true, "Ran `make`"], ["tool_result", false, "Ran `make` interrupted"]]);
 });

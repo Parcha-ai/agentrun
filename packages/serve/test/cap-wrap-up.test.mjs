@@ -181,7 +181,7 @@ test("the tool gate's words ask for a short answer and rule out the budget alone
   // with the kernel's BUDGET_NOT_A_REASON, as the budget note does.
   assert.equal(
     WRAP_UP_TEXT,
-    "Budget nearly spent: stop calling tools and answer now from what you have. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.",
+    "Budget nearly spent: stop calling tools and answer now from what you have. This call was not done. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.",
   );
   assert.doesNotMatch(WRAP_UP_TEXT, /Don't decline the task\./, "never a bare don't-decline, which could override a refusal that is right");
   // A cap below one step and an answer still names itself after them, for whoever reads the run.
@@ -571,6 +571,25 @@ test("a call a running script makes is never refused by the wrap-up (the tool in
   assert.equal(results[0]?.isError, false, JSON.stringify(results));
   assert.match(results[0].text, /both ran/);
   assert.deepEqual(results[1], { text: WRAP_UP_TEXT, isError: true }, JSON.stringify(results));
+});
+
+test("a refused call's answer says the call was not done: a tool's call, and a spawn's, which opens no conversation", async (t) => {
+  // As above, held at $0.004 a request. The model's first call lowers the cap to $0.0045 and runs; the read and the spawn
+  // it asks for next are refused.
+  const HOLD = 0.004;
+  let capNow = 1_000;
+  const { tools, ran } = suiteTools();
+  const lower = { name: "lower", replaySafe: true, run: async () => ((capNow = 0.0045), "lowered") };
+  const requests = [];
+  const origin = scriptedOrigin([{ call: "lower" }, { calls: [{ call: "read" }, { call: "delegate", args: { n: 1 } }] }, { say: "answered" }], requests);
+  const [first, rest] = [billedAt(origin, 0.002, HOLD), billedAt(origin, 0.001, HOLD)];
+  const fetch = (url, init) => ((JSON.parse(String(init.body)).messages ?? []).some((message) => message.role === "assistant") ? rest : first)(url, init);
+  await wrapRun(t, { capUsd: () => capNow, hold: HOLD, fetch, tools: { ...tools, lower }, price: (_model, usage) => (usage.output * HOLD) / OUTPUT });
+  const refused = resultsIn(requests).filter((result) => result.isError);
+  assert.equal(refused.length, 2, JSON.stringify(resultsIn(requests)));
+  for (const { text } of refused) assert.match(text, /^Budget nearly spent: stop calling tools and answer now from what you have\. This call was not done\. Don't decline /);
+  assert.equal(ran.read, 0, "the read did not run");
+  assert.equal(requests.filter((body) => childOf(body) !== 0).length, 0, "no child was asked anything");
 });
 
 test("a refusal is kept under the cap it was judged under: a raise landing while the gate reads the run's spend is the next call's", async (t) => {

@@ -79,6 +79,7 @@ export {
 	archilRelease,
 	archilSync,
 	type ArchilTakeOver,
+	type FolderHolder,
 	claimEpoch,
 	helperSha256,
 	VIEW as ARCHIL_VIEW,

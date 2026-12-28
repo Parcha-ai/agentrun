@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { connect } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
+import { WebSocket } from "ws";
 import { MUSE_PROGRAMS, MUSE_VERSION, pinnedMuse } from "../lib/muse.mjs";
 import { MUSE_SPEAKS, NEW_RUN, NO_SHELL, startMuseHost, TEXT_ONLY } from "../lib/muse-host.mjs";
 import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
@@ -306,4 +307,21 @@ test("a run whose session closes before its end is written is read until it is: 
   const { seen, base } = await standIn(t, "muse");
   const { dir, env, saw } = setUp("stay");
   await saysRefusedAtClose({ seen, up: saw, start: () => cli(env, ["muse", "--agent", "muse", "--base-url", base], { cwd: dir }) });
+});
+
+test("a close that refuses the terminal (4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "muse");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["muse", "--agent", "muse", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "the first read, and Muse on its run");
+  // The stand-in's one close (seen.end) is a run's end: here it sends a refusal instead.
+  const { close } = WebSocket.prototype;
+  t.mock.method(WebSocket.prototype, "close", function () {
+    close.call(this, 4403, "this terminal may not attach");
+  });
+  seen.end(0);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.endsWith("agentrun muse: this terminal may not attach\n"), out.err);
+  assert.doesNotMatch(out.err, /To attach again/);
 });

@@ -100,7 +100,7 @@ test('the request taking the note is measured first, as its client sent it, and 
   await plain.send({ ...client, max_tokens: 32_000 });
   const p = await proxied(t, asks);
   await p.send({ ...client, max_tokens: 32_000 });
-  assert.deepEqual(p.takenWith, [{ inputTokensMax: plain.asked[0].inputTokensMax, outputTokensAsked: 32_000, outputTokensLeast: 10_240 }], 'the note is asked for with the request measured without it');
+  assert.deepEqual(p.takenWith, [{ inputTokensMax: plain.asked[0].inputTokensMax, outputTokensAsked: 32_000, outputTokensLeast: 10_240, inputSize: plain.asked[0].inputSize }], 'the note is asked for with the request measured without it');
   assert.equal(p.asked[0].inputTokensMaxWithoutNote, plain.asked[0].inputTokensMax, 'the same measure the admission has');
 });
 
@@ -260,7 +260,7 @@ test('the note is asked for on the input count its admission reads: a local coun
   const { takenWith, asked, forwarded } = await counting(t, local);
   const plainBytes = Buffer.byteLength(JSON.stringify(client));
   assert.ok(plainBytes > 30, `the body is ${plainBytes} bytes, more than its count`);
-  assert.deepEqual(takenWith, [{ inputTokensMax: 30 }], 'the note is asked for with the count, not the bytes');
+  assert.deepEqual(takenWith, [{ inputTokensMax: 30, inputSize: { by: 'local', n: 30 } }], 'the note is asked for with the count, not the bytes');
   assert.equal(asked[0].inputTokensMaxWithoutNote, 30, 'the same figure the admission has without the note');
   const added = Buffer.byteLength(forwarded[0]) - plainBytes;
   assert.equal(asked[0].inputTokensMax, 30 + added, `with the note: the count and the ${added} bytes the note adds`);
@@ -271,6 +271,6 @@ test('the note is asked for on the provider\'s count where its admission reads o
   const counter = { origin: 'https://provider.invalid', path: '/count', body: (body) => body, headers: (sent) => sent, tokensOf: (answer) => answer.input_tokens };
   const provider = { ...withNote, countInput: counter, countInputLocally: () => ((localCounts += 1), 35) };
   const { takenWith, asked } = await counting(t, provider);
-  assert.deepEqual(takenWith, [{ inputTokensMax: 40 }], 'the note is asked for with the provider\'s count');
+  assert.deepEqual(takenWith, [{ inputTokensMax: 40, inputSize: asked[0].inputSizeWithoutNote }], 'the note is asked for with the provider\'s count');
   assert.deepEqual([asked[0].inputTokensMaxWithoutNote, localCounts], [40, 0], 'the admission\'s figure without the note; no local count');
 });

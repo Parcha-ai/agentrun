@@ -20,10 +20,12 @@ import { mergesOf } from "./learn-support.mjs";
 const CALLER = "token:default";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { runReflect } = await import("../dist/store-reads/journal.js");
-const { runLearningEnd, runLearningOverStore } = await import("../dist/store-reads/learning.js");
+const { journalEntries, journalRecords } = await import("../dist/runner/journal-reader.js");
+const { endCostOf, runCostOf } = await import("../dist/runner/metrics.js");
+const { runReflect, runTimeline } = await import("../dist/store-reads/journal.js");
+const { runAllInOverStore, runLearningEnd, runLearningOverStore } = await import("../dist/store-reads/learning.js");
 const { recordPromotion } = await import("../dist/learn/promote.js");
+const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf, readAt } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { secretsShown, seedOf } = await import("../dist/learning.js");
@@ -72,15 +74,17 @@ async function world(t, body, launchOf, setup = async () => {}) {
   };
   /** Starts the runner: run-1 on the adapter loop with `endOfRun` its end-of-run step, its model following `script` with
    *  `tools` (each model request pushed on `requests`). */
-  const start = async (endOfRunOf, { script = [{ say: "The job's answer." }], tools = {}, requests = [], feedback } = {}) => {
+  const start = async (endOfRunOf, { script = [{ say: "The job's answer." }], tools = {}, requests = [], feedback, price } = {}) => {
     // `feedback`: a person's message queued before the runner claims the run, taken after the job's first: the owner's
     // words its end keeps as a correction (learning-end.ts ownerWords).
     if (feedback !== undefined) await sendCommand(server, "run-1", { kind: "steer", body: { text: feedback } });
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
-    const spec = piAdapterSpec({ script, tools, hooks: quiet }, { requests });
+    const spec = piAdapterSpec({ script, tools, hooks: quiet }, { requests, ...(price ? { price } : {}) });
     const endOfRun = endOfRunOf({ store, data: dir, env: {} });
-    const createLoop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", ...(endOfRun ? { endOfRun } : {}) }));
+    // With a price, the run's cost at its end is its booking's, by its own rule (adapter-run-spec.ts endCost).
+    const endCost = async () => endCostOf(runCostOf(await journalEntries(store.readJournal("run-1"), BACKGROUND_CONTEXT)));
+    const createLoop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", ...(price ? { endCost } : {}), ...(endOfRun ? { endOfRun } : {}) }));
     runners.push(startRunner({ store, createLoop, name: "runner-a", ...TIMING }));
   };
   const ended = () => until(async () => {
@@ -447,6 +451,100 @@ const shapedBlock = (out) => `\`\`\`\`workflow answer\n---\ndescription: Picks a
   input: { schemaId: "In" }, output: { schemaId: "Out", path: "answer" },
   root: { node: "chain", steps: [{ node: "extract", label: "pick", instructions: "Pick the merchant's category code.", out: "Out", as: "answer" }] },
 })}\n\`\`\`\``;
+
+/** run-1 seeded at a save of run `gone`'s, asked its compile turn at its end: `purge` deletes `gone` (Runs.purge) at
+ *  `when` ("before" run-1 runs, "during" its compile turn, or never), and `depsOf` changes what its end reads.
+ *  `feedback`: its owner's correction; `drafts`: what its compile turn answers, attempt by attempt. */
+async function acrossPurge(t, when, { depsOf = (deps) => deps, feedback, drafts = [compiledBlock()] } = {}) {
+  const purged = async (server) => server.runs.purge("gone", { meters: null, spend: { usd: 0, basis: "list" }, learning: null });
+  const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } }, learnsFrom, async (server) => {
+    await server.runs.create({ id: "gone", agentId: "agent-1", revisionId: "rev-1" }, { body: runner()("") });
+    await server.runs.update(await server.claim("gone", "runner-z", { leaseMs: 60_000 }), { state: "ended", costUsd: 0 });
+    const done = await learningCommit(learningOf(server, "agent-1"), { runId: "gone", reason: "Its owner's correction.", files: [], correction: "Say it in one line." });
+    assert.equal(done.ok, true, JSON.stringify(done));
+  });
+  if (when === "before") await purged(w.server);
+  const requests = [];
+  await w.start((deps) => {
+    const end = learningEndOfRun(w.launch, depsOf(deps));
+    return when !== "during" ? end : (input) => end({ ...input, ask: async (...args) => {
+      const answer = await input.ask(...args);
+      await purged(w.server);
+      return answer;
+    } });
+  }, { script: [{ say: "The job's answer." }, ...(feedback ? [{ say: "Noted." }] : []), ...drafts.map((say) => ({ say }))], requests, price: () => 0.01, ...(feedback ? { feedback } : {}) });
+  const row = await w.ended();
+  const { users } = await w.turnOf(row);
+  const { rows, spend } = await w.server.learning.ledger("agent-1", ["run-1"]);
+  return {
+    w, row, requests, asked: compileAskIn(users) !== "", ledger: rows.find((one) => one.runId === "run-1"), spend,
+    learning: (await w.server.learning.proposal("run-1"))?.proposal, figures: await runAllInOverStore(w.server, "run-1"),
+    end: { state: row.state, error: row.error, stopped: row.stopped, result: row.result },
+    timeline: (await runTimeline(w.server, "run-1", BACKGROUND_CONTEXT)).filter((one) => one.type === "assistant_message").map((one) => one.text),
+  };
+}
+const near = (a, b) => typeof a === "number" && typeof b === "number" && Math.abs(a - b) < 1e-9;
+
+test("a run another run's purge overtook before its end is asked no compile turn: its learning is dropped purged_since_seed, the turn costs 0 in its figures and ledger with no spend row, and its own cost and end are as without the purge", async (t) => {
+  const plain = await acrossPurge(t, "never");
+  assert.deepEqual([plain.asked, plain.requests.length, plain.learning.state, plain.learning.compile.outcome], [true, 2, "merged", "kept"], JSON.stringify(plain.learning));
+  assert.ok(plain.learning.look_back_usd > 0 && plain.spend.length === 1 && near(plain.spend[0].usd, plain.learning.look_back_usd), JSON.stringify(plain.spend));
+
+  const early = await acrossPurge(t, "before");
+  assert.deepEqual([early.asked, early.requests.length], [false, 1], "the job's request alone");
+  assert.deepEqual([early.learning.state, early.learning.reason, early.learning.detail], ["dropped", "purged_since_seed", said.purgedSinceSeed]);
+  assert.equal(early.learning.compiled, undefined);
+  assert.equal(early.learning.look_back_usd, 0);
+  assert.deepEqual([early.ledger.lookBackUsd, early.ledger.cost, early.spend], [0, "known", []]);
+  assert.equal(early.figures.compile_usd, 0);
+  assert.ok(near(early.ledger.jobUsd, plain.ledger.jobUsd) && early.ledger.jobUsd > 0 && near(early.row.costUsd, early.ledger.jobUsd), JSON.stringify([early.ledger, plain.ledger]));
+  assert.deepEqual([early.end, early.timeline], [plain.end, plain.timeline], "it ends as it does without the purge");
+});
+
+test("a purge that lands during a run's compile turn is refused at its merge, and the turn that ran is booked", async (t) => {
+  const { asked, requests, learning, ledger, spend, w } = await acrossPurge(t, "during");
+  assert.deepEqual([asked, requests.length], [true, 2]);
+  assert.deepEqual([learning.state, learning.reason, learning.detail, learning.compiled.workflow], ["dropped", "purged_since_seed", said.purgedSinceSeed, "answer"]);
+  assert.ok(learning.look_back_usd > 0 && near(ledger.lookBackUsd, learning.look_back_usd), JSON.stringify([learning, ledger]));
+  assert.deepEqual(spend.map(({ kind, workflow }) => [kind, workflow]), [["compile", "answer"]]);
+  assert.ok(near(spend[0].usd, learning.look_back_usd));
+  assert.deepEqual(await mergesOf(w.server, "agent-1", "run-1"), [], "nothing merged");
+});
+
+test("a run with its owner's correction that another run's purge overtook is still asked its compile turn: with no draft kept, the correction merges alone", async (t) => {
+  const bad = compiledBlock({ tools: ["read"] });
+  const { asked, requests, learning, w } = await acrossPurge(t, "before", { feedback: FEEDBACK, drafts: [bad, bad, bad, bad] });
+  assert.deepEqual([asked, requests.length], [true, 6], "the job's two requests and the turn's four attempts");
+  assert.deepEqual([learning.state, learning.reason, learning.corrections, learning.workflows], ["merged", null, 1, undefined], JSON.stringify(learning));
+  assert.equal(learning.compiled.attempts.length, 4);
+  const texts = await w.textsOn(learning.merged, ["corrections.md"]);
+  assert.ok(texts["corrections.md"].includes(FEEDBACK), texts["corrections.md"]);
+});
+
+test("a run with its owner's correction that another run's purge overtook is still asked its compile turn: with a draft kept, the merge refuses both and the turn is booked", async (t) => {
+  const { asked, requests, learning, ledger, spend, w } = await acrossPurge(t, "before", { feedback: FEEDBACK });
+  assert.deepEqual([asked, requests.length], [true, 3]);
+  assert.deepEqual([learning.state, learning.reason, learning.detail, learning.compiled?.workflow], ["dropped", "purged_since_seed", said.purgedSinceSeed, "answer"]);
+  assert.ok(learning.look_back_usd > 0 && near(ledger.lookBackUsd, learning.look_back_usd), JSON.stringify([learning, ledger]));
+  assert.deepEqual(spend.map(({ kind, workflow }) => [kind, workflow]), [["compile", "answer"]]);
+  assert.ok(near(spend[0].usd, learning.look_back_usd));
+  assert.deepEqual(await mergesOf(w.server, "agent-1", "run-1"), [], "nothing merged");
+});
+
+test("a store that can't say whether a purge came leaves the run its compile turn, and its draft merges", async (t) => {
+  let asks = 0;
+  const failing = (deps) => ({ ...deps, store: over(deps.store, { learning: over(deps.store.learning, { purgedSince: async () => { asks += 1; throw new Error("the store is away"); } }) }) });
+  const { asked, learning } = await acrossPurge(t, "never", { depsOf: failing });
+  assert.equal(asks, 1, "asked once, before the turn");
+  assert.deepEqual([asked, learning.state, learning.compile.outcome], [true, "merged", "kept"], JSON.stringify(learning));
+});
+
+/** `target` with `members` in place of its own. */
+const over = (target, members) => new Proxy(target, { get: (it, key) => {
+  if (key in members) return members[key];
+  const value = it[key];
+  return typeof value === "function" ? value.bind(it) : value;
+} });
 
 test("compile against the agent's output schema: a draft answering part of the object fails its dry run in the schema's words and the retry that answers the whole object is kept; with no output schema the partial draft is kept at once", async (t) => {
   for (const schema of [MCC_SCHEMA, undefined]) {

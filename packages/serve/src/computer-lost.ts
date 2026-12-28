@@ -15,21 +15,32 @@ export const COMPUTER_UNAVAILABLE_CODE = "computer_unavailable";
 /** How lostEnd's words begin, and only theirs: the code every computer_unavailable end opens with, then the loss. */
 const LOST_END = `${COMPUTER_UNAVAILABLE_CODE}: the run's sandbox was lost `;
 
-/** The answer of the call in flight when its sandbox, `name`, was found lost, `why` serve's sentence for the loss
- *  (provider-error-words.ts: the machine refused or gone, which says a new one starts), never the provider's words. Its
- *  code is gone, never not_found, so no caller reads it as a file or a program that is not there (a shell's fallback
- *  from bash to sh would send the command again, to the new sandbox). */
-export const lostInCallWords = (name: string, why: string): string =>
-  `the computer ${name} was lost while this call ran, and it was not run again: ${why}`;
+/** What is told of a call that had begun and has no answer: what it did is not known, so never that it may be tried again. */
+const MAY_HAVE_RUN = "The call may have run in part, and it was not run again.";
+const CHECK_FIRST = "Check what was done before you run it again.";
+/** What a new computer lacks, for every kind of folder: said without a promise that the folder itself is whole. */
+const NEW_ONE = "Check your files. What lay outside your folder or ran in the background is gone.";
+/** What follows a loss on a desktop: this claim starts no new one, which would have none of its windows or logins. */
+const NO_NEW_ONE = "Its windows and logins are gone with it, and no new one starts in this run.";
 
-/** The answer of a call that was never sent, because the connection to `name` was dead and the computer was then lost. */
-export const lostBeforeCallWords = (name: string, why: string): string =>
-  `the computer ${name} was lost before this call ran, so it did not run: ${why}`;
+/** The answer of the call in flight when its computer was found lost. `replaced`: a new one starts at the next call. Why it
+ *  was lost is the log's or the Timeline's. Its code is gone, never not_found, so no caller reads it as a file or a program
+ *  that is not there (a shell's fallback from bash to sh would send the command again, to the new sandbox). */
+export const lostInCallWords = (replaced: boolean): string =>
+  `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
 
-/** The answer of a call in flight when the connection to `name` died, while the computer itself may still be there: the
+/** The answer of a tool call that had nothing sent to the computer before its connection died and it was then lost. One
+ *  that had something sent answers lostInCallWords. */
+export const lostBeforeCallWords = (why: string, replaced: boolean): string =>
+  `The computer was lost before this call ran. It did not run. ${replaced ? `${NEW_ONE} ` : ""}Why: ${why}`;
+
+/** The answer of a call for which a new computer in place of the lost one could not be started. */
+export const noneInPlaceWords = (why: string): string => `The computer was lost, and a new one could not be started. This call did not run. Why: ${why}`;
+
+/** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */
-export const cutInCallWords = (name: string): string =>
-  `the connection to the computer ${name} was cut while this call ran. The call may have run in part, and it was not run again. The next call goes on once the connection is back.`;
+export const cutInCallWords = (replaced: boolean): string =>
+  `The connection to the computer was cut while this call ran. ${MAY_HAVE_RUN} The next call goes on once the connection is back. ${replaced ? CHECK_FIRST : LOOK_AGAIN}`;
 
 /** The answer of a call outside the run's tool calls while the claim waits for the connection to `name`. */
 export const waitingWords = (name: string): string => `the connection to the computer ${name} was cut, and it is not back yet`;
@@ -46,9 +57,9 @@ export const RESTARTED_WORDS = "its connection was cut, and when it came back th
 export const FOREIGN_WORDS = "its connection was cut, and the computer is no longer this run's, so it was left as it is. Try again, and a new one starts.";
 
 /** `why`, a loss, of a desktop: this claim starts no new one, which would have none of its windows or logins. */
-export const noNewOneWords = (why: string): string => `${why.replace(/ Try again, and a new one starts\.$/, "")} Its windows and logins are gone with it, and no new one starts in this run.`;
+export const noNewOneWords = (why: string): string => `${why.replace(/ Try again, and a new one starts\.$/, "")} ${NO_NEW_ONE}`;
 /** What follows a cut call on a desktop: a click or typing may have landed, and what the screen shows may have changed. */
-export const LOOK_AGAIN = "It is not known whether it happened: look at the screen again first.";
+const LOOK_AGAIN = "It is not known whether it happened: look at the screen again first.";
 /** The answer of a click, typing or the like that came while a desktop's connection was dead, once it is back: made for
  *  a screen seen before the cut, it was not run. */
 export const backLookAgainWords = (name: string): string =>

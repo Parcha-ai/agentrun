@@ -13,7 +13,12 @@ import { fileURLToPath } from "node:url";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { release, stores } from "./runner-support.mjs";
+import { onPostgres } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
+
+/** How many rows run side by side. Many play two runs, each with a store for its server and one for every runner: on
+ *  Postgres four such rows hold most of the connections the test database allows. */
+const AT_ONCE = onPostgres ? 2 : 4;
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -102,7 +107,9 @@ async function row(t, harness, options) {
   const seen = await play(t, harness, options);
   t.diagnostic(`${harness} ${JSON.stringify({ ...options, ...seen })}`);
   // A run parked at its cap has no totals yet.
-  if (!options.capped) assert.equal(seen.booked.requests, seen.sent, "each request sent is booked once, one a Stop cut too");
+  // A Stop at the moment of "taken" can cut the request that holds the message on its way: it has left, so it is booked, and the model never read it.
+  const cutOnItsWay = options.atTaken && !seen.hadIt && seen.booked.unmetered === 1 && seen.booked.requests === seen.sent + 1;
+  if (!options.capped && !cutOnItsWay) assert.equal(seen.booked.requests, seen.sent, "each request sent is booked once, one a Stop cut too");
   return seen;
 }
 
@@ -352,7 +359,7 @@ for (const harness of Object.keys(PROGRAMS)) for (const handed of [false, true])
 }
 
 // Whoever wrote it, and whether the runner read it before the Stop or with it.
-for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: what waits at a Stop`, { concurrency: 4 }, () => {
+for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: what waits at a Stop`, { concurrency: AT_ONCE }, () => {
   for (const event of [undefined, ...Object.keys(EVENTS)]) for (const samePass of [false, true]) for (const alone of [false, true]) {
     if (!event && !samePass) continue;
     test(`${event ?? "a message"} ${samePass ? "read together with" : "waiting at"} the Stop${alone ? ", sent for that turn alone, is named" : " is asked once"}`, { timeout: 180_000 }, async (t) => {
@@ -500,7 +507,7 @@ for (const harness of Object.keys(PROGRAMS).filter((one) => one !== "pi")) for (
 
 // A turn of pi's is over, and its runner is lost before the run's end is written: the next one writes that end. The
 // message that waited is the row's to say, never pi's to ask, and the run rests as it does with no message.
-describe("pi: a runner lost before the end of a turn a message waited in", { concurrency: 4 }, () => {
+describe("pi: a runner lost before the end of a turn a message waited in", { concurrency: AT_ONCE }, () => {
   for (const message of ["alone", "free"]) for (const cut of [["end"], ["end", "take-back"], ["end", "end"]]) {
     test(`the turn failed, the message ${message}, lost at ${cut.join(" and ")}: failed, one request, the message named`, { timeout: 180_000 }, async (t) => {
       const [seen, twin] = await Promise.all([cutPlay(t, { ends: "failed", cut, message }), cutPlay(t, { ends: "failed", cut: ["end"], message: "none" })]);

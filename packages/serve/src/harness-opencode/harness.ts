@@ -21,8 +21,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
+import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
@@ -241,6 +241,18 @@ function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; 
   });
 }
 
+/** Each call the session's record left with no end, ended as stopped: no later drive runs it (AdapterSession.stopCalls). */
+export async function answerStoppedCalls(drive: Drive): Promise<void> {
+  const journal = new NativeJournal(drive);
+  let mirrored: readonly SyncEvent[] = (await journal.read<unknown>(SYNC_STREAM)).map((r) => r.data).filter(isSyncEvent);
+  for (const { call, outcome } of stoppedCalls(drive, danglingCalls(mirrored))) {
+    const settled = settleCall(mirrored, call.callId, outcome);
+    for (const event of settled.slice(mirrored.length)) journal.append(SYNC_STREAM, event, { id: event.id });
+    mirrored = settled;
+  }
+  await journal.flush();
+}
+
 const isSyncEvent = (value: unknown): value is SyncEvent =>
   isPlain(value) && typeof value.id === "string" && typeof value.aggregate_id === "string" && typeof value.seq === "number" && typeof value.type === "string" && isPlain(value.data);
 
@@ -392,7 +404,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
             ? { status: "completed", ...cutOf(stop.answered) }
             : "refused" in stop
               ? { status: "failed", error: `${turn.error.kind === "present" ? turn.error.value : "The provider refused the request as too long."} (refused for length again after the conversation was summed up ${stop.refused} times)` }
-              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}, so the run ends here.` };
+              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}, so the turn ends here.` };
           void abort(turn, outcome);
           throw new Error("the turn ends at its summary: nothing more is asked before the next message");
         }

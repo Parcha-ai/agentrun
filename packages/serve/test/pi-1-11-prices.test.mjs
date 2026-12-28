@@ -1,7 +1,7 @@
 // Moving pi from 1.8.0 to 1.11.0 changes no price a model gateway's run is held or booked at. pi-ai 1.11.0 lists another
 // price for some of these models and drops others, so serve keeps 1.8.0's (local-models.ts PRICE_OVERRIDES,
-// PI_1_8_0_PRICES, GATEWAY_PRICE_IDS, GATEWAY_KEPT). The figures here are what serve gave each one on pi-ai 1.8.0, USD per
-// million tokens. To take a new price on purpose, change its row and its figure here. No network.
+// EARLIER_PRICES, GATEWAY_PRICE_IDS, GATEWAY_KEPT). The figures here are what serve gave each one on pi-ai 1.8.0, USD per
+// million tokens; Kimi K2.6's is the one it had through 1.11.0, which 1.12.0 moved. To take a new price on purpose, change its row and its figure here. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogPrice, catalogPrices, catalogThinking, gatewayOutputCeiling, MODEL_PROVIDER, runModels } from "../dist/model.js";
@@ -25,6 +25,7 @@ const GATEWAY = {
   "gpt-5.6-sol": SOL, "gpt-5-mini": price(0.25, 2, 0.025, 0), "o4-mini": price(1.1, 4.4, 0.275, 0),
   "glm-5.1": price(1.4, 4.4, 0.26, 0), "z-ai/glm-5.1": price(1.4, 4.4, 0.26, 0), "fireworks/glm-5.2": price(1.4, 4.4, 0.26, 0),
   "claude-sonnet-4.5": SONNET_4_5, "inkling": INKLING, "fireworks/inkling": INKLING, "muse-spark-1.3-contributor": price(0.1, 0.2, 0.002, 0),
+  "moonshotai/kimi-k2.6": price(0.95, 4, 0.16, 0),
 };
 
 test("each gateway model keeps its pi 1.8.0 price, in every form a run or a host names it", async () => {

@@ -5,6 +5,9 @@ import { readdir, readFile } from "node:fs/promises";
 
 /** How long a child that is ending is waited for: its pipes close, which Codex reads, before /proc says it has exited. */
 export const CHILDLESS_WAIT_MS = 1_000;
+/** How long the question may take in all. A look that begins as the wait ends may read every process of a busy machine, a few
+ *  seconds; one that does not come back by then is "not known". */
+export const CHILDLESS_LIMIT_MS = 15_000;
 
 /** Where processes are read (a test's seam): /proc. */
 export interface ProcessTable {
@@ -56,16 +59,28 @@ async function listsLiveChild(parent: number, table: ProcessTable): Promise<bool
   return live.includes(true);
 }
 
-/** True once `parent` is known to have no running child, looked at for up to `waitMs`. False: one still runs, or it cannot be told. */
-export async function childless(parent: number, waitMs = CHILDLESS_WAIT_MS, table: ProcessTable = PROC): Promise<boolean> {
+/** "none" is a proof; "running" was seen; "unknown" is a look that failed or did not come back in `limitMs`. */
+export type Child = "none" | "running" | "unknown";
+/** Whether `parent` has a running child: looked at until none is there, and once more after `waitMs`. A look that began before
+ *  then may come back later with a child that has ended meanwhile, so it is no last word. */
+export async function childOf(parent: number, waitMs = CHILDLESS_WAIT_MS, table: ProcessTable = PROC, limitMs = CHILDLESS_LIMIT_MS): Promise<Child> {
   const end = performance.now() + waitMs;
-  try {
+  const looks = async (): Promise<Child> => {
     for (let pause = 5; ; pause = Math.min(pause * 2, 100)) {
-      if (!(await listsLiveChild(parent, table)) && !(await hasLiveChild(parent, table))) return true;
-      if (performance.now() >= end) return false;
+      const last = performance.now() >= end;
+      if (!(await listsLiveChild(parent, table)) && !(await hasLiveChild(parent, table))) return "none";
+      if (last) return "running";
       await new Promise((resolve) => setTimeout(resolve, pause));
     }
-  } catch {
-    return false;
+  };
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<Child>((resolve) => (timer = setTimeout(resolve, limitMs, "unknown")));
+  try {
+    return await Promise.race([looks().catch((): Child => "unknown"), limit]);
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+/** True once `parent` is known to have no running child (childOf). False: one still runs, or it cannot be told. */
+export const childless = async (...of: Parameters<typeof childOf>): Promise<boolean> => (await childOf(...of)) === "none";

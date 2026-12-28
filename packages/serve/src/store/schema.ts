@@ -264,7 +264,9 @@ export const MINTED_TOKENS = `CREATE TABLE IF NOT EXISTS minted_tokens (
  *  neither says (a hosted vendor that sizes its own machines and says nothing): never a guess. `booked_ms`: how much of
  *  its time a claim of its run booked on the run's ledger (compute-cost.ts), the rest being time no claim held. `kept`: 1 once
  *  the run's park kept it past the claim (computer-kept.ts). `ended_at`: written once, only when the provider's delete of
- *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end. Not
+ *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end.
+ *  `connected_at`: when a claim's connection to it first stood, written once; 0 while none has, null on a row of a build
+ *  that did not keep it. Not
  *  the agent's own computer (it outlives every run), a paired one or --faux's. In STORE_DDL, and added at a server open to
  *  a store an earlier build of this version made, as MINTED_TOKENS is. */
 export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals (
@@ -281,13 +283,15 @@ export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals
     kept INTEGER NOT NULL DEFAULT 0 CHECK (kept IN (0, 1)),
     ended_at INTEGER,
     booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0),
+    connected_at INTEGER,
     PRIMARY KEY (provider, provider_id)
   ) STRICT`;
-/** The columns a computer_intervals an earlier build of this version made lacks (its disk and its booked time), each
+/** The columns a computer_intervals an earlier build of this version made lacks (its disk, its booked time and its first connection), each
  *  added at a server open where missing (sqlite/store.ts). */
 export const COMPUTER_INTERVALS_ADDED: Readonly<Record<string, string>> = {
   disk_gb: "ALTER TABLE computer_intervals ADD COLUMN disk_gb REAL",
   booked_ms: "ALTER TABLE computer_intervals ADD COLUMN booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0)",
+  connected_at: "ALTER TABLE computer_intervals ADD COLUMN connected_at INTEGER",
 };
 /** A run's computers, read by its run (store.computerIntervals.forRun). */
 export const COMPUTER_INTERVALS_RUN = "CREATE INDEX IF NOT EXISTS computer_intervals_run ON computer_intervals (run_id, started_at)";

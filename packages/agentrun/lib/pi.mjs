@@ -12,7 +12,7 @@
 // (pane.mjs startPaneRun), on the pi harness. The server attaches a terminal to a pi run only on a sandbox, so every
 // agent this runs is checked for one, and the one made for the person names one (on AgentRun cloud, on PI_MODEL).
 import { setTimeout as sleep } from "node:timers/promises";
-import { attachOf, refusal } from "./claude.mjs";
+import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
@@ -186,12 +186,12 @@ export const PI = {
     }
     if (how.closed || how.failed) {
       const { code, reason } = how.closed ?? {};
-      const words = how.failed ? shown(how.failed.message ?? how.failed).replace(/^agentrun: /, "") : code === 1009 ? "a message was too large for the run's connection, so the server closed it. The run goes on." : [1008, 4401, 4403].includes(code) ? shown(reason) || "Attaching a terminal to this run was refused." : `the server closed the run's connection (${code}${reason ? `: ${shown(reason)}` : ""}).`;
+      const refused = !how.failed && refusedClose(how.closed);
+      const words = how.failed ? shown(how.failed.message ?? how.failed).replace(/^agentrun: /, "") : code === 1009 ? "a message was too large for the run's connection, so the server closed it. The run goes on." : refused ? shown(reason) || "Attaching a terminal to this run was refused." : `the server closed the run's connection (${code}${reason ? `: ${shown(reason)}` : ""}).`;
       // Closed before the run sent the TUI anything: a run this command started is cancelled, as at a refused wait.
-      if (!heard && ownRun) {
-        await ownRun();
-        io.stderr.write(`${say}: ${words}\n`);
-      } else io.stderr.write(`${say}: ${words}\n  To attach again: ${back}\n`);
+      const cancelled = !heard && ownRun;
+      if (cancelled) await ownRun();
+      io.stderr.write(`${say}: ${words}\n${cancelled || refused ? "" : `  To attach again: ${back}\n`}`);
       return 1;
     }
     if (waiting) {

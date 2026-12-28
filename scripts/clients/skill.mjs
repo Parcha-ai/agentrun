@@ -23,6 +23,7 @@ export function allCommands(table, { flags, all, wait, local }) {
       ...(all.listing(entry) ? [handFlag(...all.help)] : []),
     ],
     route: `${entry.method} ${entry.path}`,
+    fieldsNote: flags[entry.operationId]?.fieldsNote,
   }));
   const hand = [wait, ...local].map((entry) => ({ ...entry, flags: entry.help.filter(([name]) => name.startsWith('--')).map(([name, text]) => handFlag(name, text)) }));
   return [...generated, ...hand].sort((a, b) => a.command.join(' ').localeCompare(b.command.join(' ')));
@@ -227,6 +228,7 @@ export function referenceText(commands) {
       for (const f of entry.flags) lines.push(`- \`${f.name}${f.value ? ` ${f.value}` : ''}\` (${wildcard(f.type)}${f.required ? ', required' : ''}${f.own ? ', this CLI\'s own' : ''})${cell(f.description) ? `: ${wildcard(cell(f.description))}` : ''}`);
     }
     if (entry.bodyFill) lines.push('', `Built from flags alone, the body also has: ${Object.entries(entry.bodyFill).map(([name, value]) => `\`${name}\` \`${JSON.stringify(value)}\``).join(', ')}.`);
+    if (entry.fieldsNote) lines.push('', entry.fieldsNote);
   }
   lines.push('');
   return lines.join('\n');

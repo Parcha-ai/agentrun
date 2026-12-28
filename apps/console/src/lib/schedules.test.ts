@@ -106,6 +106,22 @@ describe("why a trigger turned itself off", () => {
     expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "agent_archived", detail: "Its agent Triage is archived." } }))).toBe("Turned off: Its agent Triage is archived.");
     expect(disabledWords(trigger({ enabled: false, disabled: null }))).toBeNull();
   });
+  it("says a person turned it off when the server names that, which comes with no detail", () => {
+    expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "turned_off_by_person" } }))).toBe("Turned off by a person.");
+  });
+  it("a wake at rest is told in words, its host's bare code never", () => {
+    const rests = (detail: string) => disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "wake_rests", detail } }));
+    expect(rests("The run is archived: it is not woken.")).toBe("Turned off: The run is archived: it is not woken.");
+    expect(rests("wakes_off")).toBe("Turned off: It couldn't be woken.");
+    const skipped = { key: "fir_1", by: "schedule", nominal_at: "2026-11-05T09:00:00Z", status: "skipped", reason: "wakes_off" } as unknown as Parameters<typeof firingWords>[0];
+    expect(firingWords(skipped, true)).toBe("Skipped: It couldn't be woken.");
+    expect(firingWords(skipped)).toBe("Skipped: wakes_off");
+  });
+  it("a wake put off is not woken yet, whatever its host lacks; another trigger's firing waits for a full server", () => {
+    const due = { key: "fir_1", by: "schedule", nominal_at: "2026-11-05T09:00:00Z", status: "due", retry_at: "2026-11-05T09:31:00Z", reason: "wake_not_yet" } as unknown as Parameters<typeof firingWords>[0];
+    expect(firingWords(due, true)).toBe("Due: not woken yet, tries again at 09:31 AM");
+    expect(firingWords(due)).toBe("Due: the server was full, tries again at 09:31 AM");
+  });
 });
 
 describe("a schedule's cost cap, in words", () => {

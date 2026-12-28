@@ -20,7 +20,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
-import { callKey, completedNested, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
+import { callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
@@ -40,6 +40,9 @@ export const SHOWN_STREAM = "codex.nested-shown";
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
 /** The answers of Codex's to a script whose host was known to have exited, where the words alone leave it open: `{ answer }`, its call id. */
 export const LOST_STREAM = "codex.exec-host-lost";
+
+/** The scripts left running whose end the model was told of (tellCutOff): `{ exec, threadId }`, written once the words are in the log. */
+export const CUT_OFF_STREAM = "codex.exec-cut-off-told";
 
 interface Journal {
   append(stream: string, record: unknown): void;
@@ -150,9 +153,9 @@ export function endedTurnSince(state: SessionState): number {
 export const waitStoppedText = (cell: string) =>
   `The session stopped while waiting on cell ${cell}; that cell's script was cut off, and nothing was run again. Check the actual state before relying on it.`;
 
-/** A nested call's tie record: its exec, the turn it ran in, and the call itself (Codex's name for its tool, its arguments), so a
+/** A nested call's tie record: its exec, the turn it ran in (`since` the session's, `turn` Codex's), and the call itself (Codex's name for its tool, its arguments), so a
  *  resume can run a call that never reached its intent (a park held it at the host's gate) under its own id. */
-type Tie = { callId: string; exec: string | null; since?: number; tool?: string; args?: unknown };
+type Tie = { callId: string; exec: string | null; since?: number; turn?: string; tool?: string; args?: unknown };
 
 /** What the log holds of one nested call: the session's record, the rollout's completion line, and what the turn's recovery note
  *  calls it (`told`, by call id). */
@@ -513,7 +516,7 @@ export function codeMode(deps: CodeModeDeps) {
               deps.ownCalls.nestedIn(callId, exec);
             }
             // Never the unwatched-answer marker: a call tied to no known exec is journaled with none.
-            journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
+            journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, ...(typeof p.turnId === "string" ? { turn: p.turnId } : {}), tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
             // The tie is in the log before the call goes on to the host's gate or runs: a park seals the log, and a resume
             // finishes a parked call only from its tie (the harness's barrier, which flushes a call of the model's own, is
             // not run for a nested call).
@@ -555,8 +558,9 @@ export function codeMode(deps: CodeModeDeps) {
      *  both repairs (with a recovery note and without) inject what this leaves. A recovered script's output (a cut-off exec's, a resumed
      *  `wait`'s) quotes each finished call's result as the script was handed it and holds its whole to its own bound
      *  (scripts.ts recoveryMaxChars, at the session's window); on a resume, the calls it tells the outcome of are recorded for the note (SHOWN_STREAM). `resume`: the open turn a recovery note resumes, whose
-     *  parked nested calls run now; the repair of an ended turn (repairUnnoted) only tells, and runs nothing. */
-    async recoverItems(items: Record<string, unknown>[], dangling: readonly Dangling[], lines: readonly string[], since: number, resume = false): Promise<void> {
+     *  parked nested calls run now; the repair of an ended turn (repairUnnoted) only tells, and runs nothing. `stopped`: the ids of
+     *  turns that were stopped, and of their calls: nothing of their scripts runs, nor, with any, a call that names neither. */
+    async recoverItems(items: Record<string, unknown>[], dangling: readonly Dangling[], lines: readonly string[], since: number, resume = false, stopped: ReadonlySet<string> = new Set()): Promise<void> {
       const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
       const execs = dangling.filter(isExec).map((d) => d.callId);
       const rolled = completedNested(lines);
@@ -574,6 +578,8 @@ export function codeMode(deps: CodeModeDeps) {
       const yieldedTies: Tie[] = [];
       const ranBefore = resume ? new Set((await journal.read<{ callId: string }>(RESUMED_STREAM)).map((r) => r.data.callId)) : new Set<string>();
       for (const tie of resume ? ties : []) {
+        const from = tie.exec ?? tie.turn;
+        if (from === undefined ? stopped.size > 0 : stopped.has(from)) continue;
         const cutOff = tie.exec === null ? tie.since === since && execs.length > 0 : cut.has(tie.exec);
         const yielded = !cutOff && carrier >= 0 && tie.since === since;
         const done = ctx.state().effects.get(toolKey(tie.callId));
@@ -607,11 +613,6 @@ export function codeMode(deps: CodeModeDeps) {
       // held to the host's below. The calls whose outcome they tell, for the turn's recovery note.
       const built = new Set<number>();
       const shown: string[] = [];
-      // Each output is one result the model reads in this turn: it claims its room in the turn's budget (the answer's facts,
-      // taken back from the journal by a new process), as a call through the bridge does, and is held to that claim.
-      const turn = deps.budget?.turn;
-      await turn?.ready();
-      const budgets = dangling.map((c) => (deps.budget && turn ? { ...deps.budget, maxChars: turn.claim(c.callId, deps.budget.contextWindow) } : deps.budget));
       dangling.forEach((c, i) => {
         if (!isExec(c)) {
           // Code mode's `wait` on a cell had started: the generic answer, that the call never started, would be false.
@@ -622,7 +623,7 @@ export function codeMode(deps: CodeModeDeps) {
           const done = state.effects.get(toolKey(c.callId));
           const pictured = cell === undefined && done?.status === "completed" ? imagesNoted(done.output) : undefined;
           const answered = cell !== undefined && i === carrier && yieldedTies.length > 0 ? yieldedTies.map((tie) => ({ ...factOf(state, rolled, tie, told), resumed: resumed.get(tie.callId)! })) : undefined;
-          const recovered = answered && cell !== undefined ? waitResumed(cell, answered, budgets[i]) : undefined;
+          const recovered = answered && cell !== undefined ? waitResumed(cell, answered, deps.budget) : undefined;
           const waited = cell === undefined ? undefined : recovered ? recovered.output : waitStoppedText(cell);
           if (recovered) {
             built.add(i);
@@ -639,7 +640,7 @@ export function codeMode(deps: CodeModeDeps) {
         }
         const { own, loose } = listed.get(c.callId)!;
         // Only the calls the output still tells after its bound: a call cut from it is not said to be above.
-        const recovered = execRecovery(own, loose, budgets[i]);
+        const recovered = execRecovery(own, loose, deps.budget);
         items[i] = { type: "custom_tool_call_output", call_id: c.callId, output: recovered.output };
         journal.append(RECOVERED_END_STREAM, { exec: c.callId, failed: recoveredFailed(own) });
         answeredHere.add(c.callId);
@@ -647,8 +648,7 @@ export function codeMode(deps: CodeModeDeps) {
         shown.push(...recovered.shown);
       });
       items.forEach((item, i) => {
-        if (!built.has(i) && typeof item.output === "string") item.output = boundResult(item.output, budgets[i]).text;
-        if (typeof item.output === "string") turn?.settle(dangling[i]!.callId, item.output.length);
+        if (!built.has(i) && typeof item.output === "string") item.output = boundResult(item.output, deps.budget).text;
       });
       if (resume && shown.length > 0) journal.append(SHOWN_STREAM, { since, callIds: shown, threadId: deps.threadId() });
       // Every record above is in the log before the outputs are injected.
@@ -666,6 +666,25 @@ export function codeMode(deps: CodeModeDeps) {
       await this.recoverItems(items, dangling, lines, endedTurnSince(ctx.state()));
       await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items }));
       await deps.guard(synced());
+    },
+
+    /** Before a turn is sent on a resumed thread: a script the model left running went with the Codex that ran it, and the thread says
+     *  only "Script running". The model is told once that it ended, with how each of its calls ended (cutOffText). */
+    async tellCutOff(lines: readonly string[]): Promise<void> {
+      const thread = deps.threadId();
+      const cut = scripts.cutOff().filter(({ exec }) => !answeredHere.has(exec));
+      if (cut.length === 0) return;
+      const told = new Set((await journal.read<{ exec: string; threadId: string }>(CUT_OFF_STREAM)).flatMap((r) => (r.data.threadId === thread ? [r.data.exec] : [])));
+      const owed = cut.filter(({ exec }) => !told.has(exec));
+      if (owed.length === 0) return;
+      const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
+      const rolled = completedNested(lines);
+      const text = cutOffText(owed.map(({ exec, cell }) => ({ cell, facts: ties.filter((tie) => tie.exec === exec).map((tie) => factOf(ctx.state(), rolled, tie)) })), deps.budget);
+      await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] }));
+      // In the log before it is recorded as told: a crash between the two tells it again and never leaves it out.
+      await deps.guard(synced());
+      for (const { exec } of owed) journal.append(CUT_OFF_STREAM, { exec, threadId: thread });
+      await deps.guard(journal.flush());
     },
 
     /** The user's turn that resumes an interrupted one: only the user's own words, or a bare nudge. The harness's note about the turn goes to

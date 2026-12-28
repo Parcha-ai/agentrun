@@ -27,6 +27,8 @@ const { traceOf } = await import("../dist/runner/learning-end.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 
+/** Stands in for a harness that weighs more than a small host has. */
+const HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const quiet = () => {};
 const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
 /** A server whose operator turned files on a message on. */
@@ -189,7 +191,7 @@ test("a message taken while files were on is delivered with them, once, by a ser
   // The refusal is not kept under its key: turned on again, the same request is taken, once.
   const third = await serve(t, { data, runner: false });
   // The runner of the server before is still on the store's list, of this build's own version: below the floor until the release that has it.
-  for (const row of await third.store.runners.live(30_000)) await third.store.runners.put({ ...row, version: "0.1.0-beta.1400" });
+  for (const row of await third.store.runners.live(30_000)) await third.store.runners.put({ ...row, version: "0.1.0-beta.1600" });
   const taken = await send(third, "another");
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   assert.deepEqual((await send(third, "another")).body, taken.body);
@@ -209,7 +211,7 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
     };
     const fake = archilControlFetch({ region: "aws-us-east-1" });
     const control = { baseUrl: fake.baseUrl, fetch: fake.fetch };
-    const server = await startServe({ data, port: 0, faux: FAUX, messageFiles: true, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...control, makeDisk } });
+    const server = await startServe({ data, port: 0, faux: FAUX, messageFiles: true, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...control, makeDisk }, harnessTable: fauxTable(HARNESS) });
     const store = await openSqliteStore({ dataDir: data, role: "runner" });
     let close;
     t.after(async () => {
@@ -219,7 +221,7 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
       await writableTree(root).then(() => rm(root, { recursive: true, force: true }));
     });
     await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-    close = await startInProcessRunner(data, { faux: FAUX, mcpOwn: server.own, ownData, archil: { makeDisk, control }, ...more });
+    close = await startInProcessRunner(data, { faux: FAUX, mcpOwn: server.own, ownData, archil: { makeDisk, control }, harnessTable: fauxTable(HARNESS), ...more });
     const api = client(server.baseUrl, server.token);
     const runId = await finished(api, "message-files-far");
     const file = await upload(server, "docs/plan.md", Buffer.from("# Far\n"));
@@ -229,7 +231,20 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
     const early = await api("POST", `/runs/${runId}/messages`, { content: "Read it too soon.", file_ids: [file.file_id] });
     assert.equal(early.status, 503, JSON.stringify(early.body));
     assert.equal(marks(), 0, "kept for no run");
-    await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1400" }))));
+    await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1600" }))));
+    // So does one refused because no run of its harness ever fits this host's memory (one of pi's always does).
+    assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-big", { harness: "claude-agent" })))).status, 201);
+    const big = (await whenFree(() => api("POST", "/agents/message-files-big/runs", { input: { content: "First question." } }))).body.run_id;
+    await follow(api, big, ["completed"]);
+    const memory = process.constrainedMemory;
+    process.constrainedMemory = () => 64 * 1024 * 1024;
+    try {
+      const small = await api("POST", `/runs/${big}/messages`, { content: "Read it with no room.", file_ids: [file.file_id] });
+      assert.deepEqual([small.status, small.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(small.body));
+      assert.equal([...disks.values()].flatMap((disk) => [...disk.files.keys()]).filter((key) => key.endsWith(`${file.file_id}/runs/${big}`)).length, 0, "kept for no run either");
+    } finally {
+      process.constrainedMemory = memory;
+    }
     const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read the far plan.", file_ids: [file.file_id] }));
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     assert.equal(marks(), 1, "kept for the run from its 202 on");

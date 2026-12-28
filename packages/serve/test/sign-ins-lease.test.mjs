@@ -126,3 +126,65 @@ test("a saver's re-bind while a reader of the same sign-in runs still saves (its
   assert.equal(await bind(store, await claimed(store, "run-2"), "kernel", "agentrun-lease-1"), false, "the reader saves nothing");
   assert.equal(await bind(store, saver, "kernel", "agentrun-lease-1"), true, "the saver's own re-bind keeps saving");
 });
+
+// The forget waits the same window out: until the vendor has written the context back, deleting it races that write.
+/** A vendor that records each delete asked of it, and the forget of alpha's sign-ins over it. */
+function forgetting(store) {
+  const removed = [];
+  const bridge = signInsOverStore(store, KEY, { remove: async (provider, pointer) => void removed.push([provider, pointer]) });
+  return { removed, forget: () => bridge.forget("alpha", "default").then((answer) => ({ answer }), (error) => ({ error })) };
+}
+
+/** Agent `alpha` with one saved sign-in, at `provider`, and a run handed it. */
+async function handedOne(t, provider, pointer) {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store, "alpha", "alpha-rev");
+  await saveSignIn(store, KEY, { agentId: "alpha", provider, pointer });
+  const claim = await claimed(store, "run-1");
+  assert.equal(await bind(store, claim, provider, pointer), true);
+  return { store, clock, claim, ...forgetting(store) };
+}
+
+for (const [how, state] of [["ends", "ended"], ["parks", "parked"]]) {
+  test(`a forget of a Browserbase sign-in is refused for its settle window after the run that was handed it ${how}, then goes through`, async (t) => {
+    const { store, clock, claim, removed, forget } = await handedOne(t, "browserbase", "bb-ctx-lease-1");
+    await store.runs.update(claim, { state });
+    for (const step of [0, BROWSERBASE_SETTLE_MS - 1]) {
+      clock.now += step;
+      const { error, answer } = await forget();
+      assert.equal(answer, undefined, `refused within the window (${step} ms in)`);
+      assert.deepEqual([error.code, error.extra.details], ["sign_in_held", { handed_to: "run-1" }]);
+      assert.match(error.message, /run-1.*has just ended or paused.*try again in a few seconds/);
+      assert.ok(!error.message.includes("bb-ctx-lease-1"), "never the pointer");
+      assert.deepEqual(removed, [], "no vendor delete");
+      assert.ok(await store.signIns.get("alpha", "browserbase"), "still saved here");
+      assert.deepEqual(await store.signIns.tombstones("alpha", "browserbase"), []);
+    }
+    clock.now += 2;
+    const { error, answer } = await forget();
+    assert.equal(error, undefined);
+    assert.deepEqual(answer, { key: "default", removed: [{ provider: "browserbase", at_vendor: "deleted" }] });
+    assert.deepEqual(removed, [["browserbase", "bb-ctx-lease-1"]]);
+    assert.equal((await store.runs.get("run-1")).state, state, "the run is as it was left");
+  });
+}
+
+test("a forget of a Kernel sign-in, which has no settle window, goes through right after its run's end", async (t) => {
+  const { store, claim, removed, forget } = await handedOne(t, "kernel", "agentrun-lease-1");
+  await store.runs.update(claim, { state: "ended" });
+  assert.deepEqual((await forget()).answer, { key: "default", removed: [{ provider: "kernel", at_vendor: "deleted" }] });
+  assert.deepEqual(removed, [["kernel", "agentrun-lease-1"]]);
+});
+
+test("an agent's delete, which forgets its every sign-in, is unavailable for the settle window after its run's end, and the next one past it goes through", async (t) => {
+  const { store, clock, claim, removed } = await handedOne(t, "browserbase", "bb-ctx-lease-1");
+  const bridge = signInsOverStore(store, KEY, { remove: async (provider, pointer) => void removed.push([provider, pointer]) });
+  await store.runs.update(claim, { state: "ended" });
+  await assert.rejects(bridge.forgetAll("alpha"), (e) => e.code === "unavailable" && /run-1.*has just ended or paused/.test(e.message));
+  assert.deepEqual(removed, []);
+  assert.ok(await store.signIns.get("alpha", "browserbase"));
+  clock.now += BROWSERBASE_SETTLE_MS + 1;
+  await bridge.forgetAll("alpha");
+  assert.deepEqual(removed, [["browserbase", "bb-ctx-lease-1"]]);
+  assert.equal(await store.signIns.get("alpha", "browserbase"), undefined);
+});

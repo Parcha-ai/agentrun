@@ -32,6 +32,8 @@ import {
 	type ArchilMount,
 	type ArchilRoot,
 	type ArchilTakeOver,
+	FOLDER_GONE_WAIT_MS,
+	type FolderHolder,
 	archilEgressOf,
 	archilLabels,
 	archilMount,
@@ -964,10 +966,12 @@ export class HostedProvider implements ComputerProvider {
 			make: async (name) => {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				if (context.attachAhead === true) this.#asksAhead.add(name);
 				try {
 					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
+					this.#asksAhead.delete(name);
 				}
 			},
 		});
@@ -975,6 +979,11 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
 	readonly #takeOvers = new Map<string, ArchilTakeOver>();
+
+	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
+	readonly #asksAhead = new Set<string>();
+	/** Each such read begun (#start), by machine id, until its create takes it (CreatedComputer.attached). */
+	readonly #ahead = new Map<string, Promise<Result<AttachedComputer>>>();
 
 	/**
 	 * A dial create of one request after any other of it on this server, whichever provider instance makes it. A
@@ -1073,6 +1082,8 @@ export class HostedProvider implements ComputerProvider {
 		const prepared = await this.#prepare(spec, ref, made, signal, mark);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
+		const ahead = this.#ahead.get(ref.id);
+		this.#ahead.delete(ref.id);
 		// A create that fails from here deletes the machine: its tripwire's probe ends with it, its answer read by nobody.
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
@@ -1093,7 +1104,7 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal, ahead);
 	}
 
 	/**
@@ -1166,6 +1177,8 @@ export class HostedProvider implements ComputerProvider {
 		const [looked, settled] = await Promise.all([first, startLast()]);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
+		const ahead = this.#ahead.get(ref.id);
+		this.#ahead.delete(ref.id);
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
@@ -1181,14 +1194,14 @@ export class HostedProvider implements ComputerProvider {
 			return this.#abandon(ref, prepared.error, signal);
 		}
 		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal, ahead);
 	}
 
 	/**
 	 * A create's answer once its machine passed and no other of its request is kept: the listing's check started, the
 	 * tripwire read once its probe ends, and the image baked for the creates after it.
 	 */
-	async #answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal): Promise<Result<CreatedComputer>> {
+	async #answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal, ahead?: Promise<Result<AttachedComputer>>): Promise<Result<CreatedComputer>> {
 		// Only the create that made this machine writes its first claim. A retry must never put it back.
 		if (spec.owner && this.#ledger) {
 			// A detach closes the probe's bridge. Finish the tripwire before another claim can take or pause the
@@ -1210,7 +1223,7 @@ export class HostedProvider implements ComputerProvider {
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
 		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made).catch(() => {});
-		return ok({ ...ref, ...(notes.length > 0 ? { notes } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
+		return ok({ ...ref, ...(notes.length > 0 ? { notes } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }), ...(ahead === undefined ? {} : { attached: ahead }) });
 	}
 
 	/**
@@ -2080,12 +2093,22 @@ export class HostedProvider implements ComputerProvider {
 		let notes: string[];
 		let wire: Promise<Result<ProbeReport>> | undefined;
 		let kept = false;
+		// Attach's read, where create was asked to begin it: init is started, the last step that sets the computer's network,
+		// user and mount, so what it reads is what stands. Its reads from inside wait for create's own checks (passed), so no
+		// outside address is tried before the network's gate. Not for a dial machine (one connection), a desktop (its display
+		// starts below) or an agent's computer (its ledger entry is written after).
+		let passed: (ok: boolean) => void = () => {};
+		if (this.#asksAhead.has(ref.name) && !this.#dialing && this.#desktop === undefined && spec.owner === undefined) {
+			const checks = new Promise<boolean>((resolve) => (passed = resolve));
+			this.#ahead.set(ref.id, this.#attachedById(ref.id, { ...(signal ? { signal } : {}) }, checks).catch((error: unknown) => this.#fail("vendor", `reading ${ref.name} back failed: ${words(error)}`)));
+		}
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder, ...(spec.mount.view === true ? { view: true } : {}) } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
 			marked(mark, "inside", at);
+			passed(inside.ok);
 			if (!inside.ok) return inside;
 			notes = inside.value;
 			// Over a bridge, this connection, its daemon just checked, is kept for the computer's first connect (#kept), with
@@ -2106,6 +2129,7 @@ export class HostedProvider implements ComputerProvider {
 				this.#wires.set(ref.id, wire);
 			}
 		} finally {
+			passed(false);
 			if (wire === undefined && !kept) await opened.value.close();
 		}
 		return ok([...started, ...dialNotes, ...notes]);
@@ -2225,10 +2249,9 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
-			holders: async () => {
-				const listed = await folderHolders();
-				return listed.ok ? ok(listed.value.map(({ ref }) => ref)) : listed;
-			},
+			holders: () => this.#boxesOf(mount, signal),
+			deleteHolder: (ref, bound) => this.release(ref, "delete", { signal: bound }),
+			goneWaitMs: Math.min(this.#timeouts.goneMs, FOLDER_GONE_WAIT_MS),
 			otherServerHoldsFolder: async () => {
 				const listed = await folderHolders();
 				if (!listed.ok) return listed;
@@ -2242,6 +2265,32 @@ export class HostedProvider implements ComputerProvider {
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
 		});
+	}
+
+	/**
+	 * Every computer of this provider that records a mount of `mount`'s folder, with or without the view at /ws, in
+	 * whatever state: list() answers only the running and the stopped. One made here that the listing doesn't show yet is
+	 * read by its id. A read that fails fails the whole answer.
+	 */
+	async #boxesOf(mount: ArchilMount, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
+		const { view: _view, ...bare } = mount;
+		const machines = new Map<string, Machine>();
+		for (const one of [bare, { ...bare, view: true }]) {
+			const labels = { [COMPUTER_LABEL]: "1", [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! };
+			const listed = await foundBy(this.host, "the listing", labels, this.#timeouts, signal);
+			if (!listed.ok) return listed;
+			for (const machine of listed.value) machines.set(machine.id, machine);
+			for (const [, { id }] of [...this.#keptUnlisted].filter(([, entry]) => !machines.has(entry.id) && carries(entry, labels))) {
+				const read = await readMachine(this.host, id, this.#timeouts.requestMs, signal);
+				if (!read.ok) return read;
+				if (read.value !== undefined && carries(read.value, labels)) machines.set(id, read.value);
+			}
+		}
+		return ok([...machines.values()].filter((machine) => ours(machine.labels)).map((machine) => {
+			const ref = { id: machine.id, name: machine.labels[NAME_LABEL] as string };
+			if (machine.state !== "gone") return { ref, state: machine.parked ? "paused" : machine.state };
+			return machine.deleting || goingAway(machine) ? { ref, state: "being deleted", over: "deleting" } : { ref, state: "ended or failed", over: "ended" };
+		}));
 	}
 
 	/** What the daemon must report: the user given (uid:gid), or, with none, any one user that is not root. */
@@ -2744,11 +2793,7 @@ export class HostedProvider implements ComputerProvider {
 		if (given.id !== undefined) {
 			const id = given.id;
 			if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
-			const found = await this.#get(id, signal);
-			if (!found.ok) return found;
-			if (found.value === undefined) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
-			if (!ours(found.value.labels)) return stood(this.#fail("not_found", `no ${this.#label} computer has the id ${id}`), "other");
-			return this.#attached(found.value, signal, claim, false, onParking, daemonVersion);
+			return this.#attachedById(id, { ...(signal ? { signal } : {}), ...(claim ? { claim } : {}), ...(onParking ? { onParking } : {}), ...(daemonVersion === undefined ? {} : { daemonVersion }) });
 		}
 		const problem = filterProblem(given.labels);
 		if (problem) return this.#fail("invalid", problem);
@@ -2805,10 +2850,19 @@ export class HostedProvider implements ComputerProvider {
 		}
 	}
 
-	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void, daemonVersion?: string): Promise<Result<AttachedComputer>> {
+	/** attach by id. checks: a create's own of the computer it just made (#start), which the reads from inside wait for. */
+	async #attachedById(id: string, { signal, claim, onParking, daemonVersion }: AttachContext, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
+		const found = await this.#get(id, signal);
+		if (!found.ok) return found;
+		if (found.value === undefined) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
+		if (!ours(found.value.labels)) return stood(this.#fail("not_found", `no ${this.#label} computer has the id ${id}`), "other");
+		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion, checks);
+	}
+
+	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
 		if (!this.#ledger || read.labels[OWNER_LABEL] === undefined) {
 			if (this.#ledger && claim) return stood(this.#fail("refused", `${read.labels[NAME_LABEL]} is a run's computer: no other run takes it under a claim`), "other");
-			return this.#checked(read, signal, undefined, false, onParking, daemonVersion);
+			return this.#checked(read, signal, undefined, false, onParking, daemonVersion, checks);
 		}
 		const ref = { id: read.id, name: read.labels[NAME_LABEL] as string };
 		return this.#holding(read, "attach", claim, async (lease) => {
@@ -2836,7 +2890,7 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void, daemonVersion?: string): Promise<Result<AttachedComputer>> {
+	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
 		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
 		// its deadline, which is the janitor's to end.
 		let machine = read;
@@ -2887,6 +2941,7 @@ export class HostedProvider implements ComputerProvider {
 			const opened = await this.#open(ref, signal);
 			if (!opened.ok) return opened;
 			try {
+				if (checks !== undefined && !(await checks)) return this.#fail("refused", `${name} did not pass its create's checks, so it is not read further`);
 				// A host that takes a spec's user made this computer's daemon run as the one its spec named: read back, never root
 				// (an Archil computer's is the tool user); every other runs as the provider's daemon user.
 				const runsAs = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };

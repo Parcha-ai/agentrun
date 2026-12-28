@@ -220,6 +220,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
   AGENTRUN_CODEX_ATTACH_FD: "a Codex session's front's descriptor: childEnv sets it for the run (runner/codex-run-front.ts ATTACH_FD_ENV), never from the runner's",
   AGENTRUN_RUN_OOM_SCORE_ADJ: "the score a run's process raises itself to for the OOM kill: childEnv sets it for the run (oom-score.ts RUN_OOM_SCORE_ENV), never from the runner's",
+  AGENTRUN_RUN_COMPILED: "the folder of a run's process's compiled code: childEnv sets it for the run (runner/run-compiled-env.ts RUN_COMPILED_ENV), never from the runner's",
   AGENTRUN_PANE_BRIDGE: "a pane's tool bridge: its driver sets it for the pane's own process (pane-bridge.ts), never from the runner's",
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
   AGENTRUN_WEBHOOK_URL: "the server's own outbound webhook (webhooks.ts webhookFromEnv), read by the CLI's start alone: a run sends no message",

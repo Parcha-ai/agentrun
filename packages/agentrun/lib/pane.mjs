@@ -9,6 +9,7 @@ import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { retryAfterMs } from "./device.mjs";
 import { capPause, fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
@@ -32,6 +33,36 @@ const PROBE_MS = 250;
 const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
+/** How often a run's record is read while its answer stays the same and its session is not up yet. */
+const SAME_READ_MS = 10_000;
+/** How long an open terminal leaves between two reads of its run's record. Its tick stays WATCH_MS. */
+export const WATCH_READ_MS = 15_000;
+/** How much sooner than that a tick may still read: timers fire a little unevenly, and three ticks are to be enough. */
+const TICK_SLACK_MS = 100;
+
+/** The longest one refusal keeps a run's record unread. A server may ask for longer: it is then asked again each time, for
+ *  only that read may say that the run has ended. */
+export const ASKED_WAIT_MAX_MS = 300_000;
+
+/** When an open terminal's ticks read its run's record. `due(anyway)`: WATCH_READ_MS have passed since the last read (or
+ *  `anyway`), and any wait a 429 asked for is over. `read(get)`: one read (`get()`, a `call`), counted, its 429 kept to.
+ *  `hold(ms)`: no read for so long, ASKED_WAIT_MAX_MS at most. `held()`: the ms left of that. `now`: its clock. */
+export function recordPace(now = () => performance.now()) {
+  let readAt = -Infinity;
+  let heldTill = -Infinity;
+  const hold = (ms) => void (heldTill = Math.max(heldTill, now() + Math.min(ms, ASKED_WAIT_MAX_MS)));
+  return {
+    hold,
+    held: () => Math.max(0, heldTill - now()),
+    due: (anyway = false) => now() >= heldTill && (anyway || now() - readAt >= WATCH_READ_MS - TICK_SLACK_MS),
+    read: async (get) => {
+      const at = (readAt = now());
+      const read = await get();
+      if (read?.refused?.status === 429) hold(read.refused.waitMs || at + WATCH_READ_MS - TICK_SLACK_MS - now());
+      return read;
+    },
+  };
+}
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
 /** How run `answer` (GET /runs/{id}) ended, or undefined while it goes on: an end's status, or "stopped" for a run that
  *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
@@ -189,17 +220,18 @@ const parsed = (bytes) => {
   }
 };
 
-/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`; `{}` once `signal`, when
- *  given, ended it first. `headers`: the request's own (an Idempotency-Key). */
+/** How long a refusal asks to be left alone, in ms: its Retry-After header or its body's `retry_after_ms`, the longer; 0 when it names neither. */
+const askedWait = (response, error) => Math.max(retryAfterMs(response.headers.get("retry-after")), Number.isFinite(error.retry_after_ms) ? error.retry_after_ms : 0);
+
+/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message, waitMs } }` (`waitMs`: how long the
+ *  server asks to be left alone, 0 when it does not say); `{}` once `signal`, when given, ended it first. `headers`: the
+ *  request's own (an Idempotency-Key). */
 export async function call(cli, target, io, method, path, value, { signal, headers = {} } = {}) {
   let said;
   const client = {
     ...cli.clientOf(target, io),
     refused: (response, bytes) => {
-      const answer = parsed(bytes);
-      // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
-      const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
-      said = { ...error, status: response.status, code: error.code ?? `http_${response.status}`, message: error.message ?? `HTTP ${response.status}` };
+      said = refusalOf(response, bytes);
       return 1;
     },
   };
@@ -207,6 +239,20 @@ export async function call(cli, target, io, method, path, value, { signal, heade
   if (late) return {};
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
+
+/** A refused answer as `{ status, code, message, waitMs }` (`waitMs`: askedWait's), its error's other fields kept beside
+ *  them (a 402's next_action, its details), for the words a refusal adds. */
+export function refusalOf(response, bytes) {
+  const answer = parsed(bytes);
+  const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
+  return { ...error, status: response.status, code: error.code ?? `http_${response.status}`, message: error.message ?? `HTTP ${response.status}`, waitMs: askedWait(response, error) };
+}
+
+/** The sentence for a start whose agent is not on the server, by the refusal (refusalOf) of a read of that agent: a
+ *  `not_found` that is not the router's "no route" (a wrong address). Undefined for any other refusal, a 403 too, which
+ *  says nothing of whether the agent is there. The pane commands and `runs start` (cli.mjs) both say it. */
+export const noAgentThere = (agent, refused) =>
+  refused.status === 404 && refused.code === "not_found" && !noRoute(refused) ? `there is no agent ${printable(agent)} on this server, so no run was started.` : undefined;
 
 /** Every agent the server lists (not archived), page by page. */
 async function agentsOf(cli, target, io, { archived = false } = {}) {
@@ -259,15 +305,18 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
 
 /** Agent `agent`, read before a run of it is started (`say`), and refused in words unless its definition passes
  *  paneAgentRefusal for `harness`. Fails closed: any read that is not a 2xx with a definition refuses, and no run is
- *  started. A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). Answers
- *  the agent as read. */
-export async function checkPaneAgent({ cli, target, io, say, agent, harness = "codex", missing }) {
+ *  started. A `not_found` says first that no agent has this id there, since the server's words may name none (a front
+ *  door's own), then those words, then the next step: `missing` when the agent was the default one, else how to find an
+ *  id on the same server (`flags`, targetFlags). Any other 404, the router's "no route" too (a wrong address), says only
+ *  that the agent was not read. Answers the agent as read. */
+export async function checkPaneAgent({ cli, target, io, say, agent, harness = "codex", missing, flags = "" }) {
   const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
   const what = PANE_HARNESSES[harness].sandbox ? "its harness and sandbox" : "its harness";
   if (read.refused) {
     const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
     const end = /[.!?]$/.test(words) ? "" : ".";
-    if (read.refused.status === 404) throw cli.fail(1, `${say}: the run was not started: ${words}${missing ? `${end} ${missing}` : ""}`);
+    const none = noAgentThere(agent, read.refused);
+    if (none) throw cli.fail(1, `${say}: ${none} ${words}${end} ${missing ?? `\`agentrun agents list${flags}\` shows the ids, or name another with --agent AGENT_ID.`}`);
     if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so ${what} can't be checked, and no run was started. Use a key that may read the agent.`);
     throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so ${what} can't be checked, and no run was started.`);
   }
@@ -717,7 +766,7 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   let on;
   const bodyOf = async () => {
-    const read = bound ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+    const read = bound ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing, flags: targetFlags(values) });
     const own = model && hosted && !env[variable] ? await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model }) : undefined;
     on = (own ?? bound ?? read?.definition)?.model;
     return { input: { content: values.task ?? "" }, ...(bound ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
@@ -1005,63 +1054,97 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
  *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
- *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase) => io.stderr.write(`agentrun ${name}: ${spoken(phase)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
+ *  returns), as an attached TUI ends with the run, instead of a failure. The record is read beside the probe, never in its
+ *  way: at once, then every SAME_READ_MS while its answer stays the same, READ_MS after one that changed or a server not
+ *  reached. A read cut at WATCH_MS is no answer, and a 429 only puts the next one off, as long as it asks. `pace`: the
+ *  command's recordPace, told of a 429 here so its later reads keep to it too. */
+export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase) => io.stderr.write(`agentrun ${name}: ${spoken(phase)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
   let waiting = "";
+  // The read that is out, its outcome once it has one, when the last one started, and when the next may.
+  let reading;
+  let outcome;
   let readAt = 0;
-  for (;;) {
-    if (signal?.aborted) return;
-    // The command is a person's own action: a run paused with nothing to do wakes for it.
-    const { status, message } = await probe(base, path, target.token, signal, { refusal, wake: true });
-    if (signal?.aborted) return;
-    if (status === 101) return;
-    // Refused (`refusal`: 401 and 403 unless the command says more), the person is told so in the server's words, never
-    // left to wait out a run that then ends unattached.
-    if (refusal(status)) {
-      // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
-      await refused?.();
-      throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
+  let nextAt = 0;
+  // What the last answer said that this wait goes by.
+  let last;
+  const stop = new AbortController();
+  try {
+    for (;;) {
+      if (signal?.aborted) return;
+      // The command is a person's own action: a run paused with nothing to do wakes for it.
+      const { status, message } = await probe(base, path, target.token, signal, { refusal, wake: true });
+      if (signal?.aborted) return;
+      if (status === 101) return;
+      // Refused (`refusal`: 401 and 403 unless the command says more), the person is told so in the server's words, never
+      // left to wait out a run that then ends unattached.
+      if (refusal(status)) {
+        // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
+        await refused?.();
+        throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
+      }
+      if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s ${label} did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
+      if (!reading && Date.now() >= nextAt) {
+        readAt = Date.now();
+        reading = call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(WATCH_MS), ...(signal ? [signal] : [])]) }).then(
+          (read) => void (outcome = { read }),
+          (error) => void (outcome = { error }),
+        );
+      }
+      if (reading && !outcome) await Promise.race([reading, sleep(PROBE_MS)]);
+      if (!outcome) {
+        if (!reading) await sleep(PROBE_MS);
+        continue;
+      }
+      const { read, error } = outcome;
+      reading = outcome = undefined;
+      if (error && !patient) throw error;
+      // 502 and 504: the gateway in front of the server could not reach it (a redeploy), as a server it cannot reach.
+      if (error || (patient && (read.refused?.status === 502 || read.refused?.status === 504))) {
+        nextAt = readAt + READ_MS;
+        if (said !== "unreachable") say((said = "unreachable"));
+        continue;
+      }
+      // 429: nothing is wrong with the run. The next read waits as long as the server asks, up to ASKED_WAIT_MAX_MS, else
+      // the usual pause.
+      if (read.refused?.status === 429) {
+        const { waitMs } = read.refused;
+        nextAt = waitMs ? Math.max(readAt + READ_MS, Date.now() + Math.min(waitMs, ASKED_WAIT_MAX_MS)) : readAt + SAME_READ_MS;
+        pace?.hold(nextAt - Date.now());
+        continue;
+      }
+      // Cut at its limit: no answer, so nothing it says is known.
+      if (!read.refused && !read.answer) {
+        nextAt = readAt + SAME_READ_MS;
+        continue;
+      }
+      // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
+      if (read.refused?.status === 404) throw cli.fail(1, `Run ${runId} was not found.`);
+      // 503: a server still starting (its store opening), waited for like a session not yet up.
+      if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
+      const run = read.answer ?? {};
+      if (typeof run.waiting?.message === "string" && run.waiting.message !== waiting) say((waiting = printable(run.waiting.message)));
+      const over = endOf(run);
+      if (over) {
+        if (ended) return ended(over);
+        // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
+        const why = typeof run.error?.message === "string" && run.error.message ? `: ${spoken(run.error.message)}` : ".";
+        throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, runId, flags)}`);
+      }
+      const waits = atCap(run, runId, flags);
+      if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
+      const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
+      if (phase && phase !== said) say((said = phase));
+      const now = JSON.stringify([run.status, run.phase, run.waiting?.message]);
+      nextAt = readAt + (read.refused || (last !== undefined && now !== last) ? READ_MS : SAME_READ_MS);
+      if (!read.refused) last = now;
+      await sleep(PROBE_MS);
     }
-    if (Date.now() - readAt < READ_MS) {
-      await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
-      continue;
-    }
-    readAt = Date.now();
-    if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s ${label} did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
-    let read;
-    try {
-      read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
-    } catch (error) {
-      if (!patient) throw error;
-      if (said !== "unreachable") say((said = "unreachable"));
-      continue;
-    }
-    // 502 and 504: the gateway in front of the server could not reach it (a redeploy), as a server it cannot reach.
-    if (patient && (read.refused?.status === 502 || read.refused?.status === 504)) {
-      if (said !== "unreachable") say((said = "unreachable"));
-      continue;
-    }
-    // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
-    if (read.refused?.status === 404) throw cli.fail(1, `Run ${runId} was not found.`);
-    // 503: a server still starting (its store opening), waited for like a session not yet up.
-    if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
-    const run = read.answer ?? {};
-    if (typeof run.waiting?.message === "string" && run.waiting.message !== waiting) say((waiting = printable(run.waiting.message)));
-    const over = endOf(run);
-    if (over) {
-      if (ended) return ended(over);
-      // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
-      const why = typeof run.error?.message === "string" && run.error.message ? `: ${spoken(run.error.message)}` : ".";
-      throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, runId, flags)}`);
-    }
-    const waits = atCap(run, runId, flags);
-    if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
-    const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
-    if (phase && phase !== said) say((said = phase));
-    await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
+  } finally {
+    // A read still out holds nothing once the wait is over.
+    stop.abort();
   }
 }
 
