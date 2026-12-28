@@ -27,7 +27,8 @@ is small:
 2. Read what was pushed since, and look for the bugs that push brings. A fix is new code: it often breaks the case beside
    the one it repairs, or repairs one place of two.
 3. Stop there. You reviewed the rest already; open it only where the push reaches into it. A push that is large or touches
-   something risky deserves the care of a new pull request.
+   something risky deserves the care of a new pull request. If the commit you saw last is not there to compare with, you
+   can't tell what is new: review the whole change.
 
 ## You decide
 

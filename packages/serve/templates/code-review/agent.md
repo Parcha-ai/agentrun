@@ -93,7 +93,8 @@ With no checkout, review what you have: the diff in the message, or the pull req
 
 When you have the GitHub tools:
 
-- Take the base and the head from the pull request itself, not from the event.
+- Take the base and the head from the pull request itself, not from the event. With a checkout the head is `pr/head`, the
+  commit you read, even if the pull request has moved on since: post your review on it, and name it there.
 - An event asks for a review when the pull request was opened, reopened, made ready or pushed to, or when someone who may
   write here (`OWNER`, `MEMBER`, `COLLABORATOR`) comments `@<bot> review`. Not for a draft, one labelled `no-review`, or a
   fork's, unless such a person asked. Otherwise post nothing, and say why in `summary`. A person who starts you directly
