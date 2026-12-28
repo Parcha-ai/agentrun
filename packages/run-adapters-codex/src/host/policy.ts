@@ -690,9 +690,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     filtered,
     cut,
     ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => childThread(context) } : {}),
-    watch: options.announce ? (thread?: string) => {
+    watch: options.announce ? (thread?: string, body?: Record<string, unknown>) => {
       const announce = announceTo(thread);
-      return announce && watchResponse(announce);
+      // A summary's text is no message of the turn's: Codex never tells of it, so nothing may wait for it.
+      return announce && watchResponse(body && isSummary(body) ? { ...announce, words: undefined } : announce);
     } : undefined,
     rewrite(context) {
       const cell = runningAt.get(context);
