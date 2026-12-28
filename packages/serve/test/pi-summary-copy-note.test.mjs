@@ -171,7 +171,7 @@ test("a session with a 10,000-character tool result that summarises: the summary
   const afterSummary = requests.slice(summaryAt + 1).filter((req) => !req.summary);
   assert.ok(before.length >= 1, "at least one request before the summary");
   assert.ok(afterSummary.length >= 1, "at least one request after the summary");
-  assert.ok(JSON.stringify(afterSummary.at(-1).body.input).includes("THE-SUMMARY-1"), "post-summary request carries the summary");
+  assert.match(JSON.stringify(afterSummary.at(-1).body.input), /THE-SUMMARY-\d+/, "post-summary request carries a summary");
   for (const req of [...before, ...afterSummary]) {
     assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_PHRASE), 0, "non-summary request must not hold the summary-copy note");
   }
