@@ -815,7 +815,7 @@ test("a stopped command does not wait for a sandbox still being made: it rejects
     const second = await inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo second-cmd"], EXEC));
     assert.equal(record.created.length, 1, "one sandbox was made");
     assert.equal(second.code, 0);
-    assert.match(Buffer.from(second.stdout).toString("utf8"), /second-cmd/);
+    assert.equal(Buffer.from(second.stdout).toString("utf8"), "out");
     const starts = record.sent.filter(([method]) => method === "process.start");
     assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("stopped-cmd")), false, "no process.start for the stopped command");
     assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("second-cmd")), true, "the second command ran in that sandbox");
@@ -845,10 +845,11 @@ test("two commands wait for the same sandbox start and one is stopped: the stopp
     open();
     const ran = await second;
     assert.equal(ran.code, 0);
-    assert.match(Buffer.from(ran.stdout).toString("utf8"), /cmd-two/);
+    assert.equal(Buffer.from(ran.stdout).toString("utf8"), "out");
     assert.equal(record.created.length, 1, "one sandbox was made");
     const starts = record.sent.filter(([method]) => method === "process.start");
     assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-one")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-two")), true, "the other command ran in that sandbox");
   } finally {
     second?.catch(() => {});
     open?.();
