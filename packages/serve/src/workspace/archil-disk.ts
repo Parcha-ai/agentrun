@@ -378,11 +378,12 @@ function renewS3Session(failed: S3Session): void {
   s3Current = undefined;
   failed.agent.close().catch(() => undefined);
 }
-/** Node's codes for an HTTP/2 stream or session that failed: a stream the peer reset (with ENHANCE_YOUR_CALM among
- *  others), a session it closed or sent GOAWAY on. */
-const SESSION_CODE = /^ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)$/;
+/** The codes for an HTTP/2 stream or session that failed. Node's: a stream the peer reset (with ENHANCE_YOUR_CALM among
+ *  others), a session it closed or sent GOAWAY on. undici's UND_ERR_INFO: a stream closed before its answer with no
+ *  error said, or a session that ended or went quiet. */
+const SESSION_CODE = /^(?:ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)|UND_ERR_INFO)$/;
 /** Whether a call failed on its HTTP/2 session, so that session is not one to try again on: a stream or session error
- *  (Node's code) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
+ *  (SESSION_CODE) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
 export function sessionRefused(error: unknown): boolean {
   let at: unknown = error;
   for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
