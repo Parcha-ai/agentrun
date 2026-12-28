@@ -684,6 +684,9 @@ export interface AdapterSession {
    *  same message on again under the same `id`: an adapter that can tell (claude-agent's) places nothing again. An adapter
    *  whose host keeps the record (a CLI's) says when the model took it (`message_taken`). */
   steer?(text: string, id?: string, mode?: "steer" | "followUp", options?: { readonly origin?: { readonly [key: string]: unknown } }): Promise<void>;
+  /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
+   *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
+  holds?(id: string): boolean;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of
