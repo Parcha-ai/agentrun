@@ -1669,6 +1669,20 @@ test("a ledger put that fails once the phone's id is known ends the phone and an
 	}
 });
 
+test("credit reads the account's whole cents by one GET /me and rents nothing; an answer without them is an error that repeats none of the account's details", async () => {
+	for (const [balance_cents, cents] of [[1234, 1234], [0, 0], [-12, -12], [99.9, 99]]) {
+		const { provider, fake } = await setup({ me: { email: "owner@example.test", balance_cents } });
+		assert.deepEqual(await provider.credit(), { ok: true, value: { cents } });
+		assert.deepEqual(fake.requests().map((r) => `${r.method} ${r.path}`), ["GET /me"]);
+	}
+	for (const me of [{ email: "owner@example.test" }, { email: "owner@example.test", balance_cents: "1234" }, null, "owner@example.test"]) {
+		const read = await (await setup({ me })).provider.credit();
+		assert.equal(read.ok, false);
+		assert.ok(!read.error.message.includes("owner"), read.error.message);
+		noKey(read);
+	}
+});
+
 test("an unreadable ledger is a result in words from list and testConnection, never a throw; create makes no phone without one", async () => {
 	const broken = join(dir, "broken-ledger.json");
 	writeFileSync(broken, "{ not json");

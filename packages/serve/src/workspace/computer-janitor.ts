@@ -56,6 +56,7 @@ import { ARCHIL_S3_URLS, archilBoxRegion, archilRegionsEnabled, checkDeletedDisk
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { envValue } from "../key-meta.js";
 import { FAUX_ENV } from "../model.js";
+import { logLine } from "../print.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
 import type { keeperImporter } from "../store/lease-import.js";
 import { agentLease, deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
@@ -90,6 +91,9 @@ export const JANITOR_CLOSE_MS = 5_000;
 /** The longest one provider's sweep may take: past it the sweep is cut and left, said as a timeout, and the next provider
  *  is swept, so a stuck vendor (a Docker command has no timeout of its own) never stops the others or later sweeps. */
 export const JANITOR_PROVIDER_MS = 5 * 60_000;
+
+/** The longest a sweep waits for a provider's prepaid credit. */
+const CREDIT_MS = 30_000;
 const SCOPED_PROVIDER_MS = 30_000;
 const SCOPED_RUNS = 2;
 const SCOPED_RUN_PAGE = 8;
@@ -496,6 +500,15 @@ export async function cleanupProviderOptions(id: string, region: string | undefi
   return providerOptions(id, keys, settings, computers.keyTable ?? KEY_TABLE);
 }
 
+/** What is left of the prepaid credit of a provider that says it, one line a sweep (provider_credit), so an alert reads it
+ *  before the vendor starts no more computers. A read that failed is a line of its own and ends nothing. */
+async function sayCredit(id: string, provider: ComputerProvider, log: (line: string) => void, signal?: AbortSignal): Promise<void> {
+  if (!provider.credit || signal?.aborted) return;
+  const read = await bounded(CREDIT_MS, signal, async (cut) => provider.credit!({ signal: cut })).catch(() => fail("unreachable", "the read threw"));
+  if (signal?.aborted) return;
+  log(read.ok ? logLine("provider_credit", { provider: id, cents: read.value.cents }) : logLine("provider_credit_unread", { provider: id, code: read.error.code }));
+}
+
 /** One sweep of each configured provider: expiry on janitor providers, terminal-run recovery on supported vendor
  *  providers. A provider that fails is answered in its words. */
 export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>): Promise<ProviderSweep[]> {
@@ -568,6 +581,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
         const boxRegion = regional ? region ?? archilBoxRegion(providerSettings) : undefined;
         const account = boxRegion ? { region: boxRegion, byDefault: !region } : undefined;
         if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", undefined, account);
+        if (deps.log) await sayCredit(entry.id, provider, deps.log, signal);
       } catch (error) {
         failed(entry.id, error, region);
       }
