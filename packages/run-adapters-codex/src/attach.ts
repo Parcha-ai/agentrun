@@ -379,7 +379,16 @@ export class CodexAttachHub implements AttachPoint {
             settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
           },
           (error: unknown) => {
-            if (open) this.deliver(client, { id, error: errorOf(error) });
+            if (open) {
+              const reply = errorOf(error);
+              // The TUI hides submission errors, but handles a stale steer by starting a new turn itself.
+              const stale = error instanceof Refused && reply.message === NOT_RUNNING;
+              if (method === 'turn/start' || (method === 'turn/steer' && !stale)) {
+                const threadId = child ?? this.live?.threadId ?? (message.params as { threadId?: unknown } | null)?.threadId;
+                this.deliver(client, { method: 'warning', params: { threadId, message: reply.message } });
+              }
+              if (open) this.deliver(client, { id, error: reply });
+            }
             settled(false);
           }
         );
