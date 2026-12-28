@@ -17,7 +17,7 @@ export interface ComputerNotesOf {
 /** One note: its words as the model reads them, and which it is (the replaced computer's has no field). */
 export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true }
 
-interface Row { readonly kind: string; readonly data?: unknown }
+interface Row { readonly kind: string; readonly data?: unknown; readonly model?: readonly unknown[] }
 interface NoteData { readonly words?: unknown; readonly reach?: unknown; readonly files?: unknown; readonly placed?: unknown; readonly answered?: unknown }
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
@@ -27,8 +27,13 @@ export const rowWords = (told: string): string => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-const answered = ({ kind, data }: Row): boolean =>
-  kind === "pi.assistant" || kind === KINDS.callStart || (kind === KINDS.message && (data as { role?: unknown } | undefined)?.role === "model");
+// pi leaves assistant messages with these stop reasons out of its next request.
+const UNANSWERED_STOPS = new Set<unknown>(["aborted", "error", "deferred"]);
+
+const answered = ({ kind, data, model }: Row): boolean =>
+  (kind === "pi.assistant" && !UNANSWERED_STOPS.has((model?.[0] as { stopReason?: unknown } | undefined)?.stopReason)) ||
+  kind === KINDS.callStart ||
+  (kind === KINDS.message && (data as { role?: unknown } | undefined)?.role === "model");
 
 /** The notes still to be said, in order, over the root's `entries`. Where the computer reaches and where the files are:
  *  once in the run. The replaced computer's: at each new computer, unless the conversation already holds it with no
