@@ -969,3 +969,27 @@ test("stopped while its run is made: SIGHUP is silent, a 402 or existing run is 
     assert.equal(seen.upgrades.length, 0, "existing: no TUI started");
   }
 });
+
+test("stopped while its run is made: a lost answer (connection drop or 502) prints the list line, silent on SIGHUP", { timeout: 60_000 }, async (t) => {
+  for (const [label, finish, signal, expected] of [
+    ["drop", ({ req }) => req.socket.destroy(), "SIGTERM", /^agentrun pi: a run may have been started \(the server's answer was lost\): check with agentrun runs list --agent box\b/m],
+    ["502", ({ json }) => json(502, { error: { code: "bad_gateway", message: "Bad Gateway" } }), "SIGTERM", /^agentrun pi: a run may have been started \(HTTP 502\): check with agentrun runs list --agent box\b/m],
+    ["drop-sighup", ({ req }) => req.socket.destroy(), "SIGHUP", null],
+  ]) {
+    let release;
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: (_entry, ctx) => void (release = () => finish(ctx)),
+    });
+    const job = piProcess(t, base);
+    await until(() => seen.creates.length === 1 && release !== undefined, `${label}: create in flight`);
+    job.child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${label}: ${job.err}`);
+    assert.equal(seen.cancels, 0, `${label}: no cancel`);
+    if (expected) assert.match(job.err, expected, `${label}: ${job.err}`);
+    else assert.equal(job.err, "", `${label}: silent on SIGHUP`);
+  }
+});

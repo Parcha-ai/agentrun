@@ -716,13 +716,6 @@ const paneReadFailed = ({ cli, say, name, refused, missing }) => {
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
-/** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
- *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
- *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
- *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
- *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
- *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
- *  the body `again` makes. */
 /** What a hung-up terminal is told: nothing (its writes would fail). */
 export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
 
@@ -764,6 +757,15 @@ export function startingSignals(undo) {
 /** How long a cancel or an in-flight create may wait when stopped (CANCEL_MS, overridable in tests via AGENTRUN_CANCEL_MS). */
 const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? Number(env.AGENTRUN_CANCEL_MS) : CANCEL_MS);
 
+/** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing, ownRun, starting }`, existing when
+ *  the server answered with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI
+ *  joins; `ownRun` cancels the created run once if unattached; `starting` is the active `startingSignals` handler
+ *  installed before the create request so signals while creating or waiting for the TUI cancel the run once. A name
+ *  other than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
+ *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
+ *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
+ *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
+ *  the body `again` makes. */
 export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
@@ -779,15 +781,16 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     if (runId === undefined && inFlight) {
       let timer;
       const done = await Promise.race([
-        inFlight.catch(() => undefined),
+        inFlight.catch(() => ({ lost: true })),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve({ late: true }), cancelMs);
           timer.unref?.();
         }),
       ]);
       clearTimeout(timer);
-      if (done?.late) {
-        said.stderr.write(`${say}: a run may have been started (no answer within ${Math.round(cancelMs / 1000)} s): check with agentrun runs list --agent ${agent}${flags}\n`);
+      const unknown = done?.late ? `no answer within ${Math.round(cancelMs / 1000)} s` : done?.lost ? "the server's answer was lost" : done?.refused?.status === 502 || done?.refused?.status === 504 ? `HTTP ${done.refused.status}` : undefined;
+      if (unknown) {
+        said.stderr.write(`${say}: a run may have been started (${unknown}): check with agentrun runs list --agent ${agent}${flags}\n`);
         return;
       }
       if (typeof done?.answer?.run_id === "string" && ID.test(done.answer.run_id)) {
