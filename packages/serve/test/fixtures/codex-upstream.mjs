@@ -65,7 +65,7 @@ export async function openCodex(t, command, args, wellFormed, configOf) {
   const { app, home } = await startCodex(t, command, args, configOf);
   const stderr = [];
   app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
-  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.179.0", wellFormed });
+  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.180.0", wellFormed });
   t.after(() => upstream.close());
   await upstream.ready;
   const got = new Map();
