@@ -1550,7 +1550,7 @@ test("'/agents is the folder' at a question goes in as the answer", async (t) =>
 });
 
 /** A refusal for now only, as `post` answers it. */
-const notNow = (ms = 30) => ({ refused: "The server is busy.", ms, then: "It goes in by itself in about 1 s. Keep this terminal open until then." });
+const notNow = (ms = 30) => ({ refused: "The server is busy.", ms, sentence: "It goes in by itself in about 1 s. Keep this terminal open until then." });
 const BEHIND = "agentrun: your message was not sent: the one before it did not go in";
 const untilRead = async (check) => {
   for (const end = Date.now() + 3000; !(await check()); await sleep(10)) if (Date.now() > end) throw new Error("timed out");

@@ -208,6 +208,8 @@ const LATE = Symbol("late");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Said of a message the run may or may not have. */
 const LOST_WORDS = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+/** Said of a message typed behind one that was kept for the server's wait and then given back. */
+const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did not go in";
 /** The answers to a second sending that are no refusal: it goes again in a moment. */
 const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
 /** What the run puts above a new day's first message. */
@@ -239,7 +241,8 @@ const RENAME_MS = 50;
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
  * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
- * message. The same key twice is one message.
+ * message (`words`: what the server did say), or with `ms` and `sentence` (pane.mjs notYet) when the message is to be kept that
+ * long and sent once more. The same key twice is one message.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
@@ -275,6 +278,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
+  let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
+  let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
   // that names the day above it (DAY_LINE), and is not shown again.
@@ -551,8 +556,29 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
     const mine = (typings += 1);
-    if (away?.words) return sayAway(payload);
     const by = Date.now() + holdMs;
+    return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
+  };
+  // A turn typed while a message is kept goes in after it, or not at all.
+  const behind = async (payload, mine, by) => {
+    held.set(payload, firstWords(payload.message?.content));
+    await keeping;
+    if (shut) return "agentrun: closed";
+    held.delete(payload);
+    return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
+  };
+  // What the TUI waits for: `handed`'s words, or, past `by`, nothing: the turn is answered, and a refusal is said then.
+  const answeredBy = async (handed, by, late) => {
+    let timer;
+    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
+    clearTimeout(timer);
+    if (answer !== LATE) return answer;
+    late?.();
+    void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
+    return undefined;
+  };
+  const turn = async (payload, mine, by) => {
+    if (away?.words) return answeredBy(sayAway(payload), by);
     const now = !live.length && !paused && socket?.readyState === 1;
     const sent = now ? await hand(payload) : undefined;
     if (now && !sent?.lost) return sent;
@@ -561,13 +587,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // a refusal is said as a notice, with the TUI's wait for a reply ended.
     const handed = goesIn(payload, mine, now);
     if (paused) wake?.(true);
-    let timer;
-    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
-    clearTimeout(timer);
-    if (answer !== LATE) return answer;
-    if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
-    void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
-    return undefined;
+    return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`));
   };
   // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
   // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
@@ -582,9 +602,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         do await new Promise((resolve) => live.push(resolve));
         while (!shut && !paused && away && !away.words);
       }
+      if (keeping) await keeping;
       if (shut) return "agentrun: closed";
       held.delete(payload);
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
+      if (mine <= givenBack) return BEHIND_WORDS;
       if (paused) return `agentrun: the run ${atCap}`;
       if (away) return sayAway(payload, true);
       const answer = await hand(payload, again);
@@ -610,8 +632,30 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const key = again ? unsure.key : payload.uuid;
     // The server refuses an answer to a question the run is past, but takes a message after an end whatever the run does
     // by now, its next question's answer too. So the run is read once more first.
-    const now = was.at ? was : await state().catch(() => ({}));
-    const { id, refused, moved, unsure: lostAnswer } = now.id === was.id && now.ended === was.ended ? await post(text, key, was) : { moved: true };
+    const send = async () => {
+      const now = was.at ? was : await state().catch(() => ({}));
+      return now.id === was.id && now.ended === was.ended ? post(text, key, was) : { moved: true };
+    };
+    let sent = await send();
+    let settle;
+    // Not yet: kept for the wait the server names, then sent once more.
+    if (sent.ms) {
+      keeping = new Promise((resolve) => (settle = resolve));
+      held.set(payload, firstWords(payload.message?.content));
+      away = { ended: was.ended };
+      note(`agentrun: ${sent.refused} ${sent.sentence}`);
+      await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
+      if (shut) return "agentrun: closed";
+      held.delete(payload);
+      sent = await send();
+    }
+    const { id, moved, unsure: lostAnswer } = sent;
+    const refused = (settle && sent.words) || sent.refused;
+    if (settle) {
+      if (moved || refused) givenBack = typings;
+      keeping = undefined;
+      settle();
+    }
     if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
       // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.

@@ -700,8 +700,8 @@ test("a fault or no answer keeps its words, a refusal is said at once, and a wai
     ["no-answer", { lost: true }, lost],
     ["conflict", { status: 409, message: "Another message is first." }, /Another message is first\./],
     ["funds", { status: 402, message: "this run's budget is spent" }, /this run's budget is spent/],
-    ["long-429", later(20 * 60_000, "Come back later.", 429), /"Come back later\."/],
-    ["long-503", later(20 * 60_000, "Come back later."), /"Come back later\."/],
+    ["long-429", later(20 * 60_000, "Come back later.", 429), /agentrun: Come back later\."/],
+    ["long-503", later(20 * 60_000, "Come back later."), /agentrun: Come back later\."/],
   ];
   await Promise.all(cases.map(async ([name, answer, words]) => {
     const { posted, said, shown } = await sentToEnded(t, name, [answer]);

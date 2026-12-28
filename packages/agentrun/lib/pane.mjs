@@ -242,6 +242,15 @@ export async function call(cli, target, io, method, path, value, { signal, heade
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
 
+/** A refusal that is for now only (`retryable: true` with a wait), else undefined: `about`, the wait in words; for one of
+ *  10 minutes at most, which a terminal keeps a message through, also `ms` and `sentence`, what the person is told. */
+export function notYet(refused) {
+  const ms = refused?.retryable === true ? refused.waitMs : 0;
+  if (!(ms > 0)) return undefined;
+  const about = ms < 90_000 ? `${Math.ceil(ms / 1000)} s` : `${Math.ceil(ms / 60_000)} min`;
+  return { about, ...(ms <= 10 * 60_000 ? { ms, sentence: `It goes in by itself in about ${about}. Keep this terminal open until then.` } : {}) };
+}
+
 /** A refused answer as `{ status, code, message, waitMs }` (`waitMs`: askedWait's), its error's other fields kept beside
  *  them (a 402's next_action, its details), for the words a refusal adds. */
 export function refusalOf(response, bytes) {
