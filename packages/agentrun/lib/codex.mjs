@@ -79,9 +79,8 @@ export function tuiConfig(own) {
   const kept = [];
   let table;
   for (const line of configLines(own)) {
-    const header = /^\s*\[/.test(line) && !/^\s*\[\s*[^\]]*=/.test(line);
-    if (header) {
-      table = OWN_TABLES.test(line);
+    if (/^\s*\[/.test(line)) {
+      table = OWN_TABLES.test(line.trim());
       if (table) kept.push("", line.trim());
       continue;
     }

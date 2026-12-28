@@ -2232,6 +2232,18 @@ test("Codex lists without a closing bracket leave only the preceding settings", 
   assert.equal(ownModel('x = [\nmodel = "inside"'), undefined);
 });
 
+test("Codex table headers with a quoted equals sign end the TUI table", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const result = tuiConfig('[tui]\ntheme = "dark"\n[projects."/a=b"]\ntheme = "x"');
+  assert.match(result, /theme = "dark"/);
+  assert.doesNotMatch(result, /"x"/);
+});
+
+test("Codex table headers keep the same TUI settings when indented", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  assert.equal(tuiConfig('  [tui]\n  theme = "dark"'), tuiConfig('[tui]\ntheme = "dark"'));
+});
+
 test("agentrun codex: --max-cost-usd on a run already started (--run) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-cap-kept");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
