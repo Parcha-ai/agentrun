@@ -27,7 +27,8 @@
 // - runs the program from a few lines of perl (perl-base is in every Debian-family image) that write its raw wait
 //   status, because through timeout a program killed by a signal and one that exits 128+n look the same;
 // - answers, in stdout, ONE status line carrying a marker made for this call. Whatever else is in the call's stdout or
-//   stderr (a platform's message) is not read.
+//   stderr (a platform's message) is not read;
+// - exits 0 whatever the program did, so another exit code of the call is Archil's: it could not commit the writes.
 // Then the output files are read back with ranged GETs, up to the cap; the caller deletes all three files on every path
 // (archil.ts), and sweep() clears what a killed exec left.
 // A backend without streaming: onOutput gets each stream once, whole, when the line has ended.
@@ -173,6 +174,8 @@ export function execLine(job: ExecJob, mark: string): string {
     `w=-; [ -s "$d/status" ] && w=$(cat "$d/status")`,
     `echo "${mark} ran $c $t $w"`,
     `rm -rf -- "$d"`,
+    // Always 0, so an answer with another exit code is Archil's own word (archilExec), never this clean-up's.
+    `exit 0`,
   );
   return lines.join("\n");
 }
@@ -268,6 +271,12 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
   }
   switch (parsed.status) {
     case "ran": {
+      // The line itself ends with 0. Archil answers another code when it could not commit what the line wrote, the
+      // output files among them: the program ran, and its work may not be on the disk.
+      if (answer.exitCode !== 0) {
+        job.tell.log(providerErrorLine(job.tell.runId, "exec", "other", new Error(`exit ${answer.exitCode} after the line ended: ${describe(answer.stderr)}`), job.tell.secrets));
+        throw asOwnWords(new WorkspaceError("UNAVAILABLE", "the command ran, but the disk did not confirm that what it wrote was saved. Check its files before running it again.", { path }));
+      }
       const keys = spillKeys(job.spill, job.name);
       let out: Uint8Array;
       let err: Uint8Array;
