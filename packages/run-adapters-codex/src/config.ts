@@ -59,6 +59,8 @@ export const BUILTINS_OFF: Record<string, boolean> = {
   undo: false,
   // On by default since 0.176: the skills list Codex shows its model would lose every description.
   omit_skill_descriptions: false,
+  // On by default since 0.180: Codex would ask an outside address which of its features to switch on (app-server once it is signed in, its other commands without a sign-in too).
+  statsig_gates: false,
 };
 
 /**
@@ -74,7 +76,7 @@ export const BUILTINS_ON: Record<string, boolean> = {
   view_image: true,
 };
 
-/** The share of its window at which Codex 0.179 summarises a conversation by itself (`model_auto_compact_token_limit` unset). */
+/** The share of its window at which Codex 0.180 summarises a conversation by itself (`model_auto_compact_token_limit` unset). */
 export const CODEX_SUMMARY_SHARE = 0.9;
 
 /** `model_auto_compact_token_limit` for a window of `contextWindow` (the kernel's summariseAt): set where Codex's own point
@@ -126,7 +128,7 @@ export interface SubagentsOption {
   readonly maxThreads?: number;
 }
 
-/** What Codex 0.179 needs for its sub-agents to have the host's tools and to wake the parent they finish under. */
+/** What Codex 0.180 needs for its sub-agents to have the host's tools and to wake the parent they finish under. */
 const SUBAGENTS_ON = Object.freeze({ multi_agent_v2: true, multi_agent_v2_dynamic_tools: true, wake_on_agent_messages: true });
 
 export function codexConfig(options: CodexConfigOptions): Record<string, TomlValue> {

@@ -1,5 +1,5 @@
 {
-  "version": "0.179.0",
+  "version": "0.180.0",
   "requests": {
     "account/bedrock/checkGovCloudRequirements": [],
     "account/bedrock/discover": [],
@@ -17,6 +17,10 @@
     ],
     "account/login/start": [],
     "account/logout": [],
+    "account/organizationMessages/dismiss": [
+      "messageId",
+      "scopeId"
+    ],
     "account/rateLimitResetCredit/consume": [
       "creditId",
       "idempotencyKey"
@@ -99,6 +103,7 @@
     "config/mcpServer/reload": [],
     "config/read": [
       "cwd",
+      "excludeOrigins",
       "includeLayers"
     ],
     "config/value/write": [
@@ -127,8 +132,10 @@
       "enablement"
     ],
     "experimentalFeature/list": [
+      "compact",
       "cursor",
       "limit",
+      "names",
       "threadId"
     ],
     "externalAgentConfig/detect": [
@@ -163,6 +170,7 @@
       "classification",
       "extraLogFiles",
       "includeLogs",
+      "modelRequestShare",
       "reason",
       "tags",
       "threadId"
