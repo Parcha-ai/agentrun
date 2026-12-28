@@ -142,6 +142,7 @@ UNPINNED_REFUSAL = (
 CODEX_MCP_LIST_TIMEOUT = 15
 CLI_PROBE_TIMEOUT = 15
 _MAX_HOOK_FILE_BYTES = 2 * 1024 * 1024
+_MAX_HOOK_JSON_DEPTH = 128
 CODEX_MCP_REFUSAL = (
     "Remote turns on codex run read-only with your MCP servers turned off, and AgentRun could not list them ({reason}), "
     "so the turn did not run. To run it with your own settings, reconnect with: agentrun connect "
@@ -335,6 +336,15 @@ def _read_jsonc_file(path, *, label):
         raise ValueError(f"{label} could not be parsed") from None
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} is not a JSON object")
+    pending = [(parsed, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > _MAX_HOOK_JSON_DEPTH:
+            raise ValueError(f"{label} could not be parsed")
+        if isinstance(value, dict):
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
     return parsed
 
 

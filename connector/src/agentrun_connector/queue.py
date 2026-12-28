@@ -35,6 +35,7 @@ class Metadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
     activity: Activity
     harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
+    project_id: str | None = None
     display_name: str | None = None
     project_name: str | None = None
     cli_learning: dict | None = None
@@ -132,7 +133,7 @@ class Queue:
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (event.event_id, source_id, event.model_dump_json(exclude_none=True)))
         return sequence
 
-    def observe(self, source_id, candidate, collect_usage=False, collect_cost=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
+    def observe(self, source_id, candidate, collect_usage=False, collect_cost=False, collect_labels=False, collect_project_identity=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
         with self.db:
             # Acquire the writer lock before reading counters or native checkpoints.
             # A crash cannot commit a cursor while losing its queued usage deltas.
@@ -144,6 +145,8 @@ class Queue:
             retained = json.loads(previous_labels[0]) if (collect_labels and not candidate.native_id and
                         previous_labels and previous_labels[0]) else {}
             labels = {}
+            if collect_project_identity and getattr(candidate, 'project_id', None) not in (None, 'unknown'):
+                labels['project_id'] = candidate.project_id
             if collect_labels:
                 for field in ('display_name', 'project_name'):
                     value = label(getattr(candidate, field, None) or retained.get(field), project=field == 'project_name')
