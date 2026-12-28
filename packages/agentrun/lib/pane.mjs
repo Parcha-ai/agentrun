@@ -209,9 +209,9 @@ async function sendNext({ cli, target, io, name, what, runId, flags, content }) 
     if (run.pending && !endOf(run)) return;
     return call(cli, target, io, "POST", `${path}/messages`, { content }, { headers });
   };
-  // A run on another tool never opens here: said before the message starts a turn on it, not after.
+  // A run this command can't open: said before the message starts a turn on it, not after.
   const other = await otherTool({ cli, target, io, runId, name, flags });
-  if (other) throw cli.fail(1, `${say}: ${what} was not sent. ${other}`);
+  if (other !== undefined) throw cli.fail(1, `${say}: ${what} was not sent. ${other ?? `No terminal opens this run. Send it with agentrun runs message ${runId} --content TEXT.`}`);
   let posted = await post();
   const later = notYet(posted?.refused);
   if (later?.ms) {
@@ -1265,21 +1265,23 @@ const TERMINALS = {
  *  that tool, and its command. The server answers such a run as one that is missing, so it is read here, with the caller's
  *  own token. A run started as a pane names its tool itself, and only a Codex pane still opens. Any other run takes it from
  *  its agent, only while the agent is still at the run's own revision, and pi's only on a sandbox (the one computer its
- *  terminal opens on). Undefined (the plain line) for a run or an agent that token may not read, and for any other cause. */
+ *  terminal opens on). Null (the plain line, and no message goes to it: sendNext) for a run no command opens. Undefined
+ *  (the plain line) for a run or an agent that token may not read, and for any other cause. */
 async function otherTool({ cli, target, io, runId, name, flags, signal }) {
   const read = async (path) => (await call(cli, target, io, "GET", path, undefined, { signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) }).catch(() => undefined))?.answer;
   const run = await read(`/runs/${encodeURIComponent(runId)}`);
   let harness = run?.pane;
-  if (harness !== undefined && harness !== "codex") return undefined;
+  if (harness !== undefined && harness !== "codex") return null;
   if (harness === undefined) {
     if (typeof run?.agent_id !== "string" || typeof run.revision !== "string") return undefined;
     const agent = await read(`/agents/${encodeURIComponent(run.agent_id)}`);
     if (agent?.revision !== run.revision || agent.definition === null || typeof agent.definition !== "object") return undefined;
     harness = harnessOf(agent);
-    if (harness === "pi" && run.computer?.kind !== "sandbox") return undefined;
+    if (harness === "pi" && run.computer?.kind !== "sandbox") return run.computer ? null : undefined;
   }
   const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
-  if (!runs || runs.command === name) return undefined;
+  if (!runs) return null;
+  if (runs.command === name) return undefined;
   return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
 }
 
