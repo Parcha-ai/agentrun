@@ -367,6 +367,16 @@ export class ClaudeAttachHub implements AttachTap {
     this.last = 'turn';
   }
 
+  /** A late tool result looks like a new turn to the terminal. Restore rest only if no new turn has started. */
+  callsStopped(lines: readonly TranscriptLine[]): void {
+    const rested = this.last === 'result';
+    for (const line of lines) {
+      const message = lineMessage(line, () => undefined);
+      if (message) this.message(message);
+    }
+    if (rested) this.turnEnded();
+  }
+
   /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again, a turn that
    *  failed before its first message) get one of their own, as the CLI ends a turn: a TUI waits for one. It carries no
    *  error text of the host's. */

@@ -172,11 +172,17 @@ export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge,
  * answered as stopped, so the next turn's CLI starts past it and runs none (stoppedCalls). A WebSearch that never
  * started is one too; one that had is left to the CLI, which never runs it again.
  */
-export async function answerStoppedCalls(ctx: Pick<DriveContext, 'state'>, store: JournalSessionStore, child?: string): Promise<void> {
+export async function answerStoppedCalls(ctx: Pick<DriveContext, 'state'>, store: JournalSessionStore, child?: string): Promise<TranscriptLine[]> {
   const [calls, searches] = [danglingCalls(store.lines(child), child), danglingSearches(store.lines(child), child)];
   const answers = stoppedCalls(ctx, [...calls, ...unstartedCalls(ctx, searches)]);
-  for (const { call, outcome } of answers) store.extend(resultLine(store.lines(child), call, outcome, child), child);
-  if (answers.length > 0) await store.flush();
+  const lines: TranscriptLine[] = [];
+  for (const { call, outcome } of answers) {
+    const line = resultLine(store.lines(child), call, outcome, child);
+    store.extend(line, child);
+    lines.push(line);
+  }
+  if (lines.length > 0) await store.flush();
+  return lines;
 }
 
 /** The tool uses whose result the transcript holds, by id: what the model reads when the CLI loads it. A compaction
