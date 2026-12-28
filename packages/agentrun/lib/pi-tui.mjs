@@ -33,7 +33,7 @@ const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. 
 export function parkOf(answer) {
   if (answer?.idle_paused === true) return { park: "paused" };
   if (answer?.status === "completed") {
-    const text = typeof answer.result?.final_answer === "string" ? answer.result.final_answer : undefined;
+    const text = typeof answer.result?.final_answer === "string" ? inert(answer.result.final_answer) : undefined;
     return { park: "completed", notice: COMPLETED_NOTICE, ...(text ? { answer: text } : {}) };
   }
   if (answer?.pending?.kind === "question") {

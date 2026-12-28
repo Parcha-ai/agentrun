@@ -433,6 +433,16 @@ test("a web tool's JSON is cut again once parsed: its escapes (\\u001b, \\u0007)
   }
 });
 
+test("a completed run's last answer, read from the run, is drawn as a message of its history is", async () => {
+  const { parkOf } = await import("../lib/pi-tui.mjs");
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.frame({ history: [], open: false });
+  const parked = parkOf({ status: "completed", result: { final_answer: "last\x1b]0;made-up\x07 answer" } });
+  screen.pause(parked.park, parked);
+  const line = screen.ui.render(110).find((drawn) => drawn.includes("answer"));
+  assert.ok(line?.includes("last]0;made-up answer"), JSON.stringify(line));
+});
+
 test("the screen's own lines are drawn inert whoever passes the words: a line it says (an error, a warning, a note) and the link state in its footer", () => {
   const ESC = "\x1b";
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
