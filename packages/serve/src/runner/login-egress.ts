@@ -28,6 +28,10 @@ export function loginEgressOf(env: NodeJS.ProcessEnv, asked?: "required"): Login
 /** `access` as a server on `env` writes it on a run, at its start or its move to a newer sign-in: held where it is set so. */
 export const heldAccess = (access: ModelAccess, env: NodeJS.ProcessEnv): ModelAccess => (loginEgressOf(env).mode === "required" ? { ...access, egress: "required" } : access);
 
+/** Whether a runner may start Codex outside a jail for a run on `access` (its binary's check): not on a ChatGPT login whose
+ *  network the setting or the run holds. */
+export const codexStartsFree = (env: NodeJS.ProcessEnv, access: ModelAccess | undefined): boolean => access?.provider !== "chatgpt" || loginEgressOf(env, access.egress).mode === "off";
+
 export const missetEgress = (value: string): string => `${LOGIN_EGRESS_ENV} is ${JSON.stringify(value.slice(0, 80))}, which is neither off nor required`;
 
 /** What each login's CLI asks of the jail beside its port: a jail or a machine may hold one and not the other. */

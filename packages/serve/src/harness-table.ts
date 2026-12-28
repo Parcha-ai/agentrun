@@ -107,8 +107,10 @@ export interface HarnessEntry {
   pins?(): Promise<HarnessPins>;
   /** A runner's pass of its binary in the image's install at `root`, which the runner checked (runner/harness-look.ts),
    *  for a claim's own process to keep in place of its own check (AdapterNeeds.cliVouch); none where the runner can't
-   *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch; Codex's: codexVouch. */
-  vouch?(root: string): Promise<string | undefined>;
+   *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch; Codex's: codexVouch.
+   *  `how.start` false: for a claim whose Codex starts in its jail alone (runner/login-egress.ts codexStartsFree), so the
+   *  check starts none. */
+  vouch?(root: string, how?: { readonly start: boolean }): Promise<string | undefined>;
   /** A runner's look at the image's install of an owner-installed harness (agy's: harness-owned.ts ownedLook), for a
    *  claim's own process, which holds the install to it where it can't see owners (runner/harness-look.ts
    *  heldOwnedLook); none for a harness the image doesn't install for its owner. */
@@ -745,7 +747,7 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
     observesFirstModelRequest: true,
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-codex")),
     pins: async () => (await import("./adapters.js")).codexPins(),
-    vouch: async (root) => (await import("./adapters.js")).codexVouch(root),
+    vouch: async (root, how) => (await import("./adapters.js")).codexVouch(root, how),
   }),
   [openCodeFacts.id]: adapterEntry(openCodeFacts, async (env, needs) => (await import("./adapters.js")).opencodeOf(env, needs), {
     // Checked as OpenCode is handed them (servedSkills, opencodeOf's): one size check on what it gets.

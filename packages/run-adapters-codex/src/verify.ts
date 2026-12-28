@@ -122,13 +122,13 @@ const vouchable = (pins: CodexPins): boolean =>
  *  as the file it is, checkKey) when the check passed and the binary and its hosts are the same files after it as
  *  before. As claude-agent's claudeAgentCliVouch. Undefined where the check failed, a file changed during it, or the pins
  *  are not vouchable (no binary sha256, or a host unpinned or unchecked): there each process checks Codex itself. */
-export async function codexBinaryVouch(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins()): Promise<string | undefined> {
+export async function codexBinaryVouch(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins(), how: CodexCheck = {}): Promise<string | undefined> {
   if (!vouchable(pins)) return undefined;
   const at = located(found, pins);
   if (at instanceof Error) return undefined;
   const before = binaryIdentity(at.path, checkKey(at.path, pins));
   if (before === undefined) return undefined;
-  const result = await verifyCodexBinaryAsync(found, pins);
+  const result = await verifyCodexBinaryAsync(found, pins, how);
   return !(result instanceof Error) && binaryIdentity(at.path, checkKey(at.path, pins)) === before ? before : undefined;
 }
 

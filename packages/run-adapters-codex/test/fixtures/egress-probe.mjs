@@ -8,7 +8,7 @@ import { connect, createServer } from 'node:net';
 
 const { below, ...asked } = JSON.parse(process.argv[2]);
 if (below) {
-  spawn(process.execPath, [process.argv[1], JSON.stringify(asked)], { stdio: 'inherit' }).on('exit', (code) => process.exit(code ?? 1));
+  spawn(process.execPath, [import.meta.filename, JSON.stringify(asked)], { stdio: 'inherit' }).on('exit', (code) => process.exit(code ?? 1));
 } else {
   const { direct, udp, proxy, held } = asked;
   const word = (error) => error.code ?? error.message;

@@ -461,11 +461,12 @@ export async function codexPins(): Promise<HarnessPins> {
  *  code-mode hosts' against the pins, then `codex --version`, once while they stay the same files), for the claim's own
  *  process to keep (AdapterNeeds.cliVouch), as claudeCliVouch is claude-agent's. None where the install holds no binary
  *  at the pin, the check failed, or the platform's pins can't vouch (no sha256, or its code-mode host unpinned): that
- *  process checks Codex itself, and refuses one that fails in the words it always has. */
-export async function codexVouch(root: string, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<string | undefined> {
+ *  process checks Codex itself, and refuses one that fails in the words it always has. `how`: whether the check may start
+ *  Codex (no, for a claim whose Codex starts in its jail alone). */
+export async function codexVouch(root: string, how?: CodexCheck, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<string | undefined> {
   const codex = await load();
   const binary = codexBinaryIn(root, await codexPins());
-  return binary === undefined ? undefined : codex.codexBinaryVouch(binary);
+  return binary === undefined ? undefined : codex.codexBinaryVouch(binary, undefined, how);
 }
 
 /** Whether a harness that installs on first use (its entry's `installs`) is installed whole in the image or data; true

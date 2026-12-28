@@ -143,7 +143,8 @@ test('the pinned Codex, told to use another provider, reaches it without the jai
     void (async () => { for await (const _ of child.lines()); })().catch(() => {});
     // It ends once refused by a provider it reached; one it can't reach, it waits for.
     const waits = async () => { while (child.alive() && !/waiting for network/.test(child.stderrTail())) await sleep(50); };
-    await Promise.race([child.exited, waits(), sleep(60_000)]);
+    const late = new Promise((resolve) => setTimeout(resolve, 60_000).unref());
+    await Promise.race([child.exited, waits(), late]);
     child.kill('SIGKILL');
     await child.exited;
     return child.stderrTail();
@@ -244,7 +245,7 @@ for (const [why, make, words] of [
     assert.match(end.error, /^model_login_egress: /);
     assert.match(end.error, words);
     assert.deepEqual([existsSync(at.mark), seen.length], [false, 0]);
-    await at.run(undefined);
+    await at.run(null);
     assert.equal(existsSync(at.mark), true, 'positive control: without the hold it starts');
   });
 }
