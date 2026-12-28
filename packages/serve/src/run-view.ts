@@ -181,6 +181,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
     const question = use?.summary?.slice(ASKED.length) || "the agent asked you a question";
     const last = rows[end]!;
     const waiting: TimelineEvent = { ...row, ...(last.seq === undefined ? {} : { seq: last.seq }), id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
+    delete waiting.tool_result_cut;
     after.set(end, [...(after.get(end) ?? []), waiting]);
     if (use) calls.set(waiting, use);
   }
@@ -987,7 +988,7 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
  *  without the computer calls the call made, which are its own result row's alone, as a call that never waited has
  *  them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */

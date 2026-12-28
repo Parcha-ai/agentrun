@@ -133,7 +133,13 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
   // Step ids are local to a session. The visible record identifies calls across the run by call id.
   const starts = new Map<string, string>();
   const cuts = new Map<string, unknown>();
+  const nested = new Set<string>();
   for (const entry of entries) {
+    if (entry.kind === KINDS.callStart) {
+      // A script receives these results itself, including Codex calls with no slash in their id.
+      const call = entry.data as { parent?: string; callId?: string } | undefined;
+      if (call?.parent && call.callId) nested.add(call.callId);
+    }
     if (entry.kind !== KERNEL_RECORDS.start && entry.kind !== KERNEL_RECORDS.end) continue;
     const data = entry.data as { stepId?: string; name?: string; key?: string; status?: string; output?: unknown } | undefined;
     if (!data?.stepId) continue;
@@ -182,7 +188,7 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       // Any other cut off before it ended (a stop while it ran, a crash) carries its own: failed, and by no fault of its own.
       const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true } } : {};
       const callId = String(data.callId ?? "");
-      const lengths = !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
+      const lengths = !nested.has(callId) && !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
       return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: callId, content, ...(lengths ? { details: { agentrunResultCut: lengths } } : {}), ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
     }
     return entry;
@@ -583,7 +589,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
     // it did not make, and never silence about why nothing ran.
     if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
-    const last = kept[kept.length - 1]!;
+    const { tool_result_cut: _cut, ...last } = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }
   // Its model requests' and paid tool calls' parts, joined by the kernel's one rule (costWordsOf): a cut request at its
@@ -618,6 +624,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   if (at < 0) {
     delete base.origin;
     delete base.trigger;
+    delete base.tool_result_cut;
   }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
