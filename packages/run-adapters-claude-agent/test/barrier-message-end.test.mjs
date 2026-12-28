@@ -20,6 +20,7 @@ const scratch = () => mkdtempSync(join(ROOT, `t${n++}-`));
 
 /** The barrier's default wait. */
 const BARRIER_MS = 10_000;
+const OPEN_MS = 11 * 60_000;
 /** How far the fake clock moves at a time, and how long a turn may take on it. */
 const STEP_MS = 50;
 const LIMIT_MS = 120_000;
@@ -37,6 +38,7 @@ function fakeClock(onTimer) {
   const timers = new Map();
   const clock = {
     now: () => now,
+    pending: () => timers.size,
     setTimeout: (fn, ms) => {
       onTimer?.();
       const id = ++seq;
@@ -138,7 +140,10 @@ async function batchTurn(t, batch, { until, parent, cut, long } = {}) {
     turn.catch(() => {});
     while (!cut && !long && end === undefined && clock.now() < LIMIT_MS) await clock.advance(STEP_MS);
     await turn;
-    if (cut) await answered.promise;
+    if (cut) {
+      await answered.promise;
+      assert.equal(clock.pending(), 0, 'no transcript timer survived the turn');
+    }
     const turnEndedAt = clock.now();
     while (until && !until(logs) && clock.now() < LIMIT_MS) await clock.advance(STEP_MS);
     return { end, ran, events, logs, stopTakenAt, turnEndedAt, ended: ended.sort((a, b) => a.index - b.index) };
@@ -274,7 +279,6 @@ test("after its message's message_stop, a call's clock no longer restarts on its
   assert.deepEqual(await fresh, { ok: false, at: 1000 + 2 * BARRIER_MS + BARRIER_MS, error: `the transcript entry for tool call toolu_new did not reach the log within ${BARRIER_MS} ms` });
 });
 
-
 for (const parent of [null, 'toolu_child']) {
   test(`three long calls in one ${parent ? 'subagent' : 'main'} message survive 25 s of silence between blocks`, async (t) => {
     const { end, ended, ran, stopTakenAt } = await batchTurn(t, { n: 3, gapMs: 25_000 }, { parent, long: true });
@@ -307,7 +311,6 @@ test('a new message starts the ten seconds for a cut-off message in its stream',
   assert.deepEqual(await old, { ok: false, at: 15000, error: 'the transcript entry for tool call old did not reach the log within 10000 ms' });
 });
 
-const OPEN_MS = 11 * 60_000;
 test('a stalled open message bounds a refused answer at eleven minutes from its last event', async () => {
   const clock = fakeClock();
   const store = await storeOn(clock);
@@ -317,4 +320,21 @@ test('a stalled open message bounds a refused answer at eleven minutes from its 
   store.heard(streamEvent());
   await clock.advance(OPEN_MS);
   assert.deepEqual(await result, { ok: false, at: 25_000 + OPEN_MS, error: 'the transcript entry answering tool call refused did not reach the log within 660000 ms' });
+});
+
+test('ending a turn removes both waits and rejects late arrivals without starting a timer', async () => {
+  const clock = fakeClock();
+  const store = await storeOn(clock);
+  const turn = new AbortController();
+  store.heard(assistantCall('pending'));
+  const call = store.barrier('pending', BARRIER_MS, turn.signal);
+  const answer = store.resultBarrier('pending', BARRIER_MS, turn.signal);
+  assert.equal(clock.pending(), 2);
+  turn.abort();
+  assert.equal(clock.pending(), 0);
+  await assert.rejects(call, /turn ended/);
+  await assert.rejects(answer, /turn ended/);
+  await assert.rejects(store.barrier('late', BARRIER_MS, turn.signal), /turn ended/);
+  store.heard(streamEvent());
+  assert.equal(clock.pending(), 0);
 });
