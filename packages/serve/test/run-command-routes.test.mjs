@@ -172,7 +172,10 @@ async function visible(server, archived) {
     for (const query of ["", "?archived=true"]) {
       const bytes = await wire(server, "GET", list + query, 200);
       const shown = archived === Boolean(query);
-      assert.equal(digest(bytes), shown ? listed : empty, list + query);
+      // The row names its agent since; without that one field the page is what it was, byte for byte.
+      const page = bytes.toString(), name = ',"agent_name":"agent-saved"';
+      assert.equal(page.split(name).length - 1, shown ? 1 : 0, list + query);
+      assert.equal(digest(page.replace(name, "")), shown ? listed : empty, list + query);
       assert.deepEqual(JSON.parse(bytes).runs.map((run) => run.run_id), shown ? ["saved"] : [], list + query);
     }
   }
