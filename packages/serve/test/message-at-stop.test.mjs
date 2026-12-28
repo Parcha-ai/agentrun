@@ -36,12 +36,39 @@ after(closeOpenSessions);
 const RUN = "run-1";
 const WORDS = "Waiting-words-42";
 const SECOND = "Second-words-43";
+/** Fast runner polling so claim pickup, command delivery and quiet checks do not wait out the 1 s / 500 ms defaults. */
+const POLL = { pollMs: 50, commandPollMs: 50 };
+/** Lease kept on killed-runner rows; the test moves the store's clock past it instead of sleeping wall time. */
+const LOST_LEASE = { leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000 };
+/** Quiet windows that prove nothing more opens the run after it settles: 7 and 10 full runner poll cycles at POLL.pollMs. */
+const QUIET_MS = 350;
+const FAILED_QUIET_MS = 500;
 const until = async (done, what, ms = 60_000) => {
   for (const end = Date.now() + ms; ; await new Promise((resolve) => setTimeout(resolve, 25))) {
     const value = await done();
     if (value) return value;
     if (Date.now() > end) throw new Error(`not within ${ms} ms: ${typeof what === "function" ? what() : what}`);
   }
+};
+/** Wraps an inner loop factory so the test knows once `command()` has handled each row (`delivered`), and can poll its
+ *  live state (`onLive`) to observe pi's streamed text without a fixed sleep. */
+const watchLoop = (factory, { delivered, onLive } = {}) => (loopDeps) => {
+  const inner = factory(onLive ? { ...loopDeps, live: (read) => { onLive(read); loopDeps.live?.(read); } } : loopDeps);
+  return {
+    ...inner,
+    async command(command) {
+      const outcome = await inner.command(command);
+      delivered?.add(command.id);
+      return outcome;
+    },
+  };
+};
+/** Whether Codex's steer loop has placed each steer's submission id into its in-flight turn (`kernel.start` + `kernel.end`). */
+const codexPlaced = async (server, ids) => {
+  const { entries } = await journalRecords(server.readJournal(RUN), ctx);
+  const done = new Set(entries.filter((one) => one.kind === "kernel.end").map((one) => one.data?.stepId));
+  const placed = new Set(entries.filter((one) => one.kind === "kernel.start" && done.has(one.data?.stepId)).flatMap((one) => one.data?.placed ?? []));
+  return ids.every((id) => placed.has(id));
 };
 const frames = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 /** The name the program offers the host's read tool under. */
@@ -141,7 +168,28 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
     computerForClaim: async () => ({ release: async () => {} }),
   });
-  const startOne = (name, store) => runners.push(startRunner({ store, name, leaseMs: lost ? 10_000 : 30_000, renewEveryMs: lost ? 1_000 : 5_000, stopMarginMs: lost ? 2_000 : 5_000, createLoop: createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => program.spec(given, run, depsOn(store), claim)) : undefined) }) }));
+  const delivered = new Set();
+  let readLive;
+  let streamed = "";
+  const specOf = async (given, run, store, claim) => {
+    const spec = await program.spec(given, run, depsOn(store), claim);
+    if (kind !== "cancel") return spec;
+    return {
+      ...spec,
+      adapter: {
+        ...spec.adapter,
+        open: (sessionSpec, io) => spec.adapter.open(sessionSpec, {
+          ...io,
+          onEvent: (event) => {
+            io.onEvent(event);
+            if (event.type === "text" && typeof event.delta === "string") streamed += event.delta;
+          },
+        }),
+      },
+    };
+  };
+  const lease = lost ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
+  const startOne = (name, store) => runners.push(startRunner({ store, name, ...POLL, ...lease, createLoop: createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => specOf(given, run, store, claim)), { delivered, onLive: (read) => (readLive = read) }) : undefined) }) }));
   startOne("runner-a", opened.runners[0]);
   const state = async () => JSON.stringify([await server.runs.get(RUN), llm.seen.length]);
   let last = "";
@@ -149,11 +197,19 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   const settled = async (since = 0) => until(async () => { const now = await server.runs.get(RUN); last = await state(); return now.runner === null && ((capped && now.state === "parked") || (["ended", "failed", "stopped"].includes(now.state) && (now.endedAt ?? 0) > since)) && now; }, () => `the run settles: ${last}`);
   await requests(1);
   const waiting = await server.command(RUN, { kind: "steer", body: { text: capped ? `${WORDS} ${"x".repeat(300_000)}` : WORDS, message_id: "m-waiting", ...(alone ? { reopens: false } : {}), ...EVENTS[event] } });
+  const waitIds = [waiting.id];
+  const steerIds = EVENTS[event]?.answers === false ? [] : ["m-waiting"];
   if (samePass) await sendCommand(server, RUN, { kind });
-  if (second) await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", ...(alone ? { reopens: false } : {}) } });
+  if (second) {
+    waitIds.push((await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", ...(alone ? { reopens: false } : {}) } })).id);
+    steerIds.push("m-second");
+  }
   await server.flush?.();
-  // The runner has read the row, and the program has it where it takes one mid-turn (the capped row's long one takes longer).
-  if (!samePass) await new Promise((resolve) => setTimeout(resolve, capped ? 7_000 : 2_000));
+  // The runner has read the row, and the program has it where it takes one mid-turn (Codex's steer loop places it asynchronously).
+  if (!samePass) {
+    await until(() => waitIds.every((id) => delivered.has(id)), "the waiting message reached the runner");
+    if (harness === "codex" && steerIds.length > 0) await until(() => codexPlaced(server, steerIds), "Codex placed the waiting message");
+  }
   // What the run's own figures count: the requests booked with a usage, and those cut before one.
   const booked = async () => (({ requests = 0, unmetered = 0 } = {}) => ({ requests, unmetered }))((await server.runs.get(RUN)).metrics ?? undefined);
   const isTaken = async () => (await server.commands(RUN, 0)).find((one) => one.id === waiting.id).takenAt !== null;
@@ -166,10 +222,11 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     // Claude Code writes its own record of the message a moment after the request that holds it is out.
     await until(isTaken, "the row of a message the model has says taken");
     // A cancel before the answer's first word names the message (message-at-cancel.test.mjs): here the words are read first.
-    if (kind === "cancel") await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (kind === "cancel") await until(() => streamed.includes("Half") || Boolean(readLive?.()?.partial?.text?.includes("Half")), "the answer's first word reached the runner");
   }
   if (lost) {
     runners[0].kill();
+    opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
     startOne("runner-b", opened.runners[1]);
     const end = await settled();
     const last = llm.seen.at(-1);
@@ -190,7 +247,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     llm.go();
     // A message that opens the run again by itself has its turn after the failed one.
     await settled();
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await new Promise((resolve) => setTimeout(resolve, FAILED_QUIET_MS));
     const end = await settled();
     watching = false;
     await watch;
@@ -206,7 +263,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   await settled();
   llm.answerAll();
   // A message that opens the run again by itself has its turn first.
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  await new Promise((resolve) => setTimeout(resolve, QUIET_MS));
   const stopped = await settled();
   const byItself = llm.seen.length - before;
   assert.notEqual(stopped.state, "failed", `the Stop left the run open to a message: ${JSON.stringify([stopped, (await server.commands(RUN, 0)).map((one) => [one.kind, one.takenAt !== null, one.refused])])}`);
@@ -278,24 +335,28 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: PROGRAMS[harness].model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
   await server.flush?.();
   let lostLast = 0;
+  const delivered = new Set();
   const startOne = (n) => {
     const store = opened.runners[n];
     const at = CUTS[cut[n]];
     const lose = () => {
-      lostLast = Date.now();
+      lostLast = opened.now();
       runners[n].kill();
-      if (gap && n === 0) void send(SECOND, "m-gap");
-      startOne(n + 1);
+      const ready = gap && n === 0 ? send(SECOND, "m-gap").then(() => server.flush?.()) : Promise.resolve();
+      void ready.then(() => {
+        opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
+        startOne(n + 1);
+      });
     };
     const deps = {
       env: { ...PROGRAMS[harness].env(llm.url), [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
       routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
       computerForClaim: async () => (made++, { release: async () => void released++ }),
     };
-    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => PROGRAMS[harness].spec(given, run, deps, claim)) : undefined) });
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => PROGRAMS[harness].spec(given, run, deps, claim)), { delivered }) : undefined) });
     // The journal the loop itself writes: the runner hands it over.
     const createLoop = (given) => loop(at ? { ...given, journal: (claim) => lostAt(given.journal(claim), at.cuts, lose, at.written) } : given);
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop }));
   };
   startOne(0);
   // At rest: ended, and with nothing that opens it again by itself.
@@ -305,17 +366,22 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
       const now = await server.runs.get(RUN);
       const rests = now.runner === null && ["ended", "failed", "stopped"].includes(now.state) && (now.endedAt ?? 0) > since && runners.length === cut.length + 1;
       quiet = rests ? quiet || Date.now() : 0;
-      return rests && Date.now() - quiet > 1_500 && now;
+      return rests && Date.now() - quiet > QUIET_MS && now;
     }, "the run rests", 40_000 * (cut.length + 1));
   };
   await until(() => llm.seen.length >= 1, "the turn's request");
   const send = (text, id, more = {}) => server.command(RUN, { kind: "steer", body: { text, message_id: id, ...more } });
   if (message !== "none") {
-    await send(WORDS, "m-waiting", message === "alone" ? { reopens: false } : {});
-    for (let n = 1; n <= more; n++) await send(`Also this, ${n}.`, `m-more-${n}`);
+    const waitIds = [(await send(WORDS, "m-waiting", message === "alone" ? { reopens: false } : {})).id];
+    const steerIds = ["m-waiting"];
+    for (let n = 1; n <= more; n++) {
+      waitIds.push((await send(`Also this, ${n}.`, `m-more-${n}`)).id);
+      steerIds.push(`m-more-${n}`);
+    }
     await server.flush?.();
-    // The runner has read the row, and pi has it queued.
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    // The runner has read the row, and the program has it queued.
+    await until(() => waitIds.every((id) => delivered.has(id)), "the waiting message reached the runner");
+    if (harness === "codex") await until(() => codexPlaced(server, steerIds), "Codex placed the waiting message");
   }
   if (ends === "stop" || ends === "cancel") await sendCommand(server, RUN, { kind: ends });
   if (behind) await send(SECOND, "m-second");
@@ -446,6 +512,7 @@ async function wokenPlay(t, { lost, fails }) {
   await server.flush?.();
   let stale = true;
   let armed = false;
+  const delivered = new Set();
   const startOne = (n) => {
     const store = opened.runners[n];
     const deps = {
@@ -453,20 +520,21 @@ async function wokenPlay(t, { lost, fails }) {
       routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
       computerForClaim: async () => ({ release: async () => {} }),
     };
-    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? watchLoop(createAdapterLoop(async (claim, run) => {
       const spec = await PROGRAMS.pi.spec(given, run, deps, claim);
       return { ...spec, runCap: { ...spec.runCap, async turnBudget() {
         if (stale) throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
         return { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
       } } };
-    }) : undefined) });
+    }), { delivered }) : undefined) });
     const lose = () => {
       runners[n].kill();
+      opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
       startOne(n + 1);
     };
     const cuts = (writes) => armed && (lost === "end" ? CUTS.end.cuts(writes) : writes.some((one) => one.type === "submission" && String(one.value?.requestId ?? "").startsWith("agentrun:command:")));
     const createLoop = (given) => loop(lost && n === 0 ? { ...given, journal: (claim) => lostAt(given.journal(claim), cuts, lose) } : given);
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop }));
   };
   startOne(0);
   const parked = await until(async () => { const now = await server.runs.get(RUN); return now.state === "parked" && now.runner === null && now; }, "the run pauses for fresh usage", 60_000);
@@ -477,10 +545,10 @@ async function wokenPlay(t, { lost, fails }) {
   await server.flush?.();
   if (fails) {
     await until(() => llm.seen.length >= 1, "the woken turn's request");
-    await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", reopens: false } });
+    const waiting = await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", reopens: false } });
     await server.flush?.();
     // The runner has read the row, and pi has it queued.
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    await until(() => delivered.has(waiting.id), "the waiting message reached the runner");
     llm.go();
   }
   let last;
