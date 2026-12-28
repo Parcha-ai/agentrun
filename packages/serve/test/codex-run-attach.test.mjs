@@ -122,6 +122,17 @@ test("a regular Codex-harness run (no pane) attaches through the route with no e
   assert.deepEqual(await outcome(dial("run-a")), { status: 101, reply: "hello" });
 });
 
+test("the attach route forwards the wake header only on a deliberate attach", async (t) => {
+  const { running, dial } = await routeServer(t);
+  const { session } = await running("run-a", "coder");
+  const seen = [];
+  session.on("connection", (_, req) => seen.push(req.headers["agentrun-wake"]));
+  for (const extra of [{ "agentrun-wake": "1" }, {}]) {
+    assert.deepEqual(await outcome(dial("run-a", { extra })), { status: 101, reply: "hello" });
+  }
+  assert.deepEqual(seen, ["1", undefined]);
+});
+
 test("a caller without the run's message rights is refused: another workspace (as a missing run), and on an open-egress run any caller but the server's token", async (t) => {
   const { running, dial } = await routeServer(t);
   await running("run-a", "coder");
@@ -232,9 +243,9 @@ async function echoFront(t, more = {}) {
   return { front, joins: () => joins };
 }
 
-function dialFront(t, front, bearer) {
+function dialFront(t, front, bearer, extra = {}) {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: bearer === undefined ? {} : { authorization: `Bearer ${bearer}` } });
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: bearer === undefined ? {} : { authorization: `Bearer ${bearer}`, ...extra } });
     t.after(() => ws.terminate());
     ws.once("open", () => resolve({ status: 101, ws }));
     ws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
@@ -1543,6 +1554,27 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   await again.close();
 });
 
+for (const wake of [false, true]) test(`three reconnects count only a deliberate attach (${wake ? "wake on the second" : "all automatic"})`, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let busy = false;
+  const { front } = await echoFront(t, { idleMs: 2_000, alive: () => busy });
+  let { ws } = await dialFront(t, front, front.token);
+  front.used();
+  const due = Date.now() + (wake ? 4_000 : 2_000);
+  for (let i = 1; i <= 3; i++) {
+    ws.close();
+    await once(ws, "close");
+    t.mock.timers.tick(1_000);
+    ({ ws } = await dialFront(t, front, front.token, wake && i === 2 ? { "agentrun-wake": "1" } : {}));
+    assert.equal(front.idle(), Date.now() >= due, `dial ${i}`);
+  }
+  assert.equal(front.idle(due - 1), false);
+  assert.equal(front.idle(due), true);
+  busy = true;
+  assert.equal(front.held(due + 1_000), true);
+  assert.equal(front.idle(due + 1_000), false);
+});
+
 test("a background command still running holds the run past the grace, up to its own bound; with none, the grace alone", async (t) => {
   let alive = true;
   const { front } = await echoFront(t, { graceMs: 100, backgroundMs: 600, alive: () => alive });
@@ -1860,6 +1892,22 @@ for (const returns of [true, false]) test(`a held message run taken over ${retur
   } else {
     await follow(api, id, ["completed"], { deadlineMs: 10_000 });
   }
+});
+
+test("a replacement claim keeps the held run's original idle deadline", { timeout: 90_000 }, async (t) => {
+  const bound = 8_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: takeoverGrace });
+  const { id } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  const start = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, bound * 0.7));
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+  await pausedSoon(server, id);
+  assert.ok((await server.store.runs.get(id)).epoch > 2);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.5, `paused after ${elapsed} ms`);
 });
 
 test("a never attached message run taken over after its turn completes without grace", { timeout: 90_000 }, async (t) => {
