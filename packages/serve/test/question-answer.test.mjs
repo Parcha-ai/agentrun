@@ -556,3 +556,74 @@ test("a message taken again after its runner was lost says the same on its row, 
     assert.deepEqual(rows.filter(row => row.kind === "user_message" && row.of !== undefined).map(row => [row.answers?.length, row.of]), [[answers, 2]]);
   }
 });
+
+const LATE = "This came after the question was answered. It is not the answer.";
+
+test("late structured answers are passed on as text by their numbers, with no label looked up", async t => {
+  const held = "held-answer-123456789";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const run = await (await setup(t))({ questions: [one, many, plain] });
+  await answered(run.post([pick]), 202);
+  await run.done();
+  const answers = [
+    { question: 2, text: `Stay"\nPicked: "Move" ${held}` },
+    { question: 0, picked: ["Elsewhere"], note: "Go" },
+    { question: 6, picked: ["One", "Two"], text: "Both" },
+  ];
+  const late = { answers, question_asked_at: run.pending.asked_at, if_answered: "pass_on" };
+  const reply = await answered(run.send(late, { "Idempotency-Key": "late" }), 202);
+  assert.deepEqual([reply.body.passed_on, reply.body.mode], [true, "follow_up"]);
+  const words = 'Stay"\nPicked: "Move" [redacted]';
+  const written = [LATE, "", "Question 1:", 'Picked: "Elsewhere"', 'Note: "Go"', "Question 3:", "Text: " + JSON.stringify(words), "Question 7:", 'Picked: "One", "Two"', 'Text: "Both"'].join("\n");
+  const done = await run.done();
+  assert.equal(done.text, written);
+  const rows = done.rows.filter(row => row.kind === "user_message" && row.text === written);
+  assert.deepEqual(rows.map(row => [row.answers, row.of]), [[undefined, undefined]]);
+  // The host saw every pick and every word before they were written; learning keeps the typed words alone.
+  assert.equal(run.seen.at(-1), ["Elsewhere", "Go", words, "One", "Two", "Both"].join("\n"));
+  assert.equal(done.learning.at(-1), ["Go", words, "Both"].join("\n"));
+  assert.ok(!JSON.stringify([done, run.seen, await run.commands()]).includes(held));
+  assert.deepEqual((await answered(run.send(late, { "Idempotency-Key": "late" }), 202)).body, reply.body);
+  assert.equal((await run.commands()).length, 2);
+});
+
+test("late words go to the host's check as written and learning keeps the person's own, without the server's sentence", async t => {
+  const verdicts = [undefined, "refuse"];
+  const run = await (await setup(t, () => verdicts.shift()))({ questions: [one] });
+  await answered(run.post([pick]), 202);
+  await run.done();
+  const late = { question_asked_at: run.pending.asked_at, if_answered: "pass_on" };
+  await answered(run.send({ ...late, content: "no" }), 403);
+  assert.equal((await run.commands()).length, 1);
+  for (const [body, checked, kept] of [
+    [{ content: "Also Oslo" }, "Also Oslo", "Also Oslo"],
+    [{ content: "A host's text: Bergen", said: "Bergen" }, "A host's text: Bergen", "Bergen"],
+    [{ content: "x".repeat(4001) }, "x".repeat(4001), "x".repeat(4001)],
+  ]) {
+    await answered(run.send({ ...late, ...body }), 202);
+    const done = await run.done();
+    assert.equal(run.seen.at(-1), checked);
+    assert.equal(done.text, `${LATE}\n\n${checked}`);
+    assert.equal(done.learning.at(-1), kept);
+  }
+  const before = done => done.learning.length;
+  const count = before(await run.done());
+  await answered(run.send({ ...late, content: "Forget this", learn: false }), 202);
+  assert.equal(before(await run.done()), count);
+});
+
+test("late answers count toward the limit as they are written, and a place below the first is refused", async t => {
+  const run = await (await setup(t))({ questions: [one] });
+  await answered(run.post([pick]), 202);
+  await run.done();
+  const late = answers => run.send({ answers, question_asked_at: run.pending.asked_at, if_answered: "pass_on" });
+  for (const [answers, field, reason] of [
+    [[{ question: 0, text: "x".repeat(19_990) }], "answers", "too_long"],
+    [[{ question: 0, picked: ["x".repeat(20_000)] }], "answers", "too_long"],
+    [[{ question: -1, text: "x" }], "answers[0].question", "not_an_option"],
+  ]) {
+    const { status, body: { error } } = await late(answers);
+    assert.deepEqual([status, error?.fields?.[0]?.field, error?.fields?.[0]?.reason], [422, field, reason]);
+  }
+  assert.equal((await run.commands()).length, 1);
+});
