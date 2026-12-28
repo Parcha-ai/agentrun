@@ -184,11 +184,13 @@ const versionOf = (command: string, env: Record<string, string>, signal?: AbortS
     execFile(command, ['--version'], { env, timeout: MAKE_MS, ...(signal ? { signal } : {}) }, (error, stdout) => resolve(error ? undefined : String(stdout).trim()));
   });
 
+export const STATE_SEED_ARGS = ['app-server', '--stdio'] as const;
+
 /** app-server started in `env`'s CODEX_HOME until it answers `initialize`, then its input ended and its exit waited on
  *  (killed after EXIT_MS, or at once when `signal` aborts). Resolves with why it failed, or undefined. */
 async function initializeOnce(command: string, env: Record<string, string>, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
   if (signal?.aborted) return 'stopped before it started';
-  const child = spawn(command, ['app-server', '--stdio'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], ...(signal ? { signal, killSignal: 'SIGKILL' as const } : {}) });
+  const child = spawn(command, STATE_SEED_ARGS, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], ...(signal ? { signal, killSignal: 'SIGKILL' as const } : {}) });
   const exited = new Promise<number | null>((resolve) => {
     child.once('error', () => resolve(null));
     child.once('close', (code) => resolve(code));
