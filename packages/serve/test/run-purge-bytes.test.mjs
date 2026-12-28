@@ -238,25 +238,19 @@ test("a purge that fails part way through its transaction purges nothing and lea
   const store = await storeWithRun(dir, word);
   t.after(() => store.close());
   // The purge's last write (its purge time) fails, after its run's content was deleted in the same transaction.
-  const raw = (sql) => {
-    const db = new DatabaseSync(join(dir, "store.sqlite"), { timeout: 5_000 });
-    try {
-      return db.prepare(sql).all();
-    } finally {
-      db.close();
-    }
-  };
-  const launches = () => raw("SELECT count(*) AS n FROM run_launch WHERE run_id = 'run-1'")[0].n;
-  raw("CREATE TRIGGER purge_fails BEFORE UPDATE OF purged_at ON runs WHEN NEW.purged_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'the purge failed part way'); END");
+  const db = await raw(join(dir, "store.sqlite"));
+  t.after(() => db.close());
+  const launches = async () => (await db.get("SELECT count(*) AS n FROM run_launch WHERE run_id = 'run-1'")).n;
+  await db.exec("CREATE TRIGGER purge_fails BEFORE UPDATE OF purged_at ON runs WHEN NEW.purged_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'the purge failed part way'); END");
   await assert.rejects(store.runs.purge("run-1", KEPT), /the purge failed part way/, "the purge fails part way");
   const marker = join(dir, "store.sqlite.scrub");
   assert.equal((await store.runs.get("run-1")).purgedAt, null, "nothing was purged");
-  assert.equal(launches(), 1, "its launch is there: the transaction rolled back");
+  assert.equal(await launches(), 1, "its launch is there: the transaction rolled back");
   assert.equal(existsSync(marker), false, "a purge that committed nothing leaves no marker");
-  raw("DROP TRIGGER purge_fails");
+  await db.exec("DROP TRIGGER purge_fails");
   await store.runs.purge("run-1", KEPT);
   assert.notEqual((await store.runs.get("run-1")).purgedAt, null, "the retry's purge committed");
-  assert.equal(launches(), 0, "its launch is gone");
+  assert.equal(await launches(), 0, "its launch is gone");
   assert.equal(existsSync(marker), false, "its checkpoint truncated the log, and the marker it wrote is gone");
   assert.deepEqual(holding(dir, word), [], "no store file holds the sentinel");
 });

@@ -4,24 +4,30 @@
 // and of two claimers at once exactly one wins. Times are epoch ms.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Fenced } from "../dist/store/store.js";
 import { folderSyncFailedOf } from "../dist/run-view.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { sqliteOnly } from "./store-target.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 
 /** Another process's write holding the store's writer lock until the clock has moved `ms`; it lets go then. */
-function holdWriter(file, clock, ms) {
-  const other = new DatabaseSync(file);
-  other.exec("BEGIN IMMEDIATE");
-  setTimeout(() => {
-    clock.now += ms;
-    other.exec("COMMIT");
-    other.close();
-  }, 200);
+async function behindWriter(file, clock, ms, work) {
+  const other = await raw(file);
+  try {
+    await other.exec("BEGIN IMMEDIATE");
+    const release = async () => {
+      await delay(200);
+      clock.now += ms;
+      await other.exec("COMMIT");
+    };
+    const [result] = await Promise.all([work(), release()]);
+    return result;
+  } finally {
+    await other.close();
+  }
 }
 
 test("a released claim writes nothing more: after release, its journal commit, run update, take and retry are each Fenced and the store is as the release left it", async (t) => {
@@ -46,13 +52,11 @@ test("a released claim writes nothing more: after release, its journal commit, r
 test("a claim and a renew that wait for the writer lock run their lease from when they hold it, never come back expired", sqliteOnly("the store file's one writer lock"), async (t) => {
   const { store, clock, file } = await storeOn(t);
   await queued(store);
-  holdWriter(file, clock, 5_000);
   // A lease that outlives the wait: a renew whose lease ran out while it waited is refused (store-claim-lease).
-  const claim = await store.claim("run-1", "runner-a", { leaseMs: 10_000 });
+  const claim = await behindWriter(file, clock, 5_000, () => store.claim("run-1", "runner-a", { leaseMs: 10_000 }));
   assert.equal(claim?.until, clock.now + 10_000, "the lease starts once the claim holds the lock");
   assert.equal((await store.runs.get("run-1")).claimedUntil, clock.now + 10_000);
-  holdWriter(file, clock, 5_000);
-  const renewed = await store.renew(claim, { leaseMs: 10_000 });
+  const renewed = await behindWriter(file, clock, 5_000, () => store.renew(claim, { leaseMs: 10_000 }));
   assert.equal(renewed.until, clock.now + 10_000, "and so does a renew's");
   assert.equal((await store.runs.get("run-1")).claimedUntil, clock.now + 10_000);
 });
