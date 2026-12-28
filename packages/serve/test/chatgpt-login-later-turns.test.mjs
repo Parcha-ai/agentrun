@@ -14,6 +14,7 @@ import { WebSocket } from "ws";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { CHATGPT_LOGIN_FLOOR, MODEL_LOGIN_FLOOR } from "../dist/runner/presence.js";
+import { loginTurnReadable } from "../dist/settings-wake.js";
 import { call, clientOwnerSession, serve } from "./support.mjs";
 import { evidence } from "./turn-evidence.mjs";
 
@@ -165,4 +166,13 @@ test("a tool setting that answers a waiting call wakes no run on a ChatGPT login
   await at.runner(CHATGPT_LOGIN_FLOOR);
   await set("allow");
   assert.notEqual((await at.kept("run-1")).wakeAt, null, "woken once each runner can read it");
+});
+
+test("while the runners can't be read, a tool setting wakes no run on a ChatGPT login, and the read's failure stops no other run's wake", async () => {
+  const model_access = { kind: "host_login", connection_id: "conn-0001", generation: 1 };
+  const store = {
+    runs: { launch: async (id) => ({ body: id === "keyed" ? {} : { model_access: { ...model_access, provider: id } } }) },
+    runners: { live: async () => { throw new Error("the store is away"); } },
+  };
+  assert.deepEqual([await loginTurnReadable(store, "chatgpt"), await loginTurnReadable(store, "claude"), await loginTurnReadable(store, "keyed")], [false, true, true]);
 });
