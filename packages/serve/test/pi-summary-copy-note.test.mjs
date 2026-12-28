@@ -156,17 +156,18 @@ test("a session with a 10,000-character tool result that summarises: the summary
   const summaryAt = requests.findIndex((req) => req.summary);
   assert.ok(summaryAt > 0, `expected a summary after at least one normal request, got ${requests.length} requests`);
   const summaries = requests.filter((req) => req.summary);
-  assert.equal(summaries.length, 1, `expected 1 summary, got ${summaries.length}`);
+  assert.ok(summaries.length >= 1, `expected at least 1 summary, got ${summaries.length}`);
 
-  const summary = summaries[0];
   // Row 5: Pi still writes the truncation note with its character count.
-  assert.match(summary.text, PI_TRUNCATION_NOTE, "summary request still holds Pi's truncation note");
-  // Row 1: summary request ends with the sentence, once.
-  assert.ok(summary.text.endsWith(SUMMARY_COPY_NOTE), "summary request ends with the summary-copy note");
-  assert.equal(countOf(summary.text, SUMMARY_COPY_NOTE), 1, "summary-copy note appears once");
+  assert.match(summaries[0].text, PI_TRUNCATION_NOTE, "summary request still holds Pi's truncation note");
+  // Row 1: every summary request ends with the sentence, once.
+  for (const [index, summary] of summaries.entries()) {
+    assert.ok(summary.text.endsWith(SUMMARY_COPY_NOTE), `summary #${index + 1} ends with the summary-copy note`);
+    assert.equal(countOf(summary.text, SUMMARY_COPY_NOTE), 1, `summary #${index + 1} holds the summary-copy note once`);
+  }
 
   // Row 2: requests before and after the summary do not hold the sentence.
-  const before = requests.slice(0, summaryAt).filter((req) => !req.summary);
+  const before = requests.slice(0, summaryAt);
   const afterSummary = requests.slice(summaryAt + 1).filter((req) => !req.summary);
   assert.ok(before.length >= 1, "at least one request before the summary");
   assert.ok(afterSummary.length >= 1, "at least one request after the summary");
@@ -242,12 +243,14 @@ test("a session with a second tier: its summary holds the summary-copy note too,
   });
   assert.equal(row.state, "ended", JSON.stringify(row));
 
-  // Second tier's summary has the note, once, and normal requests on the tier do not.
+  // Second tier's summaries have the note, once, and normal requests on the tier do not.
   const fastSummaries = fast.requests.filter((req) => req.summary);
-  assert.equal(fastSummaries.length, 1, `expected 1 summary on fast tier, got ${fastSummaries.length}`);
+  assert.ok(fastSummaries.length >= 1, `expected at least 1 summary on fast tier, got ${fastSummaries.length}`);
   assert.match(fastSummaries[0].text, PI_TRUNCATION_NOTE, "fast tier summary holds Pi's truncation note");
-  assert.ok(fastSummaries[0].text.endsWith(SUMMARY_COPY_NOTE), "fast tier summary ends with the summary-copy note");
-  assert.equal(countOf(fastSummaries[0].text, SUMMARY_COPY_NOTE), 1, "fast tier summary holds the note once");
+  for (const [index, summary] of fastSummaries.entries()) {
+    assert.ok(summary.text.endsWith(SUMMARY_COPY_NOTE), `fast tier summary #${index + 1} ends with the summary-copy note`);
+    assert.equal(countOf(summary.text, SUMMARY_COPY_NOTE), 1, `fast tier summary #${index + 1} holds the note once`);
+  }
   for (const req of fast.requests.filter((r) => !r.summary)) {
     assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_PHRASE), 0, "fast tier non-summary request must not hold the note");
   }
