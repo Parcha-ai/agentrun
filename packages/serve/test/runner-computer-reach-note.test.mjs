@@ -141,13 +141,13 @@ for (const [what, boxAllow, network, note] of [
   ["no network (box_allow none)", "none", "none", NONE],
   ["an allow list (box_allow)", ["pypi.org", "files.pythonhosted.org"], { allow: ["pypi.org", "files.pythonhosted.org"] }, LISTED],
 ]) {
-  test(`a sandbox the run gives ${what}: the spec asks it, the model's first request carries the reach note once, in its words, and the timeline shows it once`, { timeout: 120_000 }, async (t) => {
+  test(`a sandbox the run gives ${what}: the spec asks it, every request of the model's carries the reach note once, in its words, and the timeline shows it once`, { timeout: 120_000 }, async (t) => {
     const one = await sandboxRun(t, { script: [WRITE, { say: "done" }], boxAllow });
     const row = await rests(one, ["ended"]);
     assert.equal(row.state, "ended", JSON.stringify(row));
     assert.deepEqual(one.docker.specs[0]?.network, network, "the sandbox was made with it");
     assert.equal(one.requests.length, 2, "a write, then the answer");
-    assert.deepEqual(count(one.requests), [1, 0], "the first request carries it, the next does not");
+    assert.deepEqual(count(one.requests), [1, 1], "each request carries it once");
     assert.equal(JSON.stringify(one.requests[0]).match(NOTES)[0], note, "in its exact words");
     assert.deepEqual(await reachRows(one), [rowOf(note)], "one row of the server's, labelled once");
   });
@@ -184,7 +184,7 @@ test("the reach note is told once a run: the claim that resumes it after a park 
   }, "the run ends");
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.ok(one.requests.length > before, "the resume asked the model");
-  assert.equal(count(one.requests).reduce((a, b) => a + b, 0), 1, `the reach note once in the whole run: ${JSON.stringify(count(one.requests))}`);
+  assert.deepEqual(count(one.requests), one.requests.map(() => 1), "the conversation holds it once, before the park and after");
   assert.deepEqual(await reachRows(one), [rowOf(NONE)], "its row once");
 });
 

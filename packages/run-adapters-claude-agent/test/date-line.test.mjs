@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
@@ -188,4 +189,32 @@ test('a message the person begins with "Today is ... (UTC)." on the first day is
   const later = await attachClient(session);
   assert.deepEqual(userTexts(later.frames[0].history), [typed], 'a terminal joining afterwards reads the person\'s own sentence whole');
   assert.deepEqual(proc.users, [typed]);
+});
+
+test('a server\'s note on the new day\'s message: the model gets the note, the day and the words; a joined terminal sees the words', async (t) => {
+  const store = memorySessionStore();
+  const dir = mkdtempSync(join(ROOT, 'note-'));
+  const clock = { now: new Date('2026-11-11T09:00:00Z') };
+  const proc = await processOn(t, clock, dir, undefined, { attach: true });
+  let due = [];
+  const hostNotes = { due: () => due, told: async (said) => void (due = due.filter((one) => !said.includes(one))) };
+  const session = await proc.adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {}, hostNotes });
+  t.after(() => session.close());
+
+  await session.send('first');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const live = await attachClient(session);
+  clock.now = new Date('2026-11-12T00:00:05Z');
+  due = ['AgentRun server note: your computer was replaced.'];
+  await session.send('second');
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  const lines = journalRecords(foldSession(spec.key, await store.read(spec.key)), 'claude').map((record) => record.data).filter((line) => line?.type === 'user');
+  assert.deepEqual(lines.at(-1).message.content, [
+    { type: 'text', text: '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>' },
+    { type: 'text', text: 'Today is Thursday 12 November 2026 (UTC).\n\nsecond' },
+  ], 'the model has the note, the day and the words');
+  assert.deepEqual(userTexts(live.frames.slice(1).map((f) => f.message)), ['second'], 'live');
+  const later = await attachClient(session);
+  assert.deepEqual(userTexts(later.frames[0].history), ['first', 'second'], 'joining afterwards');
 });

@@ -18,9 +18,9 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, withdrawnSince } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { Drive, DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
-import { askGate, clip, contextNote, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { askGate, clip, contextNote, HOST_NOTE, hostNoteEntry, hostNoteText, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 export { contextNote, NOTE_BYTES, NOTE_CUT, NOTE_INPUT_CHARS, NOTE_RESULT_CHARS, NOTE_UNFINISHED } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
@@ -196,6 +196,8 @@ const endHeld = () => {
 const OWN_FIND_TRIES = 10;
 
 export interface AcpHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   recipe: AcpRecipe;
   /** The kernel's tools: exactly the host's. */
   tools: HostTool[];
@@ -457,6 +459,14 @@ function copyBehind(state: SessionState, last: string): boolean {
   const opened = journalRecords<{ sessionId?: unknown }>(state, SESSION_STREAM).find((r) => r.data?.sessionId === last);
   const sent = journalRecords(state, PROMPT_STREAM).filter((r) => (since === undefined || r.at <= since) && r.batch > (opened?.batch ?? -1)).at(-1);
   return sent !== undefined && !journalRecords(state, STATE_STREAM).some((r) => r.batch > sent.batch);
+}
+
+/** The host's notes that no turn since ended completed with, by the records: a prompt that was stopped, refused or cut off
+ *  may be missing from the agent's history, so the next one says them again, whichever process sends it. */
+function unheardNotes(state: SessionState): string[] {
+  const entries = transcriptOf(state).map((record) => record.data);
+  const since = entries.findLastIndex((entry) => entry?.type === "turn" && entry.status === "completed");
+  return entries.slice(since + 1).flatMap((entry) => (entry?.type === "message" && entry.role === "user" && entry.synthetic === HOST_NOTE ? [entry.text] : []));
 }
 
 /** The ACP harness. `control` is told of each drive call's stop hook while it runs. */
@@ -1566,8 +1576,15 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       agent.told = undefined;
       const carries = agent.note === "owed";
       if (carries) agent.note = "sent";
+      // The host's notes, blocks of their own before the message, with those an earlier prompt may not have left in the
+      // agent's history (a new session is given them with the conversation so far: contextNote). The records hold them from here.
+      const words = options.hostNotes?.due() ?? [];
+      const again = carries ? [] : unheardNotes(ctx.state());
+      for (const said of words) journal.message(hostNoteEntry(said));
       await journal.flush();
-      const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...body].map((text) => ({ type: "text", text }));
+      if (words.length) await options.hostNotes!.told(words);
+      const notes = [...new Set([...again, ...words])].map(hostNoteText);
+      const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...notes, ...body].map((text) => ({ type: "text", text }));
       let ended!: () => void;
       const turn: Turn = { final: "", kept: "", stop: new AbortController(), answered: [], ended: new Promise<void>((resolve) => (ended = resolve)) };
       cur.turn = turn;
