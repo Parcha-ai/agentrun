@@ -14,7 +14,8 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
-import { AgentDoc, AssistantEntry, CompactionTask, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { AgentDoc, AssistantEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
@@ -659,6 +660,31 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           if (usd === undefined) return;
           const cost = (message.usage as { cost?: Record<string, unknown> } | undefined)?.cost;
           if (cost) cost.total = usd;
+        },
+        // One summary at a time: when a background summary is still on its way and the next request after this tool
+        // round would pass the reserve line, wait for it before pi asks for a blocking second one.
+        afterTools: async (assistant, results, api, hookContext: Context) => {
+          const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+          const pending = live?.compactions?.filter((compaction) => !compaction.blocking) ?? [];
+          if (pending.length === 0) return undefined;
+          const agent = await api.agent(hookContext);
+          const contextWindow = agent?.model
+            ? (api.models.getModel(agent.model.provider, agent.model.modelId)?.contextWindow ?? windowOf(agent.model))
+            : windowOf(undefined);
+          if (!contextWindow || contextWindow <= 0) return undefined;
+          const reserveTokens = agent?.compaction?.reserveTokens ?? DEFAULT_COMPACTION_POLICY.reserveTokens;
+          const assistantEntry = await api.entry(assistant, hookContext);
+          const [assistantMessage] = assistantEntry?.model ?? [];
+          if (!assistantMessage) return undefined;
+          const { inputTokens, outputTokens } = turnFactsOf(assistantMessage as never);
+          let nextTokens = inputTokens === undefined ? estimateMessageTokens(assistantMessage as never) : inputTokens + (outputTokens ?? 0);
+          for (const id of results) {
+            const entry = await api.entry(id, hookContext);
+            for (const message of entry?.model ?? []) nextTokens += estimateMessageTokens(message as never);
+          }
+          if (nextTokens <= contextWindow - reserveTokens) return undefined;
+          for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
+          return undefined;
         },
         onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
       }),

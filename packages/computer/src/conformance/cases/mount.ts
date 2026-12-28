@@ -23,7 +23,7 @@ import { syncingClient } from "../../mount-archil.js";
 import { type ComputerClient, type FileEntry, MAX_LIST_DEPTH, MAX_OUTPUT_BYTES } from "../../protocol.js";
 import type { ComputerRef, ComputerSpec } from "../../provider.js";
 import { ok, type Result } from "../../result.js";
-import { type FolderMeta, FolderSync, SYNC_MAX_ENTRIES, type SyncSink } from "../../sync-folder.js";
+import { type FolderMeta, FolderSync, SYNC_MAX_BYTES, type SyncSink } from "../../sync-folder.js";
 import type { TarEntry } from "../../tar.js";
 import type { Case, CaseContext, RunFolder } from "../types.js";
 import { assertIsolated, assertRootRunsClosed } from "./isolation.js";
@@ -415,17 +415,17 @@ const syncDelete = mount(
 	{ needs: SYNC_NEEDS },
 );
 
-/** "a cap refuses": a folder grown past SYNC_MAX_ENTRIES fails the call that grew it, kind limit, in words naming the cap,
- *  and nothing past the cap reaches the copy. */
+/** "a cap refuses": a folder grown past SYNC_MAX_BYTES (one file with no data on disk) fails the call that grew it, kind limit,
+ *  in words naming the cap, and nothing past the cap reaches the copy. */
 const syncCap = mount(
 	"sync-cap",
 	async (t) => {
 		const { copy, client } = await synced(t, "mount-sync-cap");
-		const grown = await client.call("exec.run", { argv: ["sh", "-c", `mkdir many && cd many && seq 1 ${SYNC_MAX_ENTRIES} | xargs touch`], cwd: WORKSPACE, timeoutMs: 120_000 });
-		t.assert(!grown.ok, `exec.run that made ${SYNC_MAX_ENTRIES + 1} entries answered as if the folder were synced`);
+		const grown = await client.call("exec.run", { argv: ["dd", "if=/dev/null", "of=big.bin", "bs=1", "count=0", `seek=${SYNC_MAX_BYTES + 1}`], cwd: WORKSPACE, timeoutMs: 120_000 });
+		t.assert(!grown.ok, `exec.run that made a file of ${SYNC_MAX_BYTES + 1} bytes answered as if the folder were synced`);
 		if (grown.ok) return;
 		t.equal(grown.error.code, "limit", `the failure's code (${grown.error.message})`);
-		t.equal(grown.error.message, `exec.run ran, but the run's folder could not be made durable: the run's folder holds more than ${SYNC_MAX_ENTRIES} entries, the most a synced folder holds`, "the failure's words");
+		t.equal(grown.error.message, `exec.run ran, but the run's folder could not be made durable: the run's folder holds ${SYNC_MAX_BYTES + 1} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`, "the failure's words");
 		t.deepEqual(copy.writes, [], "what reached the runner's copy");
 	},
 	{ needs: SYNC_NEEDS, timeoutMs: 600_000 },

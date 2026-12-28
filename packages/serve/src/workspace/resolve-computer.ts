@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -411,10 +411,11 @@ export type StartedComputer = {
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
   readonly sync?: () => Promise<Result<void>>;
-  /** A synced folder's final sync, made once, before the run's end or park is written (runner/final-sync.ts, the spec's
-   *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
-   *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
-  readonly final?: () => Promise<Result<void>>;
+  /** The folder's final sync, made before the run's end or park is written (runner/final-sync.ts, the spec's
+   *  beforeRelease, under the live claim). A synced folder's delta: made once, its answer the same to every caller, and the
+   *  release makes none after it and says nothing of it (its caller said what it answered). An Archil mount's own save, at
+   *  the run's end alone (`how.last`). Absent: neither. */
+  readonly final?: (how?: SyncHow) => Promise<Result<void>>;
   /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
    *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
   readonly copy?: () => Promise<Result<void>>;
@@ -890,9 +891,21 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // (recordMetaOnDisk): a listing through the computer pays a round trip to Archil per entry. A park that keeps
         // the computer still lists through it, since the computer holds the folder.
         const record = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own));
+        // Its last save at the run's end, made before the end is written, so one that failed is said on the run as a
+        // synced folder's is; once more where it failed, unless nobody waits for it any more (copyLeft): the release's
+        // own save comes next then. A park makes none: the computer it keeps holds the folder, and one let go is saved
+        // by its release (archilRelease). A save answers once and tells nothing of how far it is, so it counts as moving
+        // until then.
+        const saved = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : archilSync(launched.own ?? own)());
+        let last: Promise<Result<void>> | undefined;
+        let left = false;
+        let looks = 0;
         return {
           computer,
           sync: record,
+          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved()))) : last ?? { ok: true, value: undefined }),
+          copyLeft: () => void (left = true),
+          moves: () => (looks += 1),
           async release() {
             if (metaOnDisk) {
               const made = !(await unmade());

@@ -397,6 +397,8 @@ test("each sync of a synced folder is said: the call that asked it, the entries 
   const failing = client.call("process.start", { argv: ["true"] });
   await until(() => gates.length === 1, "the failing sync runs");
   gates.shift()();
+  await until(() => gates.length === 1, "it is made once more");
+  gates.shift()();
   await failing;
   fails = false;
   const final = sync();

@@ -123,7 +123,9 @@ function readLoop(calls) {
     const body = JSON.parse(String(init.body));
     requests.push(body);
     const base = { id: `chatcmpl_${requests.length}`, created: 0, model: body.model, object: "chat.completion.chunk" };
-    const usage = { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 };
+    // Pi trusts the reported input when it decides on a summary, so report what the request holds.
+    const sent = Math.ceil(JSON.stringify([body.messages, body.tools]).length / 3.5);
+    const usage = { prompt_tokens: sent, completion_tokens: 2, total_tokens: sent + 2 };
     if (!body.tools?.length || served >= calls) {
       const text = body.tools?.length ? "Done." : "Summary: the file was read in parts.";
       return sse([{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage }]);

@@ -996,3 +996,90 @@ for (const [name, content, message] of [
     assert.deepEqual(open.calls, [['interrupt']]);
   });
 }
+
+// The CLI names a message it takes by `command_lifecycle`, and stamps its own ids on a turn's first answer alone: the hub
+// names a client's message on the next answer, under the id the client gave it, so its TUI draws it there.
+const PROGRAM = 'a uuid of the program\'s';
+const asked = (submission) => ({ type: 'user', message: { role: 'user', content: 'words' }, parent_tool_use_id: null, uuid: uuidFrom(submission), session_id: 's' });
+const send = (hub, submission, carried = [submission]) => hub.message(asked(submission), submission, carried);
+const lifecycle = (hub, state, submission) => hub.message({ type: 'command_lifecycle', state, command_uuid: uuidFrom(submission), uuid: `l-${state}-${submission}`, session_id: 's' });
+const answer = (hub, uuid, parent = null) => hub.message({ type: 'assistant', uuid, parent_tool_use_id: parent, session_id: 's', message: { role: 'assistant', content: [{ type: 'text', text: uuid }] }, user_message_uuid: PROGRAM, user_message_uuids: [PROGRAM] });
+const answers = (one) => one.frames.slice(1).map((f) => f.message).filter((m) => m.type === 'assistant').map((m) => [m.uuid, m.user_message_uuid, m.user_message_uuids]);
+const unnamed = (uuid) => [uuid, undefined, undefined];
+const [A, B, C, D] = [1, 2, 3, 4].map((n) => `0d6a9a4e-1c1b-4c55-9a39-2f4b54b0b00${n}`);
+async function joined() {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  return { hub, one };
+}
+
+test('a message taken in the middle of a turn is named by the next answer alone, under the client\'s id', async () => {
+  const { hub, one } = await joined();
+  send(hub, A);
+  lifecycle(hub, 'started', A);
+  answer(hub, 'a1');
+  send(hub, B);
+  lifecycle(hub, 'queued', B);
+  answer(hub, 'a2');
+  lifecycle(hub, 'started', B);
+  answer(hub, 'a3');
+  answer(hub, 'a4');
+  assert.deepEqual(answers(one), [['a1', A, [A]], unnamed('a2'), ['a3', B, [B]], unnamed('a4')]);
+  hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  const sent = one.frames.length;
+  lifecycle(hub, 'started', C);
+  lifecycle(hub, 'completed', B);
+  hub.turnEnded();
+  assert.equal(one.frames.length, sent, 'no lifecycle frame reaches a client, and none opens a turn again');
+  assert.ok(one.frames.slice(1).every((f) => f.message.type !== 'command_lifecycle'));
+});
+
+test('two messages taken before one answer are both named, in order; so is each submission one message carries', async () => {
+  const { hub, one } = await joined();
+  send(hub, A);
+  send(hub, B);
+  lifecycle(hub, 'started', A);
+  lifecycle(hub, 'started', B);
+  answer(hub, 'a1');
+  send(hub, C, [C, D]);
+  lifecycle(hub, 'started', C);
+  answer(hub, 'a2');
+  // A console's id is no UUID: the message is known by its own uuid, and by the client's submission it also carries.
+  send(hub, 'console-1', ['console-1', A]);
+  lifecycle(hub, 'started', 'console-1');
+  answer(hub, 'a3');
+  assert.deepEqual(answers(one), [['a1', B, [A, B]], ['a2', D, [C, D]], ['a3', A, [uuidFrom('console-1'), A]]]);
+});
+
+test('a cancelled message and the runner\'s own are named nowhere', async () => {
+  const { hub, one } = await joined();
+  send(hub, A);
+  lifecycle(hub, 'cancelled', A);
+  lifecycle(hub, 'started', A);
+  for (const own of ['note:', 'agentrun:continue']) {
+    send(hub, own, []);
+    lifecycle(hub, 'started', own);
+  }
+  answer(hub, 'a1');
+  assert.deepEqual(answers(one), [unnamed('a1')]);
+});
+
+test('the pinned CLI\'s recorded output: its first answer names the client\'s id, never the program\'s', async () => {
+  const { hub, one } = await joined();
+  const sent = SDK.find((m) => m.type === 'command_lifecycle').command_uuid;
+  hub.message({ ...asked(A), uuid: sent }, A, [A]);
+  for (const message of SDK) hub.message(message);
+  const got = answers(one).map(([, ...names]) => names);
+  assert.deepEqual(got, [[A, [A]], [undefined, undefined], [undefined, undefined]]);
+});
+
+test('a sub-agent\'s message before the answer takes no name away', async () => {
+  const { hub, one } = await joined();
+  send(hub, A);
+  lifecycle(hub, 'started', A);
+  answer(hub, 'sub', 'toolu_agent');
+  answer(hub, 'a1');
+  assert.deepEqual(answers(one), [['a1', A, [A]]]);
+});

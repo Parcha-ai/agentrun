@@ -260,7 +260,8 @@ export const CLAUDE = {
     // Stopped while it started (a cancel still out): no TUI, and no launch folder. From here to the TUI's start nothing
     // waits, so no signal comes between; one that lands meanwhile goes to the TUI (startingSignals' handlers stay till off).
     if (starting && !starting.go()) return await starting.stopping;
-    // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited.
+    // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited: what it wrote in
+    // its working folder (an /export) is copied to this one first, and the folder stays when a copy fails.
     const launch = claudeLaunch(shim, { env });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
@@ -310,7 +311,12 @@ export const CLAUDE = {
     attaching.abort();
     signals.off();
     shim.close();
-    launch.cleanup();
+    const kept = launch.keep(".");
+    if (!kept.left.length) launch.cleanup();
+    const sayKept = () => {
+      if (kept.saved.length) io.stderr.write(`  Saved in this folder: ${kept.saved.map((name) => printable(name)).join(", ")}\n`);
+      if (kept.left.length) io.stderr.write(`  Not saved in this folder, still at: ${kept.left.map((path) => printable(path)).join(", ")}\n`);
+    };
     if (unstarted) {
       await ownRun?.("its terminal never started");
       return 1;
@@ -347,13 +353,16 @@ export const CLAUDE = {
     }
     if (ended) {
       io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, runId, targetFlags(values))}\n`);
+      sayKept();
       return 0;
     }
     if (closed) {
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
+      sayKept();
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+    sayKept();
     return left || code === 0 ? 0 : 1;
   },
 };

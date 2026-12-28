@@ -122,6 +122,8 @@ public struct FilesListParams: Sendable, Codable, Equatable {
 	public var path: String
 	public var depth: Int?
 	public var offset: Int?
+	/// The Linux daemon's way to page; refused here, so a caller pages by offset.
+	public var after: String?
 }
 
 public struct FilesListResult: Sendable, Codable, Equatable {

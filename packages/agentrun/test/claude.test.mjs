@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
+import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
@@ -23,13 +24,14 @@ const until = async (check, ms = 30_000) => {
   for (const end = Date.now() + ms; !check(); await sleep(50)) if (Date.now() > end) throw new Error("timed out");
 };
 const quiet = { stderr: { write: () => true } };
+const times = (text, words) => text.split(words).length - 1;
 
 /** A claude that says its version (2.1.355, or what a `<itself>.version` file says) and writes, beside itself, the names
  *  of the env it was given for that (`<itself>.ran`); or writes what
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
  *  prints the resume hint Claude Code prints and writes there again a moment before it exits. With FAKE_SENDS too,
- *  FAKE_LEAVES leaves once the message is sent. */
+ *  FAKE_LEAVES leaves once the message is sent. FAKE_WRITES: a file of that name written into its working folder first. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
@@ -47,6 +49,7 @@ if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
 else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => (writeSync(1, "Resume this session with:\\nclaude --cloud " + args[1] + "\\n"), setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300)));
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
+if (process.env.FAKE_WRITES) writeFileSync(process.env.FAKE_WRITES, "the talk\\n");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 // Left as the TUI leaves a session: said to the shim through the proxy, and the program goes on (to its agents screen).
@@ -142,7 +145,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
     // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
@@ -166,7 +169,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (sockets.forEach((socket) => socket.destroy()), seen.stalled.forEach((res) => res.destroy()), server.closeAllConnections(), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, turn: (next) => void (status = next), send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
 }
 
 /** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
@@ -184,7 +187,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.creates, [{ agent: "coder", body: { input: { content: "" }, max_cost_usd: 2 } }], "a regular run: no pane, its first turn the TUI's first message");
   assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the shim's socket");
-  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/claude", authorization: `Bearer ${TOKEN}` });
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/claude", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
   const tui = saw();
   assert.deepEqual(tui.args, ["--cloud", "session_run_7"]);
   assert.deepEqual([tui.env.AGENTRUN_API_KEY, tui.env.ANTHROPIC_API_KEY], [undefined, undefined]);
@@ -200,6 +203,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
+  assert.doesNotMatch(out.err, /saved in this folder/i, "nothing saved, nothing said of it");
 
   const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(again.code, 0, again.err);
@@ -229,6 +233,58 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
   assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
   assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
+});
+
+/** setUp with a start folder of its own, and `agentrun claude` run there, its program writing talk.txt. */
+function exporting(name) {
+  const set = setUp(name);
+  const start = join(set.dir, "start");
+  mkdirSync(start);
+  const run = (base, args = ["--agent", "coder"], more = {}) => cli({ ...set.env, FAKE_WRITES: "talk.txt", ...more }, ["claude", ...args, "--base-url", base, "--claude", set.claude], { cwd: start });
+  return { ...set, start, run };
+}
+
+test("a file the program wrote into its working folder is in the folder the person started in, and the words name it at each end: left, run ended, connection closed", { timeout: 60_000 }, async (t) => {
+  for (const [name, options, args, code] of [
+    ["left", {}, undefined, 0],
+    ["ended", { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" }, undefined, 0],
+    ["closed", { closeWith: { code: 1009, reason: "", afterMs: 300 } }, ["--run", "run-7"], 1],
+  ]) {
+    const { dir, start, run, env, saw } = exporting(`claude-export-${name}`);
+    // Closed from outside, the program stays till then, having written its file before it says it is up.
+    const { base } = await standIn(t, options.closeWith ? { ...options, closeWith: { ...options.closeWith, once: env.SAW } } : options);
+    const out = await run(base, args, options.closeWith ? { FAKE_STAY_MS: "30000" } : {});
+    assert.equal(out.code, code, out.err);
+    assert.equal(readFileSync(join(start, "talk.txt"), "utf8"), "the talk\n", name);
+    assert.deepEqual(readdirSync(start), ["talk.txt"], name);
+    assert.ok(out.err.endsWith("\n  Saved in this folder: talk.txt\n"), out.err);
+    assert.ok(saw().cwd !== start && !existsSync(saw().cwd), "the program's folder is its own, and gone");
+    assert.deepEqual(readdirSync(join(dir, "tmp")), [], name);
+  }
+});
+
+test("a file of the person's is never written over: the saved one takes the next name", { timeout: 60_000 }, async (t) => {
+  const { start, run } = exporting("claude-export-taken");
+  const { base } = await standIn(t);
+  writeFileSync(join(start, "talk.txt"), "mine\n");
+  const out = await run(base);
+  assert.equal(out.code, 0, out.err);
+  assert.equal(readFileSync(join(start, "talk.txt"), "utf8"), "mine\n");
+  assert.equal(readFileSync(join(start, "talk-2.txt"), "utf8"), "the talk\n");
+  assert.match(out.err, /^ {2}Saved in this folder: talk-2\.txt$/m);
+});
+
+test("a start folder that takes no writes: the launch folder stays, and the words say where the file is", { timeout: 60_000, skip: (process.getuid?.() === 0 || process.platform === "win32") && "needs a folder this user cannot write" }, async (t) => {
+  const { start, run, saw } = exporting("claude-export-readonly");
+  const { base } = await standIn(t);
+  chmodSync(start, 0o500);
+  t.after(() => chmodSync(start, 0o700));
+  const out = await run(base);
+  assert.equal(out.code, 0, out.err);
+  const kept = join(saw().cwd, "talk.txt");
+  assert.ok(out.err.endsWith(`\n  Not saved in this folder, still at: ${kept}\n`), out.err);
+  assert.equal(readFileSync(kept, "utf8"), "the talk\n");
+  assert.doesNotMatch(out.err, /Saved in this folder:/);
 });
 
 test("left while its program goes on (Claude Code's own agents screen, whose sessions no run has): the TUI is ended, and the CLI says how to come back", { timeout: 60_000 }, async (t) => {
@@ -347,6 +403,80 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   const told = await cli(env, ["claude", "--agent", "coder", "--base-url", capped.base, "--claude", claude], { cwd: dir });
   assert.match(told.err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
   assert.deepEqual([told.code, capped.seen.cancels], [1, 0], told.err);
+});
+
+/** `env` with a clock of the command's own, which `on(ms)` moves forward: its ten minutes pass in a row. */
+function clock(dir, env) {
+  const ahead = join(dir, "ahead");
+  const preload = join(dir, "clock.mjs");
+  writeFileSync(ahead, "0");
+  writeFileSync(preload, `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
+  let moved = 0;
+  return { env: { ...env, NODE_OPTIONS: `--import=${preload}` }, on: (ms) => writeFileSync(ahead, String((moved += ms))) };
+}
+
+/** `count` more reads of the run, the command's clock moved `ms` on before each. */
+async function readOn(seen, time, ms, count = 1) {
+  for (let n = 0; n < count; n++) {
+    const from = seen.reads.length;
+    time.on(ms);
+    await until(() => seen.reads.length > from);
+  }
+}
+
+test("a --run that asks a question before it has a session: the question and how to answer it are said once, and the terminal opens once it goes on", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-asks");
+  // As long as the question is, the command that answers it is said whole.
+  const question = `Which branch${" of the two".repeat(30)}?`;
+  const answers = Array(10_000).fill(404);
+  const { seen, base, turn } = await standIn(t, { answers, first: { status: "input_required", pending: { kind: "question", question: `\u001b[2J${question}\u200b` } } });
+  const time = clock(dir, env);
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 10_000, 3);
+  turn("working");
+  await readOn(seen, time, 10_000);
+  answers.length = 0;
+  const out = await running;
+  assert.equal(out.code, 0, out.err);
+  const said = `agentrun claude: the run asks: [2J${question.slice(0, 297)} To answer: agentrun runs message run-7 --content TEXT --base-url ${base}\n`;
+  assert.equal(times(out.err, said), 1, out.err);
+  assert.equal(times(out.err, "the run asks"), 1, out.err);
+  assert.ok(saw().args.length, "the TUI started");
+});
+
+test("a --run that waits for an approval before it has a session: said once, with the tool's name", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-approval");
+  const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "approval", tool: "bash" } } });
+  const time = clock(dir, env);
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 10_000, 3);
+  turn("cancelled");
+  time.on(10_000);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(times(out.err, "agentrun claude: the run waits for your approval of bash in the console\n"), 1, out.err);
+  assert.match(out.err, /Run run-7 has ended \(cancelled\)/);
+});
+
+test("the ten minutes don't run while the run waits for a person, and start anew once it goes on", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-long-wait");
+  const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "question", question: "Which branch?" } } });
+  const time = clock(dir, env);
+  let ended = false;
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir }).finally(() => (ended = true));
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 11 * 60_000, 3);
+  assert.equal(ended, false, "given up while it waits for a person");
+  turn("working");
+  await readOn(seen, time, 10_000);
+  await readOn(seen, time, 9 * 60_000);
+  assert.equal(ended, false, "nine minutes after it went on");
+  time.on(2 * 60_000);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /Run run-7's Claude Code session did not come up in 10 minutes \(is the pane experiment on for this server\?\)\./);
 });
 
 test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {
