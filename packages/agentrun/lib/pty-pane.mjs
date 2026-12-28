@@ -12,6 +12,7 @@
 // Measured as it runs, said with `stats` at the end: the round trip of a ping each PING_MS (the network and the server's
 // proxy, this machine to the runner and back), the time from the socket's open to the screen's first frame, and the
 // bytes each way.
+import { CLI_USER_AGENT } from "./own.mjs";
 
 /** The wire's version, as the host says it (pty-host.ts PTY_WIRE). */
 export const PTY_WIRE = 1;
@@ -262,7 +263,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
 
   const open = () =>
     new Promise((resolve) => {
-      const ws = new WebSocketImpl(url, { headers: { authorization: `Bearer ${token}` } });
+      const ws = new WebSocketImpl(url, { headers: { authorization: `Bearer ${token}`, "user-agent": CLI_USER_AGENT } });
       opening = ws;
       const settle = (value) => {
         if (opening === ws) opening = undefined;

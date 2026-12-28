@@ -655,6 +655,23 @@ test("the person left the session: `closed` says so once the TUI has said it and
   assert.deepEqual(how, { left: true });
 });
 
+test("the launch keeps what was written in its working folder: each file copied whole, never over one already there", async (t) => {
+  const { shim } = await shimOf(t);
+  const to = mkdtempSync(join(tmpdir(), "agentrun-claude-kept-"));
+  t.after(() => rmSync(to, { recursive: true, force: true }));
+  const launch = claudeLaunch(shim);
+  t.after(launch.cleanup);
+  assert.deepEqual(launch.keep(to), { saved: [], left: [] });
+  for (const name of ["talk.txt", "notes", ".env"]) writeFileSync(join(launch.cwd, name), `new ${name}`);
+  for (const name of ["talk.txt", "talk-2.txt", "notes"]) writeFileSync(join(to, name), "mine");
+  const { saved, left } = launch.keep(to);
+  assert.deepEqual([saved.sort(), left], [[".env", "notes-2", "talk-3.txt"], []]);
+  assert.deepEqual(["talk.txt", "talk-2.txt", "notes", "talk-3.txt", "notes-2", ".env"].map((name) => readFileSync(join(to, name), "utf8")), ["mine", "mine", "mine", "new talk.txt", "new notes", "new .env"]);
+  // A folder that takes no copy (here, none at all): each file is left, by its path.
+  const none = launch.keep(join(to, "gone"));
+  assert.deepEqual([none.saved, none.left.sort()], [[], [".env", "notes", "talk.txt"].map((name) => join(launch.cwd, name)).sort()]);
+});
+
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
   const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token", Anthropic_Api_Key: "fake", Bun_Options: "--preload /x.ts", agentrun_token: "ar-token" };
@@ -1355,4 +1372,38 @@ test("a message with a picture where the run takes words alone: refused in words
   assert.notEqual(refused.status, 200);
   assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
   assert.deepEqual(run.posts, []);
+});
+
+test("/compact, /mcp and /agents at a question are refused without sending, and the answer typed next goes in once", async (t) => {
+  const { run, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  for (const [i, words] of ["/compact", "/compact keep the plan", "/mcp", "/agents"].entries()) {
+    const refused = await type(`typed-${i + 1}`, words);
+    assert.notEqual(refused.status, 200);
+    assert.match(refused.body, /does nothing here\. Nothing was sent/);
+  }
+  assert.deepEqual(run.posts, []);
+  assert.equal((await type("typed-5", "green")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "green", key: "typed-5" }]);
+});
+
+test("/compact after a run ended is refused without sending, and the message typed next goes in once", async (t) => {
+  const { run, shim, type } = await sessionLost(t, { ended: "completed" });
+  run.leave();
+  await until(() => shim.paused);
+  const refused = await type("typed-1", "/compact");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /does nothing here\. Nothing was sent/);
+  assert.deepEqual(run.posts, []);
+  assert.equal((await type("typed-2", "go on")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "go on", key: "typed-2" }]);
+});
+
+test("'/agents is the folder' at a question goes in as the answer", async (t) => {
+  const { run, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  assert.equal((await type("typed-1", "/agents is the folder")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "/agents is the folder", key: "typed-1" }]);
 });

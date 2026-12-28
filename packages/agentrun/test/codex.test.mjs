@@ -15,6 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, longCache, scratch as scratchOf } from "./support.mjs";
 import { startingSignals } from "../lib/codex.mjs";
+import { CLI_USER_AGENT } from "../lib/own.mjs";
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
 function scratch(name, codexConfig) {
@@ -40,7 +41,7 @@ if (args[0] === "--version") {
   process.exit(0);
 }
 const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
-const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nAuthorization: Bearer nope\\r\\nOrigin: http://x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nAuthorization: Bearer nope\\r\\nOrigin: http://x\\r\\nUser-Agent: a-tui/1\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
 let got = "";
 c.on("data", (d) => {
   got += d.toString("latin1");
@@ -124,7 +125,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   });
   server.on("upgrade", (req, socket) => {
     socket.on("error", () => {}); // a client killed at any moment resets its connection; that must not end this process
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, agent: req.headers["user-agent"], ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     // `slowOncePaused`: every attach after the pause not up yet (404), as one no runner has room for.
@@ -246,7 +247,8 @@ test("agentrun codex --agent: a regular run started (no pane, no input), the TUI
   assert.match(tui.config ?? "", /^approval_policy = "never"\nsandbox_mode = "danger-full-access"$/m, "the session's permissions in the TUI's config, never as flags");
   assert.match(tui.config ?? "", /\[analytics\]\nenabled = false/);
   const relayed = seen.upgrades.at(-1);
-  assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined }, "the CLI's token in place of the TUI's, no Origin");
+  assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined, agent: CLI_USER_AGENT }, "the CLI's token and name in place of the TUI's, no Origin");
+  assert.ok(seen.upgrades.every((upgrade) => upgrade.agent === CLI_USER_AGENT), "each connection names the CLI, the wait's own too");
   assert.ok(seen.probes >= 3, "it waited for the session");
   assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
   assert.ok(out.err.includes(`agentrun codex: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun codex --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
@@ -816,6 +818,33 @@ test("--run on a run that stopped with no session (its first client's wait lapse
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /Run run-7 has ended \(stopped\): it has no Codex session to attach to\./);
   assert.ok(seen.probes <= 2, `${seen.probes} probes`);
+});
+
+test("--run on a run that waits for a person with no session: what it waits for is said once, and it is waited for past ten minutes", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-waits");
+  const finished = { run_id: "run-7", status: "input_required", pending: { kind: "approval", tool: "exec" } };
+  const { seen, base } = await standIn(t, { readyAfter: 1_000_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  // A clock of the command's own, moved forward from here.
+  const ahead = join(dir, "ahead");
+  writeFileSync(ahead, "0");
+  writeFileSync(join(dir, "clock.mjs"), `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
+  let ended = false;
+  const running = cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), NODE_OPTIONS: `--import=${join(dir, "clock.mjs")}` }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 }).finally(() => (ended = true));
+  for (let n = 1; n <= 3; n++) {
+    while (seen.reads < n && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+    writeFileSync(ahead, String(n * 11 * 60_000));
+  }
+  while (seen.reads < 4 && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ended, false, "given up while it waits for a person");
+  Object.assign(finished, { status: "cancelled", pending: undefined });
+  writeFileSync(ahead, String(4 * 11 * 60_000));
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(out.err.split("agentrun codex: the run waits for your approval of exec in the console\n").length, 2, out.err);
+  assert.match(out.err, /Run run-7 has ended \(cancelled\)/);
 });
 
 test("--task is never sent with --run, and says so", { timeout: 60_000 }, async (t) => {

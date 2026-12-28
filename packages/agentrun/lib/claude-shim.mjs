@@ -10,11 +10,11 @@
 //
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
@@ -566,6 +566,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const was = away;
     if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
     const text = textOf(payload.message?.content);
+    // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
+    const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
+    if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
     if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
@@ -782,7 +785,28 @@ const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
  *  off, as QUIET_ENV says). In any case: Windows reads Anthropic_Api_Key as ANTHROPIC_API_KEY. */
 const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY)$/i;
 
-/** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
+/** Each file in `from` copied into the folder `to`, never over one there: a taken name is tried as `name-2.ext`, then -3.
+ *  `{ saved, left }`: the names given in `to`, and the paths of those no copy was made of. */
+function keepFiles(from, to) {
+  const saved = [];
+  const left = [];
+  for (const file of readdirSync(from, { withFileTypes: true }).filter((entry) => entry.isFile())) {
+    const { name, ext } = parse(file.name);
+    for (let n = 1, as = file.name; ; as = `${name}-${++n}${ext}`) {
+      try {
+        copyFileSync(join(from, file.name), join(to, as), constants.COPYFILE_EXCL);
+        saved.push(as);
+      } catch (error) {
+        if (error.code === "EEXIST") continue;
+        left.push(join(from, file.name));
+      }
+      break;
+    }
+  }
+  return { saved, left };
+}
+
+/** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
@@ -817,6 +841,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
     env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}) },
     cwd: work,
     dir,
+    keep: (to) => keepFiles(work, to),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }

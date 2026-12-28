@@ -753,3 +753,122 @@ test("SIGTERM and SIGHUP end the TUI and name the signal that left it", async (t
     assert.deepEqual(await result, { left: "signal", signal });
   }
 });
+
+test("after a 1006 cut, a line typed before reconnect waits with a notice and goes in once after history; a second line stays in the editor; leaving before reports unsent", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  let dials = 0;
+  const attach = async () => (++dials === 1 ? hub.attach() : (await new Promise((resolve) => (open = resolve)), hub.attach()));
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the first history");
+  hub.drop(1006);
+  await until(() => open !== undefined, "the redial waiting");
+  await term.type("after the cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the reconnecting notice");
+  assert.deepEqual(hub.got, [], "nothing sent while cut");
+  await term.type("second while cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Not attached: the text stays in the editor"), "the second kept");
+  open();
+  await until(() => hub.got.length === 1, "the queued message sent after history");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "after the cut" }], "sent once");
+  assert.match(await term.screen(), /second while cut/);
+
+  // Leaving while a line waits during reconnect reports unsent.
+  let hold;
+  let tries = 0;
+  const leaving = await tuiOf(t, hub, { attach: async () => (++tries === 1 ? hub.attach() : new Promise((resolve) => (hold = resolve))) });
+  await until(async () => (await leaving.term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1006);
+  await until(() => hold !== undefined, "the second redial waiting");
+  await leaving.term.type("left waiting");
+  await leaving.term.type("\r");
+  await until(async () => (await leaving.term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the waiting notice");
+  await leaving.term.type("\x04");
+  assert.deepEqual(await leaving.result, { left: "quit", unsent: true });
+});
+
+test("a stale completed read while a continuation send is reconnecting does not park or drop the new socket", async (t) => {
+  const hub = await hubOf(t);
+  let controls;
+  let proceed;
+  const attach = async ({ say, send }) => {
+    if (!send) return { park: "completed", notice: "ended notice" };
+    say("reconnecting", { sent: true });
+    await new Promise((resolve) => (proceed = resolve));
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("keep going");
+  await term.type("\r");
+  await until(() => proceed !== undefined, "send attach in flight after POST");
+  // Stale watcher read arrives after POST succeeded and cleared screen.sending, before the WebSocket connects.
+  controls.looking()({ status: "completed" });
+  proceed();
+  await until(async () => (await term.screen()).includes("Fixed add"), "new socket kept and history drawn");
+  await settle();
+  assert.doesNotMatch(await term.screen(), /ended, send a message to continue/);
+});
+
+test("after a lost POST that the server accepted, reconnecting with that message in history clears the restored draft so Enter cannot duplicate it", async (t) => {
+  const hub = await hubOf(t, { history: [...HISTORY, { role: "user", content: [{ type: "text", text: "once only" }], timestamp: 4 }] });
+  let controls;
+  let calls = 0;
+  const attach = async ({ send }) => {
+    calls++;
+    if (calls === 1) return { park: "completed", notice: "ended notice" };
+    if (send) return { park: "completed", restore: send.raw, lost: true, say: "may have your message", kind: "error" };
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, post: async () => undefined, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("once only");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("may have your message"), "lost POST notice");
+  // Server actually accepted the POST: watcher sees running and reconnects with the message in history.
+  controls.looking()({ status: "running", idle_paused: false });
+  await until(async () => (await term.screen()).includes("Fixed add"), "reconnected with history");
+  await term.type("\r");
+  await settle();
+  assert.deepEqual(hub.got, [], "Enter after reconnect did not send a duplicate WebSocket prompt");
+});
+
+test("a message whose answer was lost, once back on the run: not drawn, its words go again under its key and never on the socket; drawn, live or in the history, they leave the editor and are a new message", async (t) => {
+  const go = (timestamp) => ({ role: "user", content: "go on", timestamp });
+  for (const seen of ["", "live", "history"]) {
+    // The same words were sent earlier: that one does not count.
+    const hub = await hubOf(t, { history: [...HISTORY, go(10)], open: false });
+    const posts = [];
+    let away = false;
+    let controls;
+    const post = async (send) => void posts.push((send.key ??= `key-${posts.length}`));
+    const attach = async ({ send }) => (send ? (await post(send), { park: "completed", restore: send.raw, lost: true, say: "no answer" }) : away ? { park: "completed" } : hub.attach());
+    const { term } = await tuiOf(t, hub, { attach, post, pausing: (tui) => (controls = tui) });
+    const shows = (words) => until(async () => (await term.screen()).includes(words), words);
+    await shows("go on");
+    away = true;
+    hub.drop(1006);
+    await shows("ended, send a message to continue");
+    await term.type("go on");
+    await term.type("\r");
+    await shows("no answer");
+    away = false;
+    if (seen === "history") hub.history = { ...hub.history, history: [...hub.history.history, go(11)] };
+    controls.looking()({ status: "running" });
+    await until(() => hub.sockets.length === 2, "back");
+    await settle();
+    if (seen === "live") hub.live({ type: "message_end", message: go(11) });
+    await settle();
+    await term.type("\r");
+    await settle();
+    assert.deepEqual([posts, hub.got], [seen ? ["key-0"] : ["key-0", "key-0"], []], seen);
+    if (!seen) continue;
+    await term.type("go on");
+    await term.type("\r");
+    await until(() => hub.got.length === 1, "a second message");
+    assert.equal(posts.length, 1);
+  }
+});

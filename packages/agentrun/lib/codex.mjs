@@ -28,6 +28,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
@@ -483,10 +484,10 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
       local.pause();
       const [, ...lines] = head.subarray(0, end).toString("latin1").split("\r\n");
       const rest = head.subarray(end + 4);
-      const kept = lines.filter((line) => !/^(host|authorization|origin|cookie):/i.test(line));
+      const kept = lines.filter((line) => !/^(host|authorization|origin|cookie|user-agent):/i.test(line));
       const { socket: remote, ready } = dial(base);
       remote.once(ready, () => {
-        remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
+        remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
         // Bytes from the server alone (our own writes say nothing of the line). Once it has pinged, silence for `silentMs` (a
         // sleep's clock jump counts) is a lost line: destroyed, which is the drop of any other (link.dropped, redialed).
