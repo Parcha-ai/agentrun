@@ -802,7 +802,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   // before it (an approval, the cap, a hand-back) is what the run waits on.
   const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
   const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
-  const lastAsk = question?.kind === "question" && question.questions ? meaningful(run.rows, run.ofChild) : undefined;
+  const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
     agentId: run.agentId,
