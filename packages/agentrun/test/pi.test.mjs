@@ -812,3 +812,25 @@ test("left on a question or on an ended run: stderr says which", { timeout: 60_0
     assert.doesNotMatch(run.err(), /holds a short while/);
   }
 });
+
+test("a lost answer, sent again and refused with 429: the next send keeps the key, as the refusal says nothing of the first", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || stand.seen.messages.length > 2 ? undefined : 404),
+    status: "completed",
+    onMessage: (_entry, { req, json, run, seen }) => {
+      if (seen.messages.length === 1) return void req.socket.destroy();
+      if (seen.messages.length === 2) return json(429, { error: { code: "rate_limited", message: "Too many requests." } });
+      run.status = "running";
+      return json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "the server did not answer");
+  run.term.type("\r");
+  await shows(run, "Too many requests.");
+  run.term.type("\r");
+  await until(() => stand.seen.messages.length === 3, "the third POST");
+  assert.equal(new Set(stand.seen.messages.map((m) => m.key)).size, 1, "one key");
+});

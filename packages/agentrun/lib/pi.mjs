@@ -160,13 +160,15 @@ export const PI = {
     // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
     // same one sent again after a lost answer is still one message.
     const post = async (send, signal) => {
+      const again = send.key !== undefined;
       send.key ??= randomUUID();
       const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
       const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(POST_MS)]) }).catch(() => undefined);
       if (said?.answer) return;
       const { status, code, message } = said?.refused ?? {};
       if (!(status < 500) || status === 408 || (status === 409 && code === "idempotency_in_progress")) return { lost: true, say: "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" };
-      return { say: `agentrun: ${shown(message)}` };
+      // A 429 comes before the key is looked at: it says nothing of the first try, whose answer was lost.
+      return { ...(again && status === 429 ? { lost: true } : {}), say: `agentrun: ${shown(message)}` };
     };
     const attach = async ({ signal, say: link, wake, send }) => {
       const on = AbortSignal.any([signal, unheard.signal]);
