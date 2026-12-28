@@ -239,6 +239,10 @@ test("the row of a question with choices says the question, without its choices 
   const emptyRows = replay({ questions: [] });
   assert.equal(emptyRows.find(r => r.kind === "tool_use").summary, "Asked you: ");
   assert.equal(emptyRows.find(r => r.kind === "waiting").summary, "Waiting for you: the agent asked you a question");
+
+  // Calls carrying both question and questions keep question first.
+  assert.equal(replay({ question: "Why?", questions: [] }).find(r => r.kind === "tool_use").summary, "Asked you: Why?");
+  assert.equal(replay({ question: "Why?", questions: [{ question: "Where?" }] }).find(r => r.kind === "tool_use").summary, "Asked you: 1. Why? 2. Where?");
 });
 
 test("the question row redacts held words before clipping its summary length", async t => {
