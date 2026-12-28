@@ -176,6 +176,9 @@ export interface ClaimMcp {
   readonly unconnected: readonly string[];
   /** The servers whose tools mcpWhereHeld left out of `tools` (of `unconnected`); none where it left none out. */
   readonly leftOut?: readonly string[];
+  /** The wire names of the tools it left out with them: granted to the run, though a grant of their whole server
+   *  (`mcp:<server>/*`) names none of them. */
+  readonly leftOutTools?: readonly string[];
   /** A pinned tool's catalog name (`mcp:<server>/<tool>`) by its wire name; undefined for any other tool. */
   catalogOf(tool: string): string | undefined;
   /** The top-level arguments a pinned tool's listing declares (its inputSchema's `properties`, as the run's pin holds it
@@ -609,7 +612,8 @@ export async function mcpWhereHeld(options: Omit<McpForClaimOptions, "sealKey"> 
   if (!mcp || mcp.unconnected.length === 0 || toolsFixedAtStart) return mcp;
   const out = new Set(mcp.unconnected);
   for (const server of mcp.unconnected) say?.(unconnectedWords(server));
-  return { ...mcp, leftOut: mcp.unconnected, tools: mcp.tools.filter((tool) => !out.has(mcpNameOf(mcp.catalogOf(tool.name) ?? "")?.server ?? "")) };
+  const isOut = (tool: HostTool) => out.has(mcpNameOf(mcp.catalogOf(tool.name) ?? "")?.server ?? "");
+  return { ...mcp, leftOut: mcp.unconnected, leftOutTools: mcp.tools.filter(isOut).map((tool) => tool.name), tools: mcp.tools.filter((tool) => !isOut(tool)) };
 }
 
 async function mcpHeld(options: Omit<McpForClaimOptions, "sealKey"> & { readonly sealKey: Buffer | undefined }): Promise<ClaimMcp | undefined> {

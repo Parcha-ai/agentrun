@@ -318,9 +318,9 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness" | "wentOnFrom">, summ
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
- *  summary as the reason. */
+ *  summary as the reason. A failed run serves the one its end kept (landed.ts: its call never landed). */
 type SavedReview = { kind: string | null; node: string | null; reason: string };
-const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
+const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state === "failed" ? (kept ?? null) : state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
 const reviewAt = (review: SavedReview | null, endedAt: string): (SavedReview & { at: string }) | null => (review ? { kind: review.kind, node: review.node, reason: review.reason, at: endedAt } : null);
 
 /** A run's facts as statusOf and momentOf read them, built from the run's journal: whether it stands parked at its cap
@@ -396,7 +396,8 @@ interface StoreRun {
   readonly approvalsMode: Approvals;
   /** Output recorded on the end of a workflow or media program, or null when absent. */
   readonly output: unknown;
-  /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
+  /** The review its end kept (EndData.review: an escalated run's, or a failed one's whose call never landed); undefined
+   *  when it kept none. */
   readonly review?: EndData["review"];
   /** The answer stop from the served job end, including a kept end during look-back. */
   readonly stop?: StopEvidence;
@@ -857,10 +858,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Workflows and media programs record their structured output on the end entry.
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
-  // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
-  const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
+  const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;

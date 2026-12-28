@@ -67,7 +67,7 @@ async function runPi(t, {
   const received = [];
   const ran = [];
   // When usage is unknown, keep every call open until the last has claimed its result.
-  const started = usage === 0 ? Promise.withResolvers() : undefined;
+  const started = usage === 0 && !park ? Promise.withResolvers() : undefined;
   let summaries = 0;
   let answers = 0;
   let claims = 0;
@@ -325,6 +325,24 @@ test("Pi returns both parallel results whole when the provider reports zero inpu
   const { received } = await runPi(t, { usage: 0, calls: 2 });
   assert.deepEqual(received.map((text) => text.length), [30_000, 30_000]);
   for (const [n, text] of received.entries()) assert.equal(text, resultOf(n, 30_000));
+});
+
+test("Pi cuts parallel dense results to fit the window when the provider reports zero input tokens", async (t) => {
+  const { received } = await runPi(t, { usage: 0, calls: 2, size: 60_000, dense: true });
+  assert.equal(received.length, 2);
+  for (const text of received) {
+    assert.ok(text.length < 60_000);
+    assert.match(text, /^語+\n\[kept \d+ of 60000 characters: [^\n]*context window[^\n]*\]$/);
+  }
+});
+
+test("Pi cuts parallel dense results to the same texts after a pause when the provider reports zero input tokens", async (t) => {
+  const { received: direct } = await runPi(t, { usage: 0, calls: 2, size: 60_000, dense: true });
+  const { received: resumed } = await runPi(t, { usage: 0, calls: 2, size: 60_000, dense: true, park: true });
+  assert.deepEqual(resumed, direct);
+  for (const text of resumed) {
+    assert.match(text, /^語+\n\[kept \d+ of 60000 characters: [^\n]*context window[^\n]*\]$/);
+  }
 });
 
 for (const [contextWindow, character] of [[36_667, "x"], [100_000, "x"], [100_000, "語"]]) {

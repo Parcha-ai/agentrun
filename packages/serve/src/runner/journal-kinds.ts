@@ -606,7 +606,8 @@ export interface EndData {
   /** A completed workflow run's output: the value at its workflow's output path (readWorkflowRun's `output`, null when it
    *  has none), kept at its end as main's server kept it on the run (runs.ts workflowEnd), and served as result.output. */
   readonly output?: unknown;
-  /** An escalated workflow run's review (outcome escalated): why it waits for a person, as its escalate node said it. */
+  /** Why the run waits for a person (outcome escalated; a failed end keeps one too), as a workflow's escalate node said it,
+   *  or an agentic run's output schema (landed.ts x-landed, kind `not_landed`). */
   readonly review?: EndReview;
 }
 
@@ -619,7 +620,7 @@ export interface JobEndData {
   readonly endedAt: number;
 }
 
-/** An escalated workflow run's review as its end keeps it: the escalation's kind, the escalate node's label (else the node
+/** An escalated run's review as its end keeps it. A workflow's: the escalation's kind, the escalate node's label (else the node
  *  it escalated at), and its summary (else the run's). Served as the run's `review`, `at` its end. */
 export interface EndReview {
   readonly kind: string | null;

@@ -519,7 +519,7 @@ function turnOf(context: ProxyRequestContext): string | undefined {
 }
 
 /** Whether a request asks for the summary Codex goes on from, as its client says of each request it sends
- *  (`client_metadata`, 0.179: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
+ *  (`client_metadata`, 0.180: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
 export function isSummary(body: Record<string, unknown>): boolean {
   const said = isPlain(body.client_metadata) ? body.client_metadata["x-codex-turn-metadata"] : undefined;
   if (typeof said !== "string") return false;

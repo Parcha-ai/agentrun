@@ -55,10 +55,10 @@ async function fixture(t, { interrupt = false } = {}) {
     log: (line) => logs.push(line),
     openStore: async (config) => {
       store = await openStore(config);
-      function trace(owner, method) {
+      function trace(owner, method, skip) {
         const original = owner[method].bind(owner);
         t.mock.method(owner, method, (...args) => {
-          writes.push(method === "archive" ? "archive " + args[1] : method);
+          if (!skip?.()) writes.push(method === "archive" ? "archive " + args[1] : method);
           if (method === "purge" && interrupt) {
             interrupt = false;
             throw new ApiError("unavailable", "Fixture interrupted the purge.");
@@ -67,7 +67,8 @@ async function fixture(t, { interrupt = false } = {}) {
         });
       }
       for (const method of ["create", "addRevision", "setCurrent", "archive", "remove", "purge"]) trace(store.agents, method);
-      trace(store.importedTemplates, "keys");
+      // Exclude background reads from the settings follower so its look cannot land in a write's trace.
+      trace(store.importedTemplates, "keys", () => /settings-follow\.js\b/.test(new Error().stack ?? ""));
       return store;
     },
   };

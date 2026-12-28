@@ -300,6 +300,19 @@ export interface LastWorkingRun {
   /** Paused with nothing to do (idle-pause.ts), read from its row: current whatever `behind` says. */
   readonly idlePaused: boolean;
 }
+/** How an agent's runs stand now (Runs.standing). */
+export interface AgentStanding {
+  /** Runs that wait for a person's answer to a question, and those that wait for something else of a person's. */
+  readonly asks: number;
+  readonly waiting: number;
+  readonly working: number;
+  readonly queued: number;
+  /** When its newest run started, in ms. */
+  readonly lastAt: number;
+  /** The one run to show of it: the one that asked last, else the one that waits since last, else the newest at work, else
+   *  the newest queued; none when nothing of it is going. */
+  readonly top?: string;
+}
 /** What a run has booked outside its transcript (Runs.bookings): its paid-tools session's entries and the first entry of
  *  its decisions' session, its operator-paid decisions by claim (none: undefined), and, of a run whose paid calls
  *  kept a receipt, the charge mismatches its runner ledger row records (null: the row could not be read). */
@@ -1652,6 +1665,11 @@ export interface Runs {
    *  (`live`: queued, running or parked, or an agentic run a person stopped, which a message continues). A built-in learning
    *  run and an audit's shadow run are none of them. */
   counts(agentId: string): Promise<{ readonly count: number; readonly live: number }>;
+  /** How the runs of each of `agentIds` stand (AgentStanding), in one read of the rows: no journal is read and nothing is
+   *  built. Only runs GET /runs lists: none archived (itself or its agent), purged, a built-in learning run or an audit's
+   *  shadow run. A run counts as its listing last said, so one that moved a moment ago counts as before until it is
+   *  listed again; one never listed, by its row. `workspace` as `listed` takes it. An agent with no such run has no entry. */
+  standing(agentIds: readonly string[], filter?: { readonly workspace?: string }): Promise<Map<string, AgentStanding>>;
   /** Up to `limit` runs whose listing is behind, the runs no runner holds first, then newest first: built never, or before
    *  the latest write that moved what the run's view shows (listing_mark < list_mark), or built while a runner held it and
    *  that claim has run out on the store's clock, or past the time it goes stale by the clock (listing_until). `mark`:

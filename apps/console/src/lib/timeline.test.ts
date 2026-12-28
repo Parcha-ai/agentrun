@@ -211,3 +211,16 @@ describe("steps, what the server told the model about its computer", () => {
     expect(steps(rows).map((s) => s.row.id)).toEqual(["b:note", "c", "d"]);
   });
 });
+
+describe("question replies", () => {
+  it("uses the ask's offsets across rows and stops at a written reply", () => {
+    const ask = (id: string, seq: number, first: number): TimelineRow => ({
+      ...row(id, seq), kind: "waiting", first, of: 2,
+      questions: [{ question: id, multiSelect: false, options: [{ label: "Yes" }, { label: "No" }] }],
+    });
+    const result = steps([ask("Earlier?", 1, 0), { ...row("words", 2), kind: "user_message" },
+      ask("First?", 3, 0), ask("Second?", 4, 1), row("phase", 5),
+      { ...row("reply", 6), kind: "user_message", answers: [{ question: 1, picked: ["Yes"] }] }]);
+    expect(result.filter(s => s.row.kind === "waiting").map(s => s.questions?.[0].picked)).toEqual([[], [], ["Yes"]]);
+  });
+});

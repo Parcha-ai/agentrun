@@ -235,7 +235,8 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a run's quest
   row("a trigger's message answers nothing: the run waits for the person", async (t) => assert.deepEqual(await play(t, harness, { when: "stored", event: true }), { asked: 1, state: "running", requests: 1, read: [0], taken: false }));
   for (const [then, words, expected] of [
     [undefined, "", answered(2)],
-    ["lost", ", that one lost as well", answered(3)],
+    // On pi that one may have sent the turn's request already: the third sends it again, the message still in it once.
+    ["lost", ", that one lost as well", ({ requests }) => (harness === "pi" && requests === 3 ? { ...answered(3), requests: 3, booked: 3, read: [0, 1, 1] } : answered(3))],
     // pi's session may have begun its turn by then or not. A Stop: the message is in that turn, or with the next one.
     ["stop", ", a Stop as its wait closes", ({ read }) => ({ asked: 1, read: harness === "pi" && read.length === 2 ? [0, 1] : [0, 1, 1], named: [] })],
     // A cancel: the model read the message, or it is named, never both.

@@ -1449,6 +1449,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
     decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
   }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)) });
+  const projectCheckpoint = movedProject ? projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
+    workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
+    secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
+    // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
+    holds,
+  }, () => { remoteProjectCapture = true; }) : undefined;
 
   return {
     adapter,
@@ -1463,7 +1469,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     gate,
     runCap,
     // The answer's schema: a miss is asked again once (adapter-loop.ts, the output contract's retry), as on pi.
-    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
+    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema, grantedTools: granted } : {}),
     ...(cap ? { cap } : {}),
     // Its model, as its GenAI trace names it (otel/genai.ts); its requests' host is its CLI's own to choose. And the agent
     // the run is of (its id and name) and its launch's caller (the loop cuts them).
@@ -1549,13 +1555,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       try { holds.reportRelease(await holds.release(how)); }
       finally { await flushDirect(direct); }
     },
-    ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
-      workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
-      secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
-      // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
-      holds,
-    }, () => { remoteProjectCapture = true; }) } : {}),
+    ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
+    backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
   };
 }
 

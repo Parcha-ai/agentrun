@@ -5442,22 +5442,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
 };
 
 let vendored: Json | undefined;
-/** Why an escalated workflow run waits for a person. Such a run is `completed` with no error and no output; every other
- *  run's review is null. */
+/** Why a run waits for a person: an escalated workflow run (completed, no error, no output), or an agentic run whose
+ *  call never landed (`x-landed`; completed with its output kept, or failed with its error). Every other run's review is
+ *  null. */
 const REVIEW: Json = {
   oneOf: [
     {
       type: "object", additionalProperties: false, required: ["kind", "node", "reason", "at"],
       properties: {
-        kind: { type: ["string", "null"], description: "The escalation's kind, as its escalate node names it (`coi_review`, say)." },
-        node: { type: ["string", "null"], description: "The label of the node the run escalated at." },
-        reason: { type: "string", description: "The escalation's summary: what the person is to look at." },
+        kind: { type: ["string", "null"], description: "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed." },
+        node: { type: ["string", "null"], description: "The label of the node the run escalated at; null on an agentic run." },
+        reason: { type: "string", description: "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`." },
         at: { type: "string", format: "date-time", description: "When the run ended: its `ended_at`, one saved time." },
       },
     },
     { type: "null" },
   ],
-  description: "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+  description: "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
   "x-agentrun-serve": "review/1",
 };
 const LEARNING_NULL = "Null for a run that does not learn: its agent's `learning` is not true, the server's learning was off when it started (`capabilities.features.learning`), or it is a workflow's or an imported run.";
@@ -6295,7 +6296,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     answers: ANSWERS,
     questions: QUESTIONS,
     first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
-    of: { type: "integer", minimum: 1, description: "Total questions in this wait.", "x-agentrun-serve": "choices/1" },
+    of: { type: "integer", minimum: 1, description: "On a waiting row, the total questions in this wait. On a message's row (a person's, or a trigger's): the message stands after questions the agent asked as a list (`questions`, whether or not a choice is shown with them) and before the agent went on, and that round asked this many. A message sent with answers always has it.", "x-agentrun-serve": "choices/1" },
     sandbox: {
       ...sandboxSchema,
       description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
@@ -7291,6 +7292,21 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // An agent's own fields this server always sends (agents-store.ts agentView), on a read, a list and a write's answer.
   const agentSchema = schemas.Agent as Json & { required: string[] };
   agentSchema.required = [...agentSchema.required, ...AGENT_FIELDS_SENT];
+  // How its runs stand now, on a read of an agent and on the list, never on a write's answer (routes/agents.ts standing).
+  const agentRuns = (schemas.Agent as Json & { properties: Record<string, Json & { properties: Json }> }).properties.runs!;
+  const summary = (schemas.RunSummary as Json & { properties: Json }).properties;
+  const standing = (description: string, schema: Json = { type: "integer", minimum: 0 }): Json => ({ ...schema, description, readOnly: true, "x-agentrun-serve": "agentstanding/1" });
+  Object.assign(agentRuns.properties, {
+    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
+    waiting: standing("How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted."),
+    working: standing("How many are working."),
+    queued: standing("How many are queued."),
+    last_at: standing("When its newest run started; null when it has none.", { type: ["string", "null"], format: "date-time" }),
+    top: standing("The one run to show for the agent, as the runs list shows it: the one that asked last, else the one that waits since last, else the newest working, else the newest queued. Null when none of them is there, and for a moment while its listing is being built.", {
+      oneOf: [{ type: "object", additionalProperties: false, required: ["run_id", "title", "status", "pending"], properties: Object.fromEntries(["run_id", "title", "status", "pending"].map((field) => [field, summary[field]])) }, { type: "null" }],
+    }),
+  });
+  fields.push(...["asks", "waiting", "working", "queued", "last_at", "top"].map((field) => `Agent.runs.${field}`));
   // The capabilities this server always sends (server.ts capabilitiesWith: models, places, tools, learning, switches and harnesses; place.ts placesOf:
   // places.default_place), required with the contract's, so a client may read them as there.
   const capabilities = schemas.Capabilities as Json & { required: string[]; properties: Record<string, Json & { required: string[] }> };
@@ -7308,7 +7324,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   // A contract field this server takes with a meaning of its own, said on it.
   definition.properties.max_cost_usd = { ...definition.properties.max_cost_usd, "x-agentrun-serve-note": "The agent's default cap of each run started without a max_cost_usd of its own (a run's own wins), kept with its revision: above 0 sets it, 0 clears it (no default), and an edit that leaves the field out keeps the agent's, so leaving a field out never removes a spend limit. An agentic definition's or a workflow's alike." };
-  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property." };
+  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property. `x-landed` names the outside call a run is for (`{any_of: [{tool, args?}], unless}`): a run whose agent is granted one of those tools (its server not connected included) that ends completed or failed with no successful call to it, holding those exact arguments, has `review.kind` `not_landed` and `unless` as its reason. A save refuses any other shape." };
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
   // A run held open between turns for an attached terminal (store-view.ts turnHeld): working and idle, with its turn's answer.
   const runRead = schemas.Run as Json & { properties: Record<string, Json> };

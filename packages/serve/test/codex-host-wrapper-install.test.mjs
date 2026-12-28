@@ -13,7 +13,7 @@ import { HARNESS_INSTALLS } from "../dist/harness-install.js";
 import { codexTarget } from "../../run-adapters-codex/dist/binary.js";
 import { CODE_MODE_HOST_WRAPPER } from "../../run-adapters-codex/dist/host-jail.js";
 
-const PIN = "0.179.0";
+const PIN = "0.180.0";
 const TARGET = codexTarget();
 const skip = (process.platform !== "linux" || !TARGET) && "the wrapper is installed on Linux only";
 const CODEX = HARNESS_INSTALLS.codex;

@@ -90,7 +90,7 @@ for (const [reason, arrange] of Object.entries(knownRefusals)) {
     let releases = 0;
     const f = await fixture(t, { release: async () => { releases++; } });
     await arrange(f);
-    const receipt = await f.side.held.projectCheckpoint();
+    const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
     assert.equal(receipt.status, 'uncertain', 'refusal must never become a publishable project candidate');
     assert.equal(receipt.stage, 'capture');
     assert.equal(JSON.stringify(receipt).includes(f.secret), false);
@@ -106,7 +106,7 @@ for (const [reason, arrange] of Object.entries(knownRefusals)) {
 
 test('a failed computer sync retains ownership after checkpoint cleanup', async t => {
   const f = await fixture(t, { sync: async () => { throw new Error('fixture lost sync response'); } });
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'sync');
   await f.side.release();
   await assert.rejects(requireSourceIOIdle(f.store, 'agent'));
@@ -115,7 +115,7 @@ test('a failed computer sync retains ownership after checkpoint cleanup', async 
 test('a refused project still retains ownership when its external cleanup fails', async t => {
   const f = await fixture(t, { release: async () => { throw new Error('fixture cleanup outcome unknown'); } });
   await f.workspace.write('state.txt', f.secret);
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
   await f.side.release();
   await assert.rejects(requireSourceIOIdle(f.store, 'agent'));
@@ -131,7 +131,7 @@ test('a lost snapshot write response keeps ownership even when bytes reached sto
     await write.call(this, path, bytes);
     if (path.startsWith(prefix)) { written = true; throw new Error('fixture lost storage acknowledgment'); }
   });
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(written, true, 'the immutable storage write actually happened before the response was lost');
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'commit');
   await f.side.release();
@@ -147,7 +147,7 @@ test('a timed-out capture command is not a settled validation refusal', async t 
     if (argv[0] === 'find') { interrupted = true; return { ...result, timedOut: true }; }
     return result;
   });
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(interrupted, true);
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
   await f.side.release();
@@ -166,7 +166,7 @@ for (const changed of ['bytes', 'metadata']) {
       }
       return read.call(this, path, range);
     });
-    const receipt = await f.side.held.projectCheckpoint();
+    const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
     assert.equal(mutated, true, 'the live project changed after the capture inventory');
     assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
     await f.side.release();
@@ -189,7 +189,7 @@ for (const changed of ['privileged mode', 'symbolic link']) {
       }
       return body;
     });
-    const receipt = await f.side.held.projectCheckpoint();
+    const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
     assert.equal(mutated, true, 'the initially valid inventory changed after its file was read');
     assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
     await f.side.release();
@@ -207,7 +207,7 @@ test('scratch cleanup losing its acknowledgment cannot release a known capture r
     await remove.call(this, path, options);
     if (path.startsWith(prefix)) { removed = true; throw new Error('fixture lost scratch cleanup acknowledgment'); }
   });
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(removed, true, 'the scratch cleanup dispatched after the staged-index refusal');
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
   await f.side.release();
@@ -249,14 +249,15 @@ test('duplicate host checkpoint requests coalesce and return only the immutable 
     assert.equal(syncs, 1, 'one claim must not capture twice while the first request is pending');
   } finally { finish.resolve(); }
   const [one, two] = await Promise.all([first, second]);
-  assert.equal(one.status, 'candidate'); assert.deepEqual(two, one);
-  assert.equal(one.runId, f.claim.runId); assert.equal(one.epoch, f.claim.epoch);
+  assert.equal(one.checkpoint.status, 'candidate'); assert.equal(one.backgroundEnded, 0); assert.deepEqual(two, one);
+  assert.equal(one.checkpoint.runId, f.claim.runId); assert.equal(one.checkpoint.epoch, f.claim.epoch);
   assert.deepEqual(await f.side.held.projectCheckpoint(), one, 'completed requests return the same receipt');
   assert.equal(syncs, 1);
   const serialized = JSON.stringify(one);
   assert.equal(serialized.includes(f.secret), false);
   assert.equal(serialized.includes('private authored fixture content'), false);
-  assert.equal('blobs' in one, false); assert.equal('entries' in one, false);
+  assert.equal('blobs' in one.checkpoint, false); assert.equal('entries' in one.checkpoint, false);
+  assert.equal('backgroundEnded' in one.checkpoint, false);
   assert.equal((await f.store.settings.all({ prefix: sourceIOPrefix('agent') })).length, 1, 'host resources remain owned through release');
   await f.side.release();
   assert.deepEqual(await f.store.settings.all({ prefix: sourceIOPrefix('agent') }), []);
@@ -275,7 +276,7 @@ test('held release waits for the actual checkpoint operation after cancellation'
     assert.equal(released, 0, 'do not release the actual computer beneath a pending checkpoint');
   } finally { finish.resolve(); }
   const answer = await capture; await closing;
-  assert.notEqual(answer.value?.status, 'candidate', 'an aborted capture never publishes a stable project');
+  assert.notEqual(answer.value?.checkpoint.status, 'candidate', 'an aborted capture never publishes a stable project');
   assert.equal(JSON.stringify(answer).includes(f.secret), false, 'cancellation details never reach the checkpoint receipt');
   assert.equal(ended, true); assert.equal(released, 1);
 });
@@ -287,7 +288,7 @@ test('a superseded claim cannot begin checkpoint work through its retained host 
   const next = await f.store.claim('own-run', 'replacement', { leaseMs: 60_000 });
   assert.ok(next.epoch > f.claim.epoch);
   const answer = await f.side.held.projectCheckpoint().then(value => ({ value }), error => ({ error }));
-  assert.notEqual(answer.value?.status, 'candidate');
+  assert.notEqual(answer.value?.checkpoint.status, 'candidate');
   assert.equal(syncs, 0, 'the old capability refuses before backend operations');
   assert.deepEqual(await f.store.settings.all({ prefix: sourceIOPrefix('agent') }), initial, 'refusal does not dispatch a new writer');
 });
@@ -312,10 +313,10 @@ for (const superseded of [false, true]) {
     } finally { finish.resolve(); }
     const answer = await capture;
     if (superseded) {
-      assert.notEqual(answer.value?.status, 'candidate', 'a superseded claim never publishes a project');
+      assert.notEqual(answer.value?.checkpoint.status, 'candidate', 'a superseded claim never publishes a project');
       assert.equal(await readFile(join(scratch, 'later-claim.txt'), 'utf8'), 'the re-claimer\'s scratch', 'projectOwns refused: the end leaves the scratch');
     } else {
-      assert.equal(answer.value?.status, 'candidate');
+      assert.equal(answer.value?.checkpoint.status, 'candidate');
       await assert.rejects(readFile(join(scratch, 'later-claim.txt')), { code: 'ENOENT' }, 'the claim still holds: the end sweeps its scratch');
     }
   });
@@ -341,10 +342,11 @@ for (const superseded of [false, true]) {
     await mkdir(scratch, { recursive: true }); await writeFile(join(scratch, 'later-claim.txt'), 'the re-claimer\'s scratch');
     const answer = await f.side.held.projectCheckpoint().then(value => ({ value }), error => ({ error }));
     assert.ok(signalled, 'settleProject ended the background process');
+    assert.equal(answer.value?.backgroundEnded, 1, 'host reports the ended background process alongside the checkpoint');
     // The sync runs after the settle and before the end: what the settle itself did.
     assert.equal(atSync, superseded ? 'kept' : 'swept', 'the settle sweeps only while projectOwns holds');
     if (superseded) {
-      assert.notEqual(answer.value?.status, 'candidate', 'a superseded claim never publishes a project');
+      assert.notEqual(answer.value?.checkpoint.status, 'candidate', 'a superseded claim never publishes a project');
       assert.equal(await readFile(join(scratch, 'later-claim.txt'), 'utf8'), 'the re-claimer\'s scratch', 'the settle swept a re-claimer\'s scratch');
     } else {
       await assert.rejects(readFile(join(scratch, 'later-claim.txt')), { code: 'ENOENT' }, 'the claim holds: its scratch is swept');
@@ -420,7 +422,7 @@ test('an unresolved nested write prevents a checkpoint candidate and retains own
     call: async () => { throw new Error('fixture transport lost its write response'); },
   } } });
   await assert.rejects(f.computer.computer.client.call('files.write', { path: 'state.txt', content: 'not acknowledged' }));
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'drain');
   assert.equal(syncs, 0, 'drained promises cannot prove the remote write completed');
   assert.equal(JSON.stringify(receipt).includes('fixture transport'), false);
@@ -445,7 +447,7 @@ test('an auxiliary audit ending at approval settles its still-owned parked claim
   let syncs = 0;
   const f = await fixture(t, { auxiliary: true, sync: async () => { syncs++; } });
   await parkOwnedClaim(f);
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'discarded', JSON.stringify(receipt));
   assert.equal(syncs, 1, 'the non-dispatched approval is no reason to skip actual project settlement');
   await f.side.release();
@@ -462,7 +464,7 @@ test('a normal parked run cannot request the auxiliary terminal-settlement excep
   let syncs = 0;
   const f = await fixture(t, { sync: async () => { syncs++; } });
   await parkOwnedClaim(f);
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain');
   assert.equal(syncs, 0);
 });
@@ -474,7 +476,7 @@ test('a parked audit with an unknown write outcome still cannot settle or clear 
   } } });
   await assert.rejects(f.computer.computer.client.call('files.write', { path: 'state.txt', content: 'unacknowledged' }));
   await parkOwnedClaim(f);
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain'); assert.equal(syncs, 0);
   await f.side.release();
   await assert.rejects(requireSourceIOIdle(f.store, 'agent'));
@@ -498,6 +500,6 @@ test('a parked audit cannot settle through its superseded claim even when the re
   const next = await f.store.claim(f.claim.runId, 'replacement', { leaseMs: 60_000 });
   assert.ok(next.epoch > f.claim.epoch);
   await f.store.runs.update(next, { state: 'parked' });
-  const receipt = await f.side.held.projectCheckpoint();
+  const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
   assert.equal(receipt.status, 'uncertain'); assert.equal(syncs, 0);
 });

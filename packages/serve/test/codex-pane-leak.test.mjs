@@ -267,7 +267,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   };
   const ok = (answer, what) => assert.ok(answer.result && !answer.error, `${what}: ${JSON.stringify(answer).slice(0, 300)}`);
 
-  ok(await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.179.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+  ok(await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.180.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
   ws.send(JSON.stringify({ method: "initialized" }));
 
   await t.test("the pinned Codex's client surface is the one the front was read against", async () => {
@@ -536,7 +536,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         }
         assert.fail(`${method}: no answer; ${why(client)}`);
       };
-      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.179.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.180.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
       client.send(JSON.stringify({ method: "initialized" }));
       return { client, seen, call };
     };

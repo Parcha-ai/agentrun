@@ -456,15 +456,114 @@ test("a frame or a close from the socket that was left does nothing", async (t) 
   assert.deepEqual(await said(events), []);
 });
 
-test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
-  const hub = standIn();
-  const { post } = await shimOf(t, hub);
-  const answered = post({ type: "user", uuid: "u-lost", message: { role: "user", content: "in flight" } });
+// The history of a server with the mark, and of one without it.
+const PLAIN = { history: fixture("history.jsonl"), open: false };
+const TAKES = { ...PLAIN, again: true };
+const LOST = /lost before it answered; it may still have taken this message/;
+const typedTurn = (content, uuid = "0a0a0a0a-1111-4222-8333-444444444444") => ({ type: "user", uuid, message: { role: "user", content } });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A shim with its turn `content` sent and not yet answered. */
+async function inFlight(t, { history = TAKES, content = "in flight", ...options } = {}) {
+  const hub = standIn(history);
+  const shim = await shimOf(t, hub, options);
+  const turn = typedTurn(content);
+  const answered = shim.post(turn);
   await until(() => hub.got.length === 1);
+  return { ...shim, turn, answered };
+}
+
+test("a message sent as the connection closes is sent once more after it is back (1)", async (t) => {
+  const { hub, turn, answered } = await inFlight(t);
+  assert.equal(hub.got[0].again, undefined);
   hub.drop(1006);
-  const answer = await answered;
-  assert.equal(answer.status, 422);
-  assert.match(answer.json.error.message, /may still have taken this message/);
+  await until(() => hub.got.length === 2);
+  assert.equal(hub.sockets.length, 2);
+  assert.deepEqual(hub.got[1], { event: turn, ack: hub.got[1].ack, again: true });
+  hub.send({ ack: hub.got[1].ack });
+  assert.equal((await answered).status, 200);
+  await sleep(50);
+  assert.equal(hub.got.length, 2);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (2)", async (t) => {
+  for (const [before, after] of [[TAKES, PLAIN], [PLAIN, TAKES], [PLAIN, PLAIN]]) {
+    const { hub, answered } = await inFlight(t, { history: before });
+    hub.history = after;
+    hub.drop(1006);
+    const answer = await answered;
+    assert.equal(answer.status, 422);
+    assert.match(answer.json.error.message, LOST);
+    await until(() => hub.sockets.length === 2);
+    await sleep(50);
+    assert.equal(hub.got.length, 1);
+  }
+});
+
+test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {
+  const esc = { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } };
+  for (const next of [typedTurn("second", "0b0b0b0b-1111-4222-8333-444444444444"), esc]) {
+    const { hub, post, log, answered } = await inFlight(t);
+    hub.history = undefined;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === 2);
+    const posted = post(next);
+    await until(() => log.filter((line) => /^POST .*\/events$/.test(line)).length === 2);
+    await sleep(50);
+    hub.send(TAKES);
+    assert.match((await answered).json.error.message, LOST);
+    if (next !== esc) {
+      await until(() => hub.got.length === 2);
+      assert.deepEqual(hub.got[1], { event: next, ack: hub.got[1].ack });
+      hub.send({ ack: hub.got[1].ack });
+    }
+    await posted;
+    await sleep(50);
+    assert.equal(hub.got.filter((frame) => frame.event.type === "user").length, next === esc ? 1 : 2);
+  }
+});
+
+test("a message sent as the connection closes is sent once more after it is back (4)", async (t) => {
+  let gone = false;
+  const hub = standIn(TAKES);
+  const { post } = await shimOf(t, hub, { attach: () => (gone ? Promise.reject(Object.assign(new Error("agentrun: no such run"), { status: 404 })) : hub.attach()), state: async () => ({ ended: "completed" }) });
+  const answered = post(typedTurn("in flight"));
+  await until(() => hub.got.length === 1);
+  gone = true;
+  hub.drop(1006);
+  assert.match((await answered).json.error.message, LOST);
+  assert.equal(hub.got.length, 1);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (5)", async (t) => {
+  const { hub, turn, answered } = await inFlight(t);
+  hub.drop(1006);
+  await until(() => hub.got.length === 2);
+  for (const code of ["idempotency_in_progress", "rate_limited"]) {
+    const sent = hub.got.length;
+    hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: in a moment", data: { error: { code, retry_after_ms: 20 } } } });
+    await until(() => hub.got.length === sent + 1);
+  }
+  hub.drop(1006);
+  await until(() => hub.got.length === 5);
+  for (const frame of hub.got.slice(1)) assert.deepEqual([frame.event, frame.again], [turn, true]);
+  assert.equal(new Set(hub.got.map((frame) => frame.ack)).size, 5);
+  hub.send({ ack: hub.got[4].ack });
+  assert.equal((await answered).status, 200);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (6)", async (t) => {
+  const { shim, hub, answered, events } = await inFlight(t, { holdMs: 100 });
+  hub.history = undefined;
+  hub.drop(1006);
+  assert.equal((await answered).status, 200);
+  const notes = async () => (await events()).data.filter((event) => event.payload.subtype === "informational").map((event) => event.payload.content);
+  assert.ok((await notes()).some((words) => /still out of reach: your message goes in as soon as it is back/.test(words)));
+  assert.deepEqual(shim.unsent, [], "it may have reached the run: never named as not sent");
+  await until(() => hub.sockets.length === 2);
+  hub.send(TAKES);
+  await until(() => hub.got.length === 2);
+  hub.send({ ack: hub.got[1].ack, error: { message: "agentrun: no" } });
+  for (let tries = 0; !(await notes()).some((words) => LOST.test(words)); tries += 1) assert.ok(tries < 100), await sleep(20);
 });
 
 test("closed while it dials again: the socket that comes after is closed too", async (t) => {

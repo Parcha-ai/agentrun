@@ -108,10 +108,16 @@ export interface HeldComputerAsk {
   readonly startNow?: true;
 }
 
+export interface HeldProjectCheckpoint {
+  readonly checkpoint: ProjectCheckpoint;
+  readonly backgroundEnded: number;
+}
+
 export interface Held {
-  /** The host captures this claim's placed project once after draining its exported capabilities. No child-selected
-   * identifiers, paths, callbacks, workspace or secret values cross this boundary. */
-  projectCheckpoint(signal?: AbortSignal): Promise<ProjectCheckpoint>;
+  /** The host captures this claim's placed project once after draining its exported capabilities, returning the
+   * checkpoint alongside how many background commands its own tools ended while settling and cleaning up. No
+   * child-selected identifiers, paths, callbacks, workspace or secret values cross this boundary. */
+  projectCheckpoint(signal?: AbortSignal): Promise<HeldProjectCheckpoint>;
   /** The ChatGPT sign-in's reader (chatgpt-plan.ts planReaderOf), for a run whose models reach the plan; else none. */
   plan(): Promise<PlanReader | undefined>;
   /** Claude Code's login on this machine, for a claim of a run that goes on it (claude-login.ts loginForRun, the
@@ -204,7 +210,7 @@ export interface Held {
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. */
-  codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
    *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
    *  text to run and record, cut once. Nothing is written. */

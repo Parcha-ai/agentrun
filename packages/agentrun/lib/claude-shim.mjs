@@ -205,6 +205,11 @@ const FEATURES = { features: { tengu_remote_backend: { defaultValue: true } } };
 const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const ACK_ID = () => randomBytes(12).toString("base64url");
 const LATE = Symbol("late");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Said of a message the run may or may not have. */
+const LOST_WORDS = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+/** The answers to a second sending that are no refusal: it goes again in a moment. */
+const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
 /** What the run puts above a new day's first message. */
 const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
@@ -254,6 +259,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const streams = new Set();
   const acks = new Map();
   let socket;
+  let takesAgain = false; // this connection's history said the server takes a second sending of a message
+  let typings = 0; // the messages and stops typed here
   let shut = false;
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
   // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
@@ -370,6 +377,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       clearTimeout(lost);
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
+      takesAgain = frame.again === true;
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
@@ -501,7 +509,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       });
       clearInterval(watch);
       socket = undefined;
-      for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
+      for (const settle of acks.values()) settle({ lost: REDIAL.has(code), error: { message: LOST_WORDS } });
+      takesAgain = false;
       if (shut) return;
       asked = false;
       if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
@@ -529,6 +538,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
+      if (payload.request?.subtype === "interrupt") typings += 1;
       if (payload.request?.subtype === "get_session_cost") {
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });
         return undefined;
@@ -540,29 +550,48 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    const mine = (typings += 1);
     if (away?.words) return sayAway(payload);
-    if (!live.length && !paused && socket?.readyState === 1) return hand(payload);
+    const by = Date.now() + holdMs;
+    const now = !live.length && !paused && socket?.readyState === 1;
+    const sent = now ? await hand(payload) : undefined;
+    if (now && !sent?.lost) return sent;
     // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
     // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
     // a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = goesIn(payload);
+    const handed = goesIn(payload, mine, now);
     if (paused) wake?.(true);
     let timer;
-    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, holdMs, LATE)))]);
+    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
     clearTimeout(timer);
     if (answer !== LATE) return answer;
     if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
     void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
     return undefined;
   };
-  // A turn that waits until the run is back, or is read as ended, asking or at its cap.
-  const goesIn = async (payload) => {
-    held.set(payload, firstWords(payload.message?.content));
-    do await new Promise((resolve) => live.push(resolve));
-    while (!shut && !paused && away && !away.words);
-    if (shut) return "agentrun: closed";
-    held.delete(payload);
-    return paused ? `agentrun: the run ${atCap}` : away ? sayAway(payload, true) : hand(payload);
+  // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
+  // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
+  const goesIn = async (payload, mine, again) => {
+    let busy;
+    for (let tries = 0; ; ) {
+      // Not named by `unsent` once it was sent: the run may have it.
+      held.set(payload, again ? undefined : firstWords(payload.message?.content));
+      if (busy !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(busy, redialMs * 2 ** tries++), 60_000)).unref());
+      // `takesAgain` false: the line closed during that wait, and the next history says whether it may still go.
+      if (busy === undefined || !takesAgain) {
+        do await new Promise((resolve) => live.push(resolve));
+        while (!shut && !paused && away && !away.words);
+      }
+      if (shut) return "agentrun: closed";
+      held.delete(payload);
+      if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
+      if (paused) return `agentrun: the run ${atCap}`;
+      if (away) return sayAway(payload, true);
+      const answer = await hand(payload, again);
+      if (answer?.lost) (again = true), (busy = undefined);
+      else if (answer?.busy !== undefined) busy = answer.busy;
+      else return answer;
+    }
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
   // the message an ended run goes on with.
@@ -597,17 +626,22 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     wake?.(false);
     return undefined;
   };
-  // A turn handed to the run: undefined once its door took it, else why not.
-  const hand = async (payload) => {
+  // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ busy }` when this
+  // second sending is to wait that long; else why not.
+  const hand = async (payload, again = false) => {
     const ack = ACK_ID();
+    // The server it goes to must know it by its id too: else a second sending could be written twice.
+    const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
     if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
-      if (!sendFrame({ event: payload, ack })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
+    if (answer.lost && takes) return { lost: true };
+    if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
     if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
@@ -778,7 +812,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()]; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

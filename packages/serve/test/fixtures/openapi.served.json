@@ -652,6 +652,12 @@
         "Run.host_scope",
         "Run.learning_work.dropped",
         "Run.learning_work.shadow",
+        "Agent.runs.asks",
+        "Agent.runs.waiting",
+        "Agent.runs.working",
+        "Agent.runs.queued",
+        "Agent.runs.last_at",
+        "Agent.runs.top",
         "TimelineKind.decision",
         "Capabilities.models.source.gateway",
         "Capabilities.models.source.providers",
@@ -67289,7 +67295,7 @@
           "output_schema": {
             "$ref": "#/components/schemas/JsonObject",
             "description": "A JSON Schema for a run's `result.output`.",
-            "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property."
+            "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property. `x-landed` names the outside call a run is for (`{any_of: [{tool, args?}], unless}`): a run whose agent is granted one of those tools (its server not connected included) that ends completed or failed with no successful call to it, holding those exact arguments, has `review.kind` `not_landed` and `unless` as its reason. A save refuses any other shape."
           },
           "workflow": {
             "$ref": "#/components/schemas/JsonObject",
@@ -68831,6 +68837,519 @@
               "live": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "asks": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
+              },
+              "working": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How many are working.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
+              },
+              "queued": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How many are queued.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
+              },
+              "last_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When its newest run started; null when it has none.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
+              },
+              "top": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "run_id",
+                      "title",
+                      "status",
+                      "pending"
+                    ],
+                    "properties": {
+                      "run_id": {
+                        "$ref": "#/components/schemas/Id"
+                      },
+                      "title": {
+                        "type": "string",
+                        "maxLength": 80
+                      },
+                      "status": {
+                        "$ref": "#/components/schemas/RunStatus"
+                      },
+                      "pending": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "question",
+                              "asked_at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "question"
+                              },
+                              "question": {
+                                "type": "string",
+                                "description": "What it asked, including the offered labels."
+                              },
+                              "questions": {
+                                "type": "array",
+                                "minItems": 1,
+                                "x-agentrun-serve": "choices/1",
+                                "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "question",
+                                    "multiSelect"
+                                  ],
+                                  "properties": {
+                                    "question": {
+                                      "type": "string",
+                                      "maxLength": 2000
+                                    },
+                                    "multiSelect": {
+                                      "type": "boolean"
+                                    },
+                                    "header": {
+                                      "type": "string",
+                                      "maxLength": 60
+                                    },
+                                    "options": {
+                                      "type": "array",
+                                      "minItems": 2,
+                                      "maxItems": 4,
+                                      "items": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": [
+                                          "label"
+                                        ],
+                                        "properties": {
+                                          "label": {
+                                            "type": "string",
+                                            "maxLength": 120
+                                          },
+                                          "description": {
+                                            "type": "string",
+                                            "maxLength": 1000
+                                          },
+                                          "preview": {
+                                            "type": "string",
+                                            "maxLength": 8000
+                                          },
+                                          "left_out": {
+                                            "type": "array",
+                                            "items": {
+                                              "enum": [
+                                                "description",
+                                                "preview"
+                                              ]
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "first_question": {
+                                "type": "string",
+                                "maxLength": 2000,
+                                "description": "The first open question without numbering or choice labels."
+                              },
+                              "question_count": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "On lists when questions are omitted. Read the run for all questions."
+                              },
+                              "asked_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "expires_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When the question expires unanswered, where the backend sets it a deadline (the hosted API does). Absent where none is set, as on this server.",
+                                "x-agentrun-serve": "questionexpires/1"
+                              }
+                            },
+                            "description": "A question the run asked a person (status input_required, state waiting): a message answers it."
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "id",
+                              "tool",
+                              "call_id",
+                              "args_preview",
+                              "requested_at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "approval"
+                              },
+                              "id": {
+                                "type": "string",
+                                "description": "Answered at POST /runs/{run_id}/approvals/{id}; the same for the same call after a restart."
+                              },
+                              "tool": {
+                                "type": "string"
+                              },
+                              "call_id": {
+                                "type": "string",
+                                "description": "The call's id, as its tool_result row's tool_use_id."
+                              },
+                              "args_preview": {
+                                "type": "string",
+                                "maxLength": 2048,
+                                "description": "The call's arguments as JSON, cut at 2048 bytes: the model's alone (why the call asks is asks_because). An ACP agent's own call (acp_<kind>) gives the agent's own input, \"{}\" when it gave none, never the gate's wrapper around it."
+                              },
+                              "summary": {
+                                "type": "string",
+                                "description": "What the call does, in words, where its tool says: email_send's \"Send email to <to>, cc <cc>: <subject>\", a blank line, then the text's first 300 characters; email_file's \"File <message_id> under <to>\"; an ACP agent's own call (acp_<kind>), the command it runs, its newlines kept, else its title, after 'Calls MCP server \"<name>\": ' when the call belongs to another MCP server. Redacted as args_preview is.",
+                                "x-agentrun-serve": "email/1"
+                              },
+                              "asks_because": {
+                                "type": "string",
+                                "description": "Why the call asks though its setting allows it, a clause to say as \"Asks because <why>.\": its tool's own ask, email_send past 5 sends in a run (\"this run has sent 5 emails\"), to anyone outside the thread of the email that started the run (\"<address> is outside this email's thread\"), or, on a run a trigger started, to an address the account has never sent to (\"<address>: this account has never sent to them\", or \"its recipients couldn't be checked against this account's sent mail (<error>)\" when its Sent folder can't be read); several reasons are joined with \"; \". Redacted as args_preview is. Absent on a call that asks by its setting.",
+                                "x-agentrun-serve": "email/1"
+                              },
+                              "child": {
+                                "type": "string",
+                                "description": "The sub-agent that made the call, by the title its harness gave it; absent for the main agent's own call."
+                              },
+                              "requested_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "price": {
+                                "oneOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  {
+                                    "const": "not metered"
+                                  },
+                                  {
+                                    "const": "priced by usage"
+                                  }
+                                ],
+                                "description": "What the call costs, in USD, where its tool declares a price; \"not metered\" for an unpriced MCP call; \"priced by usage\" for a monid endpoint priced by usage: monid estimates its cost only when the call runs, after the allow (the call is held at that estimate; a charge above it is booked as charged, and stops the run only when it passes the run's cap), so nothing is sent to monid while it waits. Absent when the tool names none."
+                              },
+                              "destructive": {
+                                "const": true,
+                                "description": "Present on an MCP tool's call that is destructive by the annotations the run pinned (destructiveHint true, readOnlyHint not true), and on a call whose allow lets such a tool run (a learned workflow's, its card naming the tool in `mcp_calls`): its allow needs `confirm_destructive: true`. Absent on every other call.",
+                                "x-agentrun-serve": "allowreads/1"
+                              }
+                            },
+                            "description": "A tool call set to ask waits for the owner's approval (status input_required, state waiting): POST /runs/{run_id}/approvals/{id} answers it.",
+                            "x-agentrun-serve": "approvals/1"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "cap_usd",
+                              "said",
+                              "at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "budget"
+                              },
+                              "limit": {
+                                "enum": [
+                                  "user",
+                                  "guard"
+                                ]
+                              },
+                              "cap_usd": {
+                                "type": "number",
+                                "exclusiveMinimum": 0,
+                                "description": "The run's cap (`max_cost_usd`)."
+                              },
+                              "spent_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "What the run had spent when the cap refused: its requests that answered, at what each cost, and any a crash or lost claim cut, at what was held for it. Never the hold of a request still answering (`held_usd`). Absent for a refusal written before the figures were kept."
+                              },
+                              "held_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "What the cap held, when it refused, for steps still running: a hold is the worst a step can cost, never spend; each settles at what it cost. A request that does not fit only because of other requests' holds waits for them to settle and is not refused, so this is mostly 0. Absent with `spent_usd`."
+                              },
+                              "needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
+                              },
+                              "least_cap_usd": {
+                                "type": "number",
+                                "exclusiveMinimum": 0,
+                                "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                              },
+                              "suggested_cap_usd": {
+                                "type": "number",
+                                "exclusiveMinimum": 0,
+                                "description": "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. On a run that parked under its ceiling because a model request would otherwise have been sent with less output than it asked, it is the larger of that figure and `least_cap_usd` (which is in whole cents, not rounded up to a dollar), so the raise sends that request whole and stays within the ceiling. Absent with `spent_usd`."
+                              },
+                              "allowance": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "provider",
+                                  "allowance_left_usd",
+                                  "pool_left_usd"
+                                ],
+                                "properties": {
+                                  "provider": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "The provider the refused step's charge names; null when it names none."
+                                  },
+                                  "allowance_left_usd": {
+                                    "type": [
+                                      "number",
+                                      "null"
+                                    ],
+                                    "minimum": 0,
+                                    "description": "What was left of that provider's allowance; null when the run gives it none."
+                                  },
+                                  "pool_left_usd": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "description": "What was left of the run's pool: the cap less every allowance, less every charge that drew it."
+                                  }
+                                },
+                                "description": "On a run started with allowances (`limits.allowances`): what the refused step could draw when it was refused, to a millionth. Its provider's allowance and the pool together fell short of `needs_usd`. To continue, a raise must add enough to the pool or to that provider's allowance, including adding an allowance when it has none. Raising another provider's allowance does not help this step. Absent on a run without allowances, and on a pause written before it was kept."
+                              },
+                              "said": {
+                                "type": "string",
+                                "description": "The cap's refusal, in its words: what was spent, what the refused request needs at the least, and the cap that would run it. At most 2000 characters."
+                              },
+                              "at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When the request was refused."
+                              },
+                              "node": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "A workflow run's: the label of the node whose step waits at the cap (a model node's request, a call node's call, a decision); null when it is not known. Absent on an agentic run.",
+                                "x-agentrun-serve": "workflowcap/1"
+                              }
+                            },
+                            "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                            "x-agentrun-serve": "cappause/1"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "instruction",
+                              "completion_condition",
+                              "asked_at",
+                              "expires_at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "browser"
+                              },
+                              "instruction": {
+                                "type": "string",
+                                "description": "What the agent asks the person to do in its browser, at most 2000 characters."
+                              },
+                              "completion_condition": {
+                                "type": "string",
+                                "description": "How the agent will know it is done, at most 2000 characters."
+                              },
+                              "asked_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "expires_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When the ask expires unanswered (15 minutes after it)."
+                              }
+                            },
+                            "description": "The run's agent asked for the person in its browser (status input_required, state waiting; its turn waits inside the tool call): POST /runs/{run_id}/browser/hand-back answers it, after the person does it in the live view.",
+                            "x-agentrun-serve": "liveview/2"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "computer",
+                              "instruction",
+                              "completion_condition",
+                              "asked_at",
+                              "expires_at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "computer"
+                              },
+                              "computer": {
+                                "enum": [
+                                  "desktop",
+                                  "phone"
+                                ],
+                                "description": "The run's computer the agent asks the person to use."
+                              },
+                              "instruction": {
+                                "type": "string",
+                                "description": "What the agent asks the person to do on its computer."
+                              },
+                              "completion_condition": {
+                                "type": "string",
+                                "description": "How the agent will know it is done."
+                              },
+                              "asked_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "expires_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When the ask expires unanswered (15 minutes after it at most)."
+                              }
+                            },
+                            "description": "The run's agent asked for the person on its desktop or phone (its `computer_request_handoff` tool; status input_required, state waiting; its turn waits inside the tool call): POST /runs/{run_id}/computer/hand-back answers it, and so does a take-over handed back.",
+                            "x-agentrun-serve": "computer/1"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "stopped"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "description": "Why the turn stopped, when no person stopped it: the run's model login (RunCreate `model_access`) could not go on, and the code says how (`model_login_plan_limit`, `model_login_token_refused`). An open set. Absent when a person stopped it."
+                              },
+                              "message": {
+                                "type": "string",
+                                "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                              },
+                              "plan_limit": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "status"
+                                ],
+                                "properties": {
+                                  "limit": {
+                                    "type": "string",
+                                    "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
+                                  },
+                                  "status": {
+                                    "type": "string",
+                                    "enum": [
+                                      "allowed",
+                                      "allowed_warning",
+                                      "rejected"
+                                    ],
+                                    "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
+                                  },
+                                  "used_percent": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 100,
+                                    "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
+                                  },
+                                  "resets_at": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "description": "When the limit resets."
+                                  }
+                                },
+                                "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                              }
+                            },
+                            "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                            "x-agentrun-serve": "stoppedpending/1"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "said",
+                              "at"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "model_key_spent"
+                              },
+                              "said": {
+                                "type": "string",
+                                "description": "The model gateway's words, secrets cut."
+                              },
+                              "at": {
+                                "type": "string",
+                                "format": "date-time"
+                              }
+                            },
+                            "description": "The model gateway refused the run's own model key, its budget spent or it or its team blocked, on a run started with `on_model_key_spent: \"wait\"` (status input_required, state idle): it waits for a message with a new `model_key`, which starts its next turn. The run.needs_input webhook names the same kind.",
+                            "x-agentrun-serve": "keyspent/1"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "What the run waits on, told apart by kind; null when it waits on nothing. A run read from its stored row alone has ended, so null.",
+                        "x-agentrun-serve": "pending/1"
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The one run to show for the agent, as the runs list shows it: the one that asked last, else the one that waits since last, else the newest working, else the newest queued. Null when none of them is there, and for a moment while its listing is being built.",
+                "readOnly": true,
+                "x-agentrun-serve": "agentstanding/1"
               }
             }
           },
@@ -72787,18 +73306,18 @@
                       "string",
                       "null"
                     ],
-                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say)."
+                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed."
                   },
                   "node": {
                     "type": [
                       "string",
                       "null"
                     ],
-                    "description": "The label of the node the run escalated at."
+                    "description": "The label of the node the run escalated at; null on an agentic run."
                   },
                   "reason": {
                     "type": "string",
-                    "description": "The escalation's summary: what the person is to look at."
+                    "description": "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`."
                   },
                   "at": {
                     "type": "string",
@@ -72811,7 +73330,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+            "description": "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
             "x-agentrun-serve": "review/1"
           },
           "pending": {
@@ -75539,18 +76058,18 @@
                       "string",
                       "null"
                     ],
-                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say)."
+                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed."
                   },
                   "node": {
                     "type": [
                       "string",
                       "null"
                     ],
-                    "description": "The label of the node the run escalated at."
+                    "description": "The label of the node the run escalated at; null on an agentic run."
                   },
                   "reason": {
                     "type": "string",
-                    "description": "The escalation's summary: what the person is to look at."
+                    "description": "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`."
                   },
                   "at": {
                     "type": "string",
@@ -75563,7 +76082,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+            "description": "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
             "x-agentrun-serve": "review/1"
           },
           "pending": {
@@ -76478,7 +76997,7 @@
           "of": {
             "type": "integer",
             "minimum": 1,
-            "description": "Total questions in this wait.",
+            "description": "On a waiting row, the total questions in this wait. On a message's row (a person's, or a trigger's): the message stands after questions the agent asked as a list (`questions`, whether or not a choice is shown with them) and before the agent went on, and that round asked this many. A message sent with answers always has it.",
             "x-agentrun-serve": "choices/1"
           },
           "sandbox": {

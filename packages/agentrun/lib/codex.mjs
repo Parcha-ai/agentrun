@@ -71,7 +71,12 @@ const SESSION_CONFIG = 'approval_policy = "never"\nsandbox_mode = "danger-full-a
 /** Codex on its own (alternate) screen, whatever the person's [tui] says: the CLI wipes the exit summary Codex prints
  *  after leaving it (leaveRoom), which holds a command that dies with this CLI. Drawn inline, there would be no line
  *  between the TUI's transcript and the summary. */
-const ALT_SCREEN = 'alternate_screen = "always"';
+const ALT_SCREEN = ["tui", "alternate_screen", '"always"'];
+/** Codex asks no outside address which of its features to switch on: by default (since 0.180) it does, signed in or not. */
+const NO_GATES = ["features", "statsig_gates", "false"];
+/** The keys the session sets inside tables of the person's, each [table, key, value]. */
+const SESSION_KEYS = [NO_GATES, ALT_SCREEN];
+const heads = (table, line) => new RegExp(`^\\[\\s*${table}\\s*\\]\\s*(#.*)?$`).test(line);
 
 /** The TUI's config.toml: the kept lines of the person's (`own`, their config.toml's text, or undefined), then the
  *  session's. A top-level key is kept when OWN_KEYS has it; a table, with every line under it, when OWN_TABLES matches
@@ -86,8 +91,9 @@ export function tuiConfig(own) {
       continue;
     }
     const key = /^\s*("[^"]*"|[A-Za-z0-9_.-]+)\s*=/.exec(line);
-    // The person's alternate_screen, bare or quoted (the same TOML key): ALT_SCREEN replaces it.
-    if (table && key && key[1].replace(/^"(.*)"$/, "$1") === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
+    // The person's own value of a session's key, the key bare or quoted (the same TOML key): the session's replaces it.
+    const head = table && key ? kept.findLast((k) => k.startsWith("[")) : undefined;
+    if (head && SESSION_KEYS.some(([name, its]) => key[1].replace(/^"(.*)"$/, "$1") === its && heads(name, head))) continue;
     if (table === undefined ? key && OWN_KEYS.has(key[1]) : table && key) kept.push(line.trim());
   }
   const top = [];
@@ -97,14 +103,17 @@ export function tuiConfig(own) {
     if (line.startsWith("[")) inTable = true;
     (inTable || line === "" ? rest : top).push(line);
   }
-  // ALT_SCREEN at the end of the person's [tui] table, or in a [tui] of its own: a second [tui] is a config Codex refuses.
-  const tui = rest.findIndex((line) => /^\[\s*tui\s*\]\s*(#.*)?$/.test(line));
-  if (tui < 0) rest.push("", "[tui]", ALT_SCREEN);
-  else {
-    const next = rest.findIndex((line, i) => i > tui && line.startsWith("["));
+  // Each at the end of the person's table, or in a table of its own: a second one of the name is a config Codex refuses.
+  for (const [name, key, value] of SESSION_KEYS) {
+    const at = rest.findIndex((line) => heads(name, line));
+    if (at < 0) {
+      rest.push("", `[${name}]`, `${key} = ${value}`);
+      continue;
+    }
+    const next = rest.findIndex((line, i) => i > at && line.startsWith("["));
     let end = next < 0 ? rest.length : next;
-    while (end > tui + 1 && rest[end - 1] === "") end -= 1;
-    rest.splice(end, 0, ALT_SCREEN);
+    while (end > at + 1 && rest[end - 1] === "") end -= 1;
+    rest.splice(end, 0, `${key} = ${value}`);
   }
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
@@ -411,15 +420,24 @@ const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || r
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
   return async (content, { at }, key, left) => {
     const late = new AbortController();
-    left?.addEventListener("abort", () => setTimeout(() => late.abort(), POST_LEFT_MS).unref(), { once: true });
+    let timer;
+    const onLeave = () => {
+      timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
+    };
     const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
-    for (let n = 1; ; n++) {
-      const { answer, refused } = await send();
-      if (answer) return undefined;
-      // Turned away for its rate after a try with no answer: that says nothing of the first.
-      if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
-      if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
-      if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
+    left?.addEventListener("abort", onLeave, { once: true });
+    try {
+      for (let n = 1; ; n++) {
+        const { answer, refused } = await send();
+        if (answer) return undefined;
+        // Turned away for its rate after a try with no answer: that says nothing of the first.
+        if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+        if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
+        if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
+      }
+    } finally {
+      left?.removeEventListener("abort", onLeave);
+      clearTimeout(timer);
     }
   };
 }
