@@ -10,7 +10,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
 import "./teardown.mjs";
@@ -19,7 +18,7 @@ import { hostedCommands } from "../../dist/hosted/scripts.js";
 import { daemonUpload } from "./upload.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
-const VERSION = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../../dist/daemon-version.js");
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
 /**
  * The exit code of a container this test expects to end, by `docker wait`, which blocks until it does: no polling, no

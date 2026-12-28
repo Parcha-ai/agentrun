@@ -81,7 +81,7 @@ export function ShareView({ bundle, preview }: { bundle: ShareBundle; preview?: 
               {view === "report" && (
                 <>
                   {run.status === "failed" && run.error && <RunError error={run.error as ApiError} />}
-                  {run.review && <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Needs review"><p className="caps text-label text-warning-text">Needs review</p><p className="mt-2 text-lead"><Redactions text={run.review.reason} /></p></section>}
+                  {run.review && <section className="border border-warning/50 bg-warning/10 p-4" aria-label={run.status === "failed" ? "Review" : "Needs review"}><p className="caps text-label text-warning-text">{run.status === "failed" ? "Review" : "Needs review"}</p><p className="mt-2 text-lead"><Redactions text={run.review.reason} /></p></section>}
                   <RunResult run={served} rows={bundle.rows} files={files} onOpen={(f) => showFile(f.path)} shared />
                 </>
               )}

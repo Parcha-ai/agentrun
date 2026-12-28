@@ -72,10 +72,11 @@ const driveAsk = ({ body }) => {
  *  `sessionOf(session, claim)`: the n-th claim's session as the loop sees it, in place of the one its adapter opened.
  *  `outputSchema`: the agent's output contract. `stoppedBeforeInput`: the first claim's spec waits until the run is stopped
  *  and then fails, as a harness's first-use install does when a person stops the run during it, so the run ends stopped
- *  with its session never sent its input. `endCheckout(claim, own)`: the n-th claim's end checkout (writeEnd runs it
+ *  with its session never sent its input; `settled` is told once it waits (`installing`). `specs`: the epoch of each claim
+ *  that asked for its spec. `endCheckout(claim, own)`: the n-th claim's end checkout (writeEnd runs it
  *  before the end commits), handed the spec's own. The runner stays up so a test may resume it; its store, server and
  *  gateway are returned. */
-async function askRun(t, { tools, personWait, beforeRelease, settled, loopOptions = {}, upstream, drive = driveAsk, outcomes = [], mcpOf, sessionOf, personOnly, beforeStart, outputSchema, stoppedBeforeInput = false, endCheckout }) {
+async function askRun(t, { tools, personWait, beforeRelease, settled, loopOptions = {}, upstream, drive = driveAsk, outcomes = [], mcpOf, sessionOf, personOnly, beforeStart, outputSchema, stoppedBeforeInput = false, specs = [], endCheckout }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-ask-person-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -104,8 +105,13 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
   const route = { model: "claude-sonnet-5-5", provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 2, output: 10 }, outputCeiling: 8_192, price, fetch: (...args) => (upstream ?? globalThis.fetch)(...args) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
   let claims = 0;
+  let installing = false;
   const specOf = async (claim, run) => {
-    if (stoppedBeforeInput && claims === 0) {
+    specs.push(claim.epoch);
+    // The run's first claim by its epoch, never by a count of the specs asked for: a first claim that reads the stop before
+    // it asks for its spec ends the run without one, and the reopen's claim would then wait here for a stop of its own.
+    if (stoppedBeforeInput && claim.epoch === 1) {
+      installing = true;
       await new Promise((resolve) => (run.stopped.aborted ? resolve() : run.stopped.addEventListener("abort", resolve, { once: true })));
       claims += 1;
       throw new Error("the harness's install was stopped");
@@ -142,7 +148,7 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
     await between?.();
     start("runner-b");
   };
-  const row = await until(settled ? () => settled(server) : async () => {
+  const row = await until(settled ? () => settled(server, { installing }) : async () => {
     const now = await server.runs.get(RUN);
     return ["parked", "ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
   }, "the run's park or end");
@@ -583,8 +589,9 @@ const REOPEN_POLLS = 1_000;
 /** A run stopped before its first input, then reopened (no runner up meanwhile) by the trigger's message, settled once
  *  the reopen's claim let it go (and `done(server, rows)` holds): its row when it stopped, its row now, the model
  *  requests, each text a claim's session was sent or steered (with the claim's number), and the loop's answers to the
- *  rows. */
-async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) {
+ *  rows. The stop comes while the first claim's install waits; with `early`, before any claim, so it is read before a
+ *  spec is asked for. */
+async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...options } = {}) {
   const placed = [];
   const sessionOf = (session, claim) => new Proxy(session, {
     get: (target, key) => {
@@ -593,12 +600,13 @@ async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) 
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  let stopSent = false;
-  const { row: stopped, server, gw, restart, polls } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...options, settled: async (s) => {
+  let stopSent = early;
+  const stop = (s) => sendCommand(s, RUN, { kind: "stop", body: {} });
+  const { row: stopped, server, gw, restart, polls } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...(early ? { beforeStart: stop } : {}), ...options, settled: async (s, { installing }) => {
     const now = await s.runs.get(RUN);
-    if (!stopSent && now.runner !== null) {
+    if (!stopSent && installing) {
       stopSent = true;
-      await sendCommand(s, RUN, { kind: "stop", body: {} });
+      await stop(s);
     }
     return now.state === "stopped" && now.runner === null && now;
   } });
@@ -630,6 +638,15 @@ test("reopen of a run stopped before its first input, with an output schema, by 
   const { stopped, row, gw, placed } = await stoppedThenReopened(t, { outputSchema });
   assert.deepEqual([row.state, row.outcome, row.summary], [stopped.state, stopped.outcome, stopped.summary], `back at the end it had before: ${JSON.stringify(row)}`);
   assert.deepEqual(placed, [], `no output retry, nor anything else, was sent into the session that never started: ${JSON.stringify(placed)}`);
+  assert.equal(modelCalls(gw).length, 0, "no model request");
+});
+
+test("reopen of a run whose stop was read before its claim asked for a spec, by a trigger's message its session refuses: the claim lets the run go, back at its stop, nothing sent and no model request", async (t) => {
+  const specs = [];
+  const { stopped, row, gw, placed } = await stoppedThenReopened(t, { early: true, specs });
+  assert.deepEqual(specs, [stopped.epoch + 1], "the first claim ended the run without asking for a spec: only the reopen's did");
+  assert.deepEqual([row.state, row.outcome, row.summary], [stopped.state, stopped.outcome, stopped.summary], `back at the end it had before: ${JSON.stringify(row)}`);
+  assert.deepEqual(placed, [], "nothing was sent into the session that never started");
   assert.equal(modelCalls(gw).length, 0, "no model request");
 });
 

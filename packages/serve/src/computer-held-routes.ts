@@ -117,7 +117,7 @@ export async function heldRoute(name: string, runId: string, body: unknown, stor
   if (name === "callRunComputer") {
     const issues = callIssues(fields);
     if (issues.length) throw invalid(issues);
-    return callComputer(store, runId, { method: fields.method as string, params: (fields.params ?? {}) as Record<string, unknown> }, options);
+    return callComputer(store, runId, { method: fields.method as string, params: (fields.params ?? {}) as Record<string, unknown>, ...(typeof fields.sealed_as === "string" ? { sealed_as: fields.sealed_as } : {}) }, options);
   }
   const issues = unknownFields(fields, name === "startRun" ? BODY_FIELDS.startRun : BODY_FIELDS.releaseRunComputer);
   if (issues.length) throw invalid(issues);

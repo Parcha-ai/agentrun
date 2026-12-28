@@ -5,6 +5,7 @@
 // the run's one redactor as the claim step hands it over (each mint), and is minted again with REFRESH_BEFORE_MS left, mid-run, so a long run's calls never carry an expired
 // token. A token that could not be renewed answers its calls in words once it expires, never a crash. One claim per run
 // mints for itself: there is no stored token to share, so no refresh lease.
+import { githubReadScope, type GithubReadScope } from "../github-read-scope.js";
 import type { GithubPermissions } from "../github.js";
 
 /** The App's answer for one repository: a token and when it expires (ms), or why not. `permissions` narrows the token
@@ -45,7 +46,7 @@ export const GITHUB_UNUSABLE = {
   disconnected: "the GitHub App this run's token came from was disconnected or replaced on this server (Settings → GitHub)",
 };
 
-type Entry = { headers?: Record<string, string>; unopened?: string };
+type Entry = { headers?: Record<string, string>; unopened?: string; scope?: GithubReadScope; expires_at?: number };
 
 const REAL_TIMER: GithubTimer = (fire, ms) => {
   const timer = setTimeout(fire, Math.min(Math.max(0, ms), 2 ** 31 - 1));
@@ -56,6 +57,12 @@ const REAL_TIMER: GithubTimer = (fire, ms) => {
 /** One run's github_app tokens, by server: `open` mints one (or keeps a token with more than REFRESH_BEFORE_MS left) and
  *  hands its entry to `put`, then keeps it fresh until `release`. */
 export function githubTokens(access: GithubAppAccess | undefined, { now = Date.now, arm = REAL_TIMER }: { now?: () => number; arm?: GithubTimer } = {}) {
+  const setting = process.env.AGENTRUN_MCP_REPOSITORY_READ;
+  const scope = setting !== undefined && access?.target ? githubReadScope(setting, access.target.repo) : undefined;
+  const credential = (token: string, expires: number): Entry => ({
+    headers: { authorization: `Bearer ${token}` },
+    ...(scope ? { scope, expires_at: expires } : {}),
+  });
   const held = new Map<string, { token: string; expiresAt: number; timers: { clear(): void }[]; put: (entry: Entry) => void }>();
   /** The tokens a refresh replaced, by server, until they expire: a call already sent may still carry one, so it is not
    *  revoked at the refresh, only when its server's access ends (drop) or the run's does (release). */
@@ -88,10 +95,11 @@ export function githubTokens(access: GithubAppAccess | undefined, { now = Date.n
     if (!access) return put({ unopened: GITHUB_UNUSABLE.noAccess });
     if (access.withheld) return put({ unopened: access.withheld });
     if (!access.target) return put({ unopened: GITHUB_UNUSABLE.noRepo });
+    if (setting !== undefined && !scope) return put({ unopened: "The GitHub MCP read scope is invalid or does not cover this repository. Nothing was sent." });
     const epoch = epochOf(name);
     let got: Awaited<ReturnType<GithubAppMint>>;
     try {
-      got = await access.mint(access.target);
+      got = scope ? await access.mint(access.target, { contents: "read" }) : await access.mint(access.target);
     } catch (error) {
       got = { ok: false, reason: "github_failed", message: String((error as Error)?.message ?? error) };
     }
@@ -127,7 +135,7 @@ export function githubTokens(access: GithubAppAccess | undefined, { now = Date.n
     clear(name);
     const entry = { token: got.token, expiresAt: got.expires_at, timers: [] as { clear(): void }[], put };
     held.set(name, entry);
-    put({ headers: { authorization: `Bearer ${got.token}` } });
+    put(credential(got.token, got.expires_at));
     entry.timers.push(arm(() => void (!released && mint(name, put, true)), got.expires_at - REFRESH_BEFORE_MS - now()));
   };
 
@@ -138,7 +146,7 @@ export function githubTokens(access: GithubAppAccess | undefined, { now = Date.n
       const kept = held.get(name);
       if (kept && kept.expiresAt - now() > REFRESH_BEFORE_MS) {
         kept.put = put;
-        return put({ headers: { authorization: `Bearer ${kept.token}` } });
+        return put(credential(kept.token, kept.expiresAt));
       }
       await mint(name, put, false);
     },

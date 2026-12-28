@@ -10,6 +10,7 @@ import type { TemplateRegistry, Package } from "../templates.js";
 import { isObject, type Json } from "../validate.js";
 import type { StoreTurn } from "../store-turn.js";
 import { scopedSettings, WORKSPACE_NO_GITHUB, workspaceNow } from "../workspace-scope.js";
+import { RowCutUnserved } from "../row-cut-pool.js";
 
 interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan" | "cancelScan" | "makeAgent" | "publicUrl" | "used"> {
   readonly github: Pick<GitHubConnection, "view" | "settingsUrl" | "remove">;
@@ -73,7 +74,12 @@ export function githubSuggestionRoutes({
     },
     startScan,
     readRun: async (runId) => {
-      const view = await readView(runId);
+      // A refused cut is no answer yet: the scan is as it was, read again at the next read, and the page's others stand.
+      const view = await readView(runId).catch((error: unknown) => {
+        if (error instanceof RowCutUnserved) return "not yet" as const;
+        throw error;
+      });
+      if (view === "not yet") return { status: "running" };
       if (!view) return undefined;
       const result = isObject(view.result) ? view.result : undefined;
       const error = isObject(view.error) && typeof view.error.message === "string" ? view.error.message : typeof result?.output_error === "string" ? `Its answer did not meet the scout's schema: ${result.output_error}` : undefined;

@@ -52,9 +52,10 @@ export const listedTools = (tools: readonly ServedTool[]) => tools.map((t) => ({
  *  `@modelcontextprotocol/sdk`'s `server/mcp.js` and `types.js`. */
 export type ToolServerModules = { server: unknown; types: unknown };
 
-/** The SDK's in-process server config for `tools`: `call(name, args, toolUseId)` answers each call. Built with `modules`,
+/** The SDK's in-process server config for `tools`: `call(name, args, toolUseId, cancelled)` answers each call; `cancelled`
+ *  aborts when the CLI will not be sent the answer (it cancelled the request, or the connection closed). Built with `modules`,
  *  else with the MCP library imported by name, beside this package. */
-export async function toolServer(name: string, tools: readonly ServedTool[], call: (tool: string, args: unknown, toolUseId: unknown) => Promise<ServedResult>, modules?: ToolServerModules) {
+export async function toolServer(name: string, tools: readonly ServedTool[], call: (tool: string, args: unknown, toolUseId: unknown, cancelled: AbortSignal) => Promise<ServedResult>, modules?: ToolServerModules) {
   type Server = typeof import("@modelcontextprotocol/sdk/server/mcp.js");
   type Types = typeof import("@modelcontextprotocol/sdk/types.js");
   const [{ McpServer }, { CallToolRequestSchema, ListToolsRequestSchema }] = modules
@@ -64,10 +65,10 @@ export async function toolServer(name: string, tools: readonly ServedTool[], cal
   const listed = listedTools(tools);
   const names = new Set(tools.map((t) => t.name));
   server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listed }));
-  server.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name: tool, arguments: args, _meta } = request.params;
     if (!names.has(tool)) return { content: [{ type: "text" as const, text: `${tool} is not one of this session's tools` }], isError: true };
-    return call(tool, args ?? {}, (_meta as Record<string, unknown> | undefined)?.[TOOL_USE_ID]);
+    return call(tool, args ?? {}, (_meta as Record<string, unknown> | undefined)?.[TOOL_USE_ID], extra.signal);
   });
   return { type: "sdk" as const, name, instance: server };
 }

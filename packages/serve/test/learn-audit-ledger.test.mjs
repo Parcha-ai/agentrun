@@ -26,6 +26,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { gradeRow } from "../dist/runner/audit.js";
+import { putGrade } from "../dist/learn/promote.js";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -1164,8 +1166,6 @@ test('a moved project refuses an auxiliary audit before starting a shadow and pr
 // answer. The agent says 42 every time and its owner's grades say 43, so the check promotes the revision that says 43,
 // while each shadow (the agent with learning off) still says 42. A served run the owner graded is judged against its
 // grade, never against its shadow; an audit hold's recompile shows the known answer and asks for it.
-const { gradeRow } = await import("../dist/runner/audit.js");
-const { putGrade } = await import("../dist/learn/promote.js");
 
 const CORRECTED = { answer: 43, sure: true };
 /** Grades run `runId` as PUT /runs/{id}/grade keeps it: the grade, then its audit row (runner/audit.ts gradeRow). */

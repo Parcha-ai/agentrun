@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -10,21 +11,21 @@ import { MEDIA_MAX_CALLS } from "../dist/runner/media-failure.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agentFolder } from "../dist/workspace/paths.js";
+import { agent, answered, follow, serve, withEnv } from "./support.mjs";
+import { scriptJailPath } from "./script-jail-support.mjs";
 
 // fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
 // that names none, so the job is held at the operator's price and nothing leaves the test.
 mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
-async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal, deadlineMs } = {}) {
-  const launcher = join(await scratch(t), "launch");
-  await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
+async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal, deadlineMs, harness } = {}) {
   withEnv(t, {
     AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
     AGENT_MODEL: "demo",
     AGENT_MODEL_PRICE: "1,2,1",
     AGENT_FAL_PRICES: prices ?? JSON.stringify({ "demo/edit": price }),
-    [SCRIPT_JAIL_PATH_ENV]: process.env[SCRIPT_JAIL_PATH_ENV] || launcher,
+    [SCRIPT_JAIL_PATH_ENV]: await scriptJailPath(t),
     [SCRIPT_JAIL_ENV]: "required",
   });
   t.after(() => keepWarmChild(false));
@@ -34,7 +35,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
     assert.ok(Date.now() < deadline, "the runner reports a ready script host");
     await wait(100);
   }
-  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true, ...(fal ? { tool_settings: { fal } } : {}) })), 201);
+  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true, ...(harness ? { harness } : {}), ...(fal ? { tool_settings: { fal } } : {}) })), 201);
   const { body } = await answered(api("POST", "/agents/frames/runs", {
     input: { content: "Count frames." },
     media_program: { version: 1, language: "javascript", code },
@@ -53,7 +54,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
   // No row says the program's input, fal's answer, a request id, a file's reference or URL. A job's model is shown as the
   // program named it (the unknown-model case names "demo/nope-private"), so only the input's own "private" is looked for.
   assert.doesNotMatch(JSON.stringify(rows), /(?<!nope-)private|request-\d|result-\d|fal\.media|field required|data:/);
-  return { run, pages, end, rows, api, runId: body.run_id };
+  return { run, pages, end, rows, api, store, runId: body.run_id };
 }
 
 /** Each media job's row (its `tool_use`), as `media_job` says it. */
@@ -68,6 +69,32 @@ test("a capped media program returns its result through the run API without a mo
   assert.deepEqual(jobsOf(rows), []);
   assert.equal(run.cost.usd, 0);
   assert.equal(run.cost.tokens?.requests ?? 0, 0);
+  assert.deepEqual(run.result.output, { frames: 72 });
+});
+
+test("a media program whose runs folder is a link ends the run at its claim, in those words", async t => {
+  const data = mkdtempSync(join(tmpdir(), "media-links-"));
+  const target = mkdtempSync(join(tmpdir(), "media-target-"));
+  t.after(() => { for (const dir of [data, target]) rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(join(target, "kept"), "kept\n");
+  chmodSync(target, 0o751);
+  mkdirSync(agentFolder(data, "frames"), { recursive: true });
+  symlinkSync(target, join(agentFolder(data, "frames"), "runs"));
+  const { run, runId, store } = await start(t, "return { frames: 24 * 3 }", { data }, { status: "failed" });
+  assert.match(run.error.message, /^disk\/agents\/frames-[0-9a-f]{16}\/runs is a symbolic link, and a run's folder is never made through one$/);
+  assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+  assert.deepEqual(run.error.details, { reason: "platform" });
+  assert.deepEqual(readdirSync(target), ["kept"], "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal(run.cost.usd, 0);
+  assert.equal((await store.runAttempts.forRun(runId)).length, 1, "claimed once");
+  assert.ok(!(await store.claim(runId, "runner-after")), "final: no claim takes it again");
+});
+
+test("strict confinement runs a Codex agent's media program without starting the CLI", async t => {
+  withEnv(t, { AGENTRUN_PROCESS_CONFINEMENT: "strict" });
+  const { run } = await start(t, "return { frames: 24 * 3 }", { childRuns: {} }, { harness: "codex" });
   assert.deepEqual(run.result.output, { frames: 72 });
 });
 
@@ -95,7 +122,7 @@ for (const max of [0.5, 1]) {
     assert.equal(run.error.code, "media_failed");
     assert.equal(run.error.limit, undefined);
     // The run's own budget refused it: the caller's limit, which says how to make room.
-    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one keep their charges, and running the program again makes them again.`);
+    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one may still be charged, and running the program again makes them again.`);
     assert.deepEqual(run.error.details, { reason: "limit" });
   });
 }
@@ -125,7 +152,8 @@ for (const [path, status] of [["private/result.png", "failed"], ["media/clips/re
   });
 }
 
-test("the runner wakes for each receipt after the HTTP start returns", async (t) => {
+for (const harness of ["pi", "codex"]) test(`${harness}: the runner wakes for each receipt after the HTTP start returns`, async (t) => {
+  if (harness === "codex") withEnv(t, { AGENTRUN_PROCESS_CONFINEMENT: "strict" });
   const steps = [];
   const inputs = [];
   const original = globalThis.fetch;
@@ -148,7 +176,7 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
     const one = await media.run({model:"demo/edit",input:{prompt:"first"}});
     const two = await media.run({model:"demo/edit",input:{prompt:one.data.text}});
     return two.data.text;
-  `);
+  `, {}, { harness });
   assert.ok(pages.some(page => page.status === "working"), JSON.stringify(pages.map(page => page.status)));
   assert.deepEqual(inputs, ["first", "result-1"]);
   assert.equal(new Set(steps).size, 2);
@@ -266,6 +294,10 @@ const REFUSALS = [
     name: "an inline data URI", kind: "instead of inline data", usd: 0, private: "UHJpdmF0ZQ", ends: true,
     code: 'return await media.run({model:"demo/edit",input:{image_url:"data:image/png;base64,UHJpdmF0ZQ=="}})',
   },
+  ...[["an empty value", '""'], ["an http address", '"http://private.example/a.png"'], ["an unknown object", '{asset:"private"}']].map(([what, value]) => ({
+    name: `${what} as an upload`, kind: "The file given to media.upload is empty or not in a form it takes. Give a file as { file_id }", usd: 0, private: "private", ends: true,
+    code: `return await media.upload(${value})`,
+  })),
   {
     name: "a workspace disk path", kind: "disk paths are unavailable", usd: 0, private: "private-clip", ends: true,
     code: 'return await media.upload({disk_path:"clips/private-clip.mp4"})',
@@ -512,7 +544,7 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
   assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
   assert.equal(run.error.retryable, true, JSON.stringify(run.error));
   assert.match(run.error.message, /The model catalog did not answer, so nothing was sent or charged for this call/);
-  assert.match(run.error.message, /before this one keep their charges/);
+  assert.match(run.error.message, /before this one may still be charged/);
   assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
   assert.notEqual(end?.cause, "internal", JSON.stringify(end));
   assert.equal(end?.mediaFailure?.kind, "catalog_unavailable", JSON.stringify(end));
@@ -562,8 +594,8 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     assert.match(run.error.message, says);
     assert.match(run.error.message, /nothing was sent or charged for this call/i);
     if (retryable) {
-      // Retryable, but never as if the whole program were free: earlier media calls keep their charges.
-      assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one keep their charges/);
+      // Retryable, but never as if the whole program were free: earlier media calls may still be charged.
+      assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one may still be charged/);
     } else {
       assert.doesNotMatch(run.error.message, /run again/i);
     }

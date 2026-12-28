@@ -240,7 +240,7 @@ export function computerd({ mounts, root, env = {} }) {
 				throw fsError(error.code === "ENOTEMPTY" ? Object.assign(error, { code: "EINVAL" }) : error);
 			}
 		},
-		"files.list": async ({ path, depth = 1, offset = 0 }) => {
+		"files.list": async ({ path, depth = 1, offset = 0, after }) => {
 			const given = clean("path", path);
 			if (depth < 1 || depth > MAX_LIST_DEPTH) throw fail("invalid", `depth must be from 1 to ${MAX_LIST_DEPTH}`);
 			if (offset < 0) throw fail("invalid", "offset must be 0 or more");
@@ -265,7 +265,15 @@ export function computerd({ mounts, root, env = {} }) {
 					} catch {
 						continue;
 					}
-					if (skipped < offset) skipped++;
+					const at = join(given, relative(top, real));
+					const [mine, last] = [at.split("/"), after?.split("/") ?? []];
+					const cut = mine.findIndex((part, i) => part !== last[i]);
+					const holds = after !== undefined && cut === -1;
+					const read = holds || (cut !== -1 && cut < last.length && mine[cut] < last[cut]);
+					if (read && !holds) continue;
+					if (read) {
+						// Listed on a page before this one; what it holds may still be to come.
+					} else if (skipped < offset) skipped++;
 					else if (entries.length === MAX_LIST_ENTRIES) {
 						full = true;
 						return;

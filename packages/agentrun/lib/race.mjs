@@ -333,17 +333,26 @@ export const RACE_SHOW = {
     if (!LABEL.test(label)) throw cli.fail(REFUSED, `${label}: a race's label is 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit.`);
     const seconds = waitOf(values, cli);
     const target = cli.targetOf(values, env);
-    const query = new URLSearchParams({ limit: String(RACE_READ), label: `${RACE_KEY}:${label}` });
-    const read = await call(cli, target, io, "GET", `/runs?${query}`);
-    if (read.refused) throw cli.fail(1, `GET /runs: ${read.refused.message}`);
-    const runs = (Array.isArray(read.answer?.runs) ? read.answer.runs : []).filter((run) => !run.labels?.[ROLE_KEY]);
+    // Read on by next_cursor: a page can hold fewer runs than its limit, or none, while more follow, so a cursor alone is
+    // no sign of more than RACE_READ runs. Each page gets at least one run further, so RACE_READ pages are enough.
+    const found = new Map();
+    let cursor;
+    for (let page = 0; page < RACE_READ; page++) {
+      const query = new URLSearchParams({ limit: String(RACE_READ - found.size), label: `${RACE_KEY}:${label}`, ...(cursor ? { cursor } : {}) });
+      const read = await call(cli, target, io, "GET", `/runs?${query}`);
+      if (read.refused) throw cli.fail(1, `GET /runs: ${read.refused.message}`);
+      for (const run of Array.isArray(read.answer?.runs) ? read.answer.runs : []) found.set(run.run_id, run);
+      cursor = read.answer?.next_cursor;
+      if (!cursor || found.size >= RACE_READ) break;
+    }
+    const runs = [...found.values()].filter((run) => !run.labels?.[ROLE_KEY]);
     if (!runs.length) throw cli.fail(REFUSED, `No lane carries the label ${RACE_KEY}:${label}.`);
     const now = Date.now();
     const lane = (run) => Number(run.labels?.[LANE_KEY]);
     const lanes = [...runs].sort((a, b) => (lane(a) || Infinity) - (lane(b) || Infinity) || String(a.created_at).localeCompare(String(b.created_at)))
       .map((run) => ({ lane: run.labels?.[LANE_KEY] ?? null, harness: run.labels?.harness ?? null, model: run.labels?.model ?? null, run_id: run.run_id, status: run.status, cost_usd: run.cost?.usd ?? null, cap_usd: run.cost?.cap_usd ?? null, seconds: secondsOf(run, now) }));
-    if (seconds !== undefined) return waitLanes(cli, target, io, label, lanes.map(({ lane, harness, model, run_id }) => ({ lane, harness, model, run_id })), seconds, values.json, Boolean(read.answer?.next_cursor));
-    io.stdout.write(`${JSON.stringify({ label, lanes, ...(read.answer?.next_cursor ? { more: true } : {}) }, null, 2)}\n`);
+    if (seconds !== undefined) return waitLanes(cli, target, io, label, lanes.map(({ lane, harness, model, run_id }) => ({ lane, harness, model, run_id })), seconds, values.json, Boolean(cursor));
+    io.stdout.write(`${JSON.stringify({ label, lanes, ...(cursor ? { more: true } : {}) }, null, 2)}\n`);
     return 0;
   },
 };

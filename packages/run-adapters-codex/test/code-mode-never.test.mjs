@@ -14,9 +14,12 @@ import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords, NativeJournal } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import '../dist/harness.js';
+import { codeMode } from '../dist/code-mode.js';
 import { findCodex } from '../dist/binary.js';
 import { rolloutStream, THREAD_STREAM } from '../dist/rollout.js';
 import { verifyCodexBinary } from '../dist/verify.js';
+import { CODE, lookupBy, outputs, words, world } from './children-world.mjs';
 
 const binary = verifyCodexBinary(findCodex());
 const problem = binary instanceof Error ? binary.message : undefined;
@@ -143,12 +146,12 @@ test("code mode: a never tool called after its exec yielded runs once, under the
   assert.ok(toldAbout(seen, 'call_wait').join('\n').includes('charged'), 'the wait reported its result to the model');
 });
 
-test("code mode: a model that writes a new exec while a cell still runs: a never tool its new script calls is declined, not run", { skip, timeout: 120_000 }, async () => {
+test("code mode: a model that writes a new exec while a cell still runs: the new script never starts, so a never tool it calls is not run", { skip, timeout: 120_000 }, async () => {
   let charged = 0;
   const charge = { name: 'charge', description: 'Charge the card once.', inputSchema: { type: 'object', properties: { amount: { type: 'number' } } }, replay: 'never', call: async () => { charged += 1; return { text: 'charged' }; } };
   const slow = { name: 'slow', description: 'Take a while.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => { await new Promise((resolve) => setTimeout(resolve, 6000)); return { text: 'slept' }; } };
   const wait = (callId, cell) => ({ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, yield_time_ms: 20000 }), call_id: callId });
-  // Script A yields and goes on; then the model writes exec B (it was not offered one) and B calls the never tool.
+  // Script A yields and goes on; then the model writes exec B, whose script calls the never tool.
   const { seen, fetch } = provider([
     [exec('call_a', `// @exec: {"yield_time_ms": 100}\nawait tools.slow({}); text('a done');`)],
     [exec('call_b', `text('charge: ' + JSON.stringify(await tools.charge({ amount: 5 })));`)],
@@ -160,8 +163,8 @@ test("code mode: a model that writes a new exec while a cell still runs: a never
   const output = await runNode({ kind: 'agent', label: 'pay', system: ['Pay.'], user: 'Charge 5.', schema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, tools: ['slow', 'charge'] });
   assert.deepEqual(output, { answer: 'ok' });
   assert.ok(toldAbout(seen, 'call_a').join('\n').includes('Script running with cell ID 1'), 'script A yielded and was still running when exec B was written');
-  assert.equal(charged, 0, 'the never tool did not run: which script called it could not be told');
-  assert.ok(messages.some((m) => /declined a nested call while two scripts are live/.test(m)), 'the barrier declined it for that reason');
+  assert.equal(charged, 0, 'the never tool did not run');
+  assert.deepEqual(messages.filter((m) => /two scripts are live/.test(m)), [], 'two scripts were never live');
   assert.match(toldAbout(seen, 'call_b').join('\n'), /Not run/, 'the model was told it did not run');
 });
 
@@ -684,4 +687,54 @@ test("code mode: a crash after a nested MCP write completed, before the exec's r
 
   assert.equal(writes, 1, 'the rewritten script did not send the write again');
   assert.match(toldAbout(seen.slice(before), 'call_js2').join('\n'), /Recorded earlier in this turn, not run again: wrote/);
+});
+
+test('two scripts live at once: a never call of either is refused and runs nothing, and the same calls asked again run once each', async () => {
+  const state = foldSession('s1', []);
+  const ran = [];
+  const logged = new Set();
+  const mode = codeMode({
+    ctx: { state: () => state, isMemoized: () => false }, machine: {}, journal: { append() {}, flush: async () => {}, read: async () => [] }, logged, synced: async () => {},
+    bridge: { get: (name) => ({ name, replay: 'never' }) }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0, declined: 'refused',
+  });
+  const line = (payload) => mode.readLine(JSON.stringify({ type: 'response_item', payload }));
+  const begins = (id) => (logged.add(id), line({ type: 'custom_tool_call', name: 'exec', call_id: id, input: 'text("")' }));
+  const ends = (id) => line({ type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }] });
+  const ask = mode.request(async (req) => (ran.push(req.params.arguments.q), { contentItems: [{ type: 'inputText', text: 'found' }], success: true }));
+  const nested = (n) => `exec-00000000-0000-4000-8000-00000000000${n}`;
+  const call = async (callId, q) => (await ask({ method: 'item/tool/call', params: { callId, tool: 'lookup', arguments: { q } } })).contentItems[0].text;
+
+  begins('a');
+  begins('b');
+  assert.deepEqual([await call(nested(1), 'x'), await call(nested(2), 'y')], ['refused', 'refused']);
+  assert.deepEqual(ran, [], 'nothing ran');
+  ends('a');
+  ends('b');
+  begins('c');
+  assert.equal(await call(nested(3), 'x'), 'found');
+  ends('c');
+  begins('d');
+  assert.equal(await call(nested(4), 'y'), 'found');
+  assert.deepEqual(ran, ['x', 'y'], 'each ran once');
+});
+
+test('two scripts in one answer, each with a never call: what is refused did not run, and asked again until none is, each call runs once', { skip, timeout: 120_000 }, async (t) => {
+  let asked = ['x', 'y'];
+  let refusals = 0;
+  const w = world(t, CODE, async (_who, k, body) => {
+    if (k > 0) {
+      const said = outputs(body).slice(-asked.length);
+      const refused = asked.filter((_, i) => said[i].includes('Not run: '));
+      refusals += refused.length;
+      for (const q of refused) assert.ok(!w.ran.includes(q), `${q} was refused and did not run`);
+      asked = refused;
+    }
+    return asked.length && k < 10 ? asked.map((q) => lookupBy(CODE, q)) : [words('done')];
+  });
+  const session = await w.open_();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  await session.close();
+  t.diagnostic(`${refusals} refused`);
+  assert.deepEqual([w.ran.toSorted(), w.gated.length], [['x', 'y'], 2], 'each ran once and was asked about once');
 });

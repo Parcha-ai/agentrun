@@ -4,6 +4,7 @@ import { setImmediate as turn } from "node:timers/promises";
 import { startRunner } from "../dist/runner/runner.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { stopGrace } from "../dist/runner/process-close.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { observed, queue, recorder, stores } from "./runner-support.mjs";
 
@@ -345,4 +346,31 @@ test("kill stops timers without a graceful write even if the loop answers later"
   assert.equal(writes.length, 0);
   assert.deepEqual(await attempts(), [[1, null]]);
   assert.deepEqual(trace, [[0, "claim"], [0, "start"], [0, "unwatch"]]);
+});
+
+test("a stop's grace: held longer by a release that still gets further, ended at its own time by one that says nothing, and never held past the close's window, known before or after", async () => {
+  const took = async (grace) => {
+    const began = Date.now();
+    await grace.over;
+    grace.clear();
+    return Date.now() - began;
+  };
+  const plain = took(stopGrace(Date.now() + 200, Infinity));
+  const held = stopGrace(Date.now() + 200, Infinity);
+  held.hold(300);
+  held.hold(300);
+  const inWindow = stopGrace(Date.now() + 200, Date.now() + 400);
+  inWindow.hold(60_000);
+  const closing = stopGrace(Date.now() + 200, Infinity);
+  closing.hold(60_000);
+  closing.cut(Date.now() + 300);
+  closing.hold(60_000);
+  // A close whose window ends after the grace, and a hold after it: the window still ends it.
+  const later = stopGrace(Date.now() + 200, Infinity);
+  later.cut(Date.now() + 500);
+  later.hold(60_000);
+  const [a, b, c, d, e] = await Promise.all([plain, took(held), took(inWindow), took(closing), took(later)]);
+  assert.ok(a >= 190 && a < 700, `alone: ${a}`);
+  assert.ok(b >= 790, `held: ${b}`);
+  for (const [name, ms, at] of [["window known", c, 390], ["cut after a hold", d, 290], ["cut before a hold", e, 490]]) assert.ok(ms >= at && ms < 5_000, `${name}: ${ms}`);
 });

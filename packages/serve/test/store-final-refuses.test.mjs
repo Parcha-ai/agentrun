@@ -11,6 +11,7 @@ import { queued, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 
 const { endedReason, RunFinal } = await import("../dist/store/index.js");
+const { UNANSWERED_AT_CANCEL } = await import("../dist/store/store.js");
 const commandRow = async (store, id) => (await store.commands("run-1", id - 1)).find((row) => row.id === id);
 
 test("runs.update to a final state refuses the run's other untaken rows with the end's reason, its own take taken", async (t) => {
@@ -43,7 +44,7 @@ test("a normal end that commits with an accepted cancel waiting reads cancelled,
   assert.deepEqual(timeline, [], "a row-only end has no journal event to show");
   const cancelRow = await commandRow(store, cancel.id);
   assert.ok(cancelRow.takenAt !== null && cancelRow.refused === null, `the cancel taken, not refused: ${JSON.stringify(cancelRow)}`);
-  assert.equal((await commandRow(store, steer.id)).refused, endedReason("stopped"), "a cancel refuses the message waiting behind it");
+  assert.equal((await commandRow(store, steer.id)).refused, UNANSWERED_AT_CANCEL, "a cancel refuses the message waiting behind it");
 });
 
 test("a stop's end (a CLI turn interrupted on its own, or a person's stop) that commits with an accepted cancel waiting reads cancelled, and no message opens it again", async (t) => {

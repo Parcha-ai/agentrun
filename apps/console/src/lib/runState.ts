@@ -60,8 +60,8 @@ export const needsReview = (status: RunStatus, review?: unknown) => status === "
  *  `review`, which reads Needs review, never Completed. A queued run whose desktop or phone is starting (the run read's
  *  `computer`: the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line.
  *  An agentic run working with no live turn (working, idle) reads Between turns, never Working: nothing runs until its
- *  next turn. */
-export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null): RunView {
+ *  next turn. A completed run that will wake (`asleep`: wake.ts wakeOf) reads Sleeping, never Completed. */
+export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null, asleep = false): RunView {
   const final = isTerminalStatus(status);
   const agentic = kind === "agentic";
   const escalated = isEscalated(status, error);
@@ -71,6 +71,7 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     escalated ? "Escalated"
     : reviewing ? "Needs review"
     : starting ? "Starting"
+    : asleep ? "Sleeping"
     : status === "input_required" ? (state === "waiting" ? "Input required" : "Stopped")
     // An agentic run working with no live turn: a pane between its person's turns, or a run its server relaunched that
     // starts its next. A workflow run takes no turns: its nodes are its work.
@@ -78,6 +79,7 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     : { queued: "Queued", working: "Working", completed: "Completed", failed: "Failed", cancelled: "Cancelled", paused: "Paused" }[status];
   const tone: Tone =
     escalated || reviewing ? "warning"
+    : asleep ? "muted"
     : status === "completed" ? "success" : status === "failed" ? "error" : status === "cancelled" ? "muted"
     : isPersonWaitStatus(status) ? "warning" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);

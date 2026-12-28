@@ -293,7 +293,7 @@ test('a request the runner refuses is never forwarded, and answers a status the 
   assert.match(r.text, /turn_limit/);
   // The runner is asked with the client's signal (a client that goes leaves the cap's line), and nothing more.
   assert.ok(hooks.before.every((asked) => asked.signal instanceof AbortSignal), 'each ask carries its client signal');
-  assert.deepEqual([forwarded.length, hooks.after.length, hooks.before.map(({ signal: _signal, ...asked }) => asked)], [0, 0, [{ model: 'session-model', inputTokensMax: Buffer.byteLength(JSON.stringify({ model: 'session-model', input: 'hi' })) }]]);
+  assert.deepEqual([forwarded.length, hooks.after.length, hooks.before.map(({ signal: _signal, inputSize: _size, ...asked }) => asked)], [0, 0, [{ model: 'session-model', inputTokensMax: Buffer.byteLength(JSON.stringify({ model: 'session-model', input: 'hi' })) }]]);
   const own = await proxy(t, { refuse: 'budget', policy: { ...policy, refusedStatus: 403 } });
   assert.equal((await send(own.p.url)).status, 403);
 });

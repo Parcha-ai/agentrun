@@ -144,6 +144,7 @@ test("no sentence a computer's failed start ends a run in reads as retryable to 
     { code: "gone", message: "machine gone" },
     { code: "no_daemon", message: "no build" },
     { code: "daemon_mismatch", message: "other release" },
+    { code: "not_ready", message: "the folder's helper did not answer" },
     { code: "vendor", message: "something else" },
   ];
   const ends = [capacityEnd("Orgo", "desktop"), ...errors.map((error) => {

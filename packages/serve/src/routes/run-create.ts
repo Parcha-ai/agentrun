@@ -12,7 +12,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
-import { refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -48,6 +48,7 @@ function cutStart(body: Json, values: readonly string[]): Json {
 }
 
 interface RunCreateDeps<Handed> {
+  readonly env: NodeJS.ProcessEnv;
   readonly learning: LearningMode;
   /** AGENTRUN_TURN_BUDGET_V1 as the server started: a host-scoped start may then learn under its turn's guard. */
   readonly turnSwitch?: boolean;
@@ -76,6 +77,8 @@ interface RunCreateDeps<Handed> {
   refuseTakenRunId(body: Json): Promise<void>;
   startDepsFor(body: Json): StartDeps;
   fetchGroupStart(req: IncomingMessage): Pick<StartOptions, "fetchGroup" | "browserSends">;
+  /** Whether the credential that opened the request opens the server still: false once its key was revoked. */
+  stillOpens(req: IncomingMessage): boolean;
   scopeOf(): { workspace?: string };
   linkOrigin(req: IncomingMessage): string;
   viewDepsFor(origin: string): ViewDeps;
@@ -86,8 +89,8 @@ interface RunCreateDeps<Handed> {
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   byServerToken,
   store, runnerApart, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
-  runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
-  linkOrigin, viewDepsFor, settings, toolGateFor,
+  runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, stillOpens, scopeOf,
+  linkOrigin, viewDepsFor, settings, toolGateFor, env,
   learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
@@ -117,6 +120,15 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
     return { ...view, warnings: [unreadFilesWarning()] };
   }
+
+  /** Why a create's request may start no run any more (StartOptions.still), `origin` its Idempotency-Key's: its key was
+   *  revoked, or its caller hung up with no key to find the run by. A keyed start goes on past a hang-up: a retry under
+   *  the key answers its run. */
+  const stillOf = (req: IncomingMessage, origin: RunOrigin | undefined) => (): ApiError | undefined => {
+    if (!stillOpens(req)) return new ApiError("unauthenticated", "The key that sent this start was revoked while the run's files were being copied, so it was not started.");
+    if (!origin && req.socket?.destroyed) return new ApiError("agent_not_runnable", "The caller hung up while the run's files were being copied, and sent no Idempotency-Key to find the run by, so it was not started.");
+    return undefined;
+  };
 
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
@@ -152,6 +164,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       await refuseModelLoginWhileEarlierRunner(store.runners, modelAccessOf(body.model_access)?.provider);
       // A server with no runner of its own takes its runners' word for how they keep runs apart.
       if (runnerApart) await refuseModelLoginWhileShared(store.runners, store.settings);
+      await refuseLoginEgressUnkept(store.runners, store.settings, env);
     }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
@@ -230,7 +243,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -307,7 +320,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);

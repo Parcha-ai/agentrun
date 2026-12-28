@@ -8,6 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Fenced } from "../dist/store/store.js";
+import { folderSyncFailedOf } from "../dist/run-view.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { sqliteOnly } from "./store-target.mjs";
 
@@ -124,4 +126,55 @@ test("a release at a park gives the run back with its state and wake_at; an ende
   // A release never makes a run final (the end commit does): given back running, with no wakeAt, it clears it.
   await store.release(again, {});
   assert.deepEqual(await store.runs.get("run-1").then((r) => [r.state, r.wakeAt, r.endedAt]), ["running", null, null], "a release with no wakeAt clears it");
+});
+
+const NOTE = { words: "Files may be missing.", code: "timeout", timed_out: true, deadline_ms: 45_000, provider: "daytona", at: 1_000 };
+const entriesOf = async (store, runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+/** An end as a loop writes it: its entry and the run's patch in one commit. */
+async function endUnder(store, claim, patch) {
+  const journal = store.journal(claim);
+  const root = await journal.conversation(1, BACKGROUND_CONTEXT);
+  const id = await journal.mintId();
+  journal.stage({ run: patch, effect: id });
+  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id, conversationId: 1, kind: "agentrun.end", data: { state: patch.state } } }], BACKGROUND_CONTEXT);
+  return journal;
+}
+
+test("the one entry a run takes after its end is its folder's lost last copy, by the claim that ended it: it changes nothing of the run's row, stores its own fields alone, stays through a follow-up, whose journal goes on after it, and the ended claim's every other write is still Fenced", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false, "not while the claim holds the run: its journal's commit says it then");
+  const journal = await endUnder(store, claim, { state: "ended", outcome: "completed", costUsd: 1.25, metrics: { path: "agent" } });
+  const ended = await store.runs.get("run-1");
+  const [seq] = await store.runs.timelineActivity("run-1");
+  assert.equal(await store.runs.copyLostAfterEnd(claim, { ...NOTE, extra: "x" }), true);
+  assert.deepEqual(await store.runs.get("run-1"), ended, "its state, end, cost, metrics and epoch are as its end wrote them");
+  assert.equal((await store.runs.timelineActivity("run-1"))[0], seq + 1, "a reader waiting on the journal sees one more commit");
+  const [end, note, ...more] = await entriesOf(store);
+  assert.deepEqual([end.kind, note.kind, note.data, more], ["agentrun.end", "agentrun.folder_sync_failed", NOTE, []]);
+  await assert.rejects(commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.folder_sync_failed", data: NOTE } }], BACKGROUND_CONTEXT), Fenced, "its journal's commit, of this kind too");
+  await assert.rejects(store.runs.update(claim, { costUsd: 9 }), Fenced, "its run update");
+
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } });
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false, "refused once the run is open again");
+  const second = await store.claim("run-1", "runner-b", { leaseMs: 30_000 });
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false, "and once a later claim has it");
+  await endUnder(store, second, { state: "ended", outcome: "completed", costUsd: 2 });
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false, "and at that later claim's end");
+  const after = await entriesOf(store);
+  assert.deepEqual(after.map((one) => one.kind), ["agentrun.end", "agentrun.folder_sync_failed", "agentrun.end"], "nothing but the one note went in");
+  assert.equal(folderSyncFailedOf(after)?.message, NOTE.words, "the run still says it after its follow-up");
+});
+
+for (const [how, leave] of [
+  ["handed back", (store, claim) => store.release(claim)],
+  ["parked", (store, claim) => store.release(claim, { state: "parked" })],
+  ["purged", async (store, claim) => { await endUnder(store, claim, { state: "ended", outcome: "completed", costUsd: 0 }); await store.runs.purge("run-1", { meters: null, spend: null }); }],
+]) test(`a run ${how} takes no note of its folder's lost last copy from the claim that left it`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await leave(store, claim);
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false);
 });

@@ -40,7 +40,8 @@ test("the file visibility guard propagates a store deadline while rechecking the
       if (++reads > 1) throw new StoreDeadline(10);
       return {};
     },
-    async launch() { return { body: {}, sealed: null, census: null }; },
+    async launch() { return { body: {}, sealed: null }; },
+    async launchWithCensusDigest() { return { body: {}, sealed: null, censusDigest: null }; },
   };
   await assert.rejects(withheldOverStore({ runs }, "busy", deps([])), StoreDeadline);
 });

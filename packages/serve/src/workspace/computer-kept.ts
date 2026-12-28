@@ -21,8 +21,9 @@
 // its programs write after it is read back whole by the claim that takes it back. One whose keep lapses is deleted, by
 // the parking runner's own timer or the janitor, with no read-back: those writes are lost, as a runner lost loses an
 // unanswered call's. A claim takes one back only to hold the run's folder the same way (its row's `folder`). An agent's
-// own computer and a paired one outlive every claim already, and are never kept here; a runner lost, a crash or a
-// server's stop still gives a new one.
+// own computer and a paired one outlive every claim already, and are never kept here; a runner lost or a crash still gives
+// a new one. A runner's stop hands the run on (ParkCause "shutdown"): a computer any runner reaches is kept for the next
+// claim, one that dials is handed to it where AGENTRUN_DIAL_HANDOVER is on (dial-handover.ts), and any other goes.
 //
 // While the run is parked, its owner's live view says what it waits for and that the computer is kept, until when, then
 // that it wasn't kept once its time passed (parkedWords, lapsedWords): the viewer's page, as the claim's park closes it
@@ -53,6 +54,7 @@
 import { createHash } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/index.js";
+import type { DialHandover } from "../dial-handover.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** The daemon methods this server may call, as a kept row records them (Kept.methods). */
@@ -63,12 +65,17 @@ export const KEEP_MS = 10 * 60_000;
 /** KEEP_MS in words. */
 export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
+/** How long a computer that dials waits for the run's next claim after its runner stopped (dial-handover.ts): 2 minutes,
+ *  since nothing but that claim may use it, and any runner's janitor ends it then. */
+export const HANDOVER_KEEP_MS = 2 * 60_000;
+
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
  *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
  *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on), nothing to do while held
  *  for its clients (idle-pause.ts), or its runner's shutdown
- *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; a
- *  computer only this runner reaches is never kept for it, computer-for-claim.ts park). */
+ *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; of
+ *  the computers only this runner reaches, one that dials is handed over with its token (dial-handover.ts), where that is
+ *  on, and no other is kept for it, computer-for-claim.ts park). */
 export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "stale" | "workflow" | "delivery" | "idle" | "shutdown";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
@@ -192,6 +199,11 @@ export type Kept = {
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
   readonly incarnation?: string;
+  /** A computer that dials, let go by its runner's shutdown for the run's next runner (dial-handover.ts): the runner and
+   *  the process its token names now. It pins the run to no runner: the claim that takes the row moves the token to its
+   *  own runner in the same transaction. Absent: not handed over. An earlier build reads the row without it, so its
+   *  compare fails and it takes nothing. */
+  readonly from?: KeptHolder;
   /** The start of the run that kept it (its row's started_at, computer-for-claim.ts ClaimIdentity): a claim takes it
    *  back only for that run, never for a run made again under its id once that one was deleted. Absent (a row from
    *  before runs' computers carried it): no claim takes it back; it ends at its time. */
@@ -261,7 +273,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, from, started, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -271,10 +283,12 @@ export function keptOf(value: unknown): Kept | undefined {
   // Its runner and incarnation together, or neither.
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
+  const holder = from as { runner?: unknown; incarnation?: unknown } | null | undefined;
+  if (holder !== undefined && (typeof holder !== "object" || holder === null || typeof holder.runner !== "string" || typeof holder.incarnation !== "string" || runner !== undefined)) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -291,6 +305,7 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.daemon === undefined ? {} : { daemon: kept.daemon }),
   ...(kept.methods === undefined ? {} : { methods: kept.methods }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
+  ...(kept.from === undefined ? {} : { from: { runner: kept.from.runner, incarnation: kept.from.incarnation } }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
 });
@@ -432,6 +447,15 @@ async function tried<T>(work: () => Promise<T>): Promise<T> {
 export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, epoch: number, claim?: Claim): Promise<Kept | undefined> {
   const taking = rowOf(keptEvents.take(kept, epoch));
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
+}
+
+/** takeKept for a computer its runner handed over (Kept.from): the row marked taking and the machine's token moved to
+ *  the claiming runner, both or neither (MintedTokens.move). The row as marked, naming that runner; undefined when either had
+ *  changed. */
+export async function takeHandedOver(handover: Pick<DialHandover, "holder" | "take">, runId: string, kept: Kept, claim: Claim): Promise<Kept | undefined> {
+  if (kept.from === undefined) return undefined;
+  const taking = rowOf(keptEvents.take({ ...kept, from: handover.holder }, claim.epoch));
+  return (await handover.take({ key: keptKeyOf(runId), was: rowOf(kept), value: taking, machine: kept.name, from: kept.from }, claim)) ? taking : undefined;
 }
 
 /** The claim that marked `taking` (takeKept) was cut before it reached its machine: the mark taken off, only while the

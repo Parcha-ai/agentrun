@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import type { ComputerClient, DaemonMethod, DaemonMethods, FileEntry, FileStat, HelloResult, InputAction, Point, UiImage, UiObserveResult, UiStep, WasmEffect, WasmRunResult } from "../protocol.js";
 import { isWasmToolName, MAX_CHUNK_BYTES, MAX_WASM_MODULE_BYTES, wasmModuleOf } from "../protocol.js";
+import { noteOf } from "../result.js";
 import { vendorSdk } from "../vendor-sdk.js";
 import type { ActArgs, ActResult, AppInfo, Card, FileInfo, Image, ObserveArgs, RunResult, ScreenshotArgs, State, StepResult } from "./api.js";
 import { outlineOf, quoted } from "./outline.js";
@@ -608,6 +609,7 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 			exitCode: result.exitCode,
 			timedOut: result.timedOut,
 			truncated: result.truncated,
+			...(noteOf(result) === undefined ? {} : { note: noteOf(result) }),
 		};
 	}
 
@@ -660,7 +662,7 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 				// orphans "keep": what the program starts (a launcher that forks its app and exits) runs on too.
 				const folder = (typeof args.cwd === "string" && args.cwd) || cwd;
 				const started = await call("process.start", { argv, ...(folder ? { cwd: folder } : {}), ...envOf(args.env as Record<string, string> | undefined), orphans: "keep" }, signal);
-				return { value: { pid: started.pid }, text: `started ${argv.join(" ")} (pid ${started.pid})`, images: [] };
+				return { value: { pid: started.pid }, text: `started ${argv.join(" ")} (pid ${started.pid})${noteOf(started) === undefined ? "" : `\n[${noteOf(started)}]`}`, images: [] };
 			}
 			case "files.read": {
 				const value = await readFile(pathOf(args), args.encoding as string | undefined, signal);

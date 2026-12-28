@@ -65,6 +65,7 @@
     "getRun": ["runs", "get"],
     "getTimeline": ["runs", "timeline"],
     "sendMessage": ["runs", "message"],
+    "handPullRequestEvent": ["runs", "hand-pull-request-event"],
     "stopRun": ["runs", "stop"],
     "cancelRun": ["runs", "cancel"],
     "raiseRunCap": ["runs", "raise-cap"],

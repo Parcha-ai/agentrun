@@ -4,7 +4,9 @@
 //  - a shape Codex drops or retypes is REFUSED when the session is checked, by tool, JSON pointer and keyword;
 //  - a keyword Codex only strips (a bound, a pattern, a format, a title, a default) is DESCRIBED, in plain words, in the
 //    tool's description, which Codex forwards whole. The tool's own server checks its arguments, as on any harness, and
-//    the DSL checks a submit against the original schema; only the model's copy is described.
+//    the DSL checks a submit against the original schema; only the model's copy is described. Since 0.180.0 a code-mode
+//    model also reads `minimum` and `maximum`, and no other bound, as a comment in the tool's declaration; a classic
+//    model still reads neither, so both stay described.
 //  - `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` are stripped too, whole,
 //    and the node keeps its type (test/fixtures/schema-column.json, the codex-probe rows): they are DESCRIBED, their value
 //    written out, and a call to a tool whose schema holds one that says anything is checked against the original schema

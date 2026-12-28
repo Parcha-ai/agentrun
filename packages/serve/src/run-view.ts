@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -17,6 +17,7 @@ import type { HostLoginProvider } from "./model-access.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
+import { type Question, fitQuestions, questionText } from "./questions.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
@@ -29,7 +30,7 @@ import type { CostParts } from "@parcha/agentrun-kernel";
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
-import { KINDS } from "./runner/journal-kinds.js";
+import { KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 
@@ -58,6 +59,22 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
     groups.set(key, group);
   }
   return [...groups.values()];
+}
+
+/** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
+
+/** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
+ *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
+ *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
+ *  range runs to the run's end, where the last copy is made, and the folder is the run's. A copy is made before that turn
+ *  too, so a run read as ended while it looks back names one that failed (final-sync.ts registerComputerRelease). `at`: when,
+ *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
+ *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
+export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | null | undefined;
+  if (typeof data?.words !== "string") return undefined;
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -144,21 +161,50 @@ const ASKED = "Asked you: ";
 registerLabel(ASK_TOOL, (args) => `${ASKED}${typeof args.question === "string" ? args.question : ""}`, undefined, { name: "Ask you a question" });
 registerTurnEnding(ASK_TOOL);
 
-/** The waiting row after each answered `ask_person` call, which the timeline module does not know. The question comes from
- *  the call's row, whose label this module registers. The server fed its rows through this; the store-backed view feeds the
- *  same rows through it, so a run waiting on a question reads the same pending. */
+/** The waiting row of each answered `ask_person` call, which the timeline module does not know, after the last row of the
+ *  round that asked (roundEnd): the run waits once the round's other calls have their results (endedOnTurnEndingTool), so none shows
+ *  while one still runs. The question comes from the call's row, whose label this module registers. The server fed its rows
+ *  through this; the store-backed view feeds the same rows through it, so a run waiting on a question reads the same
+ *  pending. */
 export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
-  const out: TimelineEvent[] = [];
-  const questions = new Map<string, string>();
-  for (const row of rows) {
-    out.push(row);
-    if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) questions.set(row.tool_use_id, row.summary.slice(ASKED.length));
-    if (row.kind === "tool_result" && row.tool_name === ASK_TOOL && row.tool_status === "success") {
-      const question = questions.get(row.tool_use_id ?? "") || "the agent asked you a question";
-      out.push({ ...row, id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null });
+  const callKey = (row: TimelineEvent) => JSON.stringify([row.conversation_id, row.round, row.tool_use_id]);
+  const uses = new Map<string, TimelineEvent>();
+  const calls = new Map<TimelineEvent, TimelineEvent>();
+  const updated = new Map<TimelineEvent, TimelineEvent>();
+  const after = new Map<number, TimelineEvent[]>();
+  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) uses.set(callKey(row), row);
+  // One round's questions stand in the order it asked them, whichever call ended first.
+  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && callKey(row) === callKey(result));
+  for (const row of rows.filter((one) => one.kind === "tool_result" && one.tool_name === ASK_TOOL && one.tool_status === "success").sort((a, b) => askedAt(a) - askedAt(b))) {
+    const end = roundEnd(rows, row);
+    if (end === undefined) continue;
+    const use = uses.get(callKey(row));
+    const question = use?.summary?.slice(ASKED.length) || "the agent asked you a question";
+    const last = rows[end]!;
+    const waiting: TimelineEvent = { ...row, ...(last.seq === undefined ? {} : { seq: last.seq }), id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
+    after.set(end, [...(after.get(end) ?? []), waiting]);
+    if (use) calls.set(waiting, use);
+  }
+  for (const group of after.values()) {
+    if (!group.some(row => calls.get(row)?.questions)) continue;
+    // The renderer caches its rows. Fit fresh copies so a later read can have a different cut.
+    const parts = group.map(row => {
+      const qs = calls.get(row)?.questions;
+      return qs?.length ? structuredClone(qs) : [{ question: row.text!, multiSelect: false }];
+    });
+    const all = parts.flat();
+    fitQuestions(all);
+    let first = 0;
+    for (const [i, row] of group.entries()) {
+      const questions = parts[i]!;
+      const text = questionText(questions);
+      Object.assign(row, { questions, first, of: all.length, text, summary: `Waiting for you: ${clip(text, 480)}` });
+      first += questions.length;
+      const use = calls.get(row);
+      if (use?.questions) updated.set(use, { ...use, questions, ...(use.tool_input ? { tool_input: { questions } } : {}) });
     }
   }
-  return out;
+  return after.size === 0 ? [...rows] : rows.flatMap((row, at) => [updated.get(row) ?? row, ...(after.get(at) ?? [])]);
 }
 
 // --- A run's status and what it waits on, as pure functions over the run's rows, its turns and its store entries (its
@@ -173,7 +219,8 @@ export type State = "working" | "waiting" | "idle";
 /** A tool call that waited for a person's approval, as the run's store has it (tool-gate.ts): `resolved` once the run's
  *  process acted on the answer. */
 /** `asks_because`: why the gate asked a call its setting allows (its ask's own `because`, never one of the call's arguments). */
-export type Approval = { id: string; tool: string; call_id: string; args_json: string; asks_because?: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
+/** `child`: the sub-agent that made the call, by the title its harness gave it. */
+export type Approval = { id: string; tool: string; call_id: string; args_json: string; asks_because?: string; child?: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
 /** `args_shown`: the call's arguments as the server shows them (shownArgs), which the gate's resume message names. */
 /** `by`: "message", a deny a person's message gave while the call waited (Runs.message); "setting", the allow or deny the tool's setting gave an ask that waited (the tool set to allow or deny since it asked). */
 /** `superseded`: the answer a stop or a cancel overrode before the run's process acted on it, or the person's allow a deny set since overrode, kept as it was given. */
@@ -190,7 +237,7 @@ export const withdrawn = (answer: ApprovalAnswer | undefined) => answer?.decisio
 // command names the call), so the card's id is the call's id. ---
 
 /** An `agentrun.ask` entry's data: the tool call the gate parked for a person, as the runner wrote it. */
-type AskEntry = { callId: string; tool: string; args: unknown; because?: string; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
+type AskEntry = { callId: string; tool: string; conversation?: string; args: unknown; because?: string; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
 /** An ask's price as its card shows it (tool-gate.ts ApprovalPrice); undefined for none, or one of no known shape. */
 const priceOfAsk = (price: unknown): ApprovalPrice | undefined => (typeof price === "number" || price === "not metered" || price === "priced by usage" ? price : undefined);
 /** An `agentrun.answer` entry's data: the person's answer the runner wrote, or a withdrawal when the run was stopped or
@@ -207,6 +254,8 @@ const dataOf = <T>(entry: JournalEntry): T => entry.data as T;
 export function asksOf(entries: readonly JournalEntry[]): Map<string, Approval> {
   const answered = new Set<string>();
   for (const entry of entries) if (entry.kind === KINDS.answer) { const d = dataOf<AnswerEntry>(entry); if (typeof d?.callId === "string") answered.add(d.callId); }
+  // The sub-agents a CLI harness started itself, by its id for each: an ask of one's names it by its title.
+  const titles = new Map(entries.flatMap((entry) => (entry.kind === KINDS.child ? [[dataOf<ChildData>(entry).id, dataOf<ChildData>(entry).title] as const] : [])));
   const map = new Map<string, Approval>();
   for (const entry of entries) {
     if (entry.kind !== KINDS.ask) continue;
@@ -220,6 +269,7 @@ export function asksOf(entries: readonly JournalEntry[]): Map<string, Approval> 
       args_json: JSON.stringify(d.args ?? {}) ?? "{}",
       ...(typeof d.because === "string" ? { asks_because: d.because } : {}),
       requested_at: d.requestedAt,
+      ...(d.conversation !== undefined && titles.has(d.conversation) ? { child: titles.get(d.conversation)! } : {}),
       ...(price !== undefined ? { price } : {}),
       ...(d.destructive === true ? { destructive: true as const } : {}),
       ...(answered.has(d.callId) ? { resolved: true as const } : {}),
@@ -306,10 +356,12 @@ function activeBudget(entries: readonly JournalEntry[]): BudgetEntry | undefined
 function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: string } | undefined {
   let park: { mark: BudgetEntry; id: string } | undefined;
   for (const entry of entries) {
+    // An end ends the park, a person's stop among them: a message that opens the run again starts a turn of its own.
+    if (entry.kind === KINDS.end) park = undefined;
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
     else if (entry.kind === KINDS.raise && park) {
-      const named = (entry.data as { pause?: unknown } | undefined)?.pause;
-      if (named !== undefined && String(named) === park.id) park = undefined;
+      const { pause: named, lowers } = (entry.data ?? {}) as { pause?: unknown; lowers?: unknown };
+      if (lowers !== undefined || (named !== undefined && String(named) === park.id)) park = undefined;
     }
   }
   return park;
@@ -420,6 +472,8 @@ export interface RunView {
   submitted: number;
   updatedAt: string;
   rows: readonly TimelineEvent[];
+  /** Whether a row is of a sub-agent its CLI harness started itself (store-reads/journal.ts childRow). */
+  ofChild?: (row: TimelineEvent) => boolean;
   turns: Pick<Turns, "end" | "open">;
   approvals?: ReadonlyMap<string, Approval>;
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
@@ -457,8 +511,8 @@ export type ComputerAsk = { readonly computer?: "desktop" | "phone"; readonly in
 /** Read only on a run's `rows`, which hold no QUIET row (take). */
 const shows = (r: TimelineEvent) => r.kind !== "usage" && r.kind !== "phase";
 /** The run's newest row that says where it stands: a person's own command (isPersonShellRow) never does, so one run while
- *  the run waits on its question leaves it waiting. */
-export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
+ *  the run waits on its question leaves it waiting, and neither does a row of a CLI harness's own sub-agent (`ofChild`). */
+export const meaningful = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]) => rows.findLast((r) => shows(r) && !ofChild?.(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;
@@ -557,10 +611,17 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
-export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
-  const last = meaningful(rows);
-  return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
+export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
+  const last = meaningful(rows, ofChild);
+  if (last?.kind !== "waiting") return null;
+  // Every question the round asked: the person's next message answers them all.
+  const asked = rows.filter((row) => row === last || (row.kind === "waiting" && sameRound(row, last)));
+  if (last.questions) {
+    const questions = asked.flatMap(row => row.questions ?? []);
+    return { kind: "question", questions, question: questionText(questions), asked_at: last.timestamp };
+  }
+  return { kind: "question", question: asked.map((row) => row.text ?? row.summary ?? "").join("\n\n"), asked_at: last.timestamp };
 };
 /** The run's pending approval (`pending`, kind approval): the call that waits; else undefined. */
 /** A call's approval summary, where its tool has one (tools.ts ToolEntry.approvalSummary) or it is an ACP agent's own call
@@ -582,7 +643,7 @@ function summaryOf(approval: Pick<Approval, "tool" | "args_json">, redact: (text
 }
 export const approvalOf = (run: Pick<RunView, "approvals" | "meta">, redact: (text: string) => string): PendingApproval | undefined => {
   const waiting = waitingApproval(run);
-  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
+  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), ...(waiting.child !== undefined ? { child: redact(waiting.child) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
 };
 /** A run whose agent asked for the person in its browser waits on their hand-back: what it asked them to do, when it is
  *  done, and when the ask expires. Never the session's tag or the live view's link. The two texts are the model's, so
@@ -636,7 +697,7 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // So does one whose agent asked for them on its desktop or phone (computer_request_handoff).
   if (facts.computerAsk?.()) return { status: "input_required", state: "waiting" };
   if (run.working) return { status: "working", state: "working" };
-  if (meaningful(run.rows)?.kind === "waiting") return { status: "input_required", state: "waiting" };
+  if (meaningful(run.rows, run.ofChild)?.kind === "waiting") return { status: "input_required", state: "waiting" };
   return { status: "working", state: "idle" };
 }
 
@@ -667,6 +728,8 @@ export interface RunMoment {
   readonly terminal: boolean;
   /** Which last state, for the refusal's words (completed, failed or cancelled). */
   readonly terminalKind?: TerminalStatus;
+  /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
+  readonly loginStopped?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -684,6 +747,7 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
@@ -734,7 +798,7 @@ function cardDigestOf(one: Approval): string {
 }
 
 /** A run's live moment, using the same status as its view and whether a runner holds its claim now. */
-export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMoment {
+export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQuestion = true): RunMoment {
   const { status, state } = statusOf(run, facts);
   const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
@@ -742,8 +806,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows) : null;
+  const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
     agentId: run.agentId,
@@ -760,7 +825,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
-    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1
+    ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
+    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
+      && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1
       ? { ambiguousQuestion: true as const } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).
@@ -834,8 +901,10 @@ export const servedReviewWith = <R extends { reason: string; kind?: string | nul
  *  SHA-256 it is. `unreadable` when what it was handed can't be read back here: a MALFORMED mark, no vendor browser kept
  *  beside the mark, the sign-ins file can't be read, or any of its hashes matches no pointer that opens (one under another
  *  seal key or none, one forgotten and dropped past MAX_FORGOTTEN, the sign-ins file gone). Fails closed: a marked run is
- *  cut of every pointer it was handed, or withheld, never served uncut. Read anew at each call: nothing caches this
- *  verdict, so a run withheld while its key was missing is shown once it opens. */
+ *  cut of every pointer it was handed, or withheld, never served uncut. Read anew at each call, so a run's own view,
+ *  withheld while its key was missing, is shown once it opens. A run list keeps each row as it was built (store-view.ts
+ *  listingOverStore): it may show words cut earlier, while the pointer could be read, and a row built again while it
+ *  can't be read is withheld. */
 export async function handedPointers(signIns: SignInReader | undefined, agentId: string, browser: string | undefined, handed: Handed | undefined): Promise<{ refs: string[] } | "unreadable"> {
   if (handed === undefined) return { refs: [] };
   if (handed === MALFORMED || !signIns || !browser) return "unreadable";

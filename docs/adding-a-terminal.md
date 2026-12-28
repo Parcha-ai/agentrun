@@ -4,8 +4,15 @@ This page is the checklist for giving a harness a terminal: `agentrun <tool>` op
 machine, while its loop and its tools run in AgentRun. [HARNESS.md](../HARNESS.md) covers the loop. Start here once your
 harness passes there and runs on a sandbox.
 
-Codex, Claude Code and pi were built this way. Their design notes are [codex-attach.md](codex-attach.md),
-[claude-attach.md](claude-attach.md) and [pi-attach.md](pi-attach.md).
+Codex, Claude Code, pi, Grok Build and Muse Code were built this way. Their design notes are
+[codex-attach.md](codex-attach.md), [claude-attach.md](claude-attach.md), [pi-attach.md](pi-attach.md),
+[grok-attach.md](grok-attach.md) and [muse-attach.md](muse-attach.md).
+
+Two parts are shared, so a new terminal needs less of its own. A harness whose record the loop keeps needs no hub
+(step 1): `packages/serve/src/runner/adapters/record-attach.ts` reads that record as pi's messages. A tool whose screen talks to
+a local program needs only that program and a launch: `packages/agentrun/lib/run-line.mjs` is the line to the run, and
+`run-tui.mjs` is the whole command around it. It runs the tool in an empty folder that is a git repository of its own,
+so a home folder kept in git is never the tool's workspace.
 
 ## The rules every terminal keeps
 
@@ -63,7 +70,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Attach again within 30 seconds. | The same conversation, with what happened while you were away. |
 | Stay away longer. Then send the run a message and attach. | The run had ended. The message continues it, with the history kept. |
 | Cut the network for 20 seconds with text half typed. | The terminal says it is reconnecting, comes back by itself and keeps the text. What was sent meanwhile is shown once. |
-| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it. |
+| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it (Codex's stays open: the next message goes on with the run). |
 | Attach to a wrong id, an ended run, and a run of another harness. | Each is refused in words. |
 | Take the caller's key away while attached. | The terminal closes within seconds. |
 
@@ -83,7 +90,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Press Esc in the middle of a turn. | The turn stops. The run does not. The next message is its next turn. |
 | Send a message, then press Esc before it is read. | The message runs as the next turn. |
 | Press Esc while idle. | Nothing happens. |
-| Stop the run from the API or the console. | The terminal closes, says the run was stopped and prints how to continue it. |
+| Stop the run from the API or the console. | The terminal says the run was stopped. It stays, and the next message goes on with the run, as in `agentrun claude`; or it closes and prints how to continue it. |
 
 ### Approvals
 
@@ -172,6 +179,13 @@ another copy (`--codex PATH`, `CODEX_BIN`) or their platform has no pinned one. 
    the older one can't read before you ship.
 5. To go back, change the version and checksums to the last ones and release. Conversations need no repair, because step
    4 proved it.
+
+## When the tool can start its own agent
+
+A tool that is a client of a local program may start an agent of its own when that program is gone. Find out: kill the
+command with SIGKILL while the tool starts, once it is connected, and in the middle of a turn. No agent may run on the
+person's machine in any of them. `packages/agentrun/lib/tui-guard.mjs` ends the tool with the command. Grok Build needs it
+for this, and Muse Code has it too. Each has a test that kills the command at each moment.
 
 ## Send it
 

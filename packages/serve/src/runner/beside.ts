@@ -178,9 +178,10 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's. Its claims hold
   // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
+  const { endCheckApart } = await import("../workspace/checks-apart.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  const runner = startRunner({ store, name, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), ...(isolation ? { runsAs: isolation.kind } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, sealKey: seal.key, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), ...(isolation ? { runsAs: isolation.kind } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -194,9 +195,10 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
   // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder):
-  // read every 5 s, every 250 ms from 75%, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
+  // read every 250 ms, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
   const ender = startMemoryEnder({
     read: memoryOf,
+    before: endCheckApart,
     runs: () => runner.endable(),
     write: (line) => (onLine ? onLine(line, null) : outLine(line, null)),
     runner: name,

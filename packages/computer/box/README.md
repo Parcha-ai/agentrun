@@ -65,8 +65,8 @@ started to keep them. So an agent runs `agentrun-dev-services start` with its ba
 from a terminal or coding CLI that stays open. Servers started from a plain `bash` call stop when that call returns.
 
 `op` in the box image (and so in the dev image built FROM it) is a shim, not the 1Password CLI. A run started with
-its own 1Password service account token (`onepassword_token`) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in each command's
-environment, so `op read` and `op run` sign in with it. The shim: `op` is fetched from 1Password on first use and verified, and is
+its own 1Password service account token (`onepassword_token`) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in each of the
+computer's commands' environment, so `op read` and `op run` sign in with it. The shim: `op` is fetched from 1Password on first use and verified, and is
 not redistributed, since 1Password's terms give no right to redistribute the binary. On a user's first `op` call, the
 shim downloads the pinned release from `cache.agilebits.com` and checks three things: the zip's SHA-256, the binary's
 SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's code-signing key, whose fingerprint

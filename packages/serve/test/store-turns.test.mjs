@@ -60,6 +60,9 @@ test("a change waits while another server holds the turn of what it changes, and
     assert.ok(await store.settings.removeIf(key, held));
     const answer = await changed;
     assert.equal(answer.status, status, `${key}: ${JSON.stringify(answer.body)}`);
+    // A route may answer inside its turn, so the turn's row can outlive the answer by a moment.
+    const by = Date.now() + 5_000;
+    while ((await store.settings.get(key)) !== undefined && Date.now() < by) await sleep(20);
     assert.equal(await store.settings.get(key), undefined, `${key}: no turn is left`);
   }
 });

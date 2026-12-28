@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { boundResult, boundTo, resultMaxChars } from '@parcha/agentrun-kernel/process';
-import { callKey, completedNested, execRecoveryOutput, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
+import { callKey, completedNested, cutOffText, EXEC_RECOVERY_MAX_CHARS, execRecoveryOutput, heldScript, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
 
 const line = (payload) => JSON.stringify({ timestamp: '2026-10-29T23:00:00Z', type: 'response_item', payload });
 const exec = (callId) => line({ type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'await tools.slow({})' });
@@ -94,6 +94,34 @@ test("two scripts live at once (a cell still running, and a new exec the model w
   assert.deepEqual(scripts.tie('call_b', (id) => logged.has(id)), { kind: 'tied', exec: 'call_b' });
 });
 
+test("a held script is none that runs: the one running keeps its nested calls", () => {
+  const held = line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: heldScript('1') });
+  assert.deepEqual(read(exec('call_a'), execYielded('call_a'), held).tie(undefined), { kind: 'tied', exec: 'call_a' });
+  assert.deepEqual(read(exec('call_a'), execYielded('call_a'), held, execDone('call_b')).tie(undefined), { kind: 'tied', exec: 'call_a' });
+  // The words with more after them are a script of the model's.
+  const own = line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: `${heldScript('1')} await tools.charge({})` });
+  assert.equal(read(exec('call_a'), execYielded('call_a'), own).tie(undefined).kind, 'ambiguous');
+});
+
+test("a script that yielded under an earlier Codex is not live once restored, its end is still told, and the next script on the same cell number is the one a wait names", () => {
+  const { scripts, logged } = read(exec('call_a'), execYielded('call_a'));
+  scripts.restored();
+  assert.deepEqual(scripts.tie(undefined, (id) => logged.has(id)), { kind: 'none' });
+  scripts.note(exec('call_b'));
+  logged.add('call_b');
+  scripts.note(execYielded('call_b'));
+  assert.deepEqual(scripts.tie(undefined, (id) => logged.has(id)), { kind: 'tied', exec: 'call_b' });
+  assert.equal(scripts.execOn('1'), 'call_b');
+  scripts.note(wait('call_w'));
+  assert.equal(scripts.note(waited('call_w', 'Script completed\nWall time 1.8 seconds')).exec, 'call_b');
+  scripts.note(wait('call_x'));
+  assert.equal(scripts.note(waited('call_x', 'Script failed\nScript error:\nexec cell 1 not found')).exec, 'call_a');
+  // One the crash cut off before it yielded is answered by the recovery, and is live until then.
+  const cut = read(exec('call_a'));
+  cut.scripts.restored();
+  assert.deepEqual(cut.tie(undefined), { kind: 'tied', exec: 'call_a' });
+});
+
 test("an answer the proxy could not watch to its end counts as a script of its own, never in the log: a nested call is held, or ambiguous, and never falls back to the exec before", () => {
   const { scripts, logged } = read(exec('call_a'), execDone('call_a'), exec('call_b'));
   // B is open and its line is durable; the answer after it was lost.
@@ -175,7 +203,7 @@ test("no slot of the model's takes the full recovery note: the harness never fal
   assert.match(built, /system !== undefined && !noted/, 'no developer item is injected without a system note');
   assert.ok(!/recoverySystemNote\(ctx\.state\(\)\)\s*\?\?/.test(built), 'no fallback after recoverySystemNote');
   const harness = readFileSync(new URL('../dist/harness.js', import.meta.url), 'utf8');
-  const replaced = harness.indexOf('text = await code.resumeTurn(note, owed);');
+  const replaced = harness.indexOf('text = await code.resumeTurn(note, owed, lines);');
   assert.ok(replaced > 0, 'the user text is replaced by the user\'s own words');
   assert.ok(replaced < harness.indexOf("synthetic: 'recovery'"), 'before it is journaled or sent');
 });
@@ -263,4 +291,24 @@ test("a parked nested call (it waited for a person's approval) is never told as 
   assert.match(text, /1\. mcp__fake__add was waiting for a person's approval and did not run; it was not run again\./);
   assert.ok(!/1\. mcp__fake__add completed/.test(text) && !/waits for a person's approval/.test(text), text);
   assert.match(text, /2\. record completed: "recorded"/);
+});
+
+test('a call Codex stopped waiting for (failed, with no words) is told as the session recorded it, or as not known', () => {
+  const gaveUp = { tool: 'lookup', ok: false, text: '' };
+  const fact = { callId: 'exec-1', tool: 'lookup', rollout: gaveUp };
+  assert.deepEqual(settle({ ...fact, store: { status: 'completed', text: 'found' } }), { kind: 'completed', text: 'found' });
+  assert.deepEqual(settle({ ...fact, store: { status: 'failed', text: 'no such thing' } }), { kind: 'failed', text: 'no such thing' });
+  assert.deepEqual(settle({ ...fact, store: { status: 'started' } }), { kind: 'interrupted' });
+  assert.deepEqual(settle(fact), { kind: 'interrupted' });
+});
+
+test('scripts left running are told in one message, each with its calls, and held to the window\'s bound', () => {
+  const call = (n, text, status = 'completed') => ({ callId: `exec-${n}`, tool: 'lookup', store: { status, text } });
+  const facts = [call(1, 'one'), { callId: 'exec-2', tool: 'send', parked: true }, call(3, 'no such page', 'failed'), call(4, undefined, 'started')];
+  const text = cutOffText([{ cell: '1', facts }, { cell: '2', facts: [] }]);
+  assert.match(text, /cell 1 is not running now.*\n1\. lookup completed\. Its effect is done; it was not run again\.\n2\. send was waiting for a person's approval and did not run.*\n3\. lookup failed\. It was not run again\.\n4\. lookup was started and did not report a result, so it may have taken effect/);
+  assert.doesNotMatch(text, /one"|no such page/, 'neither a result nor an error is quoted');
+  assert.match(text, /cell 2 is not running now, and wait cannot reach it\. No tool call it made is on record\./);
+  assert.equal(text.match(/send a new exec for that part alone/g).length, 1);
+  assert.ok(cutOffText([{ cell: '1', facts: Array.from({ length: 5_000 }, (_, n) => call(n, 'x')) }]).length <= EXEC_RECOVERY_MAX_CHARS);
 });

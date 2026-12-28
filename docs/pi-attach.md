@@ -86,3 +86,7 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
 - A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each
   later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
+- A run that ended (`completed`) while the terminal was away, or one waiting on a person's question, keeps `agentrun pi`
+  open too: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
+  rejoins once the session is back. A single line typed while reconnecting waits and goes in once the run is back (or
+  goes back to the editor if the run is waiting on a question or an approval).

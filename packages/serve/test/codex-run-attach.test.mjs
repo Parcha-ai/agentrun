@@ -25,8 +25,11 @@ import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { summarizeRollout } from "../../run-adapters-codex/dist/rollout.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { rawConversations } from "../dist/runner/journal-reader.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
 // (CI) it fails.
@@ -117,6 +120,17 @@ test("a regular Codex-harness run (no pane) attaches through the route with no e
   const { running, dial } = await routeServer(t);
   await running("run-a", "coder");
   assert.deepEqual(await outcome(dial("run-a")), { status: 101, reply: "hello" });
+});
+
+test("the attach route forwards the wake header only on a deliberate attach", async (t) => {
+  const { running, dial } = await routeServer(t);
+  const { session } = await running("run-a", "coder");
+  const seen = [];
+  session.on("connection", (_, req) => seen.push(req.headers["agentrun-wake"]));
+  for (const extra of [{ "agentrun-wake": "1" }, {}]) {
+    assert.deepEqual(await outcome(dial("run-a", { extra })), { status: 101, reply: "hello" });
+  }
+  assert.deepEqual(seen, ["1", undefined]);
 });
 
 test("a caller without the run's message rights is refused: another workspace (as a missing run), and on an open-egress run any caller but the server's token", async (t) => {
@@ -229,9 +243,9 @@ async function echoFront(t, more = {}) {
   return { front, joins: () => joins };
 }
 
-function dialFront(t, front, bearer) {
+function dialFront(t, front, bearer, extra = {}) {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: bearer === undefined ? {} : { authorization: `Bearer ${bearer}` } });
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: bearer === undefined ? {} : { authorization: `Bearer ${bearer}`, ...extra } });
     t.after(() => ws.terminate());
     ws.once("open", () => resolve({ status: 101, ws }));
     ws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
@@ -1424,11 +1438,41 @@ test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended
   await until(() => askedWith(gw, "after the pause") === 1, "the message on the model", 90_000);
 });
 
-// An Esc half a second into a run's first turn, before the session's mirror of Codex's thread (every 2 s) has read a line
-// of it: the halted drive keeps what Codex wrote (its final mirror), so the next message resumes the same thread, never a
-// new one with the conversation gone.
-test("an attached TUI's Esc half a second into a run's first turn keeps its thread: the next message continues the same thread", { timeout: 240_000 }, async (t) => {
-  const { api, url, token, store, gw } = await codexServe(t);
+/** The user messages' submission ids in Codex's own rollout files, anywhere in a server's scratch. */
+function codexMessages(data) {
+  const dir = join(data, "scratch");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true }).filter((f) => /rollout-.*\.jsonl$/.test(String(f)))
+    // Whole lines only: the last may still be being written.
+    .flatMap((f) => [...summarizeRollout(readFileSync(join(dir, String(f)), "utf8").split("\n").slice(0, -1).filter(Boolean)).clientIds]);
+}
+
+/** The lines of Codex's rollout that the run's session holds in its mirror, read from the run's journal. */
+async function mirroredLines(store, runId) {
+  const lines = [];
+  for await (const entries of rawConversations(store.readJournal(runId), BACKGROUND_CONTEXT)) {
+    for (const { kind, data } of entries) {
+      if (kind !== "kernel.start" || data?.name !== "journal") continue;
+      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith("rollout:")) lines.push(...stream.entries);
+    }
+  }
+  return lines;
+}
+
+/** Holds the mirror's timed look at Codex's rollout (every 200 ms) in a drive opened before the answer is called: in a turn
+ *  that asks for nothing, nothing else reads the file until a stop does. */
+function holdMirrorLook(t) {
+  const real = globalThis.setInterval;
+  const held = t.mock.method(globalThis, "setInterval", (run, ms, ...args) => real(ms === 200 ? () => {} : run, ms, ...args));
+  return () => held.mock.restore();
+}
+
+// An Esc early in a run's first turn, after Codex wrote the message to its rollout and before the session's mirror of
+// Codex's thread has read a line of it: the halted drive keeps what Codex wrote (its final mirror), so the next message
+// resumes the same thread, never a new one with the conversation gone.
+test("an attached TUI's Esc early in a run's first turn keeps its thread: the next message continues the same thread", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store, data } = await codexServe(t);
+  const lookAgain = holdMirrorLook(t);
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
   const id = run.body.run_id;
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
@@ -1439,14 +1483,17 @@ test("an attached TUI's Esc half a second into a run's first turn keeps its thre
   const started = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] });
   const turnId = started.result?.turn?.id;
   assert.equal(typeof turnId, "string", JSON.stringify(started));
-  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
-  await new Promise((r) => setTimeout(r, 500));
+  await until(() => codexMessages(data).length >= 1, "the message in Codex's rollout", 60_000);
+  lookAgain();
+  assert.deepEqual({ codex: codexMessages(data).length, mirror: (await mirroredLines(store, id)).length }, { codex: 1, mirror: 0 }, "the state to stop in: Codex wrote the message, the mirror has read no line");
   assert.deepEqual((await tui.ask("turn/interrupt", { threadId: thread, turnId })).result, {});
   await until(() => tui.got.some((m) => m.method === "turn/completed" && m.params?.turn?.status === "interrupted"), "the TUI hears its turn interrupted", 60_000);
   const next = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on after an early Esc" }] });
   assert.equal(typeof next.result?.turn?.id, "string", JSON.stringify(next));
   await until(() => completed(tui) >= 2, "the TUI hears its next turn end", 60_000);
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread, resumed");
+  // The mirror's reader above sees lines where there are some: the 0 before the stop was no blind look.
+  assert.ok((await mirroredLines(store, id)).length > 0, "the mirror, after the stop");
   await tui.close();
 });
 
@@ -1505,6 +1552,27 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   assert.equal(steerFrames.length, 1, "sent Codex once");
   assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
   await again.close();
+});
+
+for (const wake of [false, true]) test(`three reconnects count only a deliberate attach (${wake ? "wake on the second" : "all automatic"})`, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let busy = false;
+  const { front } = await echoFront(t, { idleMs: 2_000, alive: () => busy });
+  let { ws } = await dialFront(t, front, front.token);
+  front.used();
+  const due = Date.now() + (wake ? 4_000 : 2_000);
+  for (let i = 1; i <= 3; i++) {
+    ws.close();
+    await once(ws, "close");
+    t.mock.timers.tick(1_000);
+    ({ ws } = await dialFront(t, front, front.token, wake && i === 2 ? { "agentrun-wake": "1" } : {}));
+    assert.equal(front.idle(), Date.now() >= due, `dial ${i}`);
+  }
+  assert.equal(front.idle(due - 1), false);
+  assert.equal(front.idle(due), true);
+  busy = true;
+  assert.equal(front.held(due + 1_000), true);
+  assert.equal(front.idle(due + 1_000), false);
 });
 
 test("a background command still running holds the run past the grace, up to its own bound; with none, the grace alone", async (t) => {
@@ -1789,6 +1857,120 @@ test("a codex run with a background command running does not pause until it ends
   assert.equal(askedWith(server.gw, "Background process 1 ended"), 1, "told before the pause");
 });
 
+const takeoverGrace = 10_000;
+
+async function heldMessageRun(t) {
+  const answer = Promise.withResolvers();
+  const server = await codexServe(t, {}, { attachGraceMs: takeoverGrace }, async () => { await answer.promise; return server.gw.seen.length === 1 ? "First answer." : "Welcome back."; });
+  const { api, gw } = server;
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "first words" } })).body.run_id;
+  await until(() => gw.seen.length === 1, "the first turn in flight", 60_000);
+  const tui = await dial(t, server, id);
+  answer.resolve();
+  assert.ok(tui);
+  await until(async () => (await read(api, id)).state === "idle", "held after the first answer", 60_000);
+  return { server, id, tui };
+}
+
+for (const returns of [true, false]) test(`a held message run taken over ${returns ? "answers a returning client" : "completes only after the reconnect grace"}`, { timeout: 180_000 }, async (t) => {
+  const { server, id } = await heldMessageRun(t);
+  const { api, store } = server;
+  const [{ at }] = await store.agentAttaches.of(id);
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.at > at)
+    || (await store.runs.get(id)).state === "ended", "the next claim opens its front or ends", 60_000);
+  await new Promise((resolve) => setTimeout(resolve, returns ? 2_000 : takeoverGrace - 1_000));
+  assert.equal((await read(api, id)).status, "working");
+  if (returns) {
+    const client = await dial(t, server, id);
+    assert.ok(client);
+    await client.turn("back again");
+    assert.equal(askedWith(server.gw, "back again"), 1);
+    assert.match(JSON.stringify(client.got), /Welcome back/);
+  } else {
+    await follow(api, id, ["completed"], { deadlineMs: 10_000 });
+  }
+});
+
+test("a replacement claim keeps the held run's original idle deadline", { timeout: 90_000 }, async (t) => {
+  const bound = 8_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: takeoverGrace });
+  const { id } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  const start = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, bound * 0.7));
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+  await pausedSoon(server, id);
+  assert.ok((await server.store.runs.get(id)).epoch > 2);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.5, `paused after ${elapsed} ms`);
+});
+
+test("a second replacement claim keeps the first deadline too", { timeout: 90_000 }, async (t) => {
+  const bound = 12_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
+  const { id } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  const start = Date.now();
+  const db = await raw(join(server.data, "store.sqlite"));
+  for (const share of [0.3, 0.7]) {
+    await new Promise((resolve) => setTimeout(resolve, start + bound * share - Date.now()));
+    const { epoch } = await server.store.runs.get(id);
+    await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+    await until(async () => (await server.store.runs.get(id)).epoch > epoch + 1, "claimed again", 20_000);
+  }
+  await db.close();
+  await pausedSoon(server, id);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.35, `paused after ${elapsed} ms`);
+});
+
+test("a turn after the hold, its runner lost at its end, gets the whole idle bound", { timeout: 90_000 }, async (t) => {
+  const bound = 8_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
+  const { id, tui } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  await new Promise((resolve) => setTimeout(resolve, bound * 0.6));
+  const { epoch } = await server.store.runs.get(id);
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN json_extract(NEW.record, '$.kind') = 'agentrun.turn.end'
+    BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+  await db.close();
+  void tui.turn("second words").catch(() => undefined);
+  await until(async () => (await server.store.runs.get(id)).epoch > epoch, "the claim lost at the second turn's end", 60_000);
+  const from = Date.now();
+  await pausedSoon(server, id);
+  assert.equal(askedWith(server.gw, "second words"), 1);
+  const elapsed = Date.now() - from;
+  assert.ok(elapsed >= bound - 500, `paused ${elapsed} ms after the second turn`);
+});
+
+test("a never attached message run taken over after its turn completes without grace", { timeout: 90_000 }, async (t) => {
+  const { api, store, data, gw } = await codexServe(t, {}, { attachGraceMs: 60_000 });
+  // Lose the first claim at the turn end, before it can also commit the run end.
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN json_extract(NEW.record, '$.kind') = 'agentrun.turn.end'
+    BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = 1; END`);
+  await db.close();
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "first words" } })).body.run_id;
+  await follow(api, id, ["completed"], { deadlineMs: 40_000 });
+  assert.ok((await store.runs.get(id)).epoch > 1);
+  assert.equal(gw.seen.length, 1);
+});
+
+test("a held message run reopened through the API after its end completes without grace", { timeout: 120_000 }, async (t) => {
+  const { server: { api, gw }, id, tui } = await heldMessageRun(t);
+  await tui.close();
+  await follow(api, id, ["completed"], { deadlineMs: 30_000 });
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the end" })).status, 202);
+  await follow(api, id, ["completed"], { deadlineMs: takeoverGrace });
+  assert.equal(askedWith(gw, "after the end"), 1);
+});
+
 // A woken claim can be handed back (a lost lease, a deploy) after it wrote the pause's words off the row.
 test("a woken run whose claim is lost mid-turn pauses again on the next claim, never ends for want of a client", { timeout: 300_000 }, async (t) => {
   let asked = 0, release;
@@ -1894,7 +2076,7 @@ test("a client attaching is a use of the run: the idle bound counts from it", { 
   const { id, tui } = await talked(t, server);
   await new Promise((resolve) => setTimeout(resolve, IDLE * 0.7));
   const from = Date.now();
-  assert.ok(await dial(t, server, id), "a second client");
+  assert.ok(await dial(t, server, id, { "agentrun-wake": "1" }), "a second client");
   await tui.closed;
   assert.ok(Date.now() - from >= IDLE, `paused ${Date.now() - from} ms after the client attached`);
 });

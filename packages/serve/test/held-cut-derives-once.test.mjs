@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { derivations } from "../dist/redact/secrets.js";
-import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
+import { bytesHold, heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 
 // Held values of 24 characters in no secret's shape, made at runtime.
 const KEY = ["Zq8V", "bN3x", "LmT6", "pR2w", "Yk9H", "sD4f"].join("");
@@ -41,4 +41,30 @@ test("holding a value it holds derives nothing again; a new one is derived once 
     assert.ok(!out.includes(LATER) && !out.includes(KEY), `a value held later reads in row ${i}: ${out}`);
   }
   assert.ok(derivations.count - added <= 1, `derived ${derivations.count - added} times after one new value`);
+});
+
+test("bytes read in pieces derive the held values once, and a value held later is found in the next piece", () => {
+  const cut = heldRedactor(secretRedactor([]));
+  // Enough values that their forms are looked for together (match.ts maybeIn), the UTF-16 ones too.
+  cut.hold([KEY, OTHER, ...Array.from({ length: 40 }, (_, at) => `${OTHER.slice(4)}${String(at).padStart(4, "0")}`)]);
+  const holds = bytesHold(cut);
+  // Bytes that are no text, and no run of a held value's.
+  const noise = Buffer.from(Array.from({ length: 4_096 }, (_, at) => (at * 151 + (at >> 8)) & 255));
+  const piece = (bytes) => Buffer.concat([noise, bytes, noise]).toString("latin1");
+  assert.equal(holds(piece(Buffer.alloc(0))), false);
+  const before = derivations.count;
+  for (let i = 0; i < TEXTS; i++) assert.equal(holds(piece(Buffer.from([i]))), false);
+  assert.equal(derivations.count - before, 0, `derived ${derivations.count - before} times for ${TEXTS} pieces`);
+  const forms = (value) => ({
+    "as written": Buffer.from(value),
+    "UTF-16LE": Buffer.from(value, "utf16le"),
+    "UTF-16BE": Buffer.from(value, "utf16le").swap16(),
+    base64: Buffer.from(Buffer.from(value).toString("base64")),
+    "base64 twice": Buffer.from(Buffer.from(Buffer.from(value).toString("base64")).toString("base64")),
+    percent: Buffer.from([...value].map((char) => `%${char.charCodeAt(0).toString(16)}`).join("")),
+  });
+  for (const [form, bytes] of Object.entries(forms(KEY))) assert.equal(holds(piece(bytes)), true, form);
+  for (const [form, bytes] of Object.entries(forms(LATER))) assert.equal(holds(piece(bytes)), false, `${form}, not held yet`);
+  cut.hold([LATER]);
+  for (const [form, bytes] of Object.entries(forms(LATER))) assert.equal(holds(piece(bytes)), true, `${form}, held since`);
 });

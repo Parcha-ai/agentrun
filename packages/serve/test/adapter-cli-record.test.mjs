@@ -7,6 +7,7 @@
 // that calls its tools through the host's gate, as every CLI adapter's tool bridge does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
@@ -311,6 +312,25 @@ test("a CLI call parked on its ask is on the record while it waits, its start ma
   assert.deepEqual(startsOf(records), [["call-1", true]], "one start for the call: the one written while it waited");
 });
 
+test("a message sent to a run parked on an ask, its harness taking none mid-turn, wakes it once at most: it stays parked and is the next turn after the allow", async (t) => {
+  let allowed = false;
+  const { said, records } = await refusedRun(t, {
+    gate: () => (allowed ? "allow" : "ask"),
+    meanwhile: async (server, row) => {
+      const told = await sendCommand(server, "run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+      const marked = async () => (await server.commands("run-1", 0)).find(({ id }) => id === told.id);
+      await until(async () => (await marked()).body.wakes === false, "the message marked to wait", 10_000);
+      await sleep(STEADY.pollMs * 20);
+      const waiting = await server.runs.get("run-1");
+      assert.deepEqual([waiting.state, waiting.epoch, (await marked()).takenAt], ["parked", row.epoch + 2, null], "claimed once for the message, then left parked");
+      allowed = true;
+      await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-1" } });
+    },
+  });
+  assert.equal(said.length, 2, `the allowed call's turn, then the message's own: ${JSON.stringify(said)}`);
+  assert.match(JSON.stringify(records.entries), /one more thing/, "the message is on the record");
+});
+
 test("a CLI call parked on its ask that a stop withdraws reads not run on the record and never runs (#2371)", async (t) => {
   const { ran, said, records } = await refusedRun(t, { gate: () => "ask", state: "stopped", meanwhile: (server) => sendCommand(server, "run-1", { kind: "stop" }) });
   assert.deepEqual([ran, said], [[], []], "never run, nothing handed to the model");
@@ -479,6 +499,145 @@ test("a stop that comes while a CLI run's session closes, before its end, is tha
   }, "the run ended and released", 5_000);
   assert.equal(closes.count, 1, "the CLI session closed once");
   assert.equal(row.state, "stopped", `the stop that came during the close is the end's: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+});
+
+/** A CLI stand-in a person's stop finds speaking: its first turn says "First." up to a message boundary, then "Then this",
+ *  and waits. interrupt() ends that turn interrupted. Any later turn answers and ends. `log.speaking` resolves once the
+ *  words are said, `log.closed` once a session closed, and `log.sent` keeps each text the session was sent. */
+function speakingCli(log) {
+  return {
+    id: "stand-in-cli",
+    check: () => [],
+    async open(_spec, io) {
+      let state = (await io.writer.read()).some((record) => record.kind === "stand-in.sent") ? "idle" : "new";
+      let turn;
+      const cut = Promise.withResolvers();
+      return {
+        get state() { return state; },
+        async send(text) {
+          log.sent.push(text);
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          state = "idle";
+          const first = log.sent.length === 1;
+          turn = (async () => {
+            // As a CLI answers: after its model's request, never inside send().
+            if (!first) await sleep(20);
+            io.onEvent({ type: "text", delta: first ? "First." : `Went on: ${text}` });
+            if (first) {
+              io.onEvent({ type: "text_end" });
+              io.onEvent({ type: "text", delta: "Then this" });
+              log.speaking.resolve();
+              await cut.promise;
+            }
+            const status = first ? "interrupted" : "completed";
+            io.onEvent({ type: "turn_end", status });
+            return { status };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() { cut.resolve(); },
+        async close() { log.closed.resolve(); },
+      };
+    },
+  };
+}
+
+/** A run stopped while speakingCli speaks: its record once it ended, and `go(text)`, a message to the stopped run and its
+ *  record then. `held`: the model's message whose write the store holds until the stop reached the loop, the end closed
+ *  the session, and the runner then renewed its claim twice more: an end that waits for nothing is asked for by then. */
+async function stoppedSpeaking(t, held) {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const log = { sent: [], speaking: Promise.withResolvers(), closed: Promise.withResolvers() };
+  const stopReached = Promise.withResolvers();
+  const holding = Promise.withResolvers();
+  const letGo = Promise.withResolvers();
+  const make = createAdapterLoop(() => ({
+    adapter: speakingCli(log),
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    input: "Tell me.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks: quiet,
+    gate: () => "allow",
+  }));
+  const holds = (batches) => held !== undefined && batches.flat().some((write) => write.type === "entry" && write.value.kind === KINDS.message && write.value.data?.text === held);
+  const createLoop = (deps) => {
+    const loop = make({ ...deps, journal: (claim) => new Proxy(deps.journal(claim), {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+        return async (batches, ...rest) => {
+          if (holds(batches)) {
+            holding.resolve();
+            await letGo.promise;
+          }
+          return value.call(target, batches, ...rest);
+        };
+      },
+    }) });
+    const { stop } = loop;
+    loop.stop = (reason) => {
+      const stopping = stop(reason);
+      stopReached.resolve();
+      return stopping;
+    };
+    return loop;
+  };
+  const record = recorder();
+  const runner = startRunner({ store: observed(opened.runners[0], record), createLoop, name: "runner-a", ...STEADY, renewEveryMs: 100 });
+  t.after(async () => {
+    letGo.resolve();
+    try { await runner.close(); } finally { await release(opened); }
+  });
+  const rested = async (state, after = 0) => {
+    const row = await until(async () => {
+      const now = await opened.server.runs.get("run-1");
+      return now.state === state && now.runner === null && (now.endedAt ?? 0) > after && now;
+    }, `the run ${state} and released`, 10_000);
+    return { row, entries: (await recordAt(opened.server, row)).entries };
+  };
+  await within(log.speaking.promise, "the model speaks", 10_000);
+  if (held === "First.") await within(holding.promise, "the earlier write held", 10_000);
+  await sendCommand(opened.server, "run-1", { kind: "stop" });
+  await within(Promise.all([stopReached.promise, log.closed.promise]), "the stop reached the loop and the run's end closed the session", 10_000);
+  if (held !== undefined) {
+    await within(holding.promise, "the write held", 10_000);
+    const renews = () => record.calls.filter(({ op }) => op === "renew").length;
+    const before = renews();
+    await until(() => renews() >= before + 2, "the runner renewed its claim twice", 10_000);
+  }
+  letGo.resolve();
+  const stopped = await rested("stopped");
+  return {
+    ...stopped,
+    log,
+    go: async (text) => {
+      await opened.server.runs.reopen("run-1", { kind: "steer", body: { text } });
+      await opened.server.flush?.();
+      return rested("ended", stopped.row.endedAt ?? 0);
+    },
+  };
+}
+
+/** The record in order, as [role, text] for a message and its kind for a run's end. */
+const saidAndEnds = (entries) => entries.flatMap((entry) => (entry.kind === KINDS.message || entry.kind === KINDS.input ? messagesOf({ entries: [entry] }).map(({ role, text }) => [role, text]) : entry.kind === KINDS.end ? [[entry.kind, entry.data.state]] : []));
+const STOPPED_RECORD = [["person", "Tell me."], ["model", "First."], ["model", "Then this"], [KINDS.end, "stopped"]];
+
+for (const [when, held] of [["the store is quick", undefined], ["an earlier write of the record is slow", "First."], ["their own write is slow", "Then this"]]) {
+  test(`a run stopped while its model speaks keeps the words said so far, once and above its end: ${when}`, async (t) => {
+    const { entries } = await stoppedSpeaking(t, held);
+    assert.deepEqual(saidAndEnds(entries), STOPPED_RECORD);
+  });
+}
+
+test("a message to a run stopped while its model spoke is a turn after the words said, which stay there once", async (t) => {
+  const { go, log } = await stoppedSpeaking(t, "First.");
+  const { entries } = await go("go on");
+  assert.deepEqual(log.sent, ["Tell me.", "go on"], "the message is the session's next turn");
+  assert.deepEqual(saidAndEnds(entries), [...STOPPED_RECORD, ["person", "go on"], ["model", "Went on: go on"], [KINDS.end, "ended"]]);
 });
 
 // The output contract's retry on a CLI harness: the loop writes it on the run's record, then sends it. A runner lost between

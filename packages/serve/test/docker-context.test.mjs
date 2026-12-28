@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 import { scratch } from "./support.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -138,8 +139,9 @@ test("the image's Go builds use Go 1.26.11, the version both go.mod files name, 
 test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zlib pinned by sha256 on the build machine, no Debian ffmpeg, and checked by running the recorder on it", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stage = /^FROM --platform=\$BUILDPLATFORM \S+ AS ffmpeg\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
-  for (const source of [/https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \/tmp\/ffmpeg\.tar\.xz/, /https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
+  for (const source of [/https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
     assert.match(stage, new RegExp(`^ADD --checksum=sha256:[0-9a-f]{64} ${source.source}$`, "m"), `${source.source}, by sha256`);
+  assert.match(stage, /^ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 [^\n]*\\\n +-o \/tmp\/ffmpeg\.tar\.xz https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \\\n && echo "[0-9a-f]{64}  \/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c - \\$/m, "ffmpeg.org's, tried again when its server drops it, by sha256");
   assert.match(stage, /--disable-everything /, "nothing but what the recorder names");
   for (const part of ["--enable-protocol=pipe,file", "--enable-demuxer=image2pipe", "--enable-parser=png,mjpeg", "--enable-decoder=png,mjpeg", "--enable-filter=scale,pad,format", "--enable-encoder=libx264", "--enable-muxer=mp4"])
     assert.ok(stage.includes(` ${part} `), `the recorder's ${part}`);
@@ -232,7 +234,7 @@ async function consoleAliasImportsOutside(paths) {
   return found;
 }
 
-test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
+test("phoned, the daemon and the run helper build in stages of their own, from their own folders and versions alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   const stage = stageOf(dockerfile, "android");
   assert.match(stage, /^COPY --from=eclipse-temurin:17\.\S+@sha256:[0-9a-f]{64} \/opt\/java\/openjdk \/opt\/jdk-17$/m, "Temurin 17, pinned by digest");
@@ -251,15 +253,17 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon], ["runas", stageOf(dockerfile, "runas")]]) {
     const copies = contextCopies(text);
     assert.ok(copies.length > 0, `${name} copies its inputs`);
-    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
+    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|src\/daemon-version\.ts|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
   }
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon]]) {
-    // Of the package's manifest each reads the version it stamps: the inputs stage cuts the manifest to it, so no other
-    // edit to package.json rebuilds either.
-    assert.match(text, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, `${name} takes the package's version from the inputs stage`);
     // The runtime copies each one's dist as its stage leaves it: readable by all, writable by root alone.
     assert.match(runs(text).at(-1) ?? "", / && chmod -R a\+rX,go-w dist$/, `${name}'s dist ends a+rX,go-w`);
   }
+  // Of the package's manifest phoned reads the version it stamps: the inputs stage cuts the manifest to it, so no other
+  // edit to package.json rebuilds it. The daemon has a version of its own and reads none of the manifest, so a release
+  // that leaves the daemon alone builds the same bytes.
+  assert.match(phoned, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, "phoned takes the package's version from the inputs stage");
+  assert.doesNotMatch(daemon, /package\.json/, "the daemon's build reads no manifest");
   // Neither stage holds pnpm or the manifest's scripts, so each runs its package script's command itself. The two are held
   // equal here, and each stage copies every script its command imports.
   const { scripts } = JSON.parse(await readFile(join(ROOT, "packages/computer/package.json"), "utf8"));
@@ -351,6 +355,57 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), scriptImports, "so the stage copies the scripts the build and console import, and no other");
 });
 
+const CODE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+/** The code files at and under a context path, installed dependencies, build output and the console's e2e folder aside
+ *  (the console's build reads none of the three). */
+async function codeFiles(path) {
+  const under = await readdir(join(ROOT, path), { recursive: true, withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+  const files = under ? under.filter((entry) => entry.isFile()).map((entry) => relative(ROOT, join(entry.parentPath, entry.name))) : [path];
+  return files.filter((file) => CODE_FILE.test(file) && !/(?:^|\/)(?:node_modules|dist)\/|^apps\/console\/e2e\//.test(file));
+}
+/** The files a relative import reads, as paths from the root: the file it names, or the source TypeScript reads for that
+ *  name, and the declarations beside a script. None when nothing on disk answers to the name. */
+function filesImported(from, spec) {
+  const named = relative(ROOT, resolve(ROOT, dirname(from), spec.replace(/\?.*$/, "")));
+  const isFile = (path) => statSync(join(ROOT, path), { throwIfNoEntry: false })?.isFile() === true;
+  const script = /\.([cm]?)jsx?$/.exec(named);
+  if (script) {
+    const stem = named.slice(0, script.index);
+    const read = [named, `${stem}.d.${script[1]}ts`].filter(isFile);
+    return read.length ? read : [`${stem}.${script[1]}ts`, `${stem}.tsx`].filter(isFile).slice(0, 1);
+  }
+  return ["", ".ts", ".tsx", ".d.ts", ".js", ".mjs", ".json", "/index.ts", "/index.tsx", "/index.js"].map((end) => named + end).filter(isFile).slice(0, 1);
+}
+
+test("every file the console stage's files import by a relative path, types too, followed through, is one the stage copies", async () => {
+  const sources = copiedPaths(stageOf(await readFile(DOCKERFILE, "utf8"), "console")).map((path) => path.replace(/\/$/, ""));
+  const copied = (path) => sources.some((source) => path === source || path.startsWith(`${source}/`));
+  const queue = (await Promise.all(sources.map(codeFiles))).flat();
+  const seen = new Set(queue);
+  assert.ok(seen.has("apps/console/src/main.tsx") && seen.has("packages/serve/src/tool-names.ts"), "the stage's files are read");
+  const missing = [];
+  for (const file of queue) {
+    const { importedFiles, referencedFiles } = ts.preProcessFile(await readFile(join(ROOT, file), "utf8"), true, true);
+    const specs = [...importedFiles.map(({ fileName }) => fileName).filter((spec) => /^\.\.?(?:\/|$)/.test(spec)), ...referencedFiles.map(({ fileName }) => fileName)];
+    for (const spec of specs) {
+      if (file.startsWith("apps/console/") && rawInTest(file.slice("apps/console/".length), spec)) continue;
+      const targets = filesImported(file, spec);
+      if (!targets.length) missing.push(`${file} imports ${spec}, which names no file`);
+      for (const target of targets) {
+        if (!copied(target)) missing.push(`${target}, which ${file} imports`);
+        else if (CODE_FILE.test(target) && !seen.has(target)) {
+          seen.add(target);
+          queue.push(target);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, [], `the console stage of packages/serve/docker/Dockerfile copies every file its files import; it lacks:\n${missing.join("\n")}`);
+});
+
 test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   assert.match(dockerfile, /^FROM deps AS build$/m, "on the installed workspace");
@@ -392,7 +447,7 @@ test("the image's packages are laid from the archives the release packs: packed 
     "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
-    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/",
     "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
   assert.ok(runs(layout).includes("RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js"), "the runner's bundle, from the laid serve package, which the image's runners start from");

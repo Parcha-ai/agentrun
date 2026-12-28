@@ -38,20 +38,35 @@ export default async function monid(url, init = {}) {
     return Response.json(inspected, { status: res.status });
   }
   if (!String(url).endsWith("/v1/run") || !String(init.body).includes("/huge")) return res;
-  return Response.json({ ...(await res.json()), output: "word ".repeat(20_000) });
+  return Response.json({ ...(await res.json()), output: OUTPUT });
 }
+`;
+const LONG = '"word ".repeat(20_000)';
+// The same answer naming files past the part of it a check reads, and the hosts behind them: one file that saves, and
+// three that don't, for a status, a type and a redirect. Every link, type and host holds words of its own (PLANTED).
+const FILES = `{ text: ${LONG}, files: ["good", "gone", "typed", "moved"].map((name) => ({ download_link: "https://sfs.monid.ai/" + name + "/PLANTED-link", content_type: "image/png" })) }`;
+const HOSTS = `import { PNG } from ${JSON.stringify(at("./fixtures/faux-web-files.mjs"))};
+const pages = {
+  good: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png; note=PLANTED-type" } }),
+  gone: () => new Response("PLANTED-page", { status: 403 }),
+  typed: () => new Response("PLANTED-page", { status: 200, headers: { "content-type": "text/PLANTED-type" } }),
+  moved: () => new Response(null, { status: 302, headers: { location: "https://planted-host.internal/a" } }),
+};
+export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async (url) => pages[url.pathname.split("/")[1]]() });
 `;
 const enrich = (name) => ({ tool: "monid__faux__person__enrich", args: { body: { name } } });
 
 /** A run whose monid calls are `plan`, with the host's result check answering `verdictOf` its question: what the model
  *  read of each call, what the host was asked, the endpoints sent to monid and the files the run kept of monid's. */
-async function probe(t, { mode, child, plan, verdictOf, rowFailsOnce }) {
+async function probe(t, { mode, child, plan, verdictOf, rowFailsOnce, output = LONG }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-guard-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const log = join(dir, "monid-calls.ndjson");
   writeFileSync(log, "");
   const fauxMonid = join(dir, "wordy-monid.mjs");
-  writeFileSync(fauxMonid, WORDY(at("./fixtures/faux-monid.mjs")));
+  writeFileSync(fauxMonid, WORDY(at("./fixtures/faux-monid.mjs")).replace("OUTPUT", () => output));
+  const fauxWeb = join(dir, "web.mjs");
+  writeFileSync(fauxWeb, HOSTS);
   withEnv(t, { MONID_API_KEY: KEY, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_RESULT_GUARD: mode, AGENTRUN_TEST_FAUX_MONID_CALLS: log });
   const asked = [];
   const hook = await hookServer(t, (res) => {
@@ -72,7 +87,7 @@ import reply from ${JSON.stringify(at("./fixtures/faux-probe.mjs"))};
 export default async (context, faux) => (writeFileSync(${JSON.stringify(ready)}, ""), reply(context, faux));
 `);
   let runnerStore;
-  const server = await serve(t, { watchRunnerStore: (store) => (runnerStore = store), faux: model, fauxMonid, launchHook: { url: hook.url, secret: mintSecret() }, ...(child ? { childRuns: {} } : {}) });
+  const server = await serve(t, { watchRunnerStore: (store) => (runnerStore = store), faux: model, fauxMonid, fauxWeb, launchHook: { url: hook.url, secret: mintSecret() }, ...(child ? { childRuns: {} } : {}) });
   const { api, data } = server;
   assert.equal((await api("PUT", "/settings/tools", { "monid:faux/*": { permission: "allow" } })).status, 200);
   const made = await whenFree(() => api("POST", "/agents", { definition: { id: "finder", name: "finder", instructions: "Probe.", tools: [ENRICH, MISSING, HUGE] } }));
@@ -113,7 +128,7 @@ export default async (context, faux) => (writeFileSync(${JSON.stringify(ready)},
     }
   }
   const filed = files.filter((path) => /evidence\/monid\/.+\.json$/.test(path));
-  return { read, asked, sentRuns, filed, runId };
+  return { read, asked, sentRuns, filed, saved: files.filter((path) => /media\/monid-[^/]+$/.test(path)), runId };
 }
 
 for (const child of [false, true]) {
@@ -162,6 +177,16 @@ for (const child of [false, true]) {
     assert.equal(read[1].error, true);
     assert.doesNotMatch(read[1].text, /word word|evidence\/monid/);
     assert.equal(filed.length, 1, JSON.stringify(filed));
+  });
+
+  test(`gate, ${where}: nothing past what the check read of a long answer, or its files' hosts say, is put before the model`, { timeout: 180_000 }, async (t) => {
+    const { read, asked, saved } = await probe(t, { mode: "gate", child, output: FILES, plan: [{ tool: "monid__faux__huge", args: { body: { name: "x" } } }], verdictOf: () => "allow" });
+    assert.ok(!/planted/i.test(asked[0].result_text), "the check read none of it");
+    const [{ text, error }] = read;
+    assert.equal(error, false, text.slice(0, 600));
+    assert.ok(!/planted/i.test(text), text.slice(0, 1_200));
+    assert.match(text, /^\{"saved_files":\[\{"file":1,"path":"media\/monid-[^"]+-1\.png","bytes":\d+,"content_type":"image\/png"\}\],"unsaved_files":\[\{"file":2,"error":"the host answered 403"\},\{"file":3,"refused":"refused: [^"]+"\},\{"file":4,"refused":"refused: [^"]+"\}\]/, text.slice(0, 1_200));
+    assert.equal(saved.length, 1, JSON.stringify(saved));
   });
 
   test(`gate, ${where}: a withheld paid call's whole text never says to call again, and a refusal is never asked twice`, { timeout: 180_000 }, async (t) => {

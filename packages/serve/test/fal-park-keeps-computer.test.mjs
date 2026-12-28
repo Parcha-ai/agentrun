@@ -22,7 +22,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer, localWorkspace } = await import("../dist/workspace/index.js");
@@ -32,6 +31,9 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { falTool, FAL_PRICING_PATH } = await import("../dist/fal-gateway.js");
 const { FAL_KEPT_GAPS } = await import("../dist/runner/fal-delivery.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
+
+const { keepOf } = await import("../dist/runner/final-sync.js");
+const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -124,7 +126,7 @@ const deletedAt = (vendor, id) => vendor.calls.find(([verb, one, how]) => verb =
  * the run clock from the first park onward. This lets a wake run exactly one second before the end even on a busy
  * machine. The keep's own end still comes on the real clock.
  */
-async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = false, asks = false, parksUntil, readyAfterMs, secondKeepOffsetMs, frozen = false } = {}) {
+async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = false, asks = false, parksUntil, readyAfterMs, secondKeepOffsetMs, keepLost = false, frozen = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-park-keeps-"));
   const workDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-park-work-"));
   const clock = { offset: 0, at: undefined };
@@ -175,7 +177,7 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
     guard: { lookup: async () => ["93.184.216.34"], fetchImpl: async () => new Response(SAMPLES.mp4.bytes, { headers: { "content-type": "video/mp4" } }) },
   });
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     // These two checks advance past the next wake. Keep the second park observable until close.
     claimGate: async () => secondKeepOffsetMs !== undefined && claims >= 2 ? "examining the second keep" : undefined,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (n, given) => (n === "pi" ? createAdapterLoop(async (claim, run) => {
@@ -192,11 +194,11 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
         },
       };
       const gate = Object.assign((call, ...rest) => (call.tool === "fal" ? "allow" : built.gate(call, ...rest)), built.gate);
-      const keep = built.keep && wake === 1 && secondKeepOffsetMs !== undefined ? async (deadline) => {
+      const keep = built.keep && wake === 1 && secondKeepOffsetMs !== undefined ? async (deadline, harness) => {
         job.secondKeepDeadline = deadline;
         clock.at = deadline + secondKeepOffsetMs;
-        return built.keep(deadline);
-      } : built.keep;
+        return built.keep(deadline, harness);
+      } : keepLost && wake === 0 ? keepOf({ keeps: "desktop", keepRow: async () => false, finalSync: { provider: "faux-desktop", lostAtKeep: async () => ({ code: "timeout" }) } }) : built.keep;
       return { ...built, gate, keep, session: { ...built.session, tools: [...built.session.tools, fal] } };
     }, { now }) : undefined) }),
   });
@@ -266,6 +268,18 @@ test("a desktop is kept through each delivery park: one create across the wakes,
   assert.equal(run.requests.length, 2, "no model turn to collect");
   assert.equal(run.files, 1);
   assert.equal(run.intervals.length, 1);
+});
+
+test("a delivery park whose keep's own copy of the folder did not land says so on the run, ahead of the park, and the run still ends with its file", { timeout: 120_000 }, async (t) => {
+  const run = await falRun(t, { keepLost: true });
+  assert.equal(run.end.state, "ended", JSON.stringify(run.end));
+  assert.match(run.parks[0].summary, COLLECTING);
+  assert.equal(run.parks[0].kept, undefined, "nothing kept at the first park");
+  assert.equal(run.files, 1);
+  const kinds = run.records.entries.map((entry) => entry.kind);
+  assert.equal(kinds.filter((kind) => kind === FOLDER_SYNC_FAILED).length, 1, "said once");
+  const collecting = run.records.entries.findIndex((entry) => COLLECTING.test(entry.data?.summary ?? ""));
+  assert.ok(kinds.indexOf(FOLDER_SYNC_FAILED) < collecting, "before the park");
 });
 
 test("booked time is what the claims held, as today's metering books it, never the parks' time: the gaps are booked by none", { timeout: 120_000 }, async (t) => {

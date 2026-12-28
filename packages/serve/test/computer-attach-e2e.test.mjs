@@ -15,7 +15,7 @@ import { agent, client, follow, printed, scratch } from "./support.mjs";
 import { attachDriver, DRIVER_HELLO, pairDriver } from "./fixtures/attach-driver.mjs";
 import { TYPED } from "./fixtures/faux-attach.mjs";
 
-const { ATTACH_PATH, ATTACH_SUBPROTOCOL } = await import("@parcha/agentrun-computer");
+const { ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL } = await import("@parcha/agentrun-computer");
 
 const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
 const FAUX_ATTACH = new URL("./fixtures/faux-attach.mjs", import.meta.url).pathname;
@@ -34,7 +34,8 @@ async function until(read, done, what, ms = 20_000) {
   }
 }
 
-/** A dial of the attach socket: open with the server's chosen subprotocol, or refused at the upgrade with its status. */
+/** A dial of the attach socket: open with the server's chosen subprotocol (and the longest wait between dials, when the
+ *  answer names one: a paired computer's never does), or refused at the upgrade with its status. */
 async function dial(wsUrl, headers, protocol = ATTACH_SUBPROTOCOL) {
   const { words: _words, ...answer } = await dialWords(wsUrl, headers, protocol);
   return answer;
@@ -45,8 +46,10 @@ function dialWords(wsUrl, headers, protocol = ATTACH_SUBPROTOCOL) {
   const ws = new WebSocket(wsUrl, protocol, { headers });
   ws.on("error", () => undefined);
   return new Promise((resolve) => {
+    let redialMax;
+    ws.once("upgrade", (res) => void (redialMax = res.headers[ATTACH_REDIAL_MAX_HEADER]));
     ws.once("open", () => {
-      resolve({ open: true, protocol: ws.protocol });
+      resolve({ open: true, protocol: ws.protocol, ...(redialMax !== undefined && { redialMax }) });
       ws.terminate();
     });
     ws.once("unexpected-response", (req, res) => {

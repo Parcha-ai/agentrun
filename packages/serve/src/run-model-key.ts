@@ -172,7 +172,7 @@ export function modelKeyMisfit(env: NodeJS.ProcessEnv, run: ModelKeyTarget): str
 }
 
 /** Why a model key is refused for a run on its host's model login (modelKeyMisfit). */
-export const HOST_LOGIN_KEY = "This run is on a model login its host supplies (model_access): its model requests go on that login alone, so it takes no model key, at its start or with a message.";
+export const HOST_LOGIN_KEY = "This run is on a model login its host supplies (model_access): its model requests go on that login alone, so it takes no model key at its start, and with a message only where the message moves the run to that key (model_access {\"kind\": \"model_key\"}, from a server token).";
 
 /** A run's model key as a claim holds it: the gateway origin it was handed for, and the key now (a message's replaces it
  *  at the next command; none before the run's first key, and none once its launch no longer holds one). */

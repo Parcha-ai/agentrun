@@ -3,8 +3,9 @@
 // below the byte bound; a provider's count, when one came, is used and the local count is never taken. No network: the
 // provider is a scripted fetch.
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { imageInputOf, imageTokens, LOCAL_COUNT_MARGIN, messagesLocalInputTokens, o200kModel, o200kTokens, responsesLocalInputTokens, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { imageInputOf, imageTokens, LOCAL_COUNT_MARGIN, messagesLocalInputTokens, o200kModel, o200kTokens, responsesLocalInputTokens, lastObjectOf, responsesInputAfter, responsesSealedIn, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const MODEL = 'gpt-6.1-sol';
 const bytes = (value) => Buffer.byteLength(value, 'utf8');
@@ -261,4 +262,169 @@ test("a Messages body to a model not on o200k_base, one with a document, or one 
   const inResult = { ...messages('Read it.'), messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'x' } }] }] }] };
   assert.equal(await messagesLocalInputTokens(inResult), undefined);
   assert.equal(await messagesLocalInputTokens(null), undefined);
+});
+
+// Sealed reasoning: an item the proxy read in an answer counts at that answer's output tokens when it is carried back.
+/** Sealed content of `length` characters, as unreadable as a provider's. */
+const sealedText = (length = 4_000) => randomBytes(length).toString('base64').slice(0, length);
+const reasoningItem = (content, i = 0) => ({ type: 'reasoning', id: `rs_${i}`, summary: [], encrypted_content: content });
+// Long enough that the local count, never the bytes, is the bound.
+const user = message(words(2_000)).input[0];
+/** A session through one proxy: `answer` asks `input` and has the provider answer with `items` and `output` tokens (none:
+ *  no usage); `held` asks `input` and gives the input bound the cap was asked to hold. */
+async function sealedSession(t, { policy = {}, ...host } = {}) {
+  const asked = [];
+  let next = { items: [] };
+  const p = await startModelProxy({
+    policy: policyOf({
+      sealedIn: responsesSealedIn,
+      usageOf: (text) => { const usage = lastObjectOf(text, 'usage'); return usage && { input: usage.input_tokens, output: usage.output_tokens, cacheRead: 0 }; },
+      ...policy,
+    }),
+    model: MODEL, origin: 'https://gateway.example/openai', credential: () => 'not-a-secret', log: host.log ?? (() => {}),
+    hooks: { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async () => {}, ...(host.note ? { note: host.note } : {}) },
+    fetch: async () => {
+      const events = next.items.map((item) => ({ type: 'response.output_item.done', item }));
+      events.push({ type: 'response.completed', response: next.output === undefined ? {} : { usage: { input_tokens: next.input ?? 500_000, output_tokens: next.output } } });
+      const stream = (some) => some.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+      // A broken-off answer: its items, then the connection fails before its end.
+      let sent = false;
+      const body = !next.broken ? stream(events) : new ReadableStream({ pull(controller) { if (sent) return controller.error(new Error('reset')); sent = true; controller.enqueue(new TextEncoder().encode(stream(events.slice(0, -1)))); } });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  }, KEY);
+  t.after(() => p.close());
+  const answer = async (input, items = [], output, billed, { broken, ...fields } = {}) => {
+    next = { items, output, input: billed, broken };
+    // A broken-off answer fails at the client too.
+    await fetch(new URL('/v1/responses', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: MODEL, input, ...fields }) }).then((sent) => sent.text()).catch(() => {});
+    return asked.at(-1).inputTokensMax;
+  };
+  return { answer, held: (input, fields) => answer(input, [], undefined, undefined, fields) };
+}
+/** The count of `input` with each sealed content left out: what a row adds its sealed figures to. */
+const unsealed = (input, fields) => responsesLocalInputTokens({ model: MODEL, input: input.map((item) => ('encrypted_content' in item ? { ...item, encrypted_content: '' } : item)), ...fields });
+
+test("the items of one answer count at its output tokens: each alone at the whole figure, together at it once, never past their bytes", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  // The second is longer than the usage window the proxy keeps of an answer.
+  const [first, second] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(200_000), 2)];
+  const other = reasoningItem(sealedText(), 3);
+  const short = reasoningItem(sealedText(100), 4);
+  await answer([user], [first, second], 900);
+  await answer([user], [other], 500);
+  await answer([user], [short], 700);
+  for (const [carried, figure] of [[[first, second], 900], [[first], 900], [[second], 900], [[first, second, other], 1_400], [[short], 100], [[first, first], 900 + 4_000]]) {
+    const input = [user, ...carried];
+    assert.equal(await held(input), await unsealed(input) + figure, carried.map((item) => item.id).join(' '));
+  }
+});
+
+test("a sealed item whose answer said no usage, one changed since, one no answer made and a compaction item count at their bytes", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const known = reasoningItem(sealedText(), 1);
+  const silent = reasoningItem(sealedText(), 2);
+  const compaction = { type: 'compaction', encrypted_content: sealedText() };
+  await answer([user], [known, compaction], 300);
+  await answer([user], [silent]);
+  const changed = reasoningItem(`${known.encrypted_content.slice(0, -1)}!`, 1);
+  for (const [item, figure] of [[known, 300], [silent, 4_000], [changed, 4_000], [reasoningItem(sealedText(), 3), 4_000], [compaction, 4_000]]) {
+    const input = [user, item];
+    assert.equal(await held(input), await unsealed(input) + figure, `${item.type} ${figure}`);
+  }
+});
+
+test("a long conversation with no earlier bill to read is bounded at or above what it bills, and near it", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const input = [message(words(20_000)).input[0]];
+  let reasoned = 0;
+  let billed = 0;
+  for (let step = 0; step < 60; step += 1) {
+    // What the stand-in bills: the text's tokens and every carried answer's reasoning.
+    billed = await o200kTokens(JSON.stringify({ model: MODEL, input: input.filter((item) => item.type !== 'reasoning') })) + reasoned;
+    const item = reasoningItem(sealedText(), step);
+    // Each answer's output is its reasoning and its call.
+    await answer(input, [item], 700, billed);
+    reasoned += 600;
+    input.push(item, { type: 'function_call', call_id: `c${step}`, name: 'shell', arguments: '{"cmd":"npm test"}' }, { type: 'function_call_output', call_id: `c${step}`, output: words(600) });
+  }
+  billed = await o200kTokens(JSON.stringify({ model: MODEL, input: input.filter((item) => item.type !== 'reasoning') })) + reasoned;
+  const bound = await held(input);
+  assert.ok(bound >= billed, `${bound} under the bill, ${billed}`);
+  assert.ok(bound < billed * 1.35, `${bound} of ${billed} billed`);
+});
+
+test("two conversations through one proxy: each sealed item counts at its own answer's output, whatever came between", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const other = message(words(3_000)).input[0];
+  const [a1, b1, a2, b2] = [1, 2, 3, 4].map((i) => reasoningItem(sealedText(), i));
+  await answer([user], [a1], 100);
+  await answer([other], [b1], 200);
+  await answer([user, a1], [a2], 400);
+  await answer([other, b1], [b2], 800);
+  for (const [input, figure] of [[[user, a1, a2], 500], [[other, b1, b2], 1_000], [[user, b2, a1], 900]]) {
+    assert.equal(await held(input), await unsealed(input) + figure, input.slice(1).map((item) => item.id).join(' '));
+  }
+});
+
+test("a sealed item counts at its bytes after a proxy restart", async (t) => {
+  const first = await sealedSession(t);
+  const item = reasoningItem(sealedText(), 1);
+  await first.answer([user], [item], 300);
+  assert.equal(await first.held([user, item]), await unsealed([user, item]) + 300);
+  const restarted = await sealedSession(t);
+  assert.equal(await restarted.held([user, item]), await unsealed([user, item]) + 4_000);
+});
+
+test("a sealed item from an answer broken off before its end counts at its bytes", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const [kept, lost] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
+  await answer([user], [kept], 300);
+  await answer([user], [lost], 300, undefined, { broken: true });
+  assert.equal(await held([user, kept]), await unsealed([user, kept]) + 300);
+  assert.equal(await held([user, lost]), await unsealed([user, lost]) + 4_000);
+});
+
+test("a sealed item still counts at its answer's output when the tool list changes in between", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const tool = (name) => ({ type: 'function', name, parameters: { type: 'object' } });
+  const item = reasoningItem(sealedText(), 1);
+  await answer([user], [item], 300, undefined, { tools: [tool('read'), tool('write')] });
+  const fields = { tools: [tool('read')] };
+  assert.equal(await held([user, item], fields), await unsealed([user, item], fields) + 300);
+});
+
+test('the count says how many sealed reasoning items the body carried and how many it counted at their output', async () => {
+  const [known, unknown] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
+  const sealedOf = (content) => (content === known.encrypted_content ? { outputTokens: 300 } : undefined);
+  const compaction = { type: 'compaction', encrypted_content: known.encrypted_content };
+  const counted = [];
+  for (const carried of [[known, unknown], [known, known], [compaction]]) {
+    const tally = {};
+    await responsesLocalInputTokens({ model: MODEL, input: [user, ...carried] }, sealedOf, tally);
+    counted.push(tally);
+  }
+  assert.deepEqual(counted, [{ sealed: 2, matched: 1 }, { sealed: 2, matched: 1 }, { sealed: 0, matched: 0 }]);
+});
+
+test("the input bound's log line says the local count beside the bound and the bill, with a note's bytes where one went", async (t) => {
+  const lines = [];
+  const notes = [undefined, undefined, 'Wrap up.'];
+  const { answer } = await sealedSession(t, {
+    policy: { inputAfter: responsesInputAfter, addNote: (body, note) => ({ ...body, input: [...body.input, { type: 'message', role: 'developer', content: note }] }) },
+    log: (text, detail) => { if (text.endsWith('input bound')) lines.push(detail); },
+    note: () => notes.shift(),
+  });
+  const item = reasoningItem(sealedText(200), 1);
+  await answer([user], [item], 100, 1_000);
+  const second = [user, item];
+  const bound = await answer(second, [], 10, 1_100);
+  const local = await unsealed(second) + 100;
+  assert.ok(bound < local, `${bound} from the earlier bill, ${local} counted`);
+  assert.deepEqual(lines[1], { request: 2, bound, by: 'earlier', billed: 1_100, local, sealed: 1, matched: 1 });
+  const noted = await answer(second, [], 10, 1_100);
+  const note = lines[2].local - local;
+  assert.ok(note > 0, 'the note is in the local figure');
+  // Its bound: the bill before it, the two bytes of no items added, the request's margin, and the same note's bytes.
+  assert.deepEqual([lines[2].bound, noted], [1_100 + 2 + LOCAL_COUNT_MARGIN.perRequest + note, lines[2].bound]);
 });

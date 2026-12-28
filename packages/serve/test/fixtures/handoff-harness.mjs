@@ -90,8 +90,8 @@ async function timed(kind, url, init, deadlineMs) {
 }
 
 /** The callers: every `everyMs` a run read, a keyed run create (then the same key again) and an MCP runs_get through
- *  `base` (the front's /v2). `stop()` ends the ticks and answers every result once all are settled. */
-export function load({ base, token, runId, agentId, everyMs = 100, deadlineMs = 30_000 }) {
+ *  `base` (the front's /v2; `mcp` false for an API-only server, which serves none). `stop()` ends the ticks and answers every result once all are settled. */
+export function load({ base, token, runId, agentId, everyMs = 100, deadlineMs = 30_000, mcp = true }) {
   const results = [];
   const pending = new Set();
   let tick = 0;
@@ -109,7 +109,7 @@ export function load({ base, token, runId, agentId, everyMs = 100, deadlineMs = 
     const first = create(`handoff-${n}`);
     send(first);
     send(first.then(() => create(`handoff-${n}`)));
-    send(timed("mcp", `${base}/mcp`, mcpCall(token, ++mcpId, "runs_get", { run_id: runId }), deadlineMs));
+    if (mcp) send(timed("mcp", `${base}/mcp`, mcpCall(token, ++mcpId, "runs_get", { run_id: runId }), deadlineMs));
   }, everyMs);
   return {
     async stop() {

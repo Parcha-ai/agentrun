@@ -2,15 +2,20 @@
 // error echoing the provider's credential (as a provider does with a wrong key: "Incorrect API key provided: <key>")
 // leaves no trace of the credential in the run's record (everything its store keeps on disk) or its summary.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, hostTools, MODEL } from "./conformance-pi-adapter.mjs";
-import { capRun, quiet } from "./adapter-pi-cap-support.mjs";
+import { capRun, quiet, sleep, STEADY } from "./adapter-pi-cap-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
-const { heldRedactor } = await import("../dist/runner/redact.js");
+const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 after(closeOpenSessions);
 
 /** A credential-shaped value, planted: the provider's key as the route holds it. */
@@ -76,4 +81,364 @@ test("a provider's error that echoes its credential leaves the credential nowher
       assert.deepEqual(leaked, [], "no file of the run's store holds the credential");
     });
   }
+});
+
+/** Run one pi run through the adapter loop while capturing runner log lines. */
+async function loggedPiRun(t, { specOf, redact, runCap = { capUsd: () => undefined, modelOf: () => undefined }, ms = 20_000 }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-pi-log-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Log" }, { id: "rev-1", kind: "agentic", body: {} });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const lines = [];
+  const createLoop = createAdapterLoop(async (claim, run) => ({
+    ...(await specOf(claim, run)),
+    runCap,
+  }), { restartLimit: MAX_RESTARTS, log: (line) => lines.push(line) });
+  runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY, ...(redact ? { redact } : {}) });
+  const from = Date.now();
+  let row;
+  for (;;) {
+    row = await server.runs.get("run-1");
+    if (row.state !== "running" && row.state !== "queued" && row.runner === null) break;
+    if (Date.now() - from > ms) break;
+    await sleep(20);
+  }
+  return { row, lines };
+}
+
+test("a pi provider 400 refusal logs only structured fields (status, code, model, request_id), never provider free text or secrets, and leaves the run record unchanged", async (t) => {
+  const madeUpText = "opaque provider prose about rejected prompt content";
+  const madeUpKey = ["sk", "madeup", "refusal", "9a8b7c6d5e4f"].join("-");
+  const cases = [
+    {
+      name: "anthropic-messages",
+      wire: "anthropic-messages",
+      model: MODEL,
+      code: "invalid_request_error",
+      requestId: "req_anthropic_400_test",
+      response: () => new Response(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: `${madeUpText}: ${madeUpKey}` },
+          request_id: "req_anthropic_400_test",
+        }),
+        { status: 400, headers: { "content-type": "application/json", "request-id": "req_anthropic_400_test" } },
+      ),
+    },
+    {
+      name: "openai-responses",
+      wire: "openai-responses",
+      model: "gpt-6.1-sol",
+      code: "content_policy_violation",
+      requestId: "req_openai_400_test",
+      response: () => new Response(
+        JSON.stringify({
+          error: { type: "invalid_request_error", code: "content_policy_violation", message: `${madeUpText}: ${madeUpKey}` },
+        }),
+        { status: 400, headers: { "content-type": "application/json", "x-request-id": "req_openai_400_test" } },
+      ),
+    },
+  ];
+  for (const one of cases) await t.test(one.name, async (t) => {
+    const { row, lines } = await loggedPiRun(t, {
+      redact: secretRedactor([madeUpKey]),
+      specOf: (_claim, run) => ({
+        adapter: piAdapter({
+          redact: heldRedactor((text) => text),
+          run,
+          model: one.model,
+          provider: { api: one.wire, origin: "https://faux.invalid", credential: () => madeUpKey },
+          fetch: async () => one.response(),
+          price: () => 0,
+        }),
+        session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+        input: "Answer.",
+        hooks: quiet,
+        gate: () => "allow",
+      }),
+    });
+    assert.equal(row.state, "failed", JSON.stringify(row));
+    assert.equal(row.summary, "the run gave no answer (failed)", "run record summary is unchanged");
+    const line = lines.find((entry) => entry.includes("turn failed"));
+    assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+    assert.ok(line.includes("status=400"), `expected HTTP status in log line: ${line}`);
+    assert.ok(line.includes(`code=${one.code}`), `expected error code/type in log line: ${line}`);
+    assert.ok(line.includes(`model=${one.model}`), `expected model name in log line: ${line}`);
+    assert.ok(line.includes(`request_id=${one.requestId}`), `expected request id in log line: ${line}`);
+    assert.ok(!line.includes(madeUpText), `provider free text must not appear in log line: ${line}`);
+    assert.ok(!line.includes(madeUpKey), `made-up key must not appear in log line: ${line}`);
+  });
+});
+
+test("a pi provider refusal with only free text (no status, plain token code, or request id) logs our own words without provider text", async (t) => {
+  const freeText = "provider custom prose that must never enter runner logs";
+  const badToken = "not a plain token!";
+  const stream = sse([{ name: "error", data: { type: "error", error: { type: badToken, message: freeText } } }]);
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+  assert.ok(line.includes("the model's request failed and gave no status or code"), `expected own-words failure without status or code: ${line}`);
+  assert.ok(line.includes(`model=${MODEL}`), `expected model name in log line: ${line}`);
+  assert.ok(!line.includes(freeText), `provider free text must not appear in log line: ${line}`);
+  assert.ok(!line.includes(badToken), `non-token error type must be omitted: ${line}`);
+});
+
+test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'", async (t) => {
+  const cases = [
+    {
+      name: "content_filter",
+      fetch: async () => new Response(
+        JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "content_filter", message: "blocked by proxy" } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
+      name: "spend_cap_reached",
+      fetch: async () => new Response(
+        JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "spend_cap_reached", message: "blocked by proxy" } }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
+      name: "content_filter (403: {...})",
+      api: "openai-responses",
+      fetch: async () => new Response(
+        sse([{ name: "error", data: { type: "error", message: '403: {"type":"error","error":{"type":"agentrun_proxy","code":"content_filter","message":"blocked by proxy"}}' } }]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    },
+  ];
+  for (const one of cases) await t.test(one.name, async (t) => {
+    const { row, lines } = await loggedPiRun(t, {
+      specOf: (_claim, run) => ({
+        adapter: piAdapter({
+          redact: heldRedactor((text) => text),
+          run,
+          model: MODEL,
+          provider: { api: one.api ?? "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+          fetch: one.fetch,
+          price: () => 0,
+        }),
+        session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+        input: "Answer.",
+        hooks: quiet,
+        gate: () => "allow",
+      }),
+    });
+    assert.equal(row.state, "failed", JSON.stringify(row));
+    const line = lines.find((entry) => entry.includes("turn failed"));
+    assert.ok(line?.endsWith(": no error given"), `proxy answer must keep 'no error given': ${line}`);
+  });
+});
+
+test("non-JSON text before braces or dots/dashes in code gives no code in the log line", async (t) => {
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(
+          'bad {"code":"private-file-name.pdf"}',
+          { status: 400, headers: { "content-type": "text/plain" } },
+        ),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+  assert.ok(line.includes("status=400"), `expected status=400 in log line: ${line}`);
+  assert.ok(!line.includes("code="), `must omit code for non-JSON prefix or dots/dashes: ${line}`);
+  assert.ok(!line.includes("private-file-name.pdf"), `must not log file name: ${line}`);
+});
+
+test("words in responseModel do not stand in the log line, and answer.responseId is not logged as request_id", async (t) => {
+  const providerModelWords = "provider-echoed-response-model-words";
+  const answerId = "msg_answer_only_id";
+  const stream = sse([
+    {
+      name: "message_start",
+      data: {
+        type: "message_start",
+        message: {
+          id: answerId,
+          type: "message",
+          role: "assistant",
+          model: providerModelWords,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+    },
+    { name: "error", data: { type: "error", error: { type: "invalid_request_error", message: "bad request" } } },
+  ]);
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+  assert.ok(line.includes(`model=${MODEL}`), `expected requested model in log line: ${line}`);
+  assert.ok(!line.includes(providerModelWords), `responseModel must not appear in log line: ${line}`);
+  assert.ok(!line.includes(answerId), `responseId must not appear as request_id: ${line}`);
+});
+
+test("x-litellm-call-id alone is logged as request_id", async (t) => {
+  const callId = "litellm_call_98765";
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(
+          JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad request" } }),
+          { status: 400, headers: { "content-type": "application/json", "x-litellm-call-id": callId } },
+        ),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+  assert.ok(line.includes(`request_id=${callId}`), `expected x-litellm-call-id as request_id: ${line}`);
+});
+
+test("a pi provider failure with a held secret in request_id redacts it before logging", async (t) => {
+  const held = ["req", "secret", "Zm83Qx2Lp"].join("_");
+  const { lines } = await loggedPiRun(t, {
+    redact: secretRedactor([held]),
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(
+          JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad request" }, request_id: held }),
+          { status: 400, headers: { "content-type": "application/json", "request-id": held } },
+        ),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line, `expected a turn-failed log line: ${JSON.stringify(lines)}`);
+  assert.ok(!line.includes(held), `held secret must be redacted from structured fields: ${line}`);
+  assert.ok(line.includes("status=400"), `other structured fields remain: ${line}`);
+});
+
+test("a pi turn failure with no provider error at all keeps 'no error given'", async (t) => {
+  const emptyFailureAdapter = {
+    id: "pi",
+    check: () => [],
+    async open(_spec, io) {
+      let turn;
+      return {
+        state: "new",
+        async send() {
+          turn = (async () => {
+            io.onEvent({ type: "turn_end", status: "failed" });
+            return { status: "failed" };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() {},
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: () => ({
+      adapter: emptyFailureAdapter,
+      session: { key: "root", label: "root", system: ["Answer."], tools: [], context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line?.endsWith(": no error given"), `expected 'no error given' when nothing came at all: ${line}`);
+});
+
+test("a refusal by this product's own check is left unchanged (no new turn-failed reason in log or record)", async (t) => {
+  const reason = "blocked by own spend check";
+  const { row, lines } = await loggedPiRun(t, {
+    runCap: { capUsd: () => 0, modelOf: () => undefined, beforeRequest: () => ({ refuse: reason }) },
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text),
+        run,
+        model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+        fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        price: () => 1,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "Answer.",
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.ok((row.summary ?? "").includes("spend") || (row.summary ?? "").includes(reason) || (row.summary ?? "").includes("cap"), `own check refusal stays in run record: ${JSON.stringify(row)}`);
+  assert.equal(lines.find((entry) => entry.includes("turn failed")), undefined, `no new turn-failed log line for product's own refusal: ${JSON.stringify(lines)}`);
 });

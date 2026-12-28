@@ -50,6 +50,9 @@ entries.
   no look saw start ends the run. A look that cannot read /proc (no file left to open), or that finds more than 256
   processes below the agent, ends the run, since the watch cannot see all of it; it never ends the process that serves
   other runs. The end is taken again until a read shows that nothing seen below the agent still runs.
+  A kernel built without `CONFIG_PROC_CHILDREN` lists no process's children: there each look reads every process's
+  parent, and the looks take at most a quarter of the time, so a host with thousands of processes is looked at less often
+  than every 100 ms. On Linux an agent is not started where neither can be read (`hidepid` hides the parents too).
 - A plan-billed agent (`billing: { kind: "plan", maxTurns, maxToolCalls }`) is stopped at the owner's limits with
   `ACP_TURN_LIMIT` or `ACP_TOOL_CALL_LIMIT`: the adapter counts `session/prompt` turns and tool calls itself.
 

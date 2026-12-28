@@ -245,7 +245,7 @@ export function codeTools(tools: readonly Tool[], api: CodeApi = COMPUTERS_API):
           // The script's time counts from here, its engine's start in it (a jailed child's can take seconds cold), so its
           // answer, and what it left held, comes before the endpoint's.
           const ms = Math.floor((context.timing ?? MCP_TIMING).answerMs * CODE_SHARE);
-          const options = { ms, until: Date.now() + ms, binding };
+          const options = { shared: await context.shared?.(), ms, until: Date.now() + ms, binding };
           const signal = context.signal ?? new AbortController().signal;
           const answer = language === "python" ? await (await import("./runner/codemode-python.js")).runPython(code, hosts, nested, signal, options) : await runScript(code, hosts, nested, signal, { ...options, concurrent: true });
           return codeResult(answer, left);

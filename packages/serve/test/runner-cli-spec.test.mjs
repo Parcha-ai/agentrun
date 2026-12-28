@@ -6,9 +6,10 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
@@ -27,7 +28,6 @@ const { readAgentAttach } = await import("../dist/agent-attach.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, startCodexStateSeed } = await import("../dist/adapters.js");
@@ -132,7 +132,6 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   runner = startRunner({
     store,
     name: "runner-a",
-    ...CONFORMANCE_TIMING,
     leaseMs: 30_000,
     stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
@@ -254,6 +253,22 @@ function noComputer() {
       return { release: async () => void (released += 1) };
     },
   };
+}
+
+/** For test `t`, the Claude CLI's `auth status` stays on this machine: its proxy is a loopback port where nothing
+ *  listens, so its answer comes from the login's file alone, whatever network the test runs on. Every other process
+ *  starts as it is. Returns how many status calls were held so. */
+function loginCheckStaysHere(t) {
+  const { spawn } = childProcess;
+  let held = 0;
+  const spy = t.mock.method(childProcess, "spawn", (command, args, options, ...rest) => {
+    if (!Array.isArray(args) || args[0] !== "auth" || args[1] !== "status") return spawn(command, args, options, ...rest);
+    held += 1;
+    return spawn(command, args, { ...options, env: { ...options.env, HTTPS_PROXY: "http://127.0.0.1:9" } }, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => held;
 }
 
 /** Open one production claim spec just through its adapter, capture the child start, then close it without a turn. */
@@ -387,6 +402,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     const fake = await fakeAnthropic({ reply: () => ({ text: "unused" }) });
     t.after(() => fake.close());
     const key = `not-a-secret-${"claude-login-matrix"}`;
+    const checksHeld = loginCheckStaysHere(t);
     const made = await specOn(t, "claude-agent", {
       model: { provider: "anthropic", modelId: "claude-haiku-5-5" },
       env: { ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: fake.url },
@@ -399,6 +415,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
         writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: key, refreshToken: `${key}-refresh`, expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"], subscriptionType: null, rateLimitTier: null } }), { mode: 0o600 });
       },
     });
+    assert.ok(checksHeld() > 0, "the login was checked before the run, and that check stayed on this machine");
     await captureStart(t, made, {
       row: "claude-agent/login-clock-zone",
       pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),
@@ -514,6 +531,27 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.equal(built.session.system[1], "Answer.");
     assert.equal(built.session.system[2], `End your final answer with exactly one \`\`\`json block that matches this JSON Schema:\n\n\`\`\`json\n${JSON.stringify(OK_SCHEMA, null, 2)}\n\`\`\``);
     assert.deepEqual(built.outputSchema, OK_SCHEMA);
+  });
+}
+
+// The operator's list of harnesses that may run their own sub-agents (subagents-setting.ts SUBAGENTS_HARNESSES_ENV) starts
+// empty: a claim then hands the adapter none, though a run asks for them. The entry here records what its adapter is handed.
+for (const [listed, launch, handed] of [
+  [undefined, {}, undefined],
+  ["", { subagents: { enabled: true } }, undefined],
+  ["other", { subagents: { enabled: true } }, undefined],
+  ["codex", { subagents: { enabled: false } }, undefined],
+  ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
+  ["codex", { subagentsDefault: { enabled: false } }, undefined],
+]) {
+  test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
+    const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
+    t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+    writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
+    await assert.rejects(
+      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch, prepare: (data) => linkHarnesses(data) }),
+      (error) => error.message === `handed ${JSON.stringify(handed ?? null)}` || assert.fail(error),
+    );
   });
 }
 
@@ -667,6 +705,8 @@ for (const crashed of [false, true]) test(`a CLI run's Timeline names the runner
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   const named = rows.filter((r) => /^Run by runner /.test(r.summary ?? ""));
   assert.deepEqual(named.map((r) => r.summary), [`Run by runner runner-a (agentrun ${version})`], `one row names the claim's runner and build: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r), named, "it alone says a runner took the run up");
+  assert.equal(named[0].phase, "runner_claimed");
   if (crashed) {
     const resumed = rows.findIndex((r) => /runner-dead/.test(r.summary ?? ""));
     assert.ok(resumed > rows.indexOf(named[0]), `the new runner's row, said before its spec is built, then the takeover row: ${JSON.stringify(rows.map((r) => r.summary))}`);
@@ -683,6 +723,7 @@ test("a CLI run whose spec fails at its claim still names the runner that claime
   assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   assert.ok(rows.some((r) => /^Run by runner runner-a \(agentrun [^)]+\)$/.test(r.summary ?? "")), `the runner's row is there: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r).map((r) => [r.phase, /^Run by runner runner-a /.test(r.summary)]), [["runner_claimed", true]], "and says what it is, once");
 });
 
 // A claim's start sweeps what earlier claims of its run left (a killed runner's): its own folder and another run's stay.

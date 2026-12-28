@@ -473,6 +473,17 @@ export async function gatewayLacks(env: NodeJS.ProcessEnv, id: string): Promise<
   return answer.listed || answer.unread ? undefined : answer.why;
 }
 
+/** Why the gateway `env` names does not serve `id`, as a run sends it there, to `key`, in words: it refuses the key, or
+ *  lists its models to it (a listed `<prefix>*` is every id that starts so) and not this one. Undefined where it lists it,
+ *  or where its list can't be read, which says nothing of it. Asked each time: a key's models are its own. */
+export async function gatewayRefusesKey(env: NodeJS.ProcessEnv, key: string, id: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
+  const root = modelGatewayBase(env[BASE_VAR] ?? "");
+  const answer = await listModels(root, key, fetcher, undefined, Infinity);
+  if (!answer.ok) return answer.refused ? "the model gateway refused the key" : undefined;
+  const serves = (listed: string) => listed === id || (listed.endsWith("*") && [id, `anthropic/${id}`].some((name) => name.startsWith(listed.slice(0, -1))));
+  return answer.models.some(serves) ? undefined : `the model gateway does not list ${id} for this key at GET ${root}/v1/models`;
+}
+
 /** Forgets every gateway's list (gatewayLists) and failed read (gatewayLacks), as a restart does: for tests. */
 export const forgetGatewayLists = (): void => {
   listings.clear();

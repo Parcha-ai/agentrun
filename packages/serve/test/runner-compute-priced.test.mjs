@@ -30,7 +30,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
@@ -126,7 +125,7 @@ async function pricedRun(t, { patch = () => {}, ms = 60_000, env = PRICES, spec 
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", ...spec }), check: { readBackOf } };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
       const built = await adapterRunSpecFromLaunch(given, run, deps, claim);
       if (!tools) return built;
@@ -336,7 +335,7 @@ async function stretchRun(t, { where, capUsd }) {
   const createLoop = where === "process"
     ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: deps.log })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
@@ -431,7 +430,7 @@ async function captureRun(t, { captureMs = 0, capUsd, capture, timeoutMs = 10_00
     };
   };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => captured(claim, await adapterRunSpecFromLaunch(given, run, deps, claim))) : undefined) }),
   });
   // `rested`: the test says when the run is at rest (a runner closed mid-end leaves it running, with no runner).

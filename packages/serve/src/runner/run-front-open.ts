@@ -6,16 +6,18 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { putAgentAttach } from "../agent-attach.js";
 import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
-import type { AttachCli, Claim } from "../store/store.js";
+import { type AttachCli, attachSlot } from "../attach-clis.js";
+import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
-import { KINDS } from "./journal-kinds.js";
+import { HOLD_TURN, KINDS } from "./journal-kinds.js";
 import { entriesOf } from "./loop.js";
 import type { HeldRedact } from "./redact.js";
+import { startsTurn } from "../store-view.js";
 import { cutAhead } from "./run-cut-pool.js";
 
 export interface RunFrontOpen {
@@ -38,7 +40,7 @@ export interface RunFrontOpen {
   /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
   readonly pausedIdle: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "woken" | "alive" | "backgroundMs" | "notice">;
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
 }
 
@@ -64,7 +66,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     door: {
       // A client's words are cut of what the run holds, as a console message's are, before they are written.
       // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-      submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller), DOOR_FAILED)),
+      submit: (text, id, caller, again) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true), DOOR_FAILED)),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
@@ -90,7 +92,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
   return {
     front: opened,
     close: async () => {
-      await (sealKey ? deps.store.agentAttaches.drop(claim, cli) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
+      await (sealKey ? deps.store.agentAttaches.drop(claim, attachSlot(cli)) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
       // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. A run that paused idle says
       // so (RUN_PAUSED), and they wait for a person before they attach again. Any other close (a pass
       // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
@@ -99,6 +101,17 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     },
   };
 }
+
+/** Whether an entry is a run's idle pause. */
+const pausesIdle = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
+/** When the run's hold for its clients began, while it still stands: its newest HOLD_TURN, with no turn, end or idle pause
+ *  after it. A claim that takes the run over keeps that hold's clock and its row. */
+export const heldSince = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined => {
+  const hold = entries.findLastIndex((entry) => entry.kind === HOLD_TURN);
+  if (hold < 0 || entries.slice(hold + 1).some((entry) => startsTurn(entry.kind) || entry.kind === KINDS.end || pausesIdle(entry))) return undefined;
+  const at = (entries[hold]!.data as { at?: unknown } | undefined)?.at;
+  return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+};
 
 /** The idle pause of a run whose session takes clients (idle-pause.ts, `attaches`), a CLI's and pi's alike. `woken`: this
  *  claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
@@ -110,18 +123,26 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
   // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
   // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
   // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
-  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
-  // An earlier claim that died before it opened the run's conversation left none to read, and no pause.
-  const pausedSinceEnd = async () => {
+  // A message can reopen an ended run. Neither a hold nor a pause before that end carries over.
+  let pausedOnce = woken;
+  let heldSinceEnd = false;
+  let heldAt: number | undefined;
+  if (attaches && claim.epoch > 1) {
     const journal = deps.journal(claim);
-    if (!(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))) return false;
-    return (await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
-  };
-  const pausedOnce = woken || (attaches && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
+    if (await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) {
+      const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+      const end = entries.findLastIndex((entry) => entry.kind === KINDS.end);
+      pausedOnce ||= pauses && entries.findLastIndex(pausesIdle) > end;
+      heldSinceEnd = entries.findLastIndex((entry) => entry.kind === HOLD_TURN) > end;
+      heldAt = heldSince(entries);
+    }
+  }
   return {
     woken,
     pausedOnce,
     options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({
+      heldSinceEnd,
+      ...(heldAt !== undefined ? { heldAt } : {}),
       ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
       ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
     }),

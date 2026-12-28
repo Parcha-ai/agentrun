@@ -19,7 +19,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
   wire: "openai-responses",
-  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`).
+  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`). One that
+  // comes while an answer streams stops that answer, and Codex asks again; the host's own words wait for its end.
   steer: true,
   // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
   // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
@@ -47,6 +48,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   toolsFixedAtStart: true,
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   install: Object.freeze({ npmLine: CODEX_INSTALL, spec: `@openai/codex@${CODEX_VERSION}`, codes: Object.freeze({ install: "CODEX_NOT_INSTALLED", pins: "CODEX_PIN_MISMATCH" }) }),
+  // Its own sub-agents (the adapter's `subagents`): `turn/interrupt` stops one thread, and `agents` in its config holds how
+  // many run at once. How deep they nest, the pinned Codex's current agent tools hold at nothing.
+  subagents: Object.freeze({ stopsOne: true, limits: Object.freeze({ number: true, depth: false }) }),
   // What its session check refuses in a host tool's schema (a run's MCP tool's among them): what no harness takes, then
   // the shapes Codex drops or retypes, measured on the pinned binary (schema.ts). The same check the adapter's check()
   // makes, so a save refuses what a run's start would.

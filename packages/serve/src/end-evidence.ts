@@ -4,6 +4,8 @@ import { CAP_TOLERANCE } from "./cap.js";
 import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
 import type { errorOfRow } from "./run-failure.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
+import { MODEL_LOGIN_FAILURES, modelLoginStop } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
@@ -100,11 +102,20 @@ export function showsCapAnswer(
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 
-/** Ignore child errors and errors from a turn the run has since continued. A person's own command's row (`source`
- *  user_shell) is neither the model's nor a message: it continues no turn. */
-export function rootModelError(rows: readonly TimelineEvent[]): TimelineEvent | undefined {
+/** The journal entry of the newest end the run went on from: a failed end is final, so any other its journal holds is one a
+ *  message opened the run again after. Undefined for a run that never did. */
+export const wentOnFrom = (entries: readonly EntryRecord[]): number | undefined => {
+  const end = entries.findLast((entry) => entry.kind === KINDS.end && (entry.data as EndData | undefined)?.state !== "failed");
+  return end && Number(end.id);
+};
+
+/** Ignore child errors and errors from a turn the run has since continued: one before a later message, or before the end
+ *  the run went on from (`after`, wentOnFrom), whose next turn may have failed before it took its message. A person's own
+ *  command's row (`source` user_shell) is neither the model's nor a message: it continues no turn. A timeline row's id
+ *  starts with its conversation and journal entry. */
+export function rootModelError(rows: readonly TimelineEvent[], after?: number): TimelineEvent | undefined {
   const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && r.source !== "user_shell" && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
-  return last?.kind === "error" ? last : undefined;
+  return last?.kind === "error" && !(after !== undefined && Number(last.id.split(":")[1]) < after) ? last : undefined;
 }
 
 type RowError = ReturnType<typeof errorOfRow>;
@@ -119,13 +130,32 @@ export function fallbackFailure(summary: string | null, stop?: EndData["stop"]):
 interface FailedRun {
   readonly failureCause?: FailureCause;
   readonly launch: RunLaunch | undefined;
+  readonly planLimit?: PlanLimit;
 }
 
-/** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
- *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
+/** A plan's standing as a run's read says it (openapi planlimit/1): its reset time as a date. */
+export const planLimitBody = ({ limit, status, usedPercent, resetsAt }: PlanLimit) => ({
+  ...(limit === undefined ? {} : { limit }),
+  status,
+  ...(usedPercent === undefined ? {} : { used_percent: usedPercent }),
+  ...(resetsAt === undefined ? {} : { resets_at: new Date(resetsAt).toISOString() }),
+});
+
+/** Beside `pending` kind stopped, where the run's model login stopped the turn and no person did (its end's summary starts
+ *  with the login's code, modelLoginStop): the code, its words (`message`, undefined on a withheld run) and the plan's
+ *  limit it reached. Empty for a person's stop. */
+export function loginStopOf(run: FailedRun, summary: string | null, message: string | undefined): { reason?: string; message?: string; plan_limit?: ReturnType<typeof planLimitBody> } {
+  const reason = run.launch?.modelAccess ? modelLoginStop(summary) : undefined;
+  if (reason === undefined) return {};
+  const limit = reason === MODEL_LOGIN_FAILURES.planLimit && run.planLimit?.status === "rejected" ? { plan_limit: planLimitBody(run.planLimit) } : {};
+  return { reason, ...(message === undefined ? {} : { message }), ...limit };
+}
+
+/** Beside a run's model_error, harness_error or model_not_answering class, as data: the run's model as its start pinned it
+ *  (`provider/model`), and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
  *  (key-refusal.ts providerStatus), never from the provider's words. Either is left out when the run has none. */
 function modelFailureOf(run: FailedRun, said: string | null): { model?: string; status?: number } {
-  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error") return {};
+  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error" && run.failureCause !== "model_not_answering") return {};
   const pinned = run.launch?.model;
   const status = providerStatus(said ?? undefined);
   return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };
@@ -137,6 +167,11 @@ function modelFailureOf(run: FailedRun, said: string | null): { model?: string; 
 export const keptFailureCause = (workflow: boolean, errorRow: TimelineEvent | undefined, run: FailedRun): FailureCause | undefined =>
   workflow && errorRow === undefined ? undefined : run.failureCause;
 
+/** Whether a failed run's error (errorOfRow) says its end's class as its reason: a plain run_failed with no reason of its
+ *  own. A moderated run, one its cap ended or one whose answer was cut says its own code or reason, never the class. The
+ *  timeline's error row asks the same (adapter-loop.ts writeEnd), so the two never differ. */
+export const saysCause = (rowError: RowError): boolean => rowError.code === "run_failed" && rowError.details === undefined;
+
 /** A workflow has its own reason only when its own summary supplied the words.
  *  Other generic failures can carry the cause recorded at the end of the run. */
 export function withFailureReason(
@@ -146,7 +181,7 @@ export function withFailureReason(
   run: FailedRun,
   failedReason: string | null,
 ): RowError {
-  if (rowError.code !== "run_failed" || rowError.details !== undefined) return rowError;
+  if (!saysCause(rowError)) return rowError;
   if (workflow && errorRow === undefined) return { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } };
   if (!run.failureCause) return rowError;
   return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } };

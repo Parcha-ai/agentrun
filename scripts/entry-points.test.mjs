@@ -20,6 +20,7 @@ const realpathForm = 'compares realpathSync(argv[1]) with its URL, which is syml
 const reviewed = new Map([
   ['scripts/is-main.mjs', 'compares realpathSync(argv[1]) with its URL, symlink-safe, only where Node has no import.meta.main, to refuse the command rather than exit 0'],
   ['packages/computer/src/entry.ts', realpathForm],
+  ['packages/agentrun/lib/tui-guard.mjs', realpathForm],
   ['packages/computer/test/fake-computerd.mjs', realpathForm],
   ['packages/serve/test/secret-custody.test.mjs', childScript],
   ['packages/computer/test/phone-provider.test.mjs', childScript],
@@ -32,6 +33,7 @@ const reviewed = new Map([
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],
+  ['packages/serve/scripts/test-run-output.mjs', "a preload: reads argv[1] only to tell a test file's own process from one that test started; it never decides whether this module is the command"],
   ['packages/serve/test/native-fixtures/cli.mjs', 'reads argv[1] only to label the native CLI fixture and select its canned protocol; it never decides whether this module is the command'],
   ['packages/serve/test/native-fixtures/feedback-cli.mjs', 'reads argv[1] only to label the native CLI fixture and select its canned protocol; it never decides whether this module is the command'],
   ['packages/import/test/index-once.test.mjs', 'its `node -e` child reads argv[1] as the path of the dist to import; it never decides whether this module is the command'],

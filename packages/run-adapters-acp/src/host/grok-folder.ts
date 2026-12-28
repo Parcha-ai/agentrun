@@ -27,7 +27,8 @@ export async function placeGrokSessions(home: string, work: string, agent: strin
   const sessions = join(host, "sessions");
   const ids = existsSync(sessions) ? readdirSync(sessions) : [];
   if (ids.length === 0) return;
-  const projectDir = join(host, "projects", "work");
+  // Named as Grok names it at a first start: the name is in the first message of each request.
+  const projectDir = join(host, "projects", work.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, ""));
   mkdirSync(projectDir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(file);
   try {

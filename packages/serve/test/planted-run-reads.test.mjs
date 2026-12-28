@@ -12,7 +12,7 @@ import { openapiDocument } from "../dist/openapi.js";
 import { saveSignIn } from "../dist/sign-ins-store.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { findPlanted, plantedValue } from "./fixtures/planted-secrets.mjs";
-import { agent, client, flowAgent, follow, serve, withEnv } from "./support.mjs";
+import { agent, client, clientOwnerSession, flowAgent, follow, serve, withEnv } from "./support.mjs";
 import { firings } from "./trigger-support.mjs";
 import { nativeFixture } from "./native-fixtures/setup.mjs";
 import { raw } from "./store-target.mjs";
@@ -60,6 +60,48 @@ const ASK_PARKS = "waits on ask_person parking the run on the runner";
 const WAITS = {};
 const waitOf = (operation, kind) => WAITS[`${operation} (${kind})`] ?? WAITS[operation] ?? false;
 
+/** A plain word, no secret, that each run's planted words begin with: an answer that holds it served the run's words. */
+const wordOf = (kind) => `word-${kind}`;
+
+/** A withheld run and the run like it that is shown: where that one's answer holds its words, the withheld one's must not. */
+const SHOWN_LIKE = { withheld: "handed", workflowWithheld: "workflow", parkedWithheld: "parked" };
+
+const NO_GRAPH = [404, "an agentic run has no graph"];
+const NOT_ENDED = [409, "a run exports once it ended"];
+const NO_ACCOUNTS = [403, "this server has no accounts, so no owner to show it to"];
+const NO_VIEWER = [200, "the run has no open viewer"];
+const LIVE_VIEW = { handed: NO_ACCOUNTS, failed: NO_ACCOUNTS, fired: NO_ACCOUNTS, workflow: NO_ACCOUNTS, parked: NO_VIEWER, asked: NO_VIEWER };
+const FIRED_TITLE = [200, "its title names its trigger, not its payload"];
+/** The reads that hold none of a run's words whatever the cut does, by operation and kind of run (`all`: every kind), as
+ *  [the status a shown run's read answers, why]. Such a row proves nothing of the cut: its name says so, and it fails once
+ *  its read does hold the run's words. A withheld run's row follows the run it is like (SHOWN_LIKE). */
+const NOTHING_TO_FIND = {
+  listAllRuns: { fired: FIRED_TITLE },
+  listRuns: { fired: FIRED_TITLE },
+  getRun: { fired: [200, "its view shows its title and its answer, neither of which holds its payload"] },
+  getTimeline: { workflow: [200, "this workflow run's timeline has no rows"] },
+  listRunFiles: { all: [200, "it lists names and sizes, no content"] },
+  getRunGraph: { handed: NO_GRAPH, failed: NO_GRAPH, fired: NO_GRAPH, parked: NO_GRAPH, asked: NO_GRAPH },
+  getRunTrace: {
+    fired: [200, "its spans preview a file it did not have, not its payload"],
+    workflow: [200, "this workflow run has no spans"],
+    parked: [200, "its one call's preview leaves out a URL's query, where its words are"],
+  },
+  listRunRollouts: { all: [404, "no run here is a pane run"] },
+  getRunUsage: { all: [200, "its lines hold meters and amounts, none of the run's words"] },
+  getLiveRunUsage: { all: [404, "no run here negotiated live usage; its own test above reads one that did"] },
+  getRunExport: { parked: NOT_ENDED, asked: NOT_ENDED },
+  getRunBrowser: LIVE_VIEW,
+  getRunComputer: LIVE_VIEW,
+  getRunLearning: { all: [200, "no run here learns"] },
+  getRunLearningDiff: { all: [404, "no run here learns"] },
+  getCliLearningRun: { all: [401, "only a CLI window's own token reads it; its own test above does"] },
+};
+const nothingToFind = (operation, kind) => NOTHING_TO_FIND[operation]?.[SHOWN_LIKE[kind] ?? kind] ?? NOTHING_TO_FIND[operation]?.all;
+
+/** The reads the server gives the owner's signed-in page alone, never a token (server.ts): asked with its session. */
+const OWNER_READS = new Set(["getRunBrowser", "getRunComputer"]);
+
 /** The one run read the zero-hits rule exempts, and why: a run's file is served as it was written, uncut. Its case asserts
  *  the bytes are the ones written instead (the gate still requires the case); a withheld run's file is refused (403). Its
  *  cut read (`?cut=run`) is not exempt: it holds no planted value, each cut in place (the sign-in ref it was handed, the
@@ -86,10 +128,10 @@ test("every run read operation the API document lists has a case in the harness:
   assert.deepEqual(listed.filter(({ operation }) => !Object.hasOwn(RUN_READS, operation)).map(({ path, operation }) => `GET ${path} (${operation})`), [], "run reads with no case");
 });
 
-/** A GET of `path` (under /v2) with the server's token: its status, headers and body as text. */
-function get(port, token, path) {
+/** A GET of `path` (under /v2) with the server's token, or with the headers `as`: its status, headers and body as text. */
+function get(port, token, path, as = { authorization: `Bearer ${token}` }) {
   return new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port, method: "GET", path: `/v2${path}`, agent: false, headers: { authorization: `Bearer ${token}` } }, (res) => {
+    const req = request({ host: "127.0.0.1", port, method: "GET", path: `/v2${path}`, agent: false, headers: as }, (res) => {
       const parts = [];
       res.on("data", (chunk) => parts.push(chunk));
       res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(parts), text: `${JSON.stringify(res.headers)}\n${Buffer.concat(parts).toString("utf8")}` }));
@@ -254,16 +296,17 @@ test("no planted secret in a run's words shows on any run read route: a run hand
   };
   for (const [kind, run] of Object.entries(runs)) {
     if (kind === "fired") continue;
-    Object.assign(run, await ranWith(server, run.agentId, run.values.join(" "), { ...(run.content ? { content: run.content } : {}), ...(run.ends ? { ends: run.ends } : {}) }));
+    Object.assign(run, await ranWith(server, run.agentId, `${wordOf(kind)} ${run.values.join(" ")}`, { ...(run.content ? { content: run.content } : {}), ...(run.ends ? { ends: run.ends } : {}) }));
   }
-  const payload = JSON.stringify({ event: "push", note: runs.fired.values.slice(0, 2).join(" ") });
+  const payload = JSON.stringify({ event: "push", note: `${wordOf("fired")} ${runs.fired.values.slice(0, 2).join(" ")}` });
   const webhookId = `msg_${randomBytes(8).toString("hex")}`;
   const at = Math.floor(Date.now() / 1000);
   const fired = await fetch(`${server.baseUrl}/hooks/${trigger.body.id}`, { method: "POST", body: payload, headers: { "content-type": "application/json", "webhook-id": webhookId, "webhook-timestamp": String(at), "webhook-signature": new Webhook(whsec).sign(webhookId, new Date(at * 1000), payload) } });
   assert.equal(fired.status, 202, await fired.text());
   const [firing] = await firings(server.api, trigger.body.id, 1);
   assert.equal(firing.status, "started", JSON.stringify(firing));
-  runs.fired.id = firing.run_id;
+  // What it was sent, as its runner keeps it: the trigger's words, then the payload as it came.
+  Object.assign(runs.fired, { id: firing.run_id, file: "inputs/message.md", holds: payload });
   await follow(server.api, runs.fired.id, ["completed", "failed"], { deadlineMs: 60_000 });
   for (const run of Object.values(runs)) run.server = server;
 
@@ -290,16 +333,18 @@ test("no planted secret in a run's words shows on any run read route: a run hand
       ],
     },
   });
-  const flowRun = async (agentId, values) => {
-    const words = values.join(" ");
+  const flowRun = async (kind, agentId, values) => {
+    const words = `${wordOf(kind)} ${values.join(" ")}`;
     assert.equal((await flows.api("POST", "/agents", flowAgent(agentId, flowOf(words)))).status, 201);
-    const started = await flows.api("POST", `/agents/${agentId}/runs`, { input: { question: words, items: [words], amount: 600 } });
+    const fileText = `The notes: ${words}\n`;
+    const file = await uploaded(flows, "notes.txt", fileText);
+    const started = await flows.api("POST", `/agents/${agentId}/runs`, { input: { question: words, items: [words], amount: 600 }, file_ids: [file] });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     await follow(flows.api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
-    return { id: started.body.run_id, agentId, values, server: flows };
+    return { id: started.body.run_id, agentId, values, server: flows, file: "inputs/notes.txt", fileText };
   };
-  runs.workflow = await flowRun("flow-handed", [pointerOf(), parallel, whsec]);
-  runs.workflowWithheld = { ...(await flowRun("flow-withheld", [pointerOf(), parallel, whsec])), seal: randomBytes(32) };
+  runs.workflow = await flowRun("workflow", "flow-handed", [pointerOf(), parallel, whsec]);
+  runs.workflowWithheld = { ...(await flowRun("workflowWithheld", "flow-withheld", [pointerOf(), parallel, whsec])), seal: randomBytes(32) };
 
   // A run parked on an approval whose arguments hold the plants (web_fetch at ask, on pi), one withheld; and one parked on
   // ask_person whose question holds them. Accounts on: the owner's session answers.
@@ -317,19 +362,35 @@ test("no planted secret in a run's words shows on any run read route: a run hand
     assert.equal((await gates.api("POST", "/agents", agent(agentId, { harness: "pi", tools }))).status, 201);
     const started = await gates.api("POST", `/agents/${agentId}/runs`, { input: { content } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    return { id: started.body.run_id, agentId, values, server: gates };
+    return { id: started.body.run_id, agentId, values, server: gates, file: "inputs/message.md", fileText: content };
   };
-  const fetchOf = (values) => `Fetch http://public.example/?sid=${encodeURIComponent(values[0])}&k=${encodeURIComponent(values[1])}&w=${encodeURIComponent(values[2])} once.`;
+  const fetchOf = (kind, values) => `Fetch http://public.example/?of=${wordOf(kind)}&sid=${encodeURIComponent(values[0])}&k=${encodeURIComponent(values[1])}&w=${encodeURIComponent(values[2])} once.`;
   const parkedValues = [pointerOf(), monid, gatesWhsec];
   const parkedWithheldValues = [pointerOf(), monid, gatesWhsec];
-  runs.parked = await parkedRun("parked", parkedValues, fetchOf(parkedValues), ["web_fetch"]);
-  runs.parkedWithheld = { ...(await parkedRun("parked-withheld", parkedWithheldValues, fetchOf(parkedWithheldValues), ["web_fetch"])), seal: randomBytes(32) };
+  runs.parked = await parkedRun("parked", parkedValues, fetchOf("parked", parkedValues), ["web_fetch"]);
+  runs.parkedWithheld = { ...(await parkedRun("parked-withheld", parkedWithheldValues, fetchOf("parkedWithheld", parkedWithheldValues), ["web_fetch"])), seal: randomBytes(32) };
   const askedValues = [pointerOf(), monid, gatesWhsec];
-  runs.asked = await parkedRun("asked", askedValues, `Ask: ${askedValues.join(" ")}`, ["ask_person"]);
+  runs.asked = await parkedRun("asked", askedValues, `Ask: ${wordOf("asked")} ${askedValues.join(" ")}`, ["ask_person"]);
   for (const kind of ["parked", "parkedWithheld"]) {
     await follow(gates.api, runs[kind].id, ["input_required"], { deadlineMs: 60_000 });
   }
   runs.asked.parks = await follow(gates.api, runs.asked.id, ["input_required"], { deadlineMs: 30_000 }).then(() => true, () => false);
+
+  // Each run's file is there and holds its words, read before the marks below: a withheld run's 403 then refuses a file it has.
+  for (const [kind, run] of Object.entries(runs)) {
+    if (kind === "asked" && !run.parks) continue;
+    const path = `/runs/${run.id}/files/${run.file}`;
+    const res = await get(run.server.port, run.server.token, path);
+    assert.equal(res.status, 200, `${kind}: its file is served`);
+    const text = res.body.toString("utf8");
+    assert.ok(text.includes(wordOf(kind)), `${kind}: its file holds its words`);
+    if (run.holds !== undefined) {
+      // The runner wrote words of its own around the payload: the rest is kept as it was served here.
+      assert.ok(text.includes(run.holds), `${kind}: its file holds what it was sent`);
+      run.fileText = text;
+    }
+    assert.ok(text === run.fileText, `${kind}: its file is what was written`);
+  }
 
   for (const run of Object.values(runs)) await handed(run.server.data, run.id, run.agentId, run.values[0], run.seal ?? seal);
 
@@ -358,26 +419,36 @@ test("no planted secret in a run's words shows on any run read route: a run hand
     for (const [kind, run] of Object.entries(runs)) {
       const name = `${operation} (${kind})`;
       const skip = kind === "asked" && !run.parks ? ASK_PARKS : waitOf(operation, kind);
-      await t.test(`${name}: GET ${path} holds no planted value`, { skip }, async () => {
+      const isWithheld = Object.hasOwn(SHOWN_LIKE, kind);
+      const nothing = nothingToFind(operation, kind);
+      await t.test(`${name}: GET ${path} holds no planted value${nothing ? ` (no proof, nothing to find: ${nothing[1]})` : ""}`, { skip }, async () => {
         const reads = RUN_READS[operation](run);
+        const as = OWNER_READS.has(operation) ? await clientOwnerSession(run.server) : undefined;
         const sources = [];
         for (const one of reads) {
-          const res = await get(run.server.port, run.server.token, one);
+          const res = await get(run.server.port, run.server.token, one, as);
           if (operation === "getCliLearningRun") assert.equal(res.status, 401, `${one}: an owner token cannot read a scoped CLI window`);
           if (operation === "getRun" && kind === "parkedWithheld") assert.equal(JSON.parse(res.text.slice(res.text.indexOf("\n") + 1)).pending, null, `${one}: a withheld run's pending is none`);
           if (TITLE_READ_ELSEWHERE.has(kind)) res.text = withoutTitles(res.text);
+          // A row says what it proves: a shown run's answer holds its words, each value cut; a withheld run's holds none of
+          // them; and where the name says there is nothing to find, there is nothing.
+          if (nothing || isWithheld) assert.ok(!res.text.includes(wordOf(kind)), `${one}: none of the run's words (${res.status})`);
+          else assert.ok(res.status === 200 && res.text.includes(wordOf(kind)), `${one}: the run's words are served (${res.status})`);
+          if (nothing && !isWithheld) assert.equal(res.status, nothing[0], `${one}: ${nothing[1]}`);
+          if (!nothing && isWithheld) assert.ok([200, 403].includes(res.status), `${one}: withheld, not missing: ${res.status}`);
           // A withheld run's file is refused, as its view withholds its words.
-          if (operation === "readRunFile" && kind === "withheld") assert.equal(res.status, 403, `${one}: a withheld run's file is refused`);
-          if (operation === "readRunFile" && one.endsWith("?cut=run") && run.fileText !== undefined && kind !== "withheld") {
-            // Its cut read: the text, every planted value it holds cut in place.
+          if (operation === "readRunFile" && isWithheld) assert.equal(res.status, 403, `${one}: a withheld run's file is refused`);
+          if (operation === "readRunFile" && one.endsWith("?cut=run") && !isWithheld) {
+            // Its cut read: the text, every planted value it holds cut in place, as it is or URL-encoded (a parked run's URL).
             assert.equal(res.status, 200, one);
-            assert.equal(res.body.toString("utf8"), run.values.reduce((text, value) => text.replaceAll(value, "[redacted]"), run.fileText), `${one}: each value cut in place`);
-          } else if (EXEMPT[operation] && run.fileText !== undefined && kind !== "withheld") {
+            assert.equal(res.body.toString("utf8"), run.values.reduce((text, value) => text.replaceAll(value, "[redacted]").replaceAll(encodeURIComponent(value), "[redacted]"), run.fileText), `${one}: each value cut in place`);
+          } else if (EXEMPT[operation] && !isWithheld) {
             // Exempt (EXEMPT): served as it was written, byte for byte, never a planted value it didn't hold.
             assert.equal(res.status, 200, one);
             assert.ok(res.body.equals(Buffer.from(run.fileText)), `${one}: the bytes written`);
             continue;
           }
+          if (!nothing && !isWithheld) assert.ok(res.text.includes("[redacted]"), `${one}: the run's words are served with a cut in them`);
           sources.push({ where: `GET ${one} (${res.status})`, text: res.text });
           // A withheld run's trace is refused, as its graph is: none of its spans is served.
           if (/withheld|Withheld/.test(kind) && operation === "getRunTrace") assert.equal(res.status, 403, `${one}: a withheld run's trace is refused`);

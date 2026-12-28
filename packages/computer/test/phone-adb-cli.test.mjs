@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -284,6 +284,42 @@ test("without a port, adbCli starts one server on a port of its own, and stop en
 	assert.equal(adb.servers().length, 3);
 	await mine.stop(BOUND);
 	await other.stop(BOUND);
+});
+
+test("a request that finds its adb server ended starts another, once for all that found it so; a phone's own request is not sent to the new one", { timeout: 60_000 }, async () => {
+	const adb = adbWithServer("adb-ended");
+	const mine = adbCli(adb.script, { env });
+	/** Ends the newest server as a stop signal to every process of its host does, once it listens no more. */
+	const endServer = async () => {
+		const { pid, port } = adb.servers().at(-1);
+		process.kill(pid, "SIGTERM");
+		const listens = () => new Promise((resolve) => {
+			const socket = createConnection({ host: "127.0.0.1", port }, () => (socket.destroy(), resolve(true)));
+			socket.once("error", () => resolve(false));
+		});
+		while (await listens()) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		await endServer();
+		const answers = await Promise.all([1, 2, 3].map(() => mine.server("host:devices-l", BOUND)));
+		assert.deepEqual(answers.map((answer) => answer.ok), [true, true, true], JSON.stringify(answers));
+		assert.equal(adb.servers().length, 2, "the three share one new server");
+
+		await endServer();
+		const shell = await mine.server("shell:true", { ...BOUND, transport: "7" });
+		assert.equal(shell.ok, false, "a new server's transport 7 may be another phone");
+		assert.equal(adb.servers().length, 2, "so none was started for it");
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		assert.equal(adb.servers().length, 3, "the next request of the host starts one");
+
+		await endServer();
+		assert.equal((await mine.open("exec:cat", { ...BOUND, transport: "7" })).ok, false);
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		assert.equal(adb.servers().length, 4);
+	} finally {
+		await mine.stop(BOUND);
+	}
 });
 
 test("a server on a port adbCli was given is never stopped by it", () => {

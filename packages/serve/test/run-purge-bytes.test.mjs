@@ -192,7 +192,7 @@ test("a purge's checkpoint that a reader in another connection holds back waits 
   assert.ok(await store.agents.get("other"), "the write is in");
 });
 
-const host = (store) => ({ store, madeFrom: async () => [], forgetCopies: async () => {}, forgetRun: async () => {}, kept: async () => KEPT, turnOver: async () => false, waitMs: 0, pollMs: 20 });
+const host = (store) => ({ store, madeFrom: async () => [], forgetCopies: async () => {}, forgetRun: async () => {}, forgetLeftMark: async () => {}, kept: async () => KEPT, turnOver: async () => false, waitMs: 0, pollMs: 20 });
 
 test("a purge whose scrub marker cannot be written (a full disk) is refused in words with nothing purged: the run, its bytes and what the process served of it are as before; the retry purges whole, and the sentinel is in none of the store's files", { ...sqliteOnly("the SQLite store's scrub marker"), timeout: 120_000 }, async (t) => {
   const word = `PURGE-SENTINEL-${randomBytes(6).toString("hex")}`;

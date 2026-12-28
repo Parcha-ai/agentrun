@@ -101,7 +101,7 @@ test("a start and a message each seal for the gateway in force after their await
     await gateway(41232);
     return revisions(...args);
   }, 1);
-  const started = "a5064081c2c68fe55887af854bc635366b6dd53947482c131323f5666be812a3";
+  const started = "cdb755b4da5e5f0af2ce3a392cc853f1d503037a108d9dac6b5b84c1d47a88d3";
   await post(path, body, 202, started, "start");
   const mcp = { fixture: { headers, origin: "https://example.invalid" } };
   const original = { mcp, model: { key: first, origin: origin(41232) }, keys };

@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cutShort } from "@/lib/cutShort.fixture";
 import { LearningTab, type LearningProps } from "./Learning";
 import type { Agent } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
@@ -47,7 +48,7 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 const settle = async () => { for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 
 type Fake = {
-  learning?: () => Promise<AgentLearning>; runs?: Run[]; caps?: unknown;
+  learning?: () => Promise<AgentLearning>; runs?: Run[]; short?: boolean; caps?: unknown;
   corrections?: () => Promise<Corrections>; write?: (text: string, etag: string) => Promise<Corrections>;
   read?: (file: string) => Promise<LearningFile>; retire?: (file: string, etag: string) => Promise<unknown>; approve?: (file: string, etag: string) => Promise<unknown>; restore?: (file: string, etag: string) => Promise<unknown>;
   update?: (body: unknown, etag: string | null) => Promise<{ agent: Agent; etag: string }>;
@@ -58,7 +59,7 @@ async function open(a: Agent, fake: Fake = {}, props: Partial<LearningProps> = {
   const agents: Agent[] = [];
   const v2 = {
     agentLearning: async (id: string) => { calls.push(`learning ${id}`); return (fake.learning ?? (async () => view()))(); },
-    listAgentRuns: async (id: string) => { calls.push(`runs ${id}`); return { runs: fake.runs ?? RUNS, next_cursor: null }; },
+    listAgentRuns: async (id: string, _limit: number, cursor: string | null) => { calls.push(`runs ${id}`); return fake.short ? cutShort(fake.runs ?? RUNS, cursor) : { runs: fake.runs ?? RUNS, next_cursor: null }; },
     corrections: async () => { calls.push("corrections"); return (fake.corrections ?? (async () => ({ text: TEXT, etag: '"c-v1"', cap_bytes: 8192 })))(); },
     writeCorrections: async (_id: string, text: string, etag: string) => { calls.push(`write ${etag} ${JSON.stringify(text)}`); return (fake.write ?? (async () => ({ text, etag: '"c-v2"', cap_bytes: 8192 })))(text, etag); },
     readLearningFile: async (_id: string, file: string) => { calls.push(`read ${file}`); return (fake.read ?? (async () => ({ text: '{"v": 2, "name": "check-refunds"}\n', etag: `"v-${file}"` })))(file); },
@@ -426,6 +427,13 @@ describe("what runs did not keep", () => {
     expect(rows).toHaveLength(2);
     expect(list.textContent).toContain("2 more runs had nothing new to compile.");
     expect(list.textContent).not.toMatch(/remember|look back|notes/);
+  });
+
+  it("lists them all when the server cuts its pages of runs short", async () => {
+    const t = await open(agent(true), { short: true });
+    const list = t.host.querySelector('section[aria-label="Kept nothing"]')!;
+    expect(list.querySelectorAll("li")).toHaveLength(2);
+    expect(list.textContent).toContain("2 more runs had nothing new to compile.");
   });
 
   it("lists each sentence as served, under a title that does not say Not kept again", async () => {

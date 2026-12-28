@@ -228,6 +228,32 @@ test("a run's connection outlives a redial: gone while the computer is away; the
 	driver.close();
 });
 
+test("a connection told to stay sends nothing on a later socket, two calls at once and a second redial included; one not told goes on over it as before, and a new connection reaches it", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const paired = pairedFor(driver);
+	await dial(hub, paired, driver);
+	const [stays, goesOn, late] = [hub.connection(paired.id), hub.connection(paired.id), hub.connection(paired.id)];
+	stays.stay();
+	assert.equal((await stays.client.call("ping", {})).ok, true, "on its own socket it sends");
+	for (let redials = 1; redials <= 2; redials++) {
+		await dial(hub, paired, driver);
+		const refused = await Promise.all([stays.client.call("ping", {}), stays.client.call("ping", {})]);
+		assert.deepEqual(refused.map((one) => [one.error?.code, one.error?.goneReason]), [["gone", "not_connected"], ["gone", "not_connected"]], `redial ${redials}`);
+		assert.equal((await stays.client.call("ping", {})).ok, false, "nor any later one");
+		const both = await Promise.all([goesOn.client.call("ping", {}), goesOn.client.call("ping", {})]);
+		assert.deepEqual(both.map((one) => one.ok), [false, true], "a person's paired computer, not told to stay: the first is refused, the next goes on");
+	}
+	assert.equal((await late.client.call("ping", {})).ok, false);
+	assert.equal((await late.client.call("ping", {})).ok, true);
+	late.stay();
+	assert.equal((await late.client.call("ping", {})).ok, false, "told only once it had moved: it is held to the socket it was made on");
+	const fresh = hub.connection(paired.id);
+	fresh.stay();
+	assert.equal((await fresh.client.call("ping", {})).ok, true);
+	driver.close();
+});
+
 test("the subprotocol serve answers a driver's upgrade with: its own when asked for it, else the first it asked for at 0.2 or a later 0.x; none of 0.1, another major or shape", async () => {
 	const { attachSubprotocolOf } = await import("../dist/index.js");
 	assert.equal(ATTACH_SUBPROTOCOL, "agentrun.computer.0.2");
@@ -800,6 +826,85 @@ test("a hold whose deadline passes while a create still empties a paired Linux b
 	await settle();
 	assert.equal(hub.claimed(paired.id), undefined, "the hold ends once the last remove has answered");
 	hub.revoke(paired.id, "the test is over");
+});
+
+/** Whether `promise` has settled within `ms`. */
+const settledIn = (promise, ms) => Promise.race([promise.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), ms))]);
+
+test("Stop pressed at the computer (4410): the call in flight and every later one are answered only once their caller stops, in words that name the Stop and never a try again; a start is refused in them; the next attach clears it", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub({ stoppedCallMs: 60_000 });
+	const paired = pairedFor(driver);
+	const { computer, serve } = await dial(hub, paired, driver);
+	const connection = hub.connection(paired.id, paired.name);
+	const turn = new AbortController();
+	// Asked of a driver that never answers it: in flight when the person presses Stop.
+	serve.send = () => undefined;
+	const running = connection.client.call("ui.observe", { app: APP }, { signal: turn.signal });
+	computer.close(ATTACH_CLOSE.stopped, "the person pressed Stop");
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(hub.stopped(paired.id), true);
+	assert.equal(hub.online(paired.id), false);
+	const later = connection.client.call("ui.observe", { app: APP }, { signal: turn.signal });
+	assert.equal(await settledIn(Promise.race([running, later]), 50), false, "no call is answered while its run's stop is on its way: an agent would take a step on it");
+	turn.abort();
+	for (const [answer, ran] of [[await running, "was running"], [await later, "did not run"]]) {
+		assert.equal(answer.ok, false);
+		assert.equal(answer.error.code, "gone");
+		assert.notEqual(answer.error.goneReason, "not_connected", "nothing sends it again by itself");
+		assert.match(answer.error.message, /^the person at Test Mac pressed Stop there/);
+		assert.ok(answer.error.message.includes(ran), answer.error.message);
+		assert.doesNotMatch(answer.error.message, /try again|dials back/);
+	}
+	const provider = attachedProvider(paired, hub);
+	const refused = await provider.create({ kind: "desktop", labels: { "agentrun.run": "r-2" }, network: "open", lifetimeMs: 60_000 }, req());
+	assert.equal(refused.ok, false);
+	assert.match(refused.error.message, /pressed Stop there/);
+
+	assert.equal((await dial(hub, paired, new Mac())).accepted.ok, true);
+	assert.equal(hub.stopped(paired.id), false, "attached again: the person allowed it");
+	assert.equal((await connection.client.call("ui.observe", { app: APP })).ok, false, "a connection told of the drop refuses its first call unrun, as after any redial");
+});
+
+test("a call to a stopped computer whose run is never stopped is answered all the same, after the hub's wait", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub({ stoppedCallMs: 30 });
+	const paired = pairedFor(driver);
+	const { computer } = await dial(hub, paired, driver);
+	const connection = hub.connection(paired.id, paired.name);
+	computer.close(ATTACH_CLOSE.stopped, "the person pressed Stop");
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	const answer = await connection.client.call("ui.observe", { app: APP });
+	assert.equal(answer.error?.code, "gone");
+});
+
+test("Stop pressed with the line down: a dial that closes with 4410 before its hello stops the computer and ends the old socket still held here; from a dial older than the live one it stops nothing; a plain quit (1001) is no Stop", async () => {
+	const hub = new AttachHub({ stoppedCallMs: 60_000 });
+	const driver = new Mac();
+	const paired = pairedFor(driver);
+	const old = await dial(hub, paired, driver);
+	const [serve, computer] = socketPair();
+	const accepted = hub.accept(paired, serve);
+	computer.close(ATTACH_CLOSE.stopped, "the person pressed Stop");
+	assert.equal((await accepted).ok, false);
+	assert.equal(hub.stopped(paired.id), true);
+	assert.equal(hub.online(paired.id), false, "the socket whose line was down is not used any more");
+	assert.equal(old.serve.closed?.code, ATTACH_CLOSE.replaced);
+
+	const [olderServe, older] = socketPair();
+	const slow = hub.accept(paired, olderServe);
+	assert.equal((await dial(hub, paired, new Mac())).accepted.ok, true);
+	older.close(ATTACH_CLOSE.stopped, "the person pressed Stop");
+	await slow;
+	assert.equal(hub.stopped(paired.id), false, "attached since: the person allowed it after that Stop");
+	assert.equal(hub.online(paired.id), true);
+
+	const other = pairedFor(driver, "c-2");
+	const quitting = await dial(hub, other, new Mac());
+	quitting.computer.close(ATTACH_CLOSE.going, "the driver is quitting");
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(hub.stopped(other.id), false);
+	assert.equal(redials(ATTACH_CLOSE.stopped), false, "only the person lets a stopped computer dial again");
 });
 
 test("redial delays double from 1 s to 60 s, less up to a fifth; idle, replaced and going away redial", () => {

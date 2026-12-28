@@ -64,8 +64,8 @@ const read = { read: "true" };
 const missing = "034de7e8935323e1a16c5e3e603a14110a4e4ad421c1f14a0a6a2297a41eb930";
 const invalid = "4ccaf20990be67f0f80874c7b9609eeab38ab8315eace0a0d30735ba626a2edd";
 const waiting = "0e6be5994bcec5f4503c6c6c0914620523d78569aff7e50af83fdb268f580000";
-const created = "26877c82d029b85e9acd8539255bce53b8dd442d6bee99da5bd00220cd32734b";
-const replayed = "fdcfe5ec2e8151522c3345362d3bce923172e640ec6d2d441d38c2a3e7d1df88";
+const created = "ddb8bdc687ade5b824852af4474901b752569bb12ba5ea241e1b23e709af6de8";
+const replayed = "795ffb1e48f19c57a2c7a97b998e831f11a22d2fa2da3d8659cac861cbe1f4bb";
 
 test("fresh startup accepts a keyed create, malformed keys on either path write no mark", async (t) => {
   const steps = [];
@@ -92,7 +92,7 @@ test("fresh startup accepts a keyed create, malformed keys on either path write 
   check(await post(server, "/runs", "first", inline, read), 404, missing);
   check(await post(server, named, "first", { ...body, input: {} }), 409, "e83b65f4f86c201a5867408f30c0e6bc43e0daf8348d04713089dc1685c7e3e9");
   const again = await post(server, named, "first", body, { host: "127.0.0.1:7341" });
-  check(again, 202, "3b0fd6e256b1aba8b7aafb81645fa30cc2dae6e157edcf36b44b02249bf882a1", true);
+  check(again, 202, "51b317de64cc1f482a5b70e910c8f9066889e6967ca307a800b51d06b927b6a2", true);
   assert.deepEqual(again.json.input, input);
   assert.equal(new URL(again.json.console_url).port, "7341");
   const kept = await post(server, named, "first", "not JSON", read);
@@ -126,15 +126,15 @@ test("a committed run wins over its live mark before the reply is kept", async (
     await Promise.race([pending.promise, posting.then(() => assert.fail("create bypassed beforeKeep"))]);
     assert.equal((await marks(server)).length, 1);
     const reply = await post(server, "/runs", "one", {}, read);
-    check(reply, 202, "2e5a721b20f32e5aa3db37bd787c0ffc189c820255c50bdbf27a08856f95d411", true);
+    check(reply, 202, "dd16fd0b5bacb21f518cf2606826d343f9bd677590e4a6f34ecb946a2ade47a9", true);
     assert.equal(reply.json.input, null);
     check(await post(server, "/runs", "one", sent), 409, waiting);
   } finally {
     release.resolve();
   }
-  check(await posting, 202, "de3e363e2829057137c29cf61c8753ece0dc7c1a10b6e8325f2e93c944074271");
+  check(await posting, 202, "76c3f513697e5a3b4396404a6bb113aedb7f74310fcf837dff1a8cf40b49918e");
   assert.deepEqual(await marks(server), []);
-  check(await post(server, "/runs", "one", {}, read), 202, "2e5a721b20f32e5aa3db37bd787c0ffc189c820255c50bdbf27a08856f95d411", true);
+  check(await post(server, "/runs", "one", {}, read), 202, "dd16fd0b5bacb21f518cf2606826d343f9bd677590e4a6f34ecb946a2ade47a9", true);
   clean(await fs.readFile(file(server), "utf8"));
   assert.equal((await server.api("GET", "/runs")).body.runs.length, 1);
 });
@@ -143,7 +143,7 @@ test("a crash after the partial write leaves a complete old file until the next 
   const start = fixture(t, 2);
   const server = await start();
   assert.equal((await server.api("POST", "/agents", agent("calc"))).status, 201);
-  const initial = "9dd0731551a2e6c70c6da2cfb7f3ca0ffff5580f10df52ea2e3424cad7a27a66";
+  const initial = "aaf5b4b75c681c76ccf243ae919dc9dd5eb100c41f16adbfb41fa8d35c65cc7f";
   check(await post(server, named, "first", body), 202, initial);
   const path = file(server), partial = path + ".partial";
   const old = await fs.readFile(path, "utf8");
@@ -162,8 +162,8 @@ test("a crash after the partial write leaves a complete old file until the next 
   syncBuiltinESMExports();
   const second = { ...body, run_id: id(2) };
   try {
-    check(await post(server, named, "next", second), 202, "6cdaf0d30d5c934ce938ff378d8e2ec5f0df514e3cce7b4867c15210b78a7b7f");
-    check(await post(server, named, "next", second), 202, "6cdaf0d30d5c934ce938ff378d8e2ec5f0df514e3cce7b4867c15210b78a7b7f", true);
+    check(await post(server, named, "next", second), 202, "5a7fb4fdf315c4c5fa297865c43370678c4e3879b155f46b5a11f8380a72d77e");
+    check(await post(server, named, "next", second), 202, "5a7fb4fdf315c4c5fa297865c43370678c4e3879b155f46b5a11f8380a72d77e", true);
   } finally {
     fail.mock.restore();
     syncBuiltinESMExports();
@@ -179,8 +179,8 @@ test("a crash after the partial write leaves a complete old file until the next 
   const next = await start(server.data);
   assert.equal(await fs.readFile(path, "utf8"), old);
   check(await post(next, named, "first", body), 202, initial, true);
-  check(await post(next, named, "next", {}, read), 202, "e9e5682f7396ed3d9492fb83c66871c499af1e84b4509d70ad19f86e26c909ca", true);
-  check(await post(next, named, "next", second), 202, "6cdaf0d30d5c934ce938ff378d8e2ec5f0df514e3cce7b4867c15210b78a7b7f", true);
+  check(await post(next, named, "next", {}, read), 202, "0f23e9ba05886b775a194e8d2b75104fb374abddf2b25a8276dd72584a1f5cb3", true);
+  check(await post(next, named, "next", second), 202, "5a7fb4fdf315c4c5fa297865c43370678c4e3879b155f46b5a11f8380a72d77e", true);
   const published = await fs.readFile(path, "utf8");
   assert.equal(await mode(path), 0o600);
   assert.deepEqual(JSON.parse(published).entries.map(([key]) => key), [named + "\nfirst", named + "\nnext"]);
@@ -188,7 +188,7 @@ test("a crash after the partial write leaves a complete old file until the next 
   await next.stop();
   const last = await start(server.data);
   assert.equal(await fs.readFile(path, "utf8"), published);
-  check(await post(last, named, "next", second), 202, "6cdaf0d30d5c934ce938ff378d8e2ec5f0df514e3cce7b4867c15210b78a7b7f", true);
+  check(await post(last, named, "next", second), 202, "5a7fb4fdf315c4c5fa297865c43370678c4e3879b155f46b5a11f8380a72d77e", true);
   assert.equal((await last.api("GET", "/runs")).body.runs.length, 2);
 });
 

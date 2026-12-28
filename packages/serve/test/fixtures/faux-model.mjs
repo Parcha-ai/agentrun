@@ -54,10 +54,10 @@ export const REPORT = "| Category | Count | Total |\n|---|---|---|\n| Office | 2
 function replyTo(context, faux) {
   const untilExists = (file) => untilExistsOr(file, faux.signal);
   const users = personOf(context).map(textOf);
-  // The run's first message as the person wrote it: the spend cap's note, placed in a request with one user message by
-  // appending it to that message, is the server's, never part of the words a pattern below reads. The last message keeps it
-  // (a reply that quotes the last text shows where the note went: cap-raise.test.mjs).
-  const [first = "", last = ""] = [(users[0] ?? "").replace(/\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*$/, ""), users.at(-1)];
+  // The run's first message as the person wrote it: a note the server puts in the same message, before their words (a
+  // computer's reach) or after them (the spend cap's), is never part of the words a pattern below reads. The last message
+  // keeps it (a reply that quotes the last text shows where the note went: cap-raise.test.mjs).
+  const [first = "", last = ""] = [personText(personOf(context)[0]), users.at(-1)];
   const answered = context.messages.at(-1)?.role === "toolResult";
   // A workflow's model node: it delivers its record through `submit`, slowly when its input says so.
   const results = context.messages.filter((m) => m.role === "toolResult").length;
@@ -175,8 +175,9 @@ function replyTo(context, faux) {
     const since = context.messages.length - 1 - context.messages.findLastIndex((m) => m.role === "user" && !isReminder(m));
     return since === 0 ? faux.message(faux.toolCall("web_fetch", { url: "http://public.example/" }), { stopReason: "toolUse" }) : faux.message("Fetched again.");
   }
-  // Runs monid's /slow, which holds until it is stopped; then, or on a follow-up (the run stopped), says so.
-  if (first.includes("Run monid's /slow.")) return results === 0 && users.length === 1 ? faux.message(faux.toolCall("monid__faux__slow", { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
+  // Runs monid's /slow, or /used (which bills what it used), each held until it is stopped; then, or on a follow-up (the run stopped), says so.
+  const untilStopped = /Run monid's \/(slow|used)\./.exec(first)?.[1];
+  if (untilStopped) return results === 0 && users.length === 1 ? faux.message(faux.toolCall(`monid__faux__${untilStopped}`, { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
   // Searches the web once for what follows "Search the web for ", then answers with the search's answer.
   if (first.includes("Search the web for ")) {
     const query = first.slice(first.indexOf("Search the web for ") + "Search the web for ".length).replace(/\.$/, "");

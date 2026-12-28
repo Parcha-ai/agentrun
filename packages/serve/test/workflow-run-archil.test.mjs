@@ -33,6 +33,10 @@ const { serverRunWorkspace } = await import("../dist/workspace/server-run-worksp
 const { listFiles } = await import("../dist/run-files.js");
 const { readOwnFolderMark } = await import("../dist/runner/own-folder-mark.js");
 const { pagesStem } = await import("../dist/pdf-pages.js");
+const { setHeld } = await import("../dist/runner/held.js");
+const { heldFor } = await import("../dist/runner/run-child-host.js");
+const { runBigWrites } = await import("../dist/runner/big-writes.js");
+const { MAX_FRAME } = await import("../dist/runner/run-channel.js");
 
 const REGION = "aws-us-east-1";
 const S3 = "https://s3.green.us-east-1.aws.prod.archil.com";
@@ -156,7 +160,7 @@ async function onArchil(t) {
   const minted = () => control.requests.filter((one) => one.method === "POST" && /^\/api\/disks\/[^/]+\/users$/.test(one.path));
   /** The keys under the run's folder on the disk. */
   const onDisk = () => [...disk.files.keys()].filter((key) => key.startsWith(`${KEY}/`));
-  return { data, temp, server, stores, disk, control, keys, seen, specOf, start, stop, rowWhen, minted, onDisk };
+  return { data, temp, server, stores, disk, control, keys, seen, sealKey, makeArchilDisk, specOf, start, stop, rowWhen, minted, onDisk };
 }
 
 /** run-1 of `workflow` (pageThenJudge) on `input`, with `launch` beside it in its launch record. */
@@ -332,4 +336,50 @@ test("on Archil, a workflow claim that fails after it opened the run's folder le
   assert.equal(got.keys.length, 1, "the claim took the Archil step");
   assert.throws(() => got.keys[0](), /released/, "and let the run's Archil keys go when it failed");
   assert.deepEqual(got.minted(), [], "nothing minted");
+});
+
+/** Three documents' pages drawn side by side. */
+const drawnTogether = {
+  ...pageThenJudge, name: "drawn-together",
+  schemas: { ...pageThenJudge.schemas, In: { type: "object", required: ["docs"], properties: { docs: { type: "array", items: { type: "string" } } } }, Drawn: { type: "array" } },
+  output: { schemaId: "Drawn", path: "drawn" },
+  root: { node: "map", label: "each", itemsPath: "docs", as: "drawn", resultPath: "pages", maxConcurrency: 3, body: { node: "call", label: "pages", via: "tool", tool: "pdf_pages", args: { path: "{item}", maxPages: 1, dpi: 40 }, out: "Pages", as: "pages", deadline_s: 120 } },
+};
+
+test("on Archil, a person's stop of a workflow run in a process of its own lets go the large documents that wait to be read: the one under way is the last", { timeout: 120_000 }, async (t) => {
+  const got = await onArchil(t);
+  const docs = ["a.pdf", "b.pdf", "c.pdf"];
+  for (const doc of docs) await got.disk.putObject(`${KEY}/${doc}`, Buffer.alloc(MAX_FRAME + 1, "x"));
+  await made(got.server, { docs }, {}, drawnTogether);
+  // The reads the run's runner is asked for, by document: the first is each one's first look, the next its reading. The
+  // first document read is held there until the stop is taken.
+  const reads = [];
+  const read = (doc) => reads.filter((one) => one === doc).length;
+  const begun = () => docs.filter((doc) => read(doc) > 1);
+  let go;
+  const held = new Promise((resolve) => { go = resolve; });
+  const bigs = runBigWrites();
+  const deps = { store: got.stores[0], data: got.data, sealKey: got.sealKey, env: { ARCHIL_API_KEY: STAND_IN }, makeArchilDisk: got.makeArchilDisk, mountControl: { baseUrl: got.control.baseUrl, fetch: got.control.fetch } };
+  const side = heldFor(deps, { claim: { runId: "run-1", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { input: { docs } }, revision: { kind: "workflow", body: { workflow: drawnTogether, tools: ["pdf_pages"] } }, claimed: {} }, heldRedactor(Object.defineProperty((text) => text, "heldValues", { value: () => [] })), () => {}, bigs);
+  t.after(async () => { go(); setHeld(undefined); bigs.close(); await side.release(); });
+  setHeld(new Proxy(side.held, { get: (target, name) => name !== "archil" ? Reflect.get(target, name) : async (...args) => {
+    const given = await target.archil(...args);
+    return { ...given, workspace: { ...given.workspace, stat: (path) => given.workspace.stat(path), read: async (path, range) => {
+      reads.push(path);
+      if (read(path) > 1) await held;
+      return given.workspace.read(path, range);
+    } } };
+  } }));
+  got.start(0, { sealKey: undefined });
+  for (const end = Date.now() + 30_000; begun().length === 0 || !docs.every(read); await sleep(10)) assert.ok(Date.now() < end, `one is read and two wait: ${JSON.stringify(reads)}`);
+  assert.equal(begun().length, 1, "one at a time");
+  const [first] = begun();
+  const stop = await sendCommand(got.server, "run-1", { kind: "stop" });
+  for (const end = Date.now() + 30_000; (await got.server.commands("run-1", stop.id - 1)).find((one) => one.id === stop.id).takenAt === null; await sleep(10)) assert.ok(Date.now() < end, "the stop is taken");
+  go();
+  const row = await got.rowWhen(atRest, "the stopped run comes to rest");
+  assert.equal(row.state, "stopped", row.summary);
+  await got.stop(0);
+  await sleep(200);
+  assert.deepEqual(begun(), [first], `the two that waited were never read: ${JSON.stringify(reads)}`);
 });

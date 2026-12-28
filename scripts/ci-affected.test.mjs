@@ -100,7 +100,7 @@ test('on Postgres a pull request runs the picked files that open the store, and 
   const of = (changed, files) => affectedPg({ changed, files: new Set(files) }, every);
   assert.deepEqual(of(['packages/serve/src/server.ts'], [every[1], 'packages/serve/test/other.test.mjs']), [every[1]]);
   assert.deepEqual(of(['docs/guide.md'], []), []);
-  for (const path of ['packages/serve/src/store/postgres/migrations/0001.sql', 'packages/serve/src/store/postgres/store.ts', 'packages/serve/test/pg/compose.yaml', 'packages/serve/scripts/test-pg-files.mjs', 'packages/serve/test/store-target.mjs']) {
+  for (const path of ['packages/serve/src/store/postgres/migrations/0001.sql', 'packages/serve/src/store/postgres/store.ts', 'packages/serve/test/pg/compose.yaml', 'packages/serve/scripts/test-pg-files.mjs', 'packages/serve/scripts/test-run.mjs', 'packages/serve/test/store-target.mjs']) {
     assert.deepEqual(of([path], []), every, path);
   }
   assert.deepEqual(affectedPg({ full: 'the diff cannot be read' }, every), every);

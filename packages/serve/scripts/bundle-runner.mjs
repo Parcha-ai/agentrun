@@ -292,6 +292,8 @@ const files = () => {
 };
 registerHooks({
   resolve(specifier, context, next) {
+    // The bundle's own files import each other by "./<name>.js" alone, each beside the one that names it: nothing to look up.
+    if (specifier.startsWith("./") && specifier.endsWith(".js") && context.parentURL?.startsWith(here.href)) return { url: new URL(specifier, context.parentURL).href, format: "module", shortCircuit: true };
     if (specifier.startsWith(${JSON.stringify(WORKSPACE_SCOPE)})) {
       const parts = specifier.split("/");
       const exported = map[parts.slice(0, 2).join("/")]?.subpaths[parts.length > 2 ? "./" + parts.slice(2).join("/") : "."];

@@ -94,6 +94,11 @@ export function skipDelivery(tx: Tx, { triggerId, key }: MessageFiring, reason: 
   return tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ?`, reason, triggerId, key);
 }
 
+/** The other firings one message tells of (MessageFiring.told), settled with it: only those still due. */
+export async function skipTold(tx: Tx, { told = [] }: MessageFiring): Promise<void> {
+  for (const { triggerId, key, reason } of told) await tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ? AND status = 'due'`, reason, triggerId, key);
+}
+
 /** The command and receipt share a transaction. A moved receipt rolls back the command and any reopen. */
 export async function writeDelivery(tx: Tx, { triggerId, key }: MessageFiring, runId: string, admittedAt: number): Promise<void> {
   const sent = await tx.runCounted(

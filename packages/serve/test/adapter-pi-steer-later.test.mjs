@@ -1,16 +1,18 @@
 // pi through the adapter loop: a person's steer that reaches the loop as the run parks (its journal sealed on the ask) is
-// left for the resume, not refused for good: answered `later`, the row stays untaken, it wakes the run, and the resume
-// takes it. Made certain: the steer's first delivery is held until the runner says the run is released parked (its
+// left for the resume, not refused for good: answered `later`, the row stays untaken while the run waits on its approval,
+// and the resume the approval wakes takes it. Made certain: the steer's first delivery is held until the runner says the run is released parked (its
 // "released" event, after the park's flush and release), so the loop's journal is sealed when the steer arrives, whatever
 // the machine's load: no poll and no wait on a clock. A person's message is never lost at a park, so this case is kept.
 // The adapter loop's twin of runner-loop-steer-later.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSubject } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { suiteTools } = await import("../dist/runner/conformance/harness.js");
 // One runner that never loses its claim (it parks and resumes the run itself): a lease no stall of a loaded machine runs
 // out, so the steer's row is answered by this run's own park and resume, never by a takeover.
@@ -59,6 +61,11 @@ test("pi through the adapter: a steer that reaches the loop as the run parks is 
   t.after(() => runner.close());
   await until(async () => (await opened.server.runs.get("run-1")).state === "running", "the run claimed");
   const steer = await sendCommand(opened.server, "run-1", { kind: "steer", body: { text: "and check the weekend too" } });
+  await parked;
+  const commandNow = async () => (await opened.server.commands("run-1", steer.id - 1)).find((command) => command.id === steer.id);
+  assert.deepEqual([(await commandNow()).takenAt, (await commandNow()).refused], [null, null], "the message waits with the run");
+  const { entries } = await journalRecords(opened.server.readJournal("run-1"), BACKGROUND_CONTEXT);
+  await sendCommand(opened.server, "run-1", { kind: "approve", body: { approval: entries.find((entry) => entry.kind === "agentrun.ask").data.callId } });
   const row = await until(async () => {
     const now = (await opened.server.commands("run-1", steer.id - 1)).find((command) => command.id === steer.id);
     return now.takenAt !== null && now;

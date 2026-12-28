@@ -22,7 +22,7 @@ import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
+import { FOLDER_SYNC_FAILED, HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -30,13 +30,13 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE, stoppedCachedOf } from "@parcha/agentrun-kernel";
 import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunCapOptions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
-import { CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
+import { attachSlot, CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import { paneRaiseIssue } from "../run-limits.js";
@@ -46,6 +46,7 @@ import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { keepMirrors, mirrorKey } from "./repo-mirror.js";
@@ -85,8 +86,12 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
+import { lostNote } from "./final-sync.js";
+import { isFenced } from "./store-port.js";
+import type { LostCopy } from "../workspace/synced-folder.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { withRunToken } from "../onepassword/run-token.js";
+import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
@@ -250,11 +255,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
     let wake: (() => void) | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
-    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
+    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn): one delivered before waits
+    // for that (`read`), for a row answered "later" is not handed on again in this claim. A claim that ends first leaves it.
     let raiseOn: ((command: Command) => Promise<CommandOutcome>) | undefined;
+    let readNow: () => void = () => {};
+    const read = new Promise<void>((resolve) => (readNow = resolve));
     return {
       command: async (command) => {
-        if (command.kind === "raise") return raiseOn ? raiseOn(command) : { later: "the pane is starting: its claim takes the raise once it has read the run" };
+        if (command.kind === "raise") {
+          await read;
+          return raiseOn ? raiseOn(command) : { later: "the pane ended before it read the run: its next claim takes the raise" };
+        }
         return { refused: paneMessageRefusal(launch.pane) };
       },
       stop: async (reason) => {
@@ -300,6 +311,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Entries of `kind`, each of `datas`, in one commit (commitEntries).
           const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
+          // Its sandbox's release gave up the folder's last copy: said on the run's root, under the claim. A person's stop
+          // writes the run's end before that release ends, and the end lets the claim go, so the note then goes in at that
+          // end (copyLostAfterEnd: this entry alone, and never once the run was claimed again).
+          const sayCopyLost = async (lost: LostCopy, provider: string, deadlineMs: number): Promise<void> => {
+            const note = lostNote(lost, provider, deadlineMs);
+            try {
+              await append(FOLDER_SYNC_FAILED, note);
+            } catch (error) {
+              if (!isFenced(error) || !(await host.store.runs.copyLostAfterEnd(claim, note))) throw error;
+            }
+          };
           const interrupted = () => deps.signal.aborted || stop.snapshot.reason?.kind === "claim-lost" || stop.snapshot.reason?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
@@ -360,6 +382,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             return { taken: true };
           };
+          readNow();
+          // The raises that waited for this claim count from its first request.
+          await deps.delivered;
 
           // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
           // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
@@ -494,8 +519,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!paneSlot) return { state: "interrupted", unstarted: true } as const;
               home = paneSlot.root;
             } else {
-              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
-              home = scratchHome;
+              home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              // Asked before the first removal; the home is noted for the end's removal only once it passed.
+              await refuseLinkedFolders(host.data, home);
+              scratchHome = home;
               await rm(home, { recursive: true, force: true });
             }
             const sessionHome = join(home, driver.home);
@@ -598,10 +625,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             let made = 0;
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
+              // Its release tries the files not saved once more, but for a claim that is cut: a runner that closes, or that
+              // lost the claim, has no time to give them.
               const computer = await host.computerForClaim(
-                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) },
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
@@ -645,22 +674,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // for that one repository the agent never sees; every thread is told what was found or made, or why not.
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
-            // bridge's for Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
-            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
-            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made before the
-            // repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens its pull
-            // requests with them (repo-token.ts), on the server's side alone.
+            // A workspace's trusted repository operations use the claim's operator tokens even when commands get
+            // none. Keep their redaction and release independent of the command environment.
             const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
-            // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
-            // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
-            // policy, carried and handed to no command, as GitHub's token is not.
             const onepassword = await onepasswordAtClaim;
-            const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
-            const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
+            const bashPolicy = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings);
+            // Keep masking held values in the bridge and Codex relay even when the runner injects nothing.
+            // An explicit agentrun-secret grant is already in env and passes through unchanged.
+            const paneCommandEnv = commandGrantsAllowed(host.env, bashPolicy)
+              ? withRunToken(operatorGithub?.commandEnv, onepassword)
+              : undefined;
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
             const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
             if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
@@ -690,6 +716,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
               ...(borrowFrom !== undefined ? { mirror: borrowFrom } : {}),
+              say: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
               signal: held.signal,
               ...(mode === 2 && noExec
                 ? {
@@ -807,7 +834,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), paneLedger, paneUnder),
               gate: paneGated,
               ...(servers.length ? { servers: bookedServers(servers, paneLedger, paneUnder) } : {}),
-              // On a workspace disk, desk_write: the server writes desk/ and the agent's own AGENTS.md for the pane, whose /ws is
+              // On a workspace disk, desk_write: the server writes shared notes for the pane, whose /ws is
               // read-only (workspace/desk-write.ts).
               ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
               journal: (kind, data) => append(kind, data),
@@ -1051,7 +1078,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended) });
                   await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
                   reservations.delete(at);
@@ -1069,7 +1096,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 if (!host.sealKey) throw new Error("A pane runs in its runner's process, which holds the seal key.");
                 return putAgentAttach(host.store, host.sealKey, claim, handover);
               },
-              drop: () => host.store.agentAttaches.drop(claim, cli),
+              drop: () => host.store.agentAttaches.drop(claim, attachSlot(cli)),
             };
             const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
             // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
@@ -1148,14 +1175,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
-              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])] } } : {}),
+              ...(operatorGithub || onepassword !== undefined ? { github: {
+                commandEnv: paneCommandEnv ?? (async (env: Readonly<Record<string, string>>) => env),
+                shown: () => [...(operatorGithub?.shown() ?? []), ...(onepassword !== undefined ? [onepassword] : [])],
+              } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
               },
               ...(secrets ? { secrets } : {}),
               makeBox,
-              ...(openPane ? { openEgress: true } : {}),
               dir: join(home, "private"),
               ...(paneSlot ? { paneSlot } : {}),
               hooks,
@@ -1183,7 +1212,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ...(layers !== undefined ? { layers } : {}),
                 generated: await generatedSections(
                   host.instructionSections ?? [],
-                  { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
+                  { runId: claim.runId, agentId: run.agentId, cli: attachSlot(cli), epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
                   paneLog,
                 ),
               }),
@@ -1393,7 +1422,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
-        const running = work();
+        const running = work().finally(readNow);
         stop.move({ type: "attach", settled: running });
         return running;
       },

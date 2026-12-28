@@ -1,5 +1,5 @@
 // DeepSeek V4.1 Flash 1214 on Fireworks costs $0.15 input, $0.003 cached input and $0.60 output a million tokens
-// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.11.0
+// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.12.0
 // lists that write at $0 and the model as accounts/fireworks/models/deepseek-v4p1-flash-1214 alone, so serve sets both
 // (local-models.ts PRICE_OVERRIDES, GATEWAY_PRICE_IDS); without them a capped run on a gateway's
 // fireworks/deepseek-v4.1-flash-1214 is refused for having no price. No network.
@@ -31,6 +31,16 @@ test("a request on it is priced as the gateway bills it, its uncached prompt cou
   // 40,000 x $0.15 + 60,000 x $0.003 + 2,000 x $0.60 a million = $0.00738.
   const cost = price(model.modelId, { input: 0, cacheWrite: 40_000, cacheRead: 60_000, output: 2_000 });
   assert.ok(Math.abs(cost - 0.00738) < 1e-9, `${cost}`);
+});
+
+test("the gateway's deepseek-v4.1-flash-1214, which names no provider, is held at the dearest one's list", async () => {
+  // https://www.baseten.co/pricing/, read 2026-12-23. A gateway may answer the bare id from any of its providers.
+  const dearest = { input: 0.25, output: 1, cacheRead: 0.005, cacheWrite: 0 };
+  const catalog = await catalogPrices();
+  for (const id of ["deepseek-v4.1-flash-1214", "baseten/deepseek-v4.1-flash-1214"]) {
+    assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER), dearest, id);
+    assert.deepEqual(await unpricedModels(ON_GATEWAY, `${MODEL_PROVIDER}/${id}`), [], id);
+  }
 });
 
 test("the gateway's DeepSeek V4.1 Flash is priced at Fireworks' list, not at the lower price other providers list the same id at", async () => {

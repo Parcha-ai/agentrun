@@ -20,7 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
 import { agent, client, follow, printed, scratch, startServe } from "./support.mjs";
 
-const { ATTACH_PATH, ATTACH_SUBPROTOCOL, AttachHub, HostedProvider, MAX_LINE_BYTES, RUN_LABEL } = await import("@parcha/agentrun-computer");
+const { ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, AttachHub, HostedProvider, MAX_LINE_BYTES, RUN_LABEL } = await import("@parcha/agentrun-computer");
 const { fakeHost } = await import("../../computer/test/fake-host.mjs");
 const { createAttachRoutes, liveRelays, sha256Hex } = await import("../dist/computer-attach.js");
 const { LIVE_PROOF_HEADER, liveReachOf } = await import("../dist/live-reach.js");
@@ -189,6 +189,7 @@ function machine(address, token, { maxPayload = MAX_LINE_BYTES, headers = {}, be
   machines.add(ws);
   const texts = [];
   ws.on("error", () => undefined);
+  const upgraded = new Promise((resolve) => ws.once("upgrade", (res) => resolve(res.headers)));
   const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") })));
   const opened = new Promise((resolve) => {
     ws.once("open", () => resolve(true));
@@ -214,7 +215,7 @@ function machine(address, token, { maxPayload = MAX_LINE_BYTES, headers = {}, be
     if (message.method === "hello") ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: HELLO }));
     else if (message.method === "ping") ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} }));
   });
-  return { ws, texts, opened, closed };
+  return { ws, texts, opened, closed, upgraded };
 }
 
 /** A token minted for `runner` in `incarnation` into `store`, as that runner's attach routes mint one (for run `run`). */
@@ -243,6 +244,7 @@ test("a close on either side of a relayed socket closes the other: the machine's
   const one = "m-close-1";
   const first = machine(address, await relay.dial.tokens.mint(one, MINT()));
   assert.equal(await first.opened, true);
+  assert.equal((await first.upgraded)[ATTACH_REDIAL_MAX_HEADER], "10", "the relay's answer names the longest wait of a machine a run made");
   await until(async () => relay.dial.hub.online(one), Boolean, "the runner's hub takes the machine");
   first.ws.close(1000, "done");
   await until(async () => relay.dial.hub.online(one), (online) => online === false, "the machine's close takes it off the runner's hub");
@@ -616,4 +618,47 @@ test("the relay keeps the server's attach idle timeout: a machine that answers n
   dial.ws._socket.pause();
   const code = await Promise.race([closedRunner, sleep(10_000).then(() => "hung")]);
   assert.equal(code, 4408, "the runner's side closes with the server's idle code");
+});
+
+test("a machine whose server stopped dials the next server process, which shares only the store with it, with the token it had, and the runner's wait takes the same machine back; once it is let go that token is refused", { timeout: 60_000 }, async (t) => {
+  const { comeBack, lineOf } = await import("../dist/workspace/computer-reconnect.js");
+  const { data, server, address } = await relayServer(t);
+  const side = await runnerSide(t, data);
+  const { relay } = await relayOf(t, side, address);
+  const { hub, tokens } = relay.dial;
+  const name = "m-next-server";
+  const token = await tokens.mint(name, MINT("run-1"));
+  const dialed = async (at) => {
+    const one = machine(at, token);
+    if ((await one.opened) !== true) return one.opened;
+    one.ws.on("message", (data) => {
+      const { id, method } = JSON.parse(data.toString("utf8"));
+      // Its first program started a day before the one asking (hundredths of a second).
+      if (method === "exec.run") one.ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { exitCode: 0, stdout: Buffer.from("100 8640100\n").toString("base64"), stderr: "", timedOut: false, truncated: false } }));
+    });
+    return true;
+  };
+  assert.equal(await dialed(address), true);
+  await until(async () => hub.online(name), Boolean, "the runner's hub takes the machine");
+  const provider = {
+    connect: async () => (hub.online(name) ? { ok: true, value: { ...hub.connection(name), hello: HELLO } } : { ok: false, error: { code: "gone", goneReason: "not_connected", message: "away" } }),
+    attach: async () => ({ ok: true, value: { id: name, name, spec: { image: "i", network: "none" } } }),
+  };
+  const line = lineOf(provider, { id: name, name }, (await provider.connect()).value);
+  assert.equal((await line.client.call("ping", {})).ok, true);
+
+  await server.close();
+  await until(async () => hub.online(name), (online) => online === false, "the server's stop closes the machine's socket");
+  const wait = comeBack(line, { bounds: { withinMs: 30_000, pausesMs: [50], sayMs: 5_000, pingMs: 5_000 }, signal: new AbortController().signal, resume: async () => assert.fail("nothing to resume") });
+  const next = await startServe({ data, port: 0, faux: FAUX_ATTACH, runnerApart: true, log: () => {} });
+  t.after(() => next.close());
+  const there = next.baseUrl.replace(/\/v2$/, "");
+  // Its next dial comes a while after the server is there, as its own delay has it: the token must be good all that time.
+  await sleep(1_000);
+  assert.equal(await dialed(there), true, "the same token is still good");
+  assert.deepEqual(await wait, { is: "back" });
+  assert.equal((await line.client.call("ping", {})).ok, true);
+
+  await tokens.revoke(name);
+  assert.equal((await dialed(there)).status, 401, "let go: refused");
 });

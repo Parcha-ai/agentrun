@@ -45,6 +45,8 @@ export interface TurnEnd {
    * or `undefined` from a CLI that does not report them.
    */
   consumed?: string[];
+  /** A turn the CLI started itself, for a sub-agent's end or cut, that took none of what was sent. */
+  unasked?: true;
   sessionId?: string;
   /** The turn's final answer was cut at the model's output limit (`stop_reason` max_tokens on its result): the CLI's
    *  own recovery of it was spent. With the turn's output tokens, as its result reports them. */
@@ -116,7 +118,7 @@ export class TranscriptBuilder {
   /** The text blocks of answers the CLI made itself (`model` SYNTHETIC_MODEL), not yet said: held until the next message,
    *  so a turn's error result can drop the one that only echoes it, at the result, before it reaches the live stream, whose
    *  text the host journals as what the model said. Anything else that arrives first says them as before. */
-  private held: { id: string | undefined; text: string }[] = [];
+  private held: { id: string | undefined; text: string; error?: unknown }[] = [];
 
   constructor(private readonly sink: TranscriptSink) {}
 
@@ -149,7 +151,7 @@ export class TranscriptBuilder {
       const message = m.message as { id?: unknown; content?: unknown } | undefined;
       const content = message?.content;
       for (const block of Array.isArray(content) ? (content as Block[]) : []) {
-        if (block.type === 'text' && block.text && (message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL) this.held.push({ id: typeof message?.id === 'string' ? message.id : undefined, text: block.text });
+        if (block.type === 'text' && block.text && (message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL) this.held.push({ id: typeof message?.id === 'string' ? message.id : undefined, text: block.text, error: m.error });
         else if (block.type === 'text' && block.text) this.say(typeof message?.id === 'string' ? message.id : undefined, block.text); else if (block.type === 'tool_use' && block.id) {
           this.asked.set(block.id, { name: bareToolName(block.name ?? 'tool'), input: block.input });
           this.call(block.id, bareToolName(block.name ?? 'tool'));
@@ -200,7 +202,7 @@ export class TranscriptBuilder {
         ...(error ? { error } : {}),
         ...cut,
         queued: typeof m.queued_turn_count === 'number' ? m.queued_turn_count : 0,
-        ...(consumed ? { consumed } : {}),
+        ...(consumed ? { consumed } : (m.origin as { kind?: unknown } | undefined)?.kind === 'task-notification' ? { unasked: true as const } : {}),
         ...(typeof m.session_id === 'string' ? { sessionId: m.session_id } : {}),
       };
     }
@@ -212,7 +214,8 @@ export class TranscriptBuilder {
    * `interrupted` when the drive stops a turn it cannot finish.
    */
   endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
-    this.sayHeld();
+    if (end.status === 'interrupted') this.cut(true);
+    else this.sayHeld();
     if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
     this.said = '';
     const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
@@ -260,8 +263,17 @@ export class TranscriptBuilder {
     this.said = '';
   }
 
-  /** The held answers the CLI made itself, said as any other answer, in order. A turn cut before its result (a stop, a
-   *  close, the CLI exiting mid-turn) says them too: no result came to drop an echo for. */
+  /** A turn cut before its result (a stop, a close, the CLI exiting mid-turn): no result came to tell an error the CLI
+   *  said from an answer, so what it made itself is never said or written as one. With `tell` it is told as a notice, in
+   *  the CLI's words, marked `error` when the CLI says it reports one. */
+  cut(tell: boolean): void {
+    const held = this.held;
+    this.held = [];
+    if (!tell) return;
+    for (const { text, error } of held) this.sink.live({ type: 'notice', text, ...(error === undefined ? {} : { error: true }) });
+  }
+
+  /** The held answers the CLI made itself, said as any other answer, in order. */
   sayHeld(): void {
     const held = this.held;
     this.held = [];

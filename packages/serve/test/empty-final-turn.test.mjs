@@ -4,22 +4,34 @@
 // `details.reason` `no_answer`), never completed. The output contract's retry is never sent for an empty answer: what it
 // asks for is the answer the run does not have yet. Only a natural stop of a run no person has spoken in since its input
 // is asked again: a turn the cap's wrap-up ended, one a person stopped, a harness's halt, and a person's own follow-up
-// that shows nothing (a CLI's /compact) end as they did before.
+// that shows nothing (a CLI's /compact) end as they did before. One whose cap leaves no room to ask again ends as it did
+// too, field for field, and its timeline says why it has no answer, in one line (NO_ROOM).
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { quiet, rootEntries, SONNET, specCap, STEADY } from "./adapter-pi-cap-support.mjs";
 import { agent, follow, scratch, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+after(closeOpenSessions);
+
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const WRAPUP_SILENT = new URL("./fixtures/faux-wrapup-silent.mjs", import.meta.url).pathname;
+/** The faux model priced on output only: a request's least is $0.1024, so a $0.105 cap has room for one turn and no more. */
+const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 
 /** The server's one message to a model whose turn ended with no answer. */
 const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
 /** The words a run fails in when the turn after that message has no answer either. */
 const NO_ANSWER = "The model ended its turn without an answer, and again when asked to go on.";
+/** The timeline's one line on a completed run whose turn had no answer and whose cap left no room to ask again. */
+const NO_ROOM = "The model gave no answer, and the run's spend cap left no room to ask it again.";
 /** The output contract's retry, by its words' start. */
 const RETRY = /^Your final JSON did not match the output schema: /;
 
@@ -176,3 +188,212 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.equal(continuesOf(rows).length, 0, "a halt is never asked to go on");
   });
 }
+
+const noRoomOf = (rows) => rows.filter((row) => row.summary === NO_ROOM);
+
+/** A run of agent `id` on `content` under `cap`, followed to its end or pause: its view, its list item and its rows. */
+async function cappedOn(api, id, content, cap) {
+  const started = await api("POST", `/agents/${id}/runs`, { input: { content }, max_cost_usd: cap });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
+  const item = (await api("GET", "/runs?limit=50")).body.runs.find((each) => each.run_id === runId);
+  return { runId, run: (await api("GET", `/runs/${runId}`)).body, item, rows: (await api("GET", `/runs/${runId}/timeline`)).body.rows };
+}
+
+/** `view` with each id and time that differs from run to run checked for its shape and named in its place. */
+function steady(view) {
+  const out = structuredClone(view);
+  const shapes = {
+    run_id: /^[0-9a-f-]{36}$/, revision: /^[0-9a-f-]{36}$/, console_url: /^http:\/\/127\.0\.0\.1:\d+\/#\/runs\/[0-9a-f-]{36}$/,
+    created_at: /^\d{4}-.*Z$/, updated_at: /^\d{4}-.*Z$/, ended_at: /^\d{4}-.*Z$/, completed_turn: /^2\.\d+$/,
+  };
+  for (const [key, shape] of Object.entries(shapes)) {
+    if (!(key in out)) continue;
+    assert.match(String(out[key]), shape, key);
+    out[key] = `<${key}>`;
+  }
+  return out;
+}
+
+/** The whole run object and list item of a silent run at its cap, as the server gave them before its timeline said so
+ *  (recorded from it): `own`, what differs between the two runs below. */
+function silentAtCap({ id, content, answer, usd, basis, cap, room, tokens }) {
+  const cost = { usd, basis, charge_state: null, cap_usd: cap, tokens: { ...tokens, cache_read: 0, cache_write: 0, unmetered: 0 } };
+  const line = (kind) => ({ kind, usd: 0, billable_usd: 0, absorbed_usd: 0 });
+  const item = {
+    run_id: "<run_id>", agent_id: id, agent_version: 1, console_url: "<console_url>", revision: "<revision>", kind: "agentic", sha: null,
+    status: "completed", state: "idle", title: content, created_at: "<created_at>", ended_at: "<ended_at>", error: null, review: null,
+    pending: null, cost, stopped_for: null, budget_refused_calls: 0, archived_at: null, imported_from: null, trigger: null, labels: {},
+    learning: null, path: "agent", workflow: null,
+  };
+  const run = {
+    ...item,
+    input: { content }, file_ids: [], place: { mode: "runner" }, claim: null, updated_at: "<updated_at>", completed_turn: "<completed_turn>",
+    result: { output: null, final_answer: answer, artifact: { main: null, embeds: [], problem: null } },
+    cost: {
+      ...cost, tools_usd: 0, billable_usd: usd, learning_usd: 0, all_in_usd: usd, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0,
+      learning_spend: { room_usd: room, billable_usd: 0, absorbed_usd: 0, bill_usd: usd, lines: ["compile", "followup", "check", "shadow"].map(line) },
+    },
+    paid_calls_refused: [], refused_messages: [], after_message_id: null, audit_of: null,
+    learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
+    workflow_calls: [], first_choice: null, approvals: "ask", recordings: [], poll_after_ms: 0, last_progress_at: null, learning_receipt: null,
+  };
+  return { run, item };
+}
+
+const PAGES = { instructions: "Write the pages.", tools: ["write"] };
+const SILENT_CLI = { harness: "claude-agent", instructions: "The first turn writes, then answers nothing.", tools: ["write"] };
+
+/** The line is there once, a plain step of the server's, below everything the turn did and above the run's usage. */
+function saidOnce(rows) {
+  assert.equal(noRoomOf(rows).length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  assert.equal(noRoomOf(rows)[0].kind, "phase");
+  assert.deepEqual(rows.slice(-2).map((row) => row.kind), ["phase", "usage"], "the run's last words");
+  assert.equal(continuesOf(rows).length, 0, "never asked to go on");
+}
+
+test("pi: a silent turn whose cap leaves no room to ask again says so in one timeline line; the run object and its list item are as before, field for field", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: WRAPUP_SILENT });
+  assert.equal((await api("POST", "/agents", agent("pages", PAGES))).status, 201);
+  const { run, item, rows } = await cappedOn(api, "pages", "go", 0.5);
+  const before = silentAtCap({ id: "pages", content: "go", answer: "", usd: 0, basis: "estimate", cap: 0.5, room: 0.5, tokens: { input: 2427, output: 0, requests: 1 } });
+  assert.deepEqual(steady(run), before.run);
+  assert.deepEqual(steady(item), before.item);
+  saidOnce(rows);
+});
+
+test("claude-agent: a silent turn whose cap leaves no room to ask again says so in one timeline line; the run object and its list item are as before, field for field", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS) });
+  assert.equal((await api("POST", "/agents", agent("pages", SILENT_CLI))).status, 201);
+  const { run, item, rows } = await cappedOn(api, "pages", "hi", 0.105);
+  const before = silentAtCap({ id: "pages", content: "hi", answer: null, usd: 0.002, basis: "unpriced", cap: 0.105, room: 0.103, tokens: { input: 20, output: 10, requests: 2 } });
+  assert.deepEqual(steady(run), before.run);
+  assert.deepEqual(steady(item), before.item);
+  saidOnce(rows);
+});
+
+// Each run the line is not for, beside a silent one at its cap on the same server that has it.
+test("pi: the line is not on a run told to wrap up near its cap that said nothing", { timeout: 240_000 }, async (t) => {
+  const { api } = await serve(t, { faux: WRAPUP_SILENT });
+  assert.equal((await api("POST", "/agents", agent("pages", PAGES))).status, 201);
+  const wrapped = await cappedOn(api, "pages", "go", 2);
+  assert.deepEqual([wrapped.run.status, wrapped.run.stopped_for, noRoomOf(wrapped.rows).length], ["completed", "budget", 0]);
+  saidOnce((await cappedOn(api, "pages", "go", 0.5)).rows);
+});
+
+test("claude-agent: the line is not on a run that answered under the same cap", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS) });
+  assert.equal((await api("POST", "/agents", agent("answers", { harness: "claude-agent", instructions: "Answer." }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("pages", SILENT_CLI))).status, 201);
+  const answered = await cappedOn(api, "answers", "hi", 0.105);
+  assert.deepEqual([answered.run.status, answered.run.result.final_answer, noRoomOf(answered.rows).length], ["completed", "Answer 1.", 0]);
+  saidOnce((await cappedOn(api, "pages", "hi", 0.105)).rows);
+});
+
+test("pi: the line is not on a run paused at its cap", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: WRAPUP_SILENT });
+  assert.equal((await api("POST", "/agents", agent("pages", PAGES))).status, 201);
+  const paused = await cappedOn(api, "pages", "go", 0.05);
+  assert.deepEqual([paused.run.status, paused.run.pending?.kind, noRoomOf(paused.rows).length], ["input_required", "budget", 0]);
+  saidOnce((await cappedOn(api, "pages", "go", 0.5)).rows);
+});
+
+/** One silent pi run at its cap on a store of its own: `start(name, extra)` starts a runner on it, its spec carrying
+ *  `extra`; `ended()` is its row once no runner holds it; `kinds()` its root's entries by kind, the line as "line" (read
+ *  only while no runner holds the run: the reader opens the session too). */
+async function silentRun(t, script = [{ say: "" }, { say: "Went on." }]) {
+  const dataDir = await scratch(t);
+  const server = await openSqliteStore({ dataDir, role: "server" });
+  const open = [server];
+  t.after(async () => {
+    for (const each of open.reverse()) await each.close().catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "Silent" }, { id: "rev-1", kind: "agentic", body: {} });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  let store;
+  const start = async (name, extra = {}) => {
+    store = await openSqliteStore({ dataDir, role: "runner" });
+    const spec = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script) });
+    const capped = { agentId: "agent-1", cap: specCap(0.05), runCap: { capUsd: () => 0.05, modelOf: () => SONNET } };
+    const runner = startRunner({ store, name, ...STEADY, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), ...capped, ...extra })) });
+    open.push(store, runner);
+    return runner;
+  };
+  const ended = async () => {
+    let row;
+    await until("the run ended", async () => ((row = await server.runs.get("run-1")), row.runner === null && ["ended", "stopped", "failed"].includes(row.state)));
+    return row;
+  };
+  const kinds = async () => (await rootEntries(store)).map((entry) => (entry.data?.summary === NO_ROOM ? "line" : entry.kind.replace("agentrun.", "")));
+  return { server, start, ended, kinds };
+}
+
+/** A promise and what settles it. */
+const signal = () => {
+  let tell;
+  const told = new Promise((resolve) => (tell = resolve));
+  return { told, tell };
+};
+
+test("pi: a second claim that ends the run leaves the line there once, whether the first kept the job's end or was lost before it", { timeout: 120_000 }, async (t) => {
+  // Lost in its end-of-run step, the job's end kept with its line: the next claim writes the end alone.
+  const kept = await silentRun(t);
+  const looking = signal();
+  const first = await kept.start("runner-a", {
+    endOfRun: async (input) => {
+      looking.tell();
+      await new Promise((resolve) => input.signal.addEventListener("abort", resolve, { once: true }));
+      throw new Error("aborted");
+    },
+  });
+  await looking.told;
+  await first.close();
+  await kept.start("runner-b", { endOfRun: async () => undefined });
+  assert.equal((await kept.ended()).state, "ended");
+  assert.deepEqual((await kept.kinds()).slice(-4), ["line", "end-of-run.job", "phase", "end"], "said with the job's end, the next claim's own start row after it");
+  assert.equal((await kept.kinds()).filter((kind) => kind === "line").length, 1);
+
+  // Lost while the end waited on its patch: nothing of the end was written, the line no more than the rest.
+  const lost = await silentRun(t);
+  const waiting = signal();
+  const gone = await lost.start("runner-a", { endPatch: () => (waiting.tell(), new Promise(() => {})) });
+  await waiting.told;
+  await gone.close();
+  assert.ok(!(await lost.kinds()).includes("line"), "a claim that lost the run writes no line");
+  await lost.start("runner-b");
+  assert.equal((await lost.ended()).state, "ended");
+  assert.deepEqual((await lost.kinds()).slice(-2), ["line", "end"]);
+  assert.equal((await lost.kinds()).filter((kind) => kind === "line").length, 1);
+});
+
+test("pi: a stop or a cancel that takes the end while it waits leaves no line; the same end left alone has it", { timeout: 120_000 }, async (t) => {
+  for (const kind of ["stop", "cancel", undefined]) {
+    const run = await silentRun(t);
+    const waiting = signal();
+    const patch = signal();
+    await run.start("runner-a", { endPatch: async () => (waiting.tell(), await patch.told, {}) });
+    await waiting.told;
+    if (kind) {
+      const { id } = await run.server.command("run-1", { kind });
+      await new Promise((resolve) => setTimeout(resolve, 20 * STEADY.commandPollMs));
+      assert.equal((await run.server.commands("run-1", 0)).find((each) => each.id === id)?.refused ?? null, null);
+    }
+    patch.tell();
+    assert.equal((await run.ended()).state, kind ? "stopped" : "ended");
+    assert.deepEqual((await run.kinds()).slice(-2), kind ? ["pi.assistant", "end"] : ["line", "end"], kind ?? "left alone");
+  }
+});
+
+test("pi: a message to the ended run whose turn is silent too adds no second line", { timeout: 120_000 }, async (t) => {
+  const run = await silentRun(t, [{ say: "" }, { say: "" }]);
+  await run.start("runner-a");
+  const { epoch } = await run.ended();
+  assert.deepEqual((await run.kinds()).slice(-2), ["line", "end"]);
+  await run.server.runs.reopen("run-1", { kind: "steer", body: { text: "And now?" } });
+  await until("a later claim took the message", async () => (await run.server.runs.get("run-1")).epoch !== epoch);
+  assert.equal((await run.ended()).state, "ended");
+  const after = (await run.kinds()).slice((await run.kinds()).indexOf("end") + 1);
+  assert.ok(after.includes("pi.user") && after.includes("pi.assistant"), `the later turn was asked and answered nothing: ${after}`);
+  assert.ok(!after.includes("line"), `the first turn's line alone: ${after}`);
+});

@@ -16,6 +16,7 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { LAUNCH_RETRY, launchMachineGone, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
 import { errorOfRow } from "../dist/run-failure.js";
+import { memoryIntervals } from "./memory-intervals.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -90,7 +91,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, notes, intervals, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -101,6 +102,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
+    ...(intervals ? { computerIntervals: intervals } : {}),
   };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
@@ -108,7 +110,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, server: serverId, startedAt: STARTED, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}), ...(signal ? { signal } : {}) },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}), ...(signal ? { signal } : {}), ...(notes ? { onComputerNote: (words) => void notes.push(words) } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -133,6 +135,8 @@ test("only a provider not reached is tried again: a timeout, unreachable, a 5xx 
     { code: "aborted", message: "create was aborted" },
     { code: "vendor", message: "POST /sandboxes answered 413: too large" },
     { code: "gone", message: "the machine is gone" },
+    { code: "refused", message: "it did not match its spec: mount: declared exclusive, read back not exclusive" },
+    { code: "not_ready", message: "the folder's helper did not answer", left: true },
   ]) {
     assert.equal(launchUnreached(error), false, JSON.stringify(error));
   }
@@ -175,6 +179,33 @@ for (const startNow of [true, false]) {
   });
 }
 
+const NOT_READY = { code: "not_ready", message: "the folder's helper in c1 did not answer a sync within 30s" };
+
+test("a computer made and not ready in time is tried again on a new one, only once the listing shows nothing of the old one", async () => {
+  assert.equal(launchUnreached(NOT_READY), true);
+  const { answer, made, record, lines } = await claim({ creates: [NOT_READY], listed: [shared("slow", 3, HERE)] });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+  assert.deepEqual(record.released, [["slow", "delete"]], "what the first left is deleted before the second is made");
+  assert.ok(lines.some((line) => /try 1 of 3, was not ready in time \(not_ready\); trying again/.test(line)), JSON.stringify(lines));
+  await answer.release();
+});
+
+test("a computer not ready in time whose delete is not proven is never tried again: never two writers of one folder", async () => {
+  const { made, record } = await claim({ creates: [{ ...NOT_READY, left: true }] });
+  await assert.rejects(made, /did not get ready in time\. Try again\./);
+  assert.deepEqual(record.requests, [REQUEST]);
+  const stuck = await claim({ creates: [NOT_READY], listed: [shared("slow", 3, HERE)], releaseOk: false });
+  await assert.rejects(stuck.made, /did not get ready in time/);
+  assert.deepEqual(stuck.record.requests, [REQUEST]);
+});
+
+test("past its tries, a computer never ready in time ends the start in those words, not as the provider's error", async () => {
+  const { made, record } = await claim({ creates: [NOT_READY, NOT_READY, NOT_READY] });
+  await assert.rejects(made, (error) => /the sandbox did not get ready in time\. Try again\./.test(error.message) && !/answered with an error|refused/.test(error.message));
+  assert.equal(record.requests.length, 3);
+});
+
 test("a computer that did not connect for a timeout is deleted, then a new one is made in its place", async () => {
   const { answer, made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] });
   await made;
@@ -182,6 +213,17 @@ test("a computer that did not connect for a timeout is deleted, then a new one i
   assert.deepEqual(record.released, [["c1", "delete"]], "the first deleted before the second is made");
   await answer.release();
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+});
+
+test("each try's computer keeps its own first connection: the one that never connected has none, the one made in its place has its time", async () => {
+  const intervals = memoryIntervals();
+  const { answer, made } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] }, { intervals });
+  await made;
+  await answer.release();
+  const rows = await intervals.forRun("run-1");
+  assert.deepEqual(rows.map((row) => [row.providerId, row.endedAt !== null, row.connectedAt === null]).sort(), [["c1", true, true], ["c2", true, false]]);
+  const second = rows.find((row) => row.providerId === "c2");
+  assert.ok(second.connectedAt >= second.startedAt && second.connectedAt <= second.endedAt, JSON.stringify(second));
 });
 
 test("a computer that did not connect for a timeout but whose network none tripwire passed is tried again, the new one watched by its own tripwire", async () => {
@@ -227,6 +269,28 @@ test("past its tries, the run fails in the words it failed in before, the provid
   assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`, `${REQUEST}#retry-2`]);
   assert.equal(lines.filter((line) => line.includes("computer start, try")).length, 2, "a line for each try tried again");
   assert.deepEqual(lines.filter((line) => line.startsWith("run run-1 claim: ")), ["run run-1 claim: down: Groundbox's create did not answer within 120 s"], "the last try's failure on the one line the start says it on");
+});
+
+test("a start its provider refused is said on the run's timeline; one the run's own stop cut is not, before its create or during it", async () => {
+  const refused = [];
+  await assert.rejects((await claim({ creates: [BAD_GATEWAY] }, { retry: { ...FAST, pausesMs: [] }, notes: refused, signal: new AbortController().signal })).made);
+  assert.equal(refused.length, 1, "the provider's refusal is said once");
+  assert.match(refused[0], /^Docker could not start a sandbox computer: /);
+
+  const before = [];
+  const stopped = new AbortController();
+  stopped.abort(new Error("the run was stopped"));
+  // Refused at the claim itself, before any tool call of the run.
+  await assert.rejects(claim({ creates: [{ code: "aborted", message: "create was aborted" }] }, { notes: before, signal: stopped.signal }));
+  assert.deepEqual(before, [], "stopped before its create");
+
+  const during = [];
+  const stop = new AbortController();
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], holdSecond: true }, { notes: during, signal: stop.signal });
+  setTimeout(() => stop.abort(new Error("the run was stopped")), 100);
+  await assert.rejects(made);
+  assert.equal(record.cutAt.length, 1, "the create under way was cut");
+  assert.deepEqual(during, [], "stopped during its create");
 });
 
 test("no try begins with less of the launch's budget left than leastMs", async () => {

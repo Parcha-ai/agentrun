@@ -43,6 +43,9 @@ export interface WatchOptions {
 	maxWidth?: number;
 	/** JPEG quality, 1 to 100; the computer's default (60) when absent. */
 	quality?: number;
+	/** The watch stays on the one connection it was made on (ComputerConnection.stay): it sends nothing to a machine that
+	 *  dialed in since. */
+	stay?: true;
 }
 
 /** watchScreen's answer: pull-paced frames and an input sink on one connection. */
@@ -420,6 +423,7 @@ export async function daemonWatch(
 	const connected = await provider.connect(ref);
 	if (!connected.ok) return fail(connected.error.code, redactWords(connected.error.message));
 	const connection = connected.value;
+	if (options.stay) connection.stay?.();
 	const groups = Array.isArray(connection.hello?.groups) ? connection.hello.groups : [];
 	if (!groups.includes("screen")) {
 		await connection.close().catch(() => undefined);

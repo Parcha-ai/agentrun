@@ -30,6 +30,7 @@ import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
+import { WAKE_HEADER } from "../idle-pause.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
 import { PI_SCREEN } from "./pi-run-screen.js";
@@ -56,7 +57,7 @@ export interface AttachableSession {
  *  (attachCheck) before it runs, as the same person: it resolves with the text to run and record (the text the checks
  *  read, cut once), and a rejection is its refusal, in words: it never runs. */
 export interface AttachDoor {
-  submit(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   interrupt(): Promise<void>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
 }
@@ -158,6 +159,10 @@ export interface RunFrontOptions {
   /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
    *  the first of them, and is idle, never over, when none comes. */
   readonly woken?: boolean;
+  /** A previous claim held this run between turns. Give its clients the usual grace to reconnect. */
+  readonly heldSinceEnd?: boolean;
+  /** Start the idle clock at the previous claim's hold, keeping reconnect grace relative to this claim. */
+  readonly heldAt?: number;
   /** A line the run's clients are told once, such as that its computer is the one kept for it: a `warning` on the thread
    *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
    *  once told), then `told`. Claude Code's screen is told none. */
@@ -254,7 +259,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest();
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
-  opts = { ...opts, door: { submit: (text, id, caller) => given.submit(text, id, caller), interrupt: () => stopTold(() => given.interrupt()), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: () => stopTold(() => given.interrupt()), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -297,9 +302,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   };
   const openedAt = Date.now();
   let joined = false;
-  let leftAt = -Infinity;
+  let leftAt = opts.heldSinceEnd ? openedAt : -Infinity;
   let promised = false;
-  let usedAt = openedAt;
+  let usedAt = opts.heldAt ?? openedAt;
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
     const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
@@ -313,14 +318,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const named = req.headers["agentrun-caller"];
     const proof = req.headers[CALLER_PROOF_HEADER];
     const caller = typeof named === "string" && SESSION_CALLER.test(named) && typeof proof === "string" ? { caller: named, proof } : undefined;
-    wss.handleUpgrade(req, socket, head, (ws) => join(ws, caller));
+    wss.handleUpgrade(req, socket, head, (ws) => join(ws, caller, req.headers[WAKE_HEADER] !== undefined));
   };
 
-  function join(ws: WebSocket, caller: AttachCaller | undefined): void {
+  function join(ws: WebSocket, caller: AttachCaller | undefined, wake: boolean): void {
     clients.add(ws);
-    // A client attaching is a use of the run: the idle bound counts from it.
     opts.onClients?.(true);
-    heard.set(ws, (usedAt = Date.now()));
+    const now = Date.now();
+    heard.set(ws, now);
+    if (wake) usedAt = now;
     const alive = () => void heard.set(ws, Date.now());
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
@@ -566,7 +572,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const client = screenClient({
       rules,
       session: opts.session,
-      door: { submit: (text, id) => unsure(caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
+      // The hub names no caller: the front's is put in its place.
+      door: { submit: (text, id, _, again) => unsure(again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
       redact: opts.redact,
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
       sendMax,
@@ -816,7 +823,7 @@ const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], 
  *  keeps it). A window, not the whole stream: once the unsent text passes STREAM_WINDOW, what was sent is dropped up to a
  *  cut two tails back, at a blank only, and only where redacting the two sides apart gives what redacting them together
  *  does, so no held value ever spans the cut. A stream with no such cut runs to STREAM_MAX, then sends no more pieces. What is held back goes, redacted whole, before the
- *  item's end (`item/completed`) or the turn's (`turn/completed`). */
+ *  item's end (`item/completed`) or its own thread's turn's (`turn/completed`): a sub-agent's turn runs beside the main one's. */
 export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
   type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean; fresh: number };
   const streams = new Map<string, Stream>();
@@ -857,10 +864,11 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     if (!whole) slide(stream, hold);
     return sending ? [piece(stream, sending)] : [];
   };
-  const flush = (itemId?: unknown): RpcMessage[] => {
+  const flush = (itemId?: unknown, threadId?: unknown): RpcMessage[] => {
     const out: RpcMessage[] = [];
     for (const [key, stream] of streams) {
       if (itemId !== undefined && stream.itemId !== itemId) continue;
+      if (threadId !== undefined && (stream.message.params as { threadId?: unknown }).threadId !== threadId) continue;
       out.push(...next(stream, true));
       streams.delete(key);
     }
@@ -871,7 +879,7 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     const params = (message.params ?? {}) as Record<string, unknown>;
     const field = typeof method === "string" ? STREAMED.find(([pattern]) => pattern.test(method))?.[1] : undefined;
     if (field !== undefined && typeof params[field] === "string") {
-      const key = JSON.stringify([method, params.itemId, params.contentIndex, params.summaryIndex]);
+      const key = JSON.stringify([method, params.threadId, params.itemId, params.contentIndex, params.summaryIndex]);
       let stream = streams.get(key);
       if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false, fresh: 0 }));
       stream.message = message;
@@ -881,8 +889,8 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
       if (stream.fresh < STREAM_GATHER) return [];
       return next(stream, false);
     }
-    if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id), message];
-    if (method === "turn/completed") return [...flush(), message];
+    if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id, params.threadId), message];
+    if (method === "turn/completed") return [...flush(undefined, params.threadId), message];
     return [message];
   };
 }
@@ -893,18 +901,21 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
  *  first word of it, so no piece of a held value split before then reaches it. */
 export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
   const screen = streamScreen(redact, held);
-  const started = new Set<unknown>();
+  /** Each item's thread, by thread and item id: two threads' items may have one id. */
+  const started = new Map<string, unknown>();
+  const keyOf = (threadId: unknown, itemId: unknown): string => JSON.stringify([threadId, itemId]);
   const sent = (message: RpcMessage): void => {
-    if (message.method === "item/started") started.add(((message.params as { item?: { id?: unknown } } | undefined)?.item)?.id);
+    const params = message.params as { item?: { id?: unknown }; threadId?: unknown } | undefined;
+    if (message.method === "item/started") started.set(keyOf(params?.threadId, params?.item?.id), params?.threadId);
   };
   return Object.assign((message: RpcMessage) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
-    if (streamed && !started.has(params.itemId)) return [];
+    if (streamed && !started.has(keyOf(params.threadId, params.itemId))) return [];
     const out = screen(message);
-    if (method === "item/completed") started.delete((params.item as { id?: unknown } | undefined)?.id);
-    if (method === "turn/completed") started.clear();
+    if (method === "item/completed") started.delete(keyOf(params.threadId, (params.item as { id?: unknown } | undefined)?.id));
+    if (method === "turn/completed") for (const [key, thread] of started) if (thread === params.threadId) started.delete(key);
     return out;
   }, { sent });
 }
@@ -918,9 +929,9 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  of the client's: refused to it, in words. `said`: the person the server named at the client's attach, with its proof
  *  (run-caller.ts provenCaller), as the session hands it on: a turn whose proof does not hold for this run is refused,
  *  so a run's own process never names a person of its own. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<void> {
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
   try {
-    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data);
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again);
   } catch (error) {
     throw await toldClient(error, DOOR_FAILED);
   }
@@ -987,15 +998,33 @@ async function stopTold(interrupt: () => Promise<void>): Promise<void> {
   }
 }
 
-async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<void> {
+/** How long a terminal's message keeps its receipt: no shorter than the public route keeps a run's messages' (one scope,
+ *  and a write clears the run's receipts older than its own). */
+const ATTACH_RECEIPT_DAYS = 7;
+const DECLINED = "agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.";
+const ANOTHER = "agentrun: another message was sent under this id, or by another person: this one is not sent";
+
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js")]);
+  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
   const caller = provenCaller(sealKey, runId, said);
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   if (!moment) throw new Error("agentrun: the run is gone");
+  // The message's receipt, written in its own commit: what it said and who sent it, under the client's id.
+  const slot = { scope: messageScope(runId), key: `attach.${id}`, fingerprint: `v1:${digest(JSON.stringify([caller ?? null, text])).toString("hex")}`, lifetimeMs: ATTACH_RECEIPT_DAYS * IDEMPOTENCY_TTL_S * 1000 };
+  /** The first sending's answer, or a refusal of another message or person under its id. */
+  const answered = (first: { fingerprint: string; answer: { body: unknown } }): undefined => {
+    if (first.fingerprint !== slot.fingerprint) throw new Error(ANOTHER);
+    if ((first.answer.body as { messageId: string }).messageId !== id) throw new Error(DECLINED);
+  };
+  /** Whether a second sending wrote this same message of this person's: its first sending, come late, writes nothing. */
+  const overtaken = (saved: { fingerprint: string; answer: { body: unknown } }): boolean => (saved.answer.body as { again?: boolean }).again === true && saved.fingerprint === slot.fingerprint;
+  // A message already written by or for this sending writes nothing. Any other goes through every check below.
+  const first = await store.mutationReceipt(slot);
+  if (first && (again || overtaken(first))) return answered(first);
   // A console message's guards (message-guards.ts): its harness offered, in its agent's delete turn, cut of what the run
   // holds read there. A client's turn hands no secret of its own (a message's mcp_auth, model_key or keys), so none is cut.
   const guards = runnerMessageGuards(store, sealKey, refuseHarness);
@@ -1027,9 +1056,23 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     const written = await guards.cutHeld(runId, text, cutFor).catch(enveloped);
     // It shows nothing the host's text did not (message-check.ts furtherCut), or it is not written.
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
-    return message(store, now, written, { requestId: id });
+    // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
+    // first sending under an id that has a receipt is written as any is, with none of its own.
+    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
+    return write(!first).catch((error: unknown) => {
+      if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
+      throw error;
+    });
+  }).catch(async (error: unknown) => {
+    if (!again) throw error;
+    // The first sending may have been written meanwhile. A refusal keeps its code, so "not yet" is told from "no".
+    const late = await store.mutationReceipt(slot);
+    if (!late) return enveloped(error);
+    answered(late);
+    return undefined;
   });
-  if (sent.messageId !== id) throw new Error("agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.");
+  if (sent && sent.messageId !== id) throw new Error(DECLINED);
 }
 
 /** A person's `!command` held to the checks a turn of theirs is (attachMessage) before it runs (the runner's, with the

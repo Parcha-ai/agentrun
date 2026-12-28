@@ -72,7 +72,7 @@ import { approvalRefusal } from "@/lib/approval";
 import { computerRefusal } from "@/lib/computerAsk";
 import { stepsBack, trackHistory } from "@/lib/back";
 import { holdsMove } from "@/lib/useUnsavedChangesGuard";
-import { allPages, type Capabilities, ClientError, createClient, type ImportOffer, type ImportState, problemOf, type RunsFilter } from "@/lib/client";
+import { allPages, type Capabilities, ClientError, createClient, newestRuns, type ImportOffer, type ImportState, problemOf, type RunsFilter } from "@/lib/client";
 import { chatGPTView } from "@/lib/chatgpt";
 import { claudeLoginView, LOGIN_HARNESS, loginServes } from "@/lib/claudeLogin";
 import { createConnection } from "@/lib/connection";
@@ -715,7 +715,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
     setMissionError(null); setMissionReading(true);
     const from = rangeFrom(statsRange);
     // A session's usage is queryable without pretending it is a server agent with its own run endpoint.
-    Promise.all([v2.statsOver({ ...(from ? { from } : {}), ...(statsAgent ? { agent: statsAgent } : {}) }), sessionSelected ? Promise.resolve({ runs: [] }) : statsAgent ? v2.listAgentRuns(statsAgent, 10) : v2.listRuns(10)])
+    Promise.all([v2.statsOver({ ...(from ? { from } : {}), ...(statsAgent ? { agent: statsAgent } : {}) }), sessionSelected ? Promise.resolve({ runs: [] }) : newestRuns((limit, cursor) => statsAgent ? v2.listAgentRuns(statsAgent, limit, cursor) : v2.listRuns(limit, cursor), 10)])
       .then(([s, r]) => {
         if (!live) return;
         setMission(missionFrom(s, r.runs));
@@ -749,7 +749,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
     // still one the last read did not list.
     const failedSeen = failedSeenRef;
     // Up to 100 runs of each status, newest first; each read lands apart, and one that fails keeps its section's last answer.
-    const upTo = (status: RunStatus) => allPages((cursor) => v2.listRuns(50, cursor, { status }), (p) => p.runs, 2);
+    const upTo = (status: RunStatus) => newestRuns((limit, cursor) => v2.listRuns(limit, cursor, { status }), 100).then((read) => read.runs);
     // With them, every active agent, for which wait for their owner's OK on what they learned (`learning.pending`): a
     // run that ends leaving learned workflows shows in Needs you at the next read. A failed read keeps the last answer.
     const waiting = () => allPages((cursor) => v2.listAgents({ archived: false, cursor }), (p) => p.agents)

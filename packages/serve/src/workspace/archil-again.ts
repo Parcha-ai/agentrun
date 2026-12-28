@@ -19,11 +19,11 @@
 // - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs, its lower half drawn
 //   at random when the backoff has a jitter), and a write made again on those pauses until it lands, fails otherwise, or
 //   the next try would start past its deadline.
-// - gaveUpWords: a write tried again until its deadline and still failing, said naming the file and how many tries it
-//   had, never "Try again in a minute" (it was, for as long as its caller allows).
+// - firstWriteAgain: a claim's first writes to its run's folder, made again while the disk's failure may pass.
+import { setTimeout as sleep } from "node:timers/promises";
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
-import { ArchilDiskMissing } from "./archil-disk.js";
+import { ArchilDiskMissing, ReadBroke } from "./archil-disk.js";
 import { redactSecrets } from "../redact/secrets.js";
 
 /** The most characters of an error body archilAnswer keeps. */
@@ -166,29 +166,73 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
   }
 }
 
-/** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
- *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). `again`: whether to say to try again (gaveUpWords
- *  does not: the write was). */
-export const noAnswerWords = (code: string, again = true): string => `Archil didn't answer: the connection failed before any reply (${code}).${again ? " Try again in a minute." : ""}`;
+/** How a claim's first writes are tried again: the pauses, how long in all, and `signal`, which ends the wait (the claim let
+ *  go, or a person's stop). `claim`: the claim's own signal, aborted once its runner holds it no more. A person's stop is
+ *  not in it: that run's process still starts, takes the stop and ends the run. */
+export type FirstWrite = Partial<Backoff> & { readonly budgetMs?: number; readonly signal?: AbortSignal; readonly claim?: AbortSignal };
+/** A claim's first writes (its run's folder, its message) while the disk is out: how long they are tried, and the pauses
+ *  between tries. */
+export const FIRST_WRITE: Backoff & { readonly budgetMs: number } = { baseMs: 1_000, capMs: 8_000, jitter: Math.random, budgetMs: 30_000 };
 
-/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again (unless `again` is false). */
-export const answeredWords = (status: number, again = true): string => `Archil answered with an error (HTTP ${status}).${again && status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
+/** `write`, a claim's first write to its run's folder and safe to make twice, made again while the disk's failure may
+ *  pass (archilPassing), so a disk out for a few seconds does not end the run. Only a failure a Workspace marked is tried
+ *  again: a full local disk has a network-like code too (ENOSPC) and no wait mends it. One still failing at the budget's
+ *  end, or when `signal` lets the claim go, is thrown saying that the run's storage was unavailable, for how long, and
+ *  what Archil did last. With `claim` aborted before the first try, nothing is written, and the error says that the
+ *  claim was let go before this write. */
+export async function firstWriteAgain<T>(write: () => Promise<T>, options: FirstWrite = {}): Promise<T> {
+  const { signal, claim, budgetMs, ...backoff } = { ...FIRST_WRITE, ...options };
+  if (claim?.aborted) {
+    const words = "the run's claim was let go before this write, so nothing was written";
+    throw new WorkspaceError("UNAVAILABLE", words, { cause: claim.reason, words });
+  }
+  const began = Date.now();
+  for (let tries = 1; ; tries++) {
+    try {
+      return await write();
+    } catch (error) {
+      const wait = archilPassing(error) ? againAfter(error, tries, backoff) : undefined;
+      if (wait === undefined) throw error;
+      const past = (ms: number) => Date.now() + ms >= began + budgetMs;
+      const over = past(wait);
+      if (!over) await sleep(wait, undefined, signal ? { signal } : {}).catch(() => undefined);
+      // Read again after the pause: a busy process wakes late, and a try never starts past the budget.
+      if (over || past(0) || signal?.aborted) throw storageUnavailable(error as WorkspaceError, tries, Date.now() - began);
+    }
+  }
+}
 
-/** A write of file `path` that failed with `error` on each of its `tries`, over `ms`, and was not tried again because the
- *  next try would have started past its deadline: the file named, the tries counted, and what Archil did on the last,
- *  with no "Try again in a minute". */
-export function gaveUpWords(path: string, error: unknown, tries: number, ms: number): string {
+/** `error`, a passing disk failure of each of `tries` over `ms`, in words that say whose fault it was. */
+function storageUnavailable(error: WorkspaceError, tries: number, ms: number): WorkspaceError {
   const silent = noAnswerCode(error);
   const status = answeredStatus(error);
-  const why = silent !== undefined ? noAnswerWords(silent, false) : status !== undefined ? answeredWords(status, false) : String((error as Error)?.message ?? error);
-  const took = ms >= 1_000 ? `${Math.round(ms / 1_000)} s` : `${Math.max(0, Math.round(ms))} ms`;
-  return `the file ${JSON.stringify(path)} couldn't be written after ${tries} ${tries === 1 ? "try" : "tries"} in ${took}: ${why}`;
+  const last = silent !== undefined ? noAnswerWords(silent) : status !== undefined ? answeredWords(status) : error.message;
+  const words = `the storage that holds the run's files was unavailable (${tries} ${tries === 1 ? "try" : "tries"} in ${Math.round(ms / 1_000)} s). ${last}`;
+  return markPassing(new WorkspaceError("UNAVAILABLE", words, { ...(error.path === undefined ? {} : { path: error.path }), cause: error, words }), error);
+}
+
+/** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
+ *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
+export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
+
+/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again. */
+export const answeredWords = (status: number): string => `Archil answered with an error (HTTP ${status}).${status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
+
+/** What a read says whose connection broke after Archil's reply began (archil-disk.ts ReadBroke): that it broke part way,
+ *  and why it did not go on. */
+function readBrokeWords({ why, tries, cause }: ReadBroke): string {
+  if (why === "changed") return "the file changed while it was being read, after the connection to Archil broke. Try again in a minute.";
+  const code = noAnswerCode(cause);
+  const broke = `the connection to Archil broke while the file was being read${code === undefined || code === "no code" ? "" : ` (${code})`}`;
+  if (why === "unversioned") return `${broke}, and Archil gave no version of the file to go on from. Try again in a minute.`;
+  return `${broke}, on the last of ${tries} tries. Try again in a minute.`;
 }
 
 /** A failed Archil call sorted and said (provider-error-words.ts), with what Archil did in the words: a call it never
  *  answered says so and how (noAnswerWords), and one it answered with a 5xx or a status no class names carries that
  *  status (answeredWords). A refused key, a quota or a disk gone keep their own words, which say what to do. */
 export function archilSaid(error: unknown, at: Pick<ProviderAt, "provider" | "kind">): ProviderSaid {
+  if (error instanceof ReadBroke) return { class: "down", words: readBrokeWords(error) };
   const silent = noAnswerCode(error);
   if (silent !== undefined) return { class: "down", words: noAnswerWords(silent) };
   const missing = error instanceof ArchilDiskMissing;

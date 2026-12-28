@@ -37,6 +37,10 @@ const SIGNED_IN = { loggedIn: true, authMethod: "claude.ai", apiProvider: "first
  *  count as the person's (claude-login.ts homeOf). Nothing is written in it. */
 const UP = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-login-person-"));
 after(() => rmSync(UP, { recursive: true, force: true }));
+/** The data folder the checks of a login's kept answer (ownLogin) keep their answers in, one for them all, so another
+ *  login's answer is there to be told apart. */
+const ANSWERS = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "claude-login-answers-"));
+after(() => rmSync(ANSWERS, { recursive: true, force: true }));
 
 // The system's account files (/etc/passwd, /etc/group) and its name service switch (/etc/nsswitch.conf) as the server
 // reads them, to tell whether a folder's group is its user's private one (claude-login.ts privateGroup). Through this
@@ -2682,11 +2686,6 @@ function statusOf(...answers) {
   };
   return { status, calls: () => calls };
 }
-
-/** The data folder these checks keep their answers in, one for them all, so another login's answer is there to be told
- *  apart. */
-const ANSWERS = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "claude-login-answers-"));
-test.after(() => rmSync(ANSWERS, { recursive: true, force: true }));
 
 /** A login of its own, so no test's earlier answer is another's. */
 async function ownLogin() {

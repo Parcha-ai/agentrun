@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { agent, client, follow, printed, serve } from "./support.mjs";
+import { scriptJailPath } from "./script-jail-support.mjs";
 import { lab, board as reservation } from "./device-support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -49,11 +50,12 @@ for (const apart of [false, true]) test(`a pre-enrolled device runs a scoped job
   const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
   const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const grant = JSON.stringify({ workspace, computer });
+  const jail = await scriptJailPath(t);
   const child = spawn(process.execPath, [cli, "--data", data, "--port", new URL(baseUrl).port, "--faux", model, ...(apart ? ["--no-runner"] : [])], {
     env: {
       ...process.env, AGENTRUN_API_ONLY: "1", AGENTRUN_ACCOUNTS: "0", AGENTRUN_TELEMETRY: "0",
       AGENTRUN_TOKEN: randomBytes(32).toString("hex"), AGENTRUN_TOKENS: "backend:" + backend, AGENTRUN_WORKSPACE_TOKENS: "backend",
-      AGENTRUN_EMBEDDED_GRANT: grant,
+      AGENTRUN_SCRIPT_JAIL_PATH: jail, AGENTRUN_EMBEDDED_GRANT: grant,
     }, stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(child, "exit");
@@ -61,7 +63,7 @@ for (const apart of [false, true]) test(`a pre-enrolled device runs a scoped job
   await printed(child, /^agentrun-serve on /m);
   if (apart) {
     const runner = spawn(process.execPath, [cli, "runner", "--data", data, "--faux", model], {
-      env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: new URL(baseUrl).origin, AGENTRUN_EMBEDDED_GRANT: grant },
+      env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: new URL(baseUrl).origin, AGENTRUN_SCRIPT_JAIL_PATH: jail, AGENTRUN_EMBEDDED_GRANT: grant },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const done = once(runner, "exit");

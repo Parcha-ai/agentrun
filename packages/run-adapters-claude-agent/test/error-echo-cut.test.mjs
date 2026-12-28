@@ -1,7 +1,8 @@
 // An answer the CLI made itself (model `<synthetic>`) is held until the next message or the turn's result, so the
 // result can drop it when it is the exact echo of the turn's error. A turn cut before any result (an interrupt, the
-// session closed, the host's stop, the CLI exiting mid-turn) has nothing to drop it for, and says it to the host live,
-// as the CLI said it. Through the adapter on the scripted Agent SDK, which here yields the CLI's own answer and then
+// session closed, the host's stop, the CLI exiting mid-turn) has no result to tell an error from an answer, so it is
+// never said or written as one: a stopped turn tells it as a notice (marked when the CLI said it reports an error), and
+// a CLI that exited is started again with nothing said. Through the adapter on the scripted Agent SDK, which here yields the CLI's own answer and then
 // cuts the turn, or ends it, as each case says.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -47,7 +48,7 @@ function scripted(plan) {
             replaced = true;
             planned += 1;
             for (const step of plan) {
-              if (step.syn !== undefined) yield { type: 'assistant', parent_tool_use_id: null, uuid: id('u'), session_id: sessionId, message: { id: id('msg_syn'), model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: step.syn }] } };
+              if (step.syn !== undefined) yield { type: 'assistant', parent_tool_use_id: null, uuid: id('u'), session_id: sessionId, message: { id: id('msg_syn'), model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: step.syn }] }, ...(step.error ? { error: step.error } : {}) };
               else if (step.stream !== undefined) {
                 const mid = id('msg_r');
                 yield { type: 'stream_event', parent_tool_use_id: null, session_id: sessionId, event: { type: 'message_start', message: { id: mid, role: 'assistant', content: [] } } };
@@ -112,34 +113,39 @@ async function turn(t, plan, cut) {
     await session.close().catch(() => {});
   }
   const live = events.filter((e) => e.type === 'text').map((e) => e.delta);
+  const notices = events.filter((e) => e.type === 'notice').map((e) => (e.error ? `error: ${e.text}` : e.text));
   const words = new RegExp([OTHER, TOO_LONG, READING, REAL].map((one) => one.replace(/[.]/g, '\\.')).join('|'), 'g');
   const written = JSON.stringify(await store.read('s1').catch(() => [])).match(words) ?? [];
-  return { live, written, end, attempts: attempts() };
+  return { live, notices, written, end, attempts: attempts() };
 }
 
 for (const cut of ['interrupt', 'close', 'abort']) {
-  test(`the CLI's own answer, then the turn cut before its result (${cut}): said to the host live, as the CLI said it`, { timeout: 60_000 }, async (t) => {
-    const { live } = await turn(t, [{ syn: OTHER }, { hang: true }], cut);
-    assert.deepEqual(live, [OTHER]);
+  test(`the CLI's own answer, then the turn cut before its result (${cut}): a notice, no answer`, { timeout: 60_000 }, async (t) => {
+    const { live, notices, written } = await turn(t, [{ syn: OTHER }, { hang: true }], cut);
+    assert.deepEqual([live, notices, written], [[], [OTHER], []]);
   });
 }
 
-test("the CLI's own answer, then the CLI exiting mid-turn: said to the host live, as the CLI said it", { timeout: 60_000 }, async (t) => {
-  const { live, end, attempts } = await turn(t, [{ syn: OTHER }, { exit: true }], 'none');
+test("the CLI's own answer, then the CLI exiting mid-turn: nothing is said, and the turn fails in the exit's words", { timeout: 60_000 }, async (t) => {
+  const { live, notices, end, attempts } = await turn(t, [{ syn: OTHER }, { exit: true }], 'none');
   assert.ok(attempts > 0, 'the CLI said its answer');
-  assert.deepEqual(live, Array(attempts).fill(OTHER), `said live once for each of the CLI's ${attempts} runs`);
+  assert.deepEqual([live, notices], [[], []]);
   assert.match(String(end?.error ?? ''), /claude exited mid-turn/, JSON.stringify(end));
 });
 
-test("the CLI's own answer in an error's words, cut before any result: no result said it was the echo, so it is said live", { timeout: 60_000 }, async (t) => {
-  assert.deepEqual((await turn(t, [{ syn: TOO_LONG }, { hang: true }], 'interrupt')).live, [TOO_LONG], 'interrupted');
-  const exited = await turn(t, [{ syn: TOO_LONG }, { exit: true }], 'none');
-  assert.ok(exited.attempts > 0, 'the CLI said its answer');
-  assert.deepEqual(exited.live, Array(exited.attempts).fill(TOO_LONG), `the CLI exited: said once for each of its ${exited.attempts} runs`);
+test("the CLI's own answer in an error's words, marked an error, cut before any result: an error notice", { timeout: 60_000 }, async (t) => {
+  const { live, notices } = await turn(t, [{ syn: TOO_LONG, error: 'unknown' }, { hang: true }], 'interrupt');
+  assert.deepEqual([live, notices], [[], [`error: ${TOO_LONG}`]]);
 });
 
-test('the model streamed text, then the CLI its own answer, then the turn was cut: both said live, in order', { timeout: 60_000 }, async (t) => {
-  assert.deepEqual((await turn(t, [{ stream: READING }, { syn: TOO_LONG }, { hang: true }], 'interrupt')).live, [READING, TOO_LONG]);
+test('the model streamed text, then the CLI its own answer, then the turn was cut: the model\'s is said, the CLI\'s is a notice', { timeout: 60_000 }, async (t) => {
+  const { live, notices } = await turn(t, [{ stream: READING }, { syn: TOO_LONG }, { hang: true }], 'interrupt');
+  assert.deepEqual([live, notices], [[READING], [TOO_LONG]]);
+});
+
+test("a model's own answer that names the mark is said as any other", { timeout: 60_000 }, async (t) => {
+  const { live, notices } = await turn(t, [{ stream: '<synthetic>' }, { hang: true }], 'interrupt');
+  assert.deepEqual([live, notices], [['<synthetic>'], []]);
 });
 
 test('the controls: the exact echo at an error result is dropped; other words, or a completed result, keep the answer', { timeout: 60_000 }, async (t) => {

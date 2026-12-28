@@ -13,6 +13,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { fauxLoops, until } from "./runner-support.mjs";
+import { raw } from "./store-target.mjs";
 
 const SEAL = randomBytes(32).toString("base64");
 
@@ -99,14 +100,38 @@ test("a store with watchSchema: a hint reads the floor with its interval an hour
   assert.equal(state.unwatched, 1, "the stop ended its subscription");
 });
 
+test("a store with watchSchema: a rise that a hint's own read came too early to see is read a gap later, with no second hint", async (t) => {
+  const { store, state } = floorStore({ watch: true });
+  const floor = watchFloor(store, SCHEMA_VERSION, 3_600_000);
+  t.after(() => floor.stop());
+  state.hint();
+  await until(async () => state.reads.length === 1, "the hint's read", 10_000);
+  state.floor = SCHEMA_VERSION + 1;
+  const why = await within(floor.outdated, FLOOR_HINT_GAP_MS + 4_000);
+  assert.match(String(why), /runner floor rose to/);
+  assert.equal(state.reads.length, 2, "one more read, and no hint for it");
+  assert.ok(state.reads[1] - state.reads[0] >= FLOOR_HINT_GAP_MS - 20, `the reads ${state.reads[1] - state.reads[0]} ms apart, under FLOOR_HINT_GAP_MS`);
+});
+
+test("a store with watchSchema: a hint with no rise behind it asks for two reads and no more", async (t) => {
+  const { store, state } = floorStore({ watch: true });
+  const floor = watchFloor(store, SCHEMA_VERSION, 3_600_000);
+  t.after(() => floor.stop());
+  state.hint();
+  await until(async () => state.reads.length === 2, "both reads", 10_000);
+  await new Promise((resolve) => setTimeout(resolve, FLOOR_HINT_GAP_MS + 500));
+  assert.equal(state.reads.length, 2);
+});
+
 test("a runner whose floor timer is an hour away stops within seconds of the floor's rise on SQLite: the store's hint reads it", async (t) => {
   const dir = await serverData(t);
   const started = await startRunnerProcess({ dataDir: dir, env: { AGENTRUN_SEAL_KEY: SEAL }, name: "runner-hint", loops: 1, createLoop: fauxLoops().createLoop, floorEveryMs: 3_600_000 });
   t.after(() => started.close());
-  // A later release's server upgraded the file (on SQLite a runner's floor is the version).
-  const db = new DatabaseSync(join(dir, STORE_FILE), { timeout: 10_000 });
-  db.prepare("UPDATE store_meta SET schema_version = ?").run(SCHEMA_VERSION + 1);
-  db.close();
+  // A later release's server upgraded the file (on SQLite a runner's floor is the version). Through raw(), beside this
+  // thread as that server's own process is: the runner may hear of the write before it can read it.
+  const db = await raw(join(dir, STORE_FILE), { timeout: 10_000 });
+  await db.run("UPDATE store_meta SET schema_version = ?", SCHEMA_VERSION + 1);
+  await db.close();
   const why = await within(started.outdated, FLOOR_HINT_GAP_MS + 4_000);
   assert.notEqual(why, "never", "read on the store's hint, not at the hour's timer");
   assert.match(why, new RegExp(`runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner \\(agentrun [^)]+\\) knows \\(${SCHEMA_VERSION}\\)`));

@@ -105,6 +105,13 @@ test("bash on the Workspace: runs in the run's folder, with only the environment
   assert.deepEqual(killed, { text: "Command exited with code 143", isError: true });
 });
 
+test("bash on the Workspace: what the folder says after a command (a file not saved) follows its output, and the command has not failed", async () => {
+  const local = localWorkspace(scratch());
+  const env = piEnv({ ...local, exec: async (...args) => ({ ...(await local.exec(...args)), note: "f is not saved" }) }, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+  const tool = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()])[0];
+  assert.deepEqual(await call([tool], "bash", { command: "echo out" }), { text: "out\n\n[f is not saved]\n", isError: false });
+});
+
 test("bash on the Workspace: a long output keeps its tail, and is spilled whole to .agentrun/output/ in the run's folder, which read opens", async () => {
   const root = scratch();
   const { env, tool } = bashOn(root);
@@ -124,6 +131,20 @@ test("bash on the Workspace: a timeout is said as pi says it, its output kept; a
   const { tool } = bashOn(root);
   const timed = await call([tool], "bash", { command: "echo before; sleep 300", timeout: 1 });
   assert.deepEqual(timed, { text: "before\n\n\nCommand timed out after 1 seconds", isError: true });
+});
+
+test("bash on the Workspace: a cut command names its log, and says it may be incomplete only where its last append failed", async () => {
+  for (const fails of [false, true]) {
+    const root = scratch();
+    const local = localWorkspace(root);
+    const workspace = Object.fromEntries(["read", "write", "append", "stat", "list", "mkdir", "grep", "remove", "exec", "mountSpec", "attach"].map((name) => [name, (...args) => local[name](...args)]));
+    if (fails) workspace.append = async () => { throw new Error("no answer"); };
+    const env = piEnv(workspace, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+    const [tool] = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()]);
+    const timed = await call([tool], "bash", { command: "seq 1 5000; sleep 300", timeout: 1 });
+    assert.equal(timed.isError, true);
+    assert.match(timed.text, fails ? /Full output: \S+\.log \(may be incomplete\)/ : /Full output: \S+\.log(?! \()/);
+  }
 });
 
 test("bash on the Workspace streams: pi's api.output gets the first line before the command ends", async () => {

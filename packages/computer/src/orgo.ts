@@ -88,6 +88,7 @@ import {
 	runLifetimeMs,
 } from "./provider.js";
 import { noDaemonWords } from "./daemon-fix.js";
+import { DAEMON_VERSION } from "./daemon-version.js";
 import { type ComputerError, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
@@ -343,7 +344,7 @@ const pause = (ms: number, signal?: AbortSignal) =>
  */
 export class OrgoProvider implements ComputerProvider {
 	readonly id = "orgo";
-	readonly version = VERSION;
+	readonly version = DAEMON_VERSION;
 	readonly #rest: OrgoRest;
 	readonly #channel: OrgoChannel;
 	readonly #workspace: WorkspaceHolder;
@@ -876,7 +877,7 @@ export class OrgoProvider implements ComputerProvider {
 
 	#daemonExpected(): DaemonExpected {
 		const { kind, groups } = this.capabilities();
-		return { version: VERSION, uid: this.#uid, gid: this.#gid, arch: "amd64", kind, groups };
+		return { version: DAEMON_VERSION, uid: this.#uid, gid: this.#gid, arch: "amd64", kind, groups };
 	}
 
 	#bounded(ms: number, signal?: AbortSignal): AbortSignal {
@@ -1088,7 +1089,7 @@ export class OrgoProvider implements ComputerProvider {
 		const opened = await this.#open(ref);
 		if (!opened.ok) return opened;
 		const { kind, groups } = this.capabilities();
-		const drift = helloDrift(opened.value.hello, { version: VERSION, kind, groups, arch: "amd64" });
+		const drift = helloDrift(opened.value.hello, { version: DAEMON_VERSION, kind, groups, arch: "amd64" });
 		if (drift.length === 0) return opened;
 		await opened.value.close();
 		return fail("refused", `the daemon in ${ref.name} does not match this provider: ${drift.join("; ")}`);
@@ -1262,7 +1263,7 @@ export class OrgoProvider implements ComputerProvider {
 		let stale: string | undefined;
 		try {
 			const { client, hello } = opened.value;
-			if (hello.version !== VERSION) stale = `its daemon was version ${hello.version}, not this provider's ${VERSION}`;
+			if (hello.version !== DAEMON_VERSION) stale = `its daemon was version ${hello.version}, not this provider's ${DAEMON_VERSION}`;
 			else {
 				const at = new Date(Date.now() + this.#maxLifetimeMs).toISOString();
 				const extended = await client.call("deadline.extend", { at }, { signal: this.#bounded(this.#timeouts.helloMs, signal) });
@@ -1300,7 +1301,7 @@ export class OrgoProvider implements ComputerProvider {
 		if (stopped.value.exitCode !== 0) return fail("refused", `${ref.name}'s daemon needs replacing, since ${why}, and its old init could not be stopped (exit ${stopped.value.exitCode}): ${stopped.value.output.trim().slice(0, 200)}`);
 		const prepared = await this.#prepare(ref, "running", file, daemon, signal, this.#ownedInit(Date.now()));
 		if (!prepared.ok) return fail(prepared.error.code, `replacing ${ref.name}'s daemon, since ${why}, failed: ${prepared.error.message}`);
-		return ok([`the daemon in ${ref.name} was replaced with this provider's ${VERSION}, its disk kept, since ${why}`, ...prepared.value]);
+		return ok([`the daemon in ${ref.name} was replaced with this provider's ${DAEMON_VERSION}, its disk kept, since ${why}`, ...prepared.value]);
 	}
 
 	/**

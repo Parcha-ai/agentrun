@@ -12,20 +12,22 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
+import { answerStoppedCalls } from "./resume.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
-import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
+import { type ClaudeAgentLogin, type ClaudeLoginToken, loginByToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -168,6 +170,9 @@ export interface ClaudeAgentAdapterOptions {
   /** With `webSearch`: the input tokens a search request may read in beyond its body, added to its input bound, so a cap
    *  can hold it (`inputTokensMax`). Absent, a search request has no input bound. */
   webSearchAllowance?: number;
+  /** Claude Code's own sub-agents, within these limits of the CLI's own: each a conversation of its own, whose requests
+   *  and calls the host is told as its own. Default none: the model is offered no tool for them. Needs `model`'s route. */
+  subagents?: SubagentsOption;
   /** Diagnostics. */
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /**
@@ -409,7 +414,7 @@ class CallsInFlight {
 
 /** The bridge's tool for a host tool (bridgeTool). The host hears of the call (`tool_start`) once its intent is in the
  *  session's records, and of its end only once the outcome is (the live `tool_end` the tool bridge sends after the effect). */
-function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls: CallsInFlight): KernelTool {
+function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls: CallsInFlight, conversation?: string): KernelTool {
   return bridgeTool(tool, {
     start: ({ callId, args }) => {
       // In flight, and past the pause's check, before the host hears of it: a pause the host starts on this tool_start
@@ -419,13 +424,36 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
       if (!tool.nests) calls.begin(callId);
       // A guard: a call begun during a pause is not run; the bridge's per-drive mutex keeps it unreachable while calls are serial, and its test lands with the fan-out PR.
       if (calls.draining) throw new Error(`${tool.name} was not run: the session is pausing`);
-      io.onEvent({ type: "tool_start", callId, name: tool.name, args });
+      io.onEvent({ type: "tool_start", callId, name: tool.name, args, ...(conversation === undefined ? {} : { conversation }) });
     },
     imageProblems: (images) => toolImageProblems(tool.name, images, maxImageBytes),
   });
 }
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
+
+const stripPrefix = (value: unknown, prefix: string): unknown => {
+  const cut = (text: string) => (text.startsWith(prefix) ? text.slice(prefix.length) : text);
+  if (typeof value === "string") return cut(value);
+  // A host's note stands before the words as a block of its own, so the line is not always in the first one.
+  return Array.isArray(value) ? value.map((block) => (block?.type === "text" && typeof block.text === "string" ? { ...block, text: cut(block.text) } : block)) : value;
+};
+
+const withoutDateLine = (line: TranscriptLine, dated: ReadonlyMap<string, string>): TranscriptLine => {
+  const prefix = line.type === "user" && typeof line.uuid === "string" ? dated.get(line.uuid) : undefined;
+  if (prefix && line.message) {
+    const message = line.message as { content?: unknown };
+    const content = stripPrefix(message.content, prefix);
+    return content !== message.content ? { ...line, message: { ...message, content } } : line;
+  }
+  const att = line.type === "attachment" ? (line.attachment as { type?: unknown; source_uuid?: unknown; prompt?: unknown } | undefined) : undefined;
+  const attPrefix = att?.type === "queued_command" && typeof att.source_uuid === "string" ? dated.get(att.source_uuid) : undefined;
+  if (attPrefix) {
+    const prompt = stripPrefix(att!.prompt, attPrefix);
+    return prompt !== att!.prompt ? { ...line, attachment: { ...att, prompt } } : line;
+  }
+  return line;
+};
 
 /** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
@@ -447,6 +475,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`agentrun-harness-claude: ${skillsWrong.join("; ")}`);
   const { provider, login } = options;
+  if (options.subagents && login) throw new Error("agentrun-harness-claude: sub-agents need the host's model route, which books each one's requests");
   if (!provider === !login) throw new Error("agentrun-harness-claude: give the adapter a provider or a login, not both and not neither");
   const headersWrong = hostHeaderProblems(provider?.headers);
   if (headersWrong.length) throw new Error(`agentrun-harness-claude: provider.headers: ${headersWrong.join("; ")}`);
@@ -490,12 +519,18 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const tools: HostTool[] = skills.length ? [...spec.tools, hostedTool(io, readSkillFileTool(join(dir, "plugin", "skills"), skills.map((skill) => ({ name: skill.name, files: Object.keys(skill.files) }))))] : spec.tools;
 
       const calls = new CallsInFlight();
-      // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
-      // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const contextWindow = spec.contextWindow ?? options.contextWindow;
-      const budget = windowBudget(contextWindow, spec.system);
+      // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's bound).
+      // The pinned CLI works in 200K tokens on Opus 4.6 and Sonnet 4.6, whatever it is told: so are their results held.
+      const window = spec.contextWindow ?? options.contextWindow;
+      const contextWindow = window && /claude-(?:opus|sonnet)-4[.-]6\b/.test(modelFor(spec)) ? Math.min(window, 200_000) : window;
+      // The CLI summarises by itself and gives up when it must do so again and again: on a window up to 200,000 a turn's
+      // results together take a part of what is left, which the proxy reads from each answer. A larger one needs no such bound.
+      const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
+      const budget = share < 1 ? windowBudget(contextWindow, spec.system, share) : eachResultBudget(contextWindow);
+      // A sub-agent summarises and gives up as the main conversation does, on the same window (env.ts contextWindow).
+      const childTurns = options.subagents && share < 1 ? new ChildTurns(share) : undefined;
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
-      const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
+      const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
       const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
@@ -503,15 +538,19 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
         ...(io.cwd ? { cwd: io.cwd } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.log ? { log: options.log } : {}),
+        ...(login && loginByToken(login) && login.egress ? { egress: login.egress } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
           hooks: capCuts.hooks,
           ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
+          ...(childTurns ? { childTurns } : {}),
           tools: tools.map((t) => t.name),
           ...(builtins.length ? { builtins } : {}),
           ...(webSearch ? { webSearch: true, ...(options.webSearchAllowance !== undefined ? { webSearchAllowance: options.webSearchAllowance } : {}) } : {}),
           // What the CLI sends with its own tool search on, which the harness turns on as this does (claudeToolSearch).
           ...(claudeToolSearch(tools.map((t) => t.name), spec.deferCatalog) === "true" ? { toolSearch: true } : {}),
+          ...(options.subagents ? { subagents: true } : {}),
           ...(options.price ? { price: options.price } : {}),
           ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
           ...(provider.auth ? { auth: provider.auth } : {}),
@@ -533,9 +572,16 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // that joins between turns needs no drive.
       const hub = options.attach
         ? new ClaudeAttachHub({
+            model: modelFor(spec),
             history: async () => {
-              const lines = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
-              const ids = submissionsByUuid(drive.state().submissions.map((one) => one.id));
+              const raw = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
+              const state = drive.state();
+              const dated = new Map(state.effectOrder.flatMap((e) => {
+                const input = e.name === DATE_EFFECT ? (e.input as { day?: unknown; prompt?: unknown } | undefined) : undefined;
+                return typeof input?.day === "string" && input.prompt !== true ? [[e.key.slice(DATE_EFFECT.length + 1), `Today is ${input.day}.\n\n`] as const] : [];
+              }));
+              const lines = dated.size ? raw.map((line) => withoutDateLine(line, dated)) : raw;
+              const ids = submissionsByUuid(state.submissions.map((one) => one.id));
               return { lines, submissionOf: (uuid) => ids.get(uuid) };
             },
             // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
@@ -548,6 +594,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         name: CLAUDE_AGENT_ID,
         ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
+        rests: capCuts.rests,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
@@ -556,6 +603,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         tools: tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls)),
         ...(spec.deferCatalog === undefined ? {} : { deferCatalog: spec.deferCatalog }),
         ...budget,
+        ...(childTurns ? { childTurns } : {}),
+        ...(options.subagents ? { subagents: { ...options.subagents, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
         builtins: false,
         // Off by name too, besides tools: []: the pinned CLI's tools that neither the harness's allowlist nor its off list
         // decide (test/tool-off.test.mjs pins the CLI's whole tool set against these lists), but WebSearch when it is on.
@@ -587,36 +636,48 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.models.cutRequest ? { cut: (text: string) => io.models.cutRequest!(text) } : {}),
         // The host's gate, asked about each host-tool call and each WebSearch before it is written or run.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       });
 
       /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */
       const own = new Set<string>();
+      /** What the provider last said of the person's plan in the turn in flight. */
+      let planLimit: PlanLimit | undefined;
       const live = (event: unknown) => {
-        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown };
-        if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta });
+        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown; conversation?: unknown; limit?: unknown };
+        // Whose it is, when it is a sub-agent's (children.ts).
+        const whose = typeof e?.conversation === "string" ? { conversation: e.conversation } : {};
+        if (e?.type === "child") {
+          io.onEvent(event as ChildEvent);
+          hub?.child(event as ChildEvent);
+        }
+        if (e?.type === "plan_limit") planLimit = e.limit as PlanLimit;
+        if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta, ...whose });
         // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
         // start, under the host's name for it, after what the model said before it, and ended with its end and what it
         // returned, as Codex's own calls are (SessionIO.ownCalls). The host's tools, on this stream too, say theirs through
         // the bridge, whatever their names.
         if (e?.type === "tool_start" && e.builtin === true && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
           own.add(e.callId);
-          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {});
+          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {}, whose.conversation);
         }
         if (e?.type === "tool_end" && typeof e.callId === "string" && own.has(e.callId)) {
           own.delete(e.callId);
           void io.ownCalls?.ended(e.callId, typeof e.result === "string" ? e.result : "", e.isError === true);
         }
         // The model's message ended inside the turn (the CLI resumes a cut answer itself): what it said so far is one message.
-        if (e?.type === "text_end") io.onEvent({ type: "text_end" });
+        if (e?.type === "text_end") io.onEvent({ type: "text_end", ...whose });
+        if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") io.onEvent({ type: "notice", text: (e as { text: string }).text, ...((e as { error?: unknown }).error === true ? { error: true as const } : {}), ...whose });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.
         if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string") });
         // The harness handed these submissions to the CLI: a steer() waiting on one returns. Not the host's to hear.
         if (e?.type === "message_sent" && Array.isArray(e.ids)) for (const id of e.ids) if (typeof id === "string") sentWaiters.get(id)?.();
         // The tool bridge's `tool_end` comes once the call's outcome is in the session's records: only then does the host
         // hear the call ended, with the text recorded.
+        if (e?.type === "answer_lost" && typeof e.callId === "string") io.answerLost?.(e.callId);
         if (e?.type === "tool_end" && typeof e.callId === "string" && typeof e.name === "string") {
           calls.end(e.callId);
-          io.onEvent({ type: "tool_end", callId: e.callId, name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) });
+          io.onEvent({ type: "tool_end", callId: e.callId, name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}), ...whose });
         }
         // A call the CLI refused itself (a tool the session doesn't have): shown as a call that failed, by the name the
         // model gave. The CLI's transcript, mirrored to the store, keeps the refusal.
@@ -662,6 +723,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           // cap limited that answer's output.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
           capCuts.reset();
+          planLimit = undefined;
           for (let attempt = 0; !outcome; ) {
             const current = drive;
             try {
@@ -685,9 +747,15 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
               // The provider refused the login's token: the turn resumes the same way in a CLI on the new one.
-              else if (error instanceof LoginRestart) drive = await open(attempt);
+              else if (error instanceof LoginRestart) {
+                io.answerLost?.();
+                drive = await open(attempt);
+              }
               // The CLI exited mid-turn: the drive is rebuilt from the log and the turn resumes, a few times.
-              else if (error instanceof Restart && attempt < RESTARTS) drive = await open((attempt += 1));
+              else if (error instanceof Restart && attempt < RESTARTS) {
+                io.answerLost?.();
+                drive = await open((attempt += 1));
+              }
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
@@ -695,7 +763,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           hub?.turnEnded();
           // A steer from turn_end must see the inbox free and start a turn.
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop, ...(planLimit ? { planLimit } : {}) });
           return outcome;
         })().catch((error: unknown) => {
           hub?.turnEnded();
@@ -707,6 +775,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       let opening: Promise<void> | undefined;
+      /** The stopped turn's calls with no answer, its sub-agents' too, answered as stopped in the CLI's transcript. */
+      const answerStopped = async (transcript: JournalSessionStore) => {
+        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+      };
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
@@ -801,6 +873,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             sentWaiters.delete(submissionId);
           }
         },
+        holds: (id) => holdsSubmission(drive.state(), id),
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;
@@ -823,8 +896,15 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const folded = drive.state();
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStopped(transcript);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
+          await ready();
+          await answerStopped(new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() }));
         },
         async turnEnd() {
           if (session.running) return session.running;

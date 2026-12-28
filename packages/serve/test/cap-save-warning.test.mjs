@@ -58,24 +58,27 @@ test("with no effort saved or set on the host, the warning names the model alone
   assert.deepEqual(capWarnings(short.body).map((w) => w.message), ["This agent's cap of $0.10 is below what gpt-6.1-sol needs for one more step and an answer, about $0.16: a run will wrap up at its first tool call."]);
 });
 
-test("pi on Claude Sonnet 5.5 through a gateway thinks with a budget, so its least output carries Claude's 1,024-token thinking minimum: a $0.075 cap, above the $0.064 of an answer alone and below the $0.084 with the minimum, warns", { timeout: 60_000 }, async (t) => {
-  // The gateway is never reached: a save prices the first request, it sends nothing. Sonnet 5.5 at the gateway's $2/$10:
+test("pi on a Claude model that thinks with a budget (Haiku 4.5) through a gateway carries Claude's 1,024-token thinking minimum in its least output: a cap above an answer alone and below the figure with the minimum warns; Sonnet 5.5, asked its effort by name, carries none", { timeout: 60_000 }, async (t) => {
+  // The gateway is never reached: a save prices the first request, it sends nothing. Haiku 4.5 at the gateway's $1/$5:
   // pi's 280 tokens in, and its least output a 1,024-token answer plus the 1,024-token thinking minimum its budgeted
-  // thinking adds; with a step-0 step, $0.08402 in all (an answer alone, $0.06354). pi sends that model no
-  // output_config, so the words name no effort. Sonnet 5.5 cannot stop reasoning, so with no effort saved pi thinks at
-  // its lowest level, budgeted too.
+  // thinking adds; with a step-0 step, $0.04201 in all (an answer alone, $0.03177). pi sends that model no
+  // output_config, so the words name no effort. Sonnet 5.5 at $2/$10 thinks adaptively, its level sent by name: an answer
+  // alone, $0.06354, and the words name the level. It cannot stop reasoning, so with no effort saved pi asks its lowest.
   withEnv(t, { AGENT_MODEL_BASE_URL: "https://gateway.invalid/api/v1", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "anthropic/claude-sonnet-5.5" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
-  const words = "This agent's cap of $0.075 is below what anthropic/claude-sonnet-5.5 needs for one more step and an answer, about $0.09: a run will wrap up at its first tool call.";
-  for (const [id, thinking] of [["sonnet-medium", "medium"], ["sonnet-default", undefined]]) {
-    const saved = await api("POST", "/agents", agent(id, { ...(thinking ? { thinking } : {}), max_cost_usd: 0.075 }));
+  const HAIKU = "anthropic/claude-haiku-4.5";
+  const wordsOf = (cap, model, about) => `This agent's cap of $${cap} is below what ${model} needs for one more step and an answer, about $${about}: a run will wrap up at its first tool call.`;
+  for (const [id, about, cap, words] of [
+    ["haiku-under", { model: HAIKU, thinking: "medium" }, 0.0375, [wordsOf("0.0375", HAIKU, "0.05")]],
+    ["haiku-held", { model: HAIKU, thinking: "medium" }, 0.045, []],
+    ["sonnet-under", { thinking: "medium" }, 0.06, [wordsOf("0.06", "anthropic/claude-sonnet-5.5 at medium effort", "0.07")]],
+    ["sonnet-default", {}, 0.06, [wordsOf("0.06", "anthropic/claude-sonnet-5.5 at low effort", "0.07")]],
+    ["sonnet-held", { thinking: "medium" }, 0.075, []],
+  ]) {
+    const saved = await api("POST", "/agents", agent(id, { ...about, max_cost_usd: cap }));
     assert.equal(saved.status, 201, JSON.stringify(saved.body));
-    assert.deepEqual(capWarnings(saved.body).map((w) => w.message), [words], `${id}: ${JSON.stringify(saved.body.warnings)}`);
+    assert.deepEqual(capWarnings(saved.body).map((w) => w.message), words, `${id}: ${JSON.stringify(saved.body.warnings)}`);
   }
-  // A cap past the minimum's figure holds it.
-  const held = await api("POST", "/agents", agent("sonnet-held", { thinking: "medium", max_cost_usd: 0.09 }));
-  assert.equal(held.status, 201, JSON.stringify(held.body));
-  assert.deepEqual(capWarnings(held.body), [], JSON.stringify(held.body.warnings));
 });
 
 test("a pi agent naming no model is warned on pi's own default (AGENT_MODEL_PI), never the host's model", { timeout: 60_000 }, async (t) => {

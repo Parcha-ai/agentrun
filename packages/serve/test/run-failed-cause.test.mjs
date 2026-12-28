@@ -36,7 +36,7 @@ async function failed(server, lines, id, content, extra = {}) {
   await follow(api, run.body.run_id, ["failed"], { deadlineMs: 55_000 });
   const line = await endedLine(lines, run.body.run_id);
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
-  return { line, error: view.error };
+  return { line, error: view.error, runId: run.body.run_id };
 }
 
 test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
@@ -101,6 +101,19 @@ test("a run whose provider refused it in the runner's own store-fault words: its
   assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
 });
 
+test("a pi run whose provider refused it for its length: its error says so in plain words before the provider's own, keeps the status as data, and the live timeline says the same", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { log: (line) => lines.push(line) });
+  const { TOO_LONG } = await import("../dist/too-long.js");
+  const { line, error, runId } = await failed(server, lines, "pi-too-long", "Fail in these words: 400 This model's maximum context length is 128000 tokens. raw provider detail");
+  assert.equal(line.cause, "model_error", JSON.stringify(line));
+  assert.equal(error.message, `400: ${TOO_LONG} The provider's words: This model's maximum context length is 128000 tokens. raw provider detail`, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL, status: 400 }, JSON.stringify(error));
+  const stream = await fetch(`${server.baseUrl}/runs/${runId}/timeline`, { headers: { authorization: `Bearer ${server.token}`, accept: "text/event-stream" }, signal: AbortSignal.timeout(20_000) });
+  assert.match(stream.headers.get("content-type"), /^text\/event-stream/);
+  assert.ok((await stream.text()).includes(TOO_LONG), "the live stream's row says it in the same words");
+});
+
 test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
@@ -109,6 +122,33 @@ test("a run whose Claude Code turn refused its input as too long for its window:
   assert.equal(line.cause, "limit", JSON.stringify(line));
   assert.match(error.message, /Prompt is too long/, JSON.stringify(error));
   assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
+});
+
+test("a run whose Muse Code turn ended because its model's service did not answer: run_ended and its error say model_not_answering; another failure of Muse's, and another harness's in the same words, stay harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: new URL("./fixtures/faux-muse-table.mjs", import.meta.url).pathname, log: (line) => lines.push(line) });
+  const { STEP_FAILED, STEP_FAILED_CODE, STEP_LIMIT, STEP_LIMIT_CODE } = await import("@parcha/agentrun-harness-acp");
+  const { stalledWords } = await import("@parcha/agentrun-kernel/host");
+  const kept = `${STEP_FAILED_CODE}: ${STEP_FAILED}`;
+  for (const [id, harness, words, reason] of [
+    ["muse-kept-failing", "muse", kept, "model_not_answering"],
+    ["muse-silent", "muse", stalledWords(240_000), "model_not_answering"],
+    ["muse-other", "muse", "the harness could not reach its door", "harness_error"],
+    ["muse-output-limit", "muse", `${STEP_LIMIT_CODE}: ${STEP_LIMIT}`, "harness_error"],
+    ["muse-quoted", "muse", `the tool said: it failed with ${STEP_FAILED_CODE}`, "harness_error"],
+    ["muse-quoted-silence", "muse", `the tool said: it failed as ${stalledWords(240_000)}`, "harness_error"],
+    ["codex-same-words", "codex", kept, "harness_error"],
+  ]) {
+    const { line, error, runId } = await failed(server, lines, id, "hi", { harness, instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, reason, `${id}: ${JSON.stringify(line)}`);
+    // The timeline's row for the turn it failed in says the same class as data, on that row alone.
+    const { rows: items } = (await server.api("GET", `/runs/${runId}/timeline`)).body;
+    assert.deepEqual(items.filter((row) => row.kind === "error").map((row) => row.reason), [reason], JSON.stringify(items));
+    assert.ok(items.every((row) => row.kind === "error" || !Object.hasOwn(row, "reason")), JSON.stringify(items));
+    assert.ok(error.message.includes(words), JSON.stringify(error));
+    assert.equal(error.details?.reason, reason, JSON.stringify(error));
+    assert.match(error.details?.model ?? "", /^[^/]+\/.+/, `it names the run's model: ${JSON.stringify(error)}`);
+  }
 });
 
 // A Claude Code run whose CLI refused its input itself, before any request (its own "Prompt is too long"): its adapter

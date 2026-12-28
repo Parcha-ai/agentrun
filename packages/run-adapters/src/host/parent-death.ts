@@ -166,6 +166,22 @@ export function watchedProcessOf(pid: number, how: ParentWatch = parentWatchHere
   return how === "pdeathsig" ? pid : shimChildOf(pid, waitMs);
 }
 
+/** The child of `parent` started as the program `file`, for a launcher that stays as its command's parent and forks
+ *  helpers of its own beside it: looked for until one's command line starts with `file`, `parent` ends, or `waitMs` pass
+ *  (undefined then). The command line, not the executable: a program its user may run and not read hides the latter. */
+export async function childRunning(parent: number, file: string, waitMs = WATCHED_CHILD_WAIT_MS): Promise<number | undefined> {
+  const end = Date.now() + waitMs;
+  const first = await startOf(parent);
+  if (!first) return undefined;
+  for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+    for (const pid of await childrenOf(parent)) {
+      if ((await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).startsWith(`${file}\0`)) return pid;
+    }
+    if ((await startOf(parent))?.start !== first.start || Date.now() >= end) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
+}
+
 /** The start time of `pid` (field 22 of /proc/<pid>/stat) and its parent, or undefined once it is gone. The command
  *  name (field 2) may hold spaces and parentheses, so the fields are read after its last `)`. */
 async function startOf(pid: number): Promise<{ ppid: number; start: string } | undefined> {

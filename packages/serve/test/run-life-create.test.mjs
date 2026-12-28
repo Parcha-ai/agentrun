@@ -87,15 +87,15 @@ for (const dialect of [SQLITE, postgresDialect("test")]) {
       '{"source":"codex","session":"session-1"}', "disk-1", T0 - 100, T0,
     ]);
     for (const calls of [fired, made, mapped]) assert.deepEqual(calls.slice(-2), [["commit"], ["queued", "run-1"]]);
-    assert.deepEqual(writes(fired).slice(1, -2), ["INSERT INTO run_launch", "SELECT attrs FROM", "INSERT INTO trigger_firings", "UPDATE triggers SET"]);
+    assert.deepEqual(writes(fired).slice(1, -2), ["INSERT INTO run_launch", "SELECT attrs FROM", "INSERT INTO trigger_firings", "UPDATE triggers SET", "SELECT version FROM"]);
     const workspace = ["UPDATE runs SET workspace = ? WHERE id = ?", "workspace", keys.id];
     const group = ["UPDATE runs SET fetch_group = ? WHERE id = ?", "group", keys.id];
     // A pane's rows: its name's, then the agent's newest pane as an earlier build reads it.
     assert.deepEqual(writes(made).slice(1, 5), ["DELETE FROM agent_named_panes", "INSERT INTO agent_named_panes", "DELETE FROM agent_panes", "INSERT INTO agent_panes"]);
     assert.deepEqual(made.slice(5, 7), [workspace, group]);
     assert.deepEqual(mapped.slice(1, 3), [group, workspace]);
-    assert.deepEqual(writes(made).slice(7, -2), ["INSERT INTO run_origins", "INSERT INTO run_launch", "INSERT INTO settings"]);
-    assert.deepEqual(writes(mapped).slice(3, -2), ["INSERT INTO run_origins", "INSERT INTO run_launch"]);
+    assert.deepEqual(writes(made).slice(7, -2), ["INSERT INTO run_origins", "INSERT INTO run_launch", "SELECT version FROM", "INSERT INTO settings"]);
+    assert.deepEqual(writes(mapped).slice(3, -2), ["INSERT INTO run_origins", "INSERT INTO run_launch", "SELECT version FROM"]);
     assert.match(history[1][0], /^INSERT INTO run_launch /);
     assert.match(history[2][0], dialect.name === "sqlite" ? /rowid = \?/ : /xmin = pg_current_xact_id/);
     assert.deepEqual(history[2].slice(1), dialect.name === "sqlite" ? ["run-1", 0, 42] : ["run-1", 0]);

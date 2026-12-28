@@ -38,7 +38,7 @@ export const HISTORY_WITHHELD = "agentrun: the run's conversation was withheld: 
 
 /** What a client's frame is as its hub takes it: its event (with its ack, when it has one), an ack to answer with a
  *  refusal (`words`, else the screen's `refusal`), or undefined (dropped). */
-export type FrameIn = { readonly event: Frame; readonly ack?: string } | { readonly refused: string; readonly words?: string } | undefined;
+export type FrameIn = { readonly event: Frame; readonly ack?: string; readonly again?: true } | { readonly refused: string; readonly words?: string } | undefined;
 
 /** What one screen lets through, both ways: its hub's frames, as data its one code (frameOut, frameIn, screenClient)
  *  reads. */
@@ -77,9 +77,9 @@ export const CLAUDE_SCREEN: ScreenRules = {
   name: "claude-run-front",
   past: (message) => message.type === "user" || message.type === "assistant" || isNotice(message),
   words: claudeCapWords,
-  // The run's background commands: rebuilt from their fields, each description redacted as any message is.
+  // The run's background commands and sub-agents: rebuilt from their fields, each description redacted as any message is.
   live: (message) => {
-    if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: "local_bash", description: String(one.description) })) : [] };
+    if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: one.task_type === "local_agent" ? "local_agent" : "local_bash", description: String(one.description) })) : [] };
     return LIVE.has(message.type as string) || isNotice(message) ? claudeCapWords(message) : undefined;
   },
   shape: (message) => (isBackground(message) ? { ...message, tasks: (message.tasks as Frame[]).map((one) => ({ ...one, description: "[redacted]" })) } : undefined),
@@ -146,7 +146,7 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(rules.words?.(one) ?? one, redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
-    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
+    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
     // would change it (a held value across two messages), never sent with one made by putting them side by side.
     try {
@@ -191,7 +191,8 @@ export function frameIn(data: unknown, binary: boolean, rules: ScreenRules): Fra
   if (!isObject(parsed) || !isObject(parsed.event)) return undefined;
   const { ack, event } = parsed;
   if (ack !== undefined && (typeof ack !== "string" || !ACK.test(ack))) return undefined;
-  return rules.take(event, ack as string | undefined);
+  const taken = rules.take(event, ack as string | undefined);
+  return parsed.again === true && taken && "event" in taken ? { ...taken, again: true } : taken;
 }
 
 /** Claude's screen in (frameIn by CLAUDE_SCREEN): its event a turn (with an ack, so it is counted till answered) or a
@@ -254,7 +255,7 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
       if (rules.turns.has(frame.event.type as string)) opts.used();
       if (ack !== undefined) waiting.add(ack);
       try {
-        attached.receive({ event: frame.event, ...(ack !== undefined ? { ack } : {}) });
+        attached.receive({ event: frame.event, ...(ack !== undefined ? { ack } : {}), ...(frame.again ? { again: true } : {}) });
       } catch (error) {
         opts.log?.(`${rules.name}: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
         if (ack !== undefined) (waiting.delete(ack), refuse(ack, "agentrun: the message failed on the run's side and was not sent"));

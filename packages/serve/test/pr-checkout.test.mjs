@@ -139,16 +139,18 @@ for (const [kind, check] of [
     // folder, and it records each call's GIT_CEILING_DIRECTORIES.
     const spy = join(dir, "spy");
     const ceilings = join(dir, "ceilings.log");
+    const homes = join(dir, "homes.log");
     await mkdir(spy);
     const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
-    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config; printf '%s\\n' "$PWD" >> '${marks}.planted' ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\nprintf '%s\\n' "\${HOME-unset}:\${XDG_CONFIG_HOME-unset}" >> '${homes}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config; printf '%s\\n' "$PWD" >> '${marks}.planted' ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, HOME: folder, XDG_CONFIG_HOME: folder, PATH: `${spy}:${options.env.PATH}` } }));
     const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
     assert.match(made.note, / is checked out in repo\//, made.note);
     assert.ok(existsSync(`${marks}.planted`), "the fsmonitor was planted before the checkout");
     assert.equal(existsSync(marks), false, `the fsmonitor never ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
     const seen = readFileSync(ceilings, "utf8").trim().split("\n");
     assert.ok(seen.length > 0 && seen.every((one) => one !== "unset" && one !== ""), `every git call has a ceiling: ${seen.join(" | ")}`);
+    assert.deepEqual(new Set(readFileSync(homes, "utf8").trim().split("\n")), new Set(["/dev/null:/dev/null"]), "Git and its helpers ignore the persisted home");
     await made.end();
   });
 }

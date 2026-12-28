@@ -1,4 +1,4 @@
-// The context pi 1.1 hands a tool's execute(): the extension context plus `tools` and `executeTool`.
+// The context pi-coding-agent 1.12.0 hands a tool's execute(): the extension context plus `tools` and `executeTool`.
 // A workflow node runs a tool outside pi's own tool loop, so there is no sibling tool to call; the context says so
 // the way pi does, by returning an error outcome instead of rejecting.
 export interface NestedToolOutcome {

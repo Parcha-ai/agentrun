@@ -31,7 +31,8 @@ async function running(t) {
   return { call, release: answer.release, events, hooks, intervals };
 }
 
-const cut = [["stat", "c1"], ["attach", "c1"]];
+// The connection died: one more connection to the same computer, which answers that it is gone.
+const cut = [["stat", "c1"], ["connect", "c1"], ["attach", "c1"], ["close", "c1"]];
 const retired = [["close", "c1"], ["delete", "c1"]];
 const retry = [["starting", { provider: "Modal", kind: "sandbox" }], ["revoke"], ["create", request]];
 const ready = [["connect", "c2"], ["attach", "c2"], ["note", "Its computer was lost; started a new one (c2)."]];
@@ -55,22 +56,25 @@ test("two calls share one replacement while deletion of the lost sandbox is pend
   assert.deepEqual(await intervals(), [["modal", "c1", 0, false, 10, 0], ["modal", "c2", 10, false, 30, 0]]);
 });
 
-test("a late probe cuts only the original call and leaves the replacement usable", async (t) => {
+test("a second call waits for the same late probe, and the replacement stays usable", async (t) => {
   const { call, release, events, hooks } = await running(t);
   const probe = gate();
   const missing = hooks.attach;
   hooks.attach = async (id) => { await probe.wait(); return missing(id); };
-  const slow = call();
+  const first = call();
   await probe.entered;
   hooks.attach = missing;
-  const fast = await call();
-  assert.equal(fast.error.code, "gone");
-  assert.equal((await call()).ok, true);
+  let answered = false;
+  const second = call().finally(() => { answered = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(answered, false, "nothing is known about the computer until the probe answers");
   probe.resume();
-  assert.deepEqual(await slow, fast);
+  assert.deepEqual((await Promise.all([first, second])).map((r) => r.error?.code), ["gone", "gone"]);
+  assert.equal((await call()).ok, true);
   assert.equal((await call()).ok, true);
   await release();
-  assert.deepEqual(events, [...cut, ...cut, ...retired, ...retry, ...ready, served, served, ...ended]);
+  // One probe for both calls, and the lost computer is deleted once.
+  assert.deepEqual(events, [...cut, ...retired, ...retry, ...ready, served, served, ...ended]);
 });
 
 test("a failed start leaves the one replacement and its request available", async (t) => {

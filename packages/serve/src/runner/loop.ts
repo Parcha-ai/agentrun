@@ -17,7 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { type CallStartData, KINDS, type TurnRecordData } from "./journal-kinds.js";
+import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
 import type { Staged } from "../store/store.js";
@@ -49,7 +49,7 @@ export function closeRace(closing: Promise<unknown>) {
 export const STOP_SETTLE_MS = 30_000;
 
 /** Bound the stop or question cut already underway. Its caller clears the timer as soon as the race settles. */
-export function settleRace(settling: Promise<boolean>, settleMs: number) {
+export function settleRace<T>(settling: Promise<T>, settleMs: number) {
   let timer!: NodeJS.Timeout;
   const race = Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
   return { race, timer };
@@ -235,6 +235,14 @@ export const writesEntry = (kind: string, test: (data: Record<string, unknown>) 
   firstMatch(batches, (write) => write.type === "entry" && write.value.kind === kind && test((write.value.data ?? {}) as Record<string, unknown>));
 /** Where `batches` write the submission with request id `requestId`. */
 export const writesSubmission = (requestId: string): Match => (batches) => firstMatch(batches, (write) => write.type === "submission" && write.value.requestId === requestId);
+/** Where `batches` place the submission with request id `requestId` in the conversation, so the model's next request holds
+ *  it: the entry it becomes, never the write that queues it, since a stop takes a queued one back unread. With `there()` it
+ *  was placed before this was asked, by an earlier claim's queue, and the next entry of any kind stands for it. */
+export const placesSubmission = (requestId: string, there: () => boolean): Match => (batches) => {
+  if (there()) return firstMatch(batches, (write) => write.type === "entry");
+  const placed = batches.flat().flatMap((write) => (write.type === "submission" && write.value.requestId === requestId ? [(write.value as { entry?: unknown }).entry] : [])).find((entry) => entry !== undefined);
+  return placed === undefined ? undefined : firstMatch(batches, (write) => write.type === "entry" && write.value.id === placed);
+};
 /** The first write of `batches` that `test` takes: its batch's index and its record's id. */
 function firstMatch(batches: readonly (readonly StorageWrite[])[], test: (write: StorageWrite) => boolean): Matched | undefined {
   for (const [index, batch] of batches.entries()) {
@@ -421,7 +429,7 @@ export async function entriesOf(journal: Journal, conversationId: ConversationId
 }
 
 /** The entries of the run's agent conversations, in log order: its root's and each one a task of the run owns (a
- *  subagent's: runner/subagent.ts), never the loop's own session records. What a run's end reads its metrics and cost
+ *  subagent's: runner/subagent.ts) or a CLI harness started itself (KINDS.child), never the loop's own session records. What a run's end reads its metrics and cost
  *  from, so a child's requests count as the run's. */
 export async function agentEntriesOf(journal: Journal, context: Context): Promise<EntryRecord[]> {
   const ids: ConversationId[] = [];
@@ -432,7 +440,13 @@ export async function agentEntriesOf(journal: Journal, context: Context): Promis
     cursor = page.next;
   }
   const out: EntryRecord[] = [];
-  for (const id of ids) out.push(...(await entriesOf(journal, id, context)));
+  for (const id of ids) {
+    const entries = await entriesOf(journal, id, context);
+    out.push(...entries);
+    if (Number(id) !== Number(ROOT_CONVERSATION_ID)) continue;
+    const children = new Set(entries.flatMap((entry) => (entry.kind === KINDS.child ? [(entry.data as unknown as ChildData).conversation] : [])));
+    for (const child of children) out.push(...(await entriesOf(journal, child as unknown as ConversationId, context)));
+  }
   return out.sort((a, b) => Number(a.id) - Number(b.id));
 }
 

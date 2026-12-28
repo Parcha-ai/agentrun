@@ -10,6 +10,91 @@ export type Agent = {
   runs: {
     count: number;
     live: number;
+    asks?: number;
+    waiting?: number;
+    working?: number;
+    queued?: number;
+    last_at?: string | null;
+    top?: {
+      run_id: Id;
+      title: string;
+      status: RunStatus;
+      pending: {
+        kind: "question";
+        question: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at: string;
+        expires_at?: string;
+      } | {
+        kind: "approval";
+        id: string;
+        tool: string;
+        call_id: string;
+        args_preview: string;
+        summary?: string;
+        asks_because?: string;
+        child?: string;
+        requested_at: string;
+        price?: number | "not metered" | "priced by usage";
+        destructive?: true;
+      } | {
+        kind: "budget";
+        limit?: "user" | "guard";
+        cap_usd: number;
+        spent_usd?: number;
+        held_usd?: number;
+        needs_usd?: number;
+        least_cap_usd?: number;
+        suggested_cap_usd?: number;
+        allowance?: {
+          provider: string | null;
+          allowance_left_usd: number | null;
+          pool_left_usd: number;
+        };
+        said: string;
+        at: string;
+        node?: string | null;
+      } | {
+        kind: "browser";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "computer";
+        computer: "desktop" | "phone";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "stopped";
+        reason?: string;
+        message?: string;
+        plan_limit?: {
+          limit?: string;
+          status: "allowed" | "allowed_warning" | "rejected";
+          used_percent?: number;
+          resets_at?: string;
+        };
+      } | {
+        kind: "model_key_spent";
+        said: string;
+        at: string;
+      } | null;
+    } | null;
   };
   region: string;
   home_etag: string;
@@ -265,6 +350,9 @@ export type DefinitionInput = {
     calendar_events?: {
       permission?: "allow" | "ask" | "deny";
     };
+    wake?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -358,6 +446,8 @@ export type SecretMeta = {
   changed_at: string | null;
 };
 
+export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+
 export type InputIssue = {
   field: string;
   reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
@@ -436,6 +526,19 @@ export type RunSummary = {
   ended_at: Timestamp | null;
   cost: Cost;
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -593,6 +696,19 @@ export type RunSummary = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    first_question?: string;
+    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -603,6 +719,7 @@ export type RunSummary = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
@@ -638,6 +755,18 @@ export type RunSummary = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -663,8 +792,6 @@ export type RunSummary = {
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
-
-export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
 
 export type RunState = "working" | "waiting" | "idle";
 
@@ -735,7 +862,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
     model?: string;
     spec?: true;
     provider?: string;
@@ -934,11 +1061,44 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  web_ranking?: {
+    enabled: false;
+    reason: "host_login";
+    message: string;
+  };
+  model_payer?: {
+    now: "host_login" | "model_key";
+    moved?: {
+      after_turn: string;
+      message_id: string;
+      at: string;
+    };
+  };
+  plan_limit?: {
+    limit?: string;
+    status: "allowed" | "allowed_warning" | "rejected";
+    used_percent?: number;
+    resets_at?: string;
+  };
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
+  on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   waiting?: {
     for: "runner";
     ahead: number;
@@ -949,6 +1109,12 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  after_message_id?: string | null;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message: string;
+    at: string | null;
+  };
   refused_messages?: Array<{
     message_id: string;
     reason: string;
@@ -1022,6 +1188,17 @@ export type Run = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -1032,6 +1209,7 @@ export type Run = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
@@ -1067,6 +1245,18 @@ export type Run = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1281,6 +1471,7 @@ export type RunCreateInline = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1343,6 +1534,9 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  file_ids?: Array<Id>;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
   question_asked_at?: string;
   follow_up_after?: string;
   resolve_only?: true;
@@ -1350,6 +1544,14 @@ export type MessageCreate = {
   said?: string;
   learn?: boolean;
   model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude" | "chatgpt";
+    connection_id: string;
+    generation: number;
+  };
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1359,6 +1561,44 @@ export type MessageCreate = {
   };
   onepassword_token?: string;
   keys?: Record<string, string>;
+  answers?: never;
+};
+
+export type QuestionAnswerCreate = {
+  answers: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  file_ids?: Array<Id>;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
+  question_asked_at: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "answer";
+  learn?: boolean;
+  model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude" | "chatgpt";
+    connection_id: string;
+    generation: number;
+  };
+  mcp_auth?: Record<string, {
+    headers: Record<string, string>;
+  } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
+  onepassword_token?: string;
+  keys?: Record<string, string>;
+  said?: never;
+  content?: never;
 };
 
 export type MessageResult = {
@@ -1368,6 +1608,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  max_cost_usd?: number;
 };
 
 export type RunCreate = {
@@ -1414,6 +1655,7 @@ export type RunCreate = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1524,8 +1766,55 @@ export type TimelineRow = {
   session?: string;
   path?: string;
   usage?: TimelineUsage;
+  answers?: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  questions?: Array<{
+    question: string;
+    multiSelect: boolean;
+    header?: string;
+    options?: Array<{
+      label: string;
+      description?: string;
+      preview?: string;
+      left_out?: Array<"description" | "preview">;
+    }>;
+  }>;
+  first?: number;
+  of?: number;
+  sandbox?: {
+    policy_version: "sandbox/1";
+    surface: "runner" | "computer" | "tool";
+    phase: "claim" | "attach" | "before_dispatch" | "replay" | "response";
+    layer: "runner" | "computer" | "tool_gate";
+    managed_by: "server" | "vendor" | "unknown";
+    evidence: "spec" | "provider_readback" | "launch" | "decision" | "observation";
+    requested?: "none" | "allow" | "open" | "unknown";
+    selected?: "none" | "allow" | "open" | "unknown";
+    enforced?: "none" | "allow" | "open" | "unknown";
+    process?: "child" | "unknown";
+    user?: "separate" | "shared" | "unknown";
+    filesystem?: "run_folder" | "run_folder_and_computer_images";
+    shell?: "none" | "computer" | "local";
+    bash_policy?: "read-only" | "unset" | "unknown";
+    command_credentials?: "configured" | "withheld" | "unset";
+    serverless_network?: "deny_requested" | "unknown";
+    reason?: "gate_denied" | "approval_denied" | "network_required" | "computer_denied" | "network_disabled" | "reported_denial" | "outcome_unknown";
+    dispatch?: "not_sent" | "unknown";
+    next?: "request_scoped_access" | "reconcile";
+    provider?: string;
+    operation_id?: string;
+    expires_at?: string | null;
+  };
   paused?: true;
   refused?: true;
+  interrupted?: true;
+  reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
+  turn_error?: true;
+  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -1803,6 +2092,14 @@ export type Capabilities = {
     condition?: string;
     limit?: string;
   };
+  sandbox?: {
+    reporting: boolean;
+    policy_version?: "sandbox/1";
+    evidence: "no_claimants" | "runner_presence" | "unknown";
+    expires_at?: string;
+    user?: "separate" | "shared" | "unknown";
+    script_jail?: "required" | "off" | "unknown";
+  };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
   switches: Record<string, {
@@ -1838,6 +2135,8 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    files?: boolean;
+    durable_after_message?: boolean;
     durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;
@@ -1881,14 +2180,18 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
   message_check?: boolean;
   run_onepassword?: boolean;
+  empty_run_secrets?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
+  model_login_move?: boolean;
+  model_login_generation?: boolean;
   model_login_providers?: Array<"claude" | "chatgpt">;
   model_login_store?: boolean;
   operator_system?: boolean;
@@ -1940,6 +2243,8 @@ export type Features = {
     server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
+  sealed_computer_calls?: boolean;
+  push_devices?: boolean;
   webhooks?: {
     routes: boolean;
     events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
@@ -3235,6 +3540,7 @@ export type StartCliLearningRunResponse = {
 export type CallHeldComputerBody = {
   method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
   params?: Record<string, unknown>;
+  sealed_as?: string;
 };
 export type CallHeldComputerResponse = {
   ok: true;
@@ -5758,6 +6064,12 @@ export type ReceiveHookComposioResponse = {
   }>;
 };
 
+/** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+export type RegisterPushDeviceBody = {
+  platform: "ios" | "android";
+  token: string;
+};
+
 /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
 export type RestoreSuggestionResponse = {
   id: string;
@@ -6284,6 +6596,8 @@ export type TurnOnClaudeLoginResponse = {
   };
 };
 
+/** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
+
 /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */
 export type DeleteMcpServerResponse = {
   deleted: true;
@@ -6753,6 +7067,7 @@ export type CancelRunResponse = CancelResult;
 export type CallRunComputerBody = {
   method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
   params?: Record<string, unknown>;
+  sealed_as?: string;
 };
 export type CallRunComputerResponse = {
   ok: true;
@@ -7121,7 +7436,7 @@ export interface ListAllRunsParams {
 export type ListAllRunsResponse = RunList;
 
 /** Send the run a message (POST /runs/{run_id}/messages). */
-export type SendMessageBody = MessageCreate;
+export type SendMessageBody = MessageCreate | QuestionAnswerCreate;
 export interface SendMessageParams {
   "Idempotency-Key"?: string;
 }
@@ -7139,6 +7454,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  after_message_id?: string | null;
   ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
@@ -7324,6 +7640,7 @@ export type GetRunUsageResponse = {
     unmetered_requests?: number;
     stopped_requests?: number;
     stopped_usd?: number;
+    stopped_cached_tokens?: number;
     not_metered_calls?: number;
     resource?: "vcpu" | "memory" | "gpu" | "disk";
     gpu_type?: string | null;
@@ -7367,6 +7684,7 @@ export type GetRunUsageResponse = {
     ended_at: string | null;
     kept: boolean;
     booked_seconds: number;
+    connected_at?: string | null;
     attempt: number | null;
     billable: boolean;
   }> | null;
@@ -8342,6 +8660,9 @@ export type PutToolSettingsBody = {
   calendar_events?: {
     permission?: "allow" | "ask" | "deny";
   };
+  wake?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -8690,11 +9011,23 @@ export type CreateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -8952,11 +9285,23 @@ export type GetTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9157,11 +9502,23 @@ export type ListTriggersResponse = {
       input: {
         content: string;
       };
+      wake?: {
+        by: "run";
+        reason: string;
+        until?: string;
+      };
     };
     catchup_window_s: number;
     max_active_runs: number | null;
     failures_in_a_row: number;
     disabled: {
+      at: string;
+      reason: "wake_rests";
+      detail: string;
+    } | {
+      at: string;
+      reason: "turned_off_by_person";
+    } | {
       at: string;
       reason: "auto_paused";
     } | {
@@ -9218,6 +9575,7 @@ export type ListTriggersResponse = {
 /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
 export type ReleaseTriggerFiringBody = {
   error: string;
+  reason?: "failed" | "cancelled";
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
@@ -9549,11 +9907,23 @@ export type UpdateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9965,6 +10335,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  registerPushDevice: {"method":"PUT","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeApiKey: {"method":"DELETE","path":"/settings/api-keys/{api_key_id}","pathParams":["api_key_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   rotateComposioSecret: {"method":"POST","path":"/settings/mcp-servers/{name}/composio/rotate-secret","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9987,6 +10358,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   testWorkspaceArchil: {"method":"POST","path":"/workspace/archil/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOffClaudeLogin: {"method":"DELETE","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOnClaudeLogin: {"method":"PUT","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  unregisterPushDevice: {"method":"DELETE","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   deleteMcpServer: {"method":"DELETE","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getMcpServer: {"method":"GET","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServers: {"method":"GET","path":"/settings/mcp-servers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10374,6 +10746,8 @@ export function resources(call: Call) {
       putWorkspaceArchil: (body: PutWorkspaceArchilBody, options?: RequestOptions): Promise<PutWorkspaceArchilResponse> => call("putWorkspaceArchil", [], body, undefined, options),
       /** Fire a Composio trigger: a request it checks, no token (POST /hooks/composio/{hook}). */
       receiveHookComposio: (hook: string, body: RawBody, options?: BodyOptions): Promise<ReceiveHookComposioResponse> => call("receiveHook_composio", [hook], body, undefined, options),
+      /** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+      registerPushDevice: (deviceId: string, body: RegisterPushDeviceBody, options?: RequestOptions): Promise<void> => call("registerPushDevice", [deviceId], body, undefined, options),
       /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
       restoreSuggestion: (suggestionId: string, options?: RequestOptions): Promise<RestoreSuggestionResponse> => call("restoreSuggestion", [suggestionId], undefined, undefined, options),
       /** Revoke an API key; it opens nothing from now on (DELETE /settings/api-keys/{api_key_id}). */
@@ -10416,6 +10790,8 @@ export function resources(call: Call) {
       turnOffClaudeLogin: (options?: RequestOptions): Promise<TurnOffClaudeLoginResponse> => call("turnOffClaudeLogin", [], undefined, undefined, options),
       /** Turn on Claude Code's login on this machine for claude-agent's runs (PUT /settings/claude-login). */
       turnOnClaudeLogin: (body: TurnOnClaudeLoginBody, options?: RequestOptions): Promise<TurnOnClaudeLoginResponse> => call("turnOnClaudeLogin", [], body, undefined, options),
+      /** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
+      unregisterPushDevice: (deviceId: string, options?: RequestOptions): Promise<void> => call("unregisterPushDevice", [deviceId], undefined, undefined, options),
     },
     mcpServers: {
       /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */

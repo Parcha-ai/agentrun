@@ -31,8 +31,13 @@ export function createClaimPhase(live: {
   const parkedCalls = new Set<string>();
 
   /** Resolved once the claim's Harness is open and its root known: a command's check reads the journal through it. */
-  let opened: () => void = () => {};
-  const ready = new Promise<void>((resolve) => (opened = resolve));
+  let isOpen = false;
+  let open: () => void = () => {};
+  const ready = new Promise<void>((resolve) => (open = resolve));
+  function opened(): void {
+    isOpen = true;
+    open();
+  }
 
   // A wait started before start() attached the loop's promise has no
   // settlement to observe. A later wait reads the attached promise.
@@ -139,6 +144,7 @@ export function createClaimPhase(live: {
     parking, siblingsSettled,
     get parkPending() { return parkPending; },
     ready, opened, readyOrOver, over, move,
+    get isOpen() { return isOpen; },
     get reflecting() { return reflecting; },
   };
 }

@@ -77,11 +77,13 @@ export interface DurableEnvOptions {
    */
   mcpOutputTokens?: number;
   /**
-   * The model's context window, in tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`): with it the CLI compacts before the
-   * window is full. Without it, on a 200K model, the pinned CLI waits for the API's "prompt is too long", which never
-   * comes where a turn's results are held to what the window has left.
+   * The model's context window, in tokens: with it, or CLAUDE_WINDOW where that is smaller, the CLI compacts before the
+   * window is full (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`). Without it, on a 200K model, the pinned CLI waits for the API's
+   * "prompt is too long", which never comes where a turn's results are held to what the window has left.
    */
   contextWindow?: number;
+  /** The session has the CLI's own sub-agents: its limits for them, and its background tasks on, which they run as. */
+  subagents?: { maxThreads: number; maxDepth: number };
   /**
    * The app's own variables (`sandbox({ env })`, checked there and again at
    * spawn): added under everything above, so none can replace the model
@@ -99,6 +101,10 @@ export interface DurableEnvOptions {
  * git commands when it builds the prompt. */
 /** Where the pinned CLI cuts an MCP tool's description by default. */
 export const MCP_DESCRIPTION_CUT = 2048;
+
+/** The window the pinned CLI compacts in by itself on a model of a million tokens. It is told so all the same: once a
+ *  summary had nothing to summarise yet, the CLI goes on to the model's whole window. */
+export const CLAUDE_WINDOW = 400_000;
 
 /** Validate at runner setup and again at the CLI boundary. Only pass a canonical
  *  origin to the CLI, with a numeric loopback address and no user info. */
@@ -167,7 +173,9 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
     BUN_ENABLE_CRASH_REPORTING: '0',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+    ...(options.subagents
+      ? { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(options.subagents.maxThreads), CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: String(options.subagents.maxDepth) }
+      : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }),
     CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND: '1',
     CLAUDE_CODE_DISABLE_MCP_TASKS: '1',
     CLAUDE_CODE_DISABLE_CRON: '1',
@@ -181,7 +189,7 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   if (options.toolDescriptionMax !== undefined && options.toolDescriptionMax > MCP_DESCRIPTION_CUT) env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = String(options.toolDescriptionMax);
   if (options.streamIdleMs !== undefined) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.max(1, Math.floor(options.streamIdleMs)));
   if (options.mcpOutputTokens !== undefined) env.MAX_MCP_OUTPUT_TOKENS = String(Math.max(1, Math.floor(options.mcpOutputTokens)));
-  if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
+  if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(Math.min(options.contextWindow, CLAUDE_WINDOW))));
   // A run's cap may have to hold a request's whole output before it is sent: at the CLI's own 128K for this model, a small
   // balance could not start a run. Held at 32K, unless the app sets its own.
   if (/\bclaude-opus-5[.-]6\b/.test(model)) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ??= '32000';

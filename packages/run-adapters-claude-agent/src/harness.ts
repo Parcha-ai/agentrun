@@ -6,8 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
-import type { ResultBudget } from '@parcha/agentrun-kernel/process';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
+import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
   askGate,
@@ -23,6 +23,8 @@ import {
   openTurn,
   placeSubmissions,
   type ProviderTool,
+  hostNoteEntry,
+  hostNoteText,
   recoveryNote,
   restartEvent,
   replayBy,
@@ -33,14 +35,15 @@ import {
   waitForSubmissions,
 } from './host/process.js';
 import { durableEnv, nativeModelId } from './env.js';
-import { type ClaudeAgentLogin, type ClaudeLoginToken, LOGIN_TOKEN_REFUSED, loginBooking, loginByToken, loginEnv } from './login.js';
-import type { ModelPort } from '@parcha/agentrun-kernel';
+import { type ClaudeAgentLogin, type ClaudeLoginToken, LOGIN_TOKEN_REFUSED, loginBooking, loginByToken, loginEnv, planLimitSaid, planRefusalOf } from './login.js';
+import type { ModelPort, PlanLimit } from '@parcha/agentrun-kernel';
 import { uuidFrom } from './ids.js';
 import { MessageQueue } from './inbox.js';
 import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
-import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
-import { JournalSessionStore, type BarrierTimers } from './store.js';
+import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from './children.js';
+import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
+import { JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
@@ -100,9 +103,11 @@ type UserMessage = import('@anthropic-ai/claude-agent-sdk').SDKUserMessage;
  */
 type CliUserMessage = UserMessage & { client_composed: true };
 
-/** `text` as the user message the CLI is handed (CliUserMessage): delivered as written, under `uuid`. */
-function cliUserMessage(text: string, uuid: string, priority?: 'next' | 'later'): CliUserMessage {
-  return { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid: uuid as UserMessage['uuid'], client_composed: true, ...(priority ? { priority } : {}) };
+/** `text` as the user message the CLI is handed (CliUserMessage): delivered as written, under `uuid`, after the host's
+ *  `notes`, each a block of its own. */
+function cliUserMessage(text: string, uuid: string, priority?: 'next' | 'later', notes: readonly string[] = []): CliUserMessage {
+  const content = notes.length ? [...notes.map(hostNoteText), text].map((said) => ({ type: 'text' as const, text: said })) : text;
+  return { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid: uuid as UserMessage['uuid'], client_composed: true, ...(priority ? { priority } : {}) };
 }
 
 /** The VM's network, as `sandbox({ network })` says it (durable-harness's `SandboxNetwork`). */
@@ -152,6 +157,8 @@ export interface ClaudeDriveFiles {
 export type ClaudeBuiltins = boolean | readonly string[] | { readonly type: 'preset'; readonly preset: 'claude_code' };
 
 export interface ClaudeCodeHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /**
    * The session's attachment. It must return a machine branded by the session
    * factory. A missing attachment or unbranded machine fails the drive with
@@ -171,9 +178,15 @@ export interface ClaudeCodeHarnessOptions {
   /** The cap's cut of the turn's last answer request (ModelTicket.capCut), when the run's cap limited its output: read at
    *  a turn whose final answer is still cut, so its end says the cap cut it, never the model. */
   capCut?: () => CapCut | undefined;
+  /** Whether the host refused the conversation's last request because the run rests (its cap, a park, a stop): a summary
+   *  that failed so is none of the provider's, and the run's own words tell why it rests. */
+  rests?: () => boolean;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
+  /** The turn budgets of its sub-agents, which its model proxy opens (ModelProxyOptions.childTurns). Absent: each of a
+   *  sub-agent's results is held to its share of the window alone. */
+  childTurns?: ChildTurns;
   /**
    * Claude Code's own tools, in the VM, on `/workspace`. Default false
    * (tool-less: `tools` are the CLI's only tools). `true`: the pinned
@@ -235,6 +248,8 @@ export interface ClaudeCodeHarnessOptions {
   streamIdleMs?: number;
   /** The model's context window, in tokens: the CLI compacts before it is full (durableEnv's `contextWindow`). */
   contextWindow?: number;
+  /** The CLI's own sub-agents (children.ts), within its own limits. Default none: the model is offered no tool for them. */
+  subagents?: HarnessSubagents;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
   /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
@@ -326,8 +341,11 @@ export function dateLine(now: Date, zone = 'UTC'): string {
 const dayOf = (now: Date, zone = 'UTC') =>
   `${new Intl.DateTimeFormat('en-GB', { timeZone: zone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now).replace(',', '')} (${zone})`;
 
+/** What answers a call of a sub-agent that was stopped before the call ran. */
+const STOPPED_FIRST = 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.';
+
 /** The effect a user message that told its model the day is recorded under (`date:<message uuid>`, input `{ day }`). */
-const DATE_EFFECT = 'date';
+export const DATE_EFFECT = 'date';
 
 /** The default model. */
 export const DEFAULT_MODEL = 'claude-sonnet-5-5';
@@ -347,6 +365,9 @@ export const SKILLS_NOTE = `The Skill tool is also yours: it loads one of this a
 
 /** `TOOLS_NOTE` for a session with no tools at all (built-ins off, no `tools`). */
 export const NO_TOOLS_NOTE = 'You have no tools in this session: no shell, file, search or web tools. Answer from the conversation.';
+
+/** What follows the tools note when the session has sub-agents, for the same reason as the skills' one. */
+export const SUBAGENTS_NOTE = 'You also have Agent, SendMessage and TaskStop, for sub-agents of your own. Each has the same app tools as you.';
 
 /** Instructions for enabled built-ins about the session workspace at `/workspace`. */
 export const DRIVE_NOTE =
@@ -383,10 +404,12 @@ export const CLAUDE_BUILTINS_OFF = [
   'AskUserQuestion',
   'EnterPlanMode',
   'ExitPlanMode',
-  // Subagents (the `claude_code` preset): their sidechains' resume across VMs is not proven yet (§11.4 R7).
+  // Sub-agents, unless the session has them (`subagents`: children.ts). `Task` is the older name of `Agent`, and turns it off too.
   'Task',
   'Agent',
 ];
+/** The built-ins a session has off: by default, with sub-agents all but their tools (children.ts); and each one `named`. */
+export const builtinsOff = (subagents: boolean, named: readonly string[] = []): string[] => [...CLAUDE_BUILTINS_OFF.filter((name) => !(subagents && (AGENT_TOOLS_WERE.includes(name) || AGENT_TOOLS.includes(name)))), ...named];
 
 /**
  * `builtins: true`: the pinned allowlist, the tools Claude Code 2.1.296 has
@@ -579,6 +602,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       // its stream (loginBooking), which also reports each answer to the turn budget, as a model proxy does.
       const login = options.login;
       const booking = login ? loginBooking(login.models, model, (error) => ctx.halt?.(error), options.resultBudget?.turn) : undefined;
+      let childRecorded: ((id: string) => Promise<void>) | undefined;
       const handler = login ? undefined : gatewayHandler({
         routes: CLAUDE_ROUTES,
         models: { model, ...(smallModel ? { smallModel } : {}) },
@@ -588,6 +612,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         target: options.gatewayUrl ?? gatewayUrl(),
         // A refused key fails the turn at the provider's first 401, in the words the CLI would end on after its retries.
         onKeyRefused: (detail) => ctx.halt?.(new Error(`Failed to authenticate. API Error: 401${detail ? ` ${detail}` : ''}`)),
+        childRecorded: async (id) => childRecorded?.(id),
         // Without the app's own log, the handler's default: a refused model call is a warning in the Function's logs, not silence.
         ...(options.log ? { log: (message: string, fields?: Record<string, unknown>) => log(`claude-agent gateway: ${message}`, fields) } : {}),
       });
@@ -612,6 +637,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
+        // The CLI's summaries of its conversation that failed since one worked.
+        let failedSummaries = 0;
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -652,27 +679,69 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // A call a tool makes inside its own (tools_call, codemode) has the id `<tool_use id>/<key>`: no line of the
         // transcript names it, so it waits on the line that made the call it runs inside.
         const logged = (callId: string) => store.barrier(callId.split('/')[0]!, barrierMs);
-        const gated = gate ? async (call: GateCall) => (await logged(call.callId), gate(call)) : undefined;
-        /** The WebSearch calls the gate held and a person let run that no search has taken up yet (releasedSearches, read
-         *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
-        const released: { callId: string; key: string }[] = [];
-        const bridge = toolBridge(ctx, tools, {
-          ...(gated ? { gate: gated } : {}),
-          // Each result held to the session model's share of its window, when the adapter passed it.
-          ...(options.resultBudget ? { budget: options.resultBudget } : {}),
-          // A `never` tool runs only once the assistant entry that asked for it is in the log.
-          beforeNever: ({ callId }) => logged(callId),
-        });
-        // The built-ins: each call an intent before it runs, its outcome after (the hooks below).
-        const builtins = new BuiltinCalls(ctx, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs), live: true });
+        /** What the calls of one conversation run through: the main one's, or a sub-agent's (`id`), whose gate calls and live
+         *  events say it is its, and which waits on no other's call. */
+        const talkOf = (id?: string) => {
+          const own: DriveContext = id === undefined ? ctx : Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
+          // A sub-agent's are held to its run with no gate of the host's too.
+          const gated = gate || id !== undefined
+            ? async (call: GateCall): Promise<GateAnswer> => {
+                await logged(call.callId);
+                // A sub-agent's call can come once the turn was stopped, while the CLI ends: nobody is asked about it.
+                if (id !== undefined) ctx.signal.throwIfAborted();
+                if (id === undefined) return gate!(call);
+                // Stopped while the call waited for its turn, or while the gate looked at it.
+                const run: string | undefined = children?.cameIn(id, call.callId);
+                const stopped = () => run !== undefined && run !== children?.running(id);
+                const refused: GateAnswer = { deny: STOPPED_FIRST };
+                if (stopped()) return refused;
+                const answer = gate ? await gate({ ...call, conversation: id }) : 'allow';
+                return answer === 'allow' && stopped() ? refused : answer;
+              }
+            : undefined;
+          // What a sub-agent reads is its own context's: no part of the main turn's budget, but of its own (ChildTurns).
+          const { turn: _turn, ...bound } = options.resultBudget ?? {};
+          return {
+            gated,
+            bridge: toolBridge(own, id === undefined ? tools : options.subagents!.tools(id), {
+              ...(gated ? { gate: gated } : {}),
+              // Each result held to the session model's share of its window, when the adapter passed it.
+              ...(options.resultBudget ? { budget: id === undefined ? options.resultBudget : bound } : {}),
+              ...(id !== undefined && options.childTurns ? { turnNow: () => options.childTurns!.get(id) } : {}),
+              // A `never` tool runs only once the assistant entry that asked for it is in the log.
+              beforeNever: ({ callId }) => logged(callId),
+            }),
+            // The built-ins: each call an intent before it runs, its outcome after (the hooks below).
+            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs), live: true }),
+            /** The WebSearch calls the gate held and a person let run that no search has taken up yet (releasedSearches, read
+             *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
+            released: [] as { callId: string; key: string }[],
+            before: (callId: string, name: string) => (id === undefined ? transcript.beforeCall(callId, name) : Promise.resolve()),
+          };
+        };
+        type Talk = ReturnType<typeof talkOf>;
+        const main = talkOf();
+        const { bridge, gated } = main;
+        options.childTurns?.clear();
+        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, ended: (id) => options.childTurns?.end(id) }) : undefined;
+        childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
         const bridged = (name: string) => name.startsWith(`mcp__${MCP_SERVER}__`);
-        const byName = new Map(bridge.tools.map((t) => [t.name, t]));
-        const server = await toolServer(MCP_SERVER, bridge.tools, async (name, args, callId) => {
-          const t = byName.get(name)!;
-          if (typeof callId !== 'string') return errorResult(`${t.name} was not run: the call carries no tool_use id`);
-          await transcript.beforeCall(callId, t.name);
+        const server = await toolServer(MCP_SERVER, bridge.tools, async (name, args, callId, cancelled) => {
+          if (typeof callId !== 'string') return errorResult(`${name} was not run: the call carries no tool_use id`);
+          // The CLI no longer waits for this answer: the call runs and is booked as ever, and the host is told its model lacks it.
+          const lost = () => ctx.live({ type: 'answer_lost', callId });
+          if (cancelled.aborted) lost();
+          else cancelled.addEventListener('abort', lost, { once: true });
+          let who: Talk;
+          try {
+            who = (await children?.caller(callId)) ?? main;
+          } catch (err) {
+            return errorResult(`${name} was not run: ${(err as Error).message}`);
+          }
+          const t = who.bridge.get(name)!;
+          await who.before(callId, t.name);
           const running = t.call(args, callId);
           calls.add(running);
           try {
@@ -727,7 +796,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               hooks: [
                 async (hook) => {
                   try {
-                    if (hook.hook_event_name !== 'PreToolUse' || bridged(hook.tool_name)) return {};
+                    if (hook.hook_event_name !== 'PreToolUse') return {};
+                    const who = (await children?.join(hook.tool_use_id, hook.agent_id)) ?? main;
+                    if (bridged(hook.tool_name)) return {};
+                    if (children?.stopped(hook.tool_use_id)) return deny('the sub-agent that made this call was stopped');
+                    if (children && AGENT_TOOLS.includes(hook.tool_name)) {
+                      const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
+                      const to = refused || hook.tool_name !== 'SendMessage' ? undefined : children.named(String((hook.tool_input as { to?: unknown }).to));
+                      if (to !== undefined) machine.message?.(to);
+                      return refused ? deny(refused) : allow();
+                    }
                     // A skill only loads text into the conversation: one of the session's own, by its plugin-qualified
                     // name or by its bare one, which is rewritten to the qualified one so the record names what loaded.
                     // A bare name the CLI keeps for itself (a command or bundled skill) is never mapped to the session's.
@@ -750,11 +828,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     // run parks), each read at this call, so a setting changed mid-run reaches the next search. The model's
                     // search again of one the gate held and a person let run is asked under the held call's id, which their
                     // answer covers: no second card, and a deny set since still refuses it.
-                    if (webSearch && hook.tool_name === WEB_SEARCH && gated && !ctx.isMemoized(toolKey(hook.tool_use_id))) {
-                      const at = released.findIndex((one) => one.key === searchKey(hook.tool_input));
-                      const callId = at >= 0 ? released.splice(at, 1)[0]!.callId : hook.tool_use_id;
+                    if (webSearch && hook.tool_name === WEB_SEARCH && who.gated && !ctx.isMemoized(toolKey(hook.tool_use_id))) {
+                      const at = who.released.findIndex((one) => one.key === searchKey(hook.tool_input));
+                      const callId = at >= 0 ? who.released.splice(at, 1)[0]!.callId : hook.tool_use_id;
                       const replayed = ctx.state().effects.has(toolKey(hook.tool_use_id));
-                      const refused = await askGate(gated, { callId, tool: hook.tool_name, args: (hook.tool_input ?? {}) as Record<string, unknown>, ...(replayed ? { replayed: true as const } : {}) }, ctx.signal);
+                      const refused = await askGate(who.gated, { callId, tool: hook.tool_name, args: (hook.tool_input ?? {}) as Record<string, unknown>, ...(replayed ? { replayed: true as const } : {}) }, ctx.signal);
                       if (refused) return deny(refused.deny);
                     }
                     let updated: Record<string, unknown> | undefined;
@@ -776,8 +854,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                         updated = { ...bash, timeout };
                       }
                     }
-                    await transcript.beforeCall(hook.tool_use_id, hook.tool_name);
-                    const start = await builtins.begin({ callId: hook.tool_use_id, name: hook.tool_name, input: updated ?? hook.tool_input });
+                    await who.before(hook.tool_use_id, hook.tool_name);
+                    const start = await who.builtins.begin({ callId: hook.tool_use_id, name: hook.tool_name, input: updated ?? hook.tool_input });
+                    if (start.run && children?.stopped(hook.tool_use_id)) {
+                      await who.builtins.end(hook.tool_use_id, { text: STOPPED_FIRST, isError: true });
+                      return deny(STOPPED_FIRST);
+                    }
                     if (start.run) return allow(updated);
                     // The log already has this call's outcome (it ran before a crash): never again.
                     return deny(`Not run again: this call already ran in this session. Its recorded result: ${start.result.text}`);
@@ -792,7 +874,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             {
               hooks: [
                 async (hook) => {
-                  if (hook.hook_event_name !== 'PostToolUse' || bridged(hook.tool_name)) return {};
+                  if (hook.hook_event_name !== 'PostToolUse' || bridged(hook.tool_name) || (children && AGENT_TOOLS.includes(hook.tool_name))) return {};
+                  const { builtins } = (await children?.caller(hook.tool_use_id)) ?? main;
                   const unflushed = await flushed(hook.tool_name);
                   const limit = clamped.get(hook.tool_use_id);
                   const timedOut = limit !== undefined && (hook.tool_response as { interrupted?: unknown } | undefined)?.interrupted === true;
@@ -810,7 +893,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             {
               hooks: [
                 async (hook) => {
-                  if (hook.hook_event_name !== 'PostToolUseFailure' || bridged(hook.tool_name)) return {};
+                  if (hook.hook_event_name !== 'PostToolUseFailure' || bridged(hook.tool_name) || (children && AGENT_TOOLS.includes(hook.tool_name))) return {};
+                  const { builtins } = (await children?.caller(hook.tool_use_id)) ?? main;
                   const unflushed = await flushed(hook.tool_name);
                   const limit = clamped.get(hook.tool_use_id);
                   const timedOut = limit !== undefined && /timed? ?out|timeout/i.test(hook.error);
@@ -845,21 +929,35 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A host tool's result within the host's bound reaches the model whole (each tool is listed with it, too).
           mcpOutputTokens: MCP_OUTPUT_TOKENS,
           ...(options.contextWindow ? { contextWindow: options.contextWindow } : {}),
+          ...(options.subagents ? { subagents: options.subagents } : {}),
         });
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
         const sdkEnv = { ...vmEnv, CLAUDE_CONFIG_DIR: configDir };
-        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH]), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill'));
+        const disallowed = [...builtinsOff(children !== undefined, options.disallowedTools), ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH])].filter((name) => !(skills && name === 'Skill'));
         const sessionId = uuidFrom(ctx.runId);
         // A host-tool call the transcript left dangling that never started (a park held it, or the process died before
         // its intent): it runs now, the host's gate first, and its result is in the transcript before the CLI resumes it.
         // One with an intent is left to the CLI's repair and the recovery note, as before; nothing ever runs one twice.
-        if (store.hasSession) await resumeDanglingCalls(ctx, bridge, store);
+        // Each sub-agent the last process was lost under next, in its own transcript, the same way.
+        const talks: { id?: string; talk: Talk }[] = [{ talk: main }, ...(children?.restored() ?? [])];
+        for (const { id, talk } of store.hasSession ? talks : []) {
+          await resumeDanglingCalls(ctx, talk.bridge, store, id);
+          if (children) await answerCutAgents(store, (callId) => children.interruptedBy(callId), id);
+        }
         // A WebSearch the gate held (an ask): put to it again, under its own id, before the CLI resumes. Then every release
         // the transcript holds that no search has taken up, this resume's and one a restart cut off before the search.
-        if (store.hasSession && webSearch && gated) {
-          await resumeDanglingSearches(ctx, store, gated);
-          released.push(...releasedSearches(store.lines()));
+        for (const { id, talk } of store.hasSession && webSearch ? talks : []) {
+          if (talk.gated) {
+            await resumeDanglingSearches(ctx, store, talk.gated, id);
+            talk.released.push(...releasedSearches(store.lines(id), id));
+          }
+          // One left was cut as it ran: the CLI answers it and never runs it again, so its row ends here.
+          for (const { callId, tool, args } of danglingSearches(store.lines(id), id)) {
+            const call = { name: tool, callId, ...(id === undefined ? {} : { conversation: id }) };
+            ctx.live({ type: 'tool_start', ...call, args, builtin: true });
+            ctx.live({ type: 'tool_end', ...call, isError: true, result: 'The search was interrupted.' });
+          }
         }
         // A turn a crash cut off: the harness's own account of it (which calls completed, which may have half-run) goes
         // in this drive's system prompt, not in a user message the model might answer back to the user. A resumed
@@ -867,7 +965,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // drive alone renders its own (`snapshot: false`, which records nothing: the next drive's is the recorded one).
         // A call whose result the transcript now holds (the CLI wrote it, or the resume above did) is told as there: a note
         // saying its output is not shown sends the model to run it again (a parked call, approved and run once, was).
-        const recovered = recoverySystemNote(ctx.state(), answeredCalls(store.lines()));
+        // Which sub-agents were cut is told beside it, or alone when the turn they were cut in is settled. Their calls are
+        // theirs: each finds its own in its conversation.
+        const theirs = new Set((children?.restored() ?? []).flatMap(({ id }) => store.lines(id).flatMap(toolUseIds)));
+        const cutNote = store.hasSession ? children?.note() : undefined;
+        const recovered = [recoverySystemNote(ctx.state(), answeredCalls(store.lines()), theirs), cutNote].filter(Boolean).join('\n\n');
         // The day this drive's system prompt names, while the CLI holds no record of the session: its first launch's
         // prompt is fresh, and the first launch with snapshot on records its own (a first launch that recovers records
         // nothing). Once a record exists a resume sends it, whatever day it names, and a recovery's own fresh prompt is
@@ -905,7 +1007,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // Built-ins on: the allowed ones (less those whose state the log does not carry), each let through by
           // the PreToolUse hook once its intent is in the log. Off: the bridged tools are the only ones. Either
           // way nothing is asked of a user, and nothing else is permitted.
-          ...(allowed !== undefined ? { tools: [...allowed, ...(skills ? ['Skill'] : []), ...(webSearch && !allowed.includes('WebSearch') ? ['WebSearch'] : []), ...(toolSearch && !allowed.includes(CLAUDE_TOOL_SEARCH) ? [CLAUDE_TOOL_SEARCH] : [])] } : {}),
+          ...(allowed !== undefined ? { tools: [...allowed, ...(children ? AGENT_TOOLS : []), ...(skills ? ['Skill'] : []), ...(webSearch && !allowed.includes('WebSearch') ? ['WebSearch'] : []), ...(toolSearch && !allowed.includes(CLAUDE_TOOL_SEARCH) ? [CLAUDE_TOOL_SEARCH] : [])] } : {}),
           // The session's skills, from its own plugin: listed to the model and loadable, and no other.
           ...(skills ? { plugins: [{ type: 'local' as const, path: skills.plugin }], skills: [...skills.names] } : {}),
           disallowedTools: disallowed,
@@ -928,10 +1030,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           sessionStore: store,
           sessionStoreFlush: 'eager',
           includePartialMessages: true,
+          ...(children ? { forwardSubagentText: true } : {}),
           systemPrompt: {
             type: 'preset',
             preset: 'claude_code',
-            append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
+            append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, children ? SUBAGENTS_NOTE : undefined, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
             snapshot: !recovered && options.systemSnapshot !== false,
           },
           ...(store.hasSession ? { resume: sessionId } : { sessionId }),
@@ -953,7 +1056,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         };
         const q = query({ prompt: input, options: queryOptions });
         const messages = q[Symbol.asyncIterator]();
+        // `summary` counts from the last answer's usage and local estimates: no request to a model.
+        const context = async () => q.getContextUsage({ detail: 'summary' });
+        if (options.attach) options.attach.context = context;
 
+        /** The host's notes this drive has sent: due until the transcript holds the message they went with. */
+        const noted = new Set<string>();
         const send = async (text: string, placed: Submission[], how: { synthetic?: string; priority?: 'next' | 'later'; covers?: string[] } = {}) => {
           // The drive's first message says, once, what the sandbox told it (a lost Drive).
           if (notes) {
@@ -966,6 +1074,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             // In the log before the submissions it carries are placed.
             store.message({ type: 'message', role: 'user', text, synthetic: how.synthetic });
             await store.flush();
+          }
+          // With a message that begins a turn, never one steered into it.
+          const words = how.priority ? [] : (options.hostNotes?.due() ?? []).filter((said) => !noted.has(said));
+          for (const said of words) {
+            noted.add(said);
+            store.message(hostNoteEntry(said));
           }
           // Place before send: a withdraw that wins never reaches the CLI.
           await placeSubmissions(ctx, placed);
@@ -982,20 +1096,25 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // day aside. Recorded under the message's uuid: the day counts as told once the transcript holds the message.
           const at = now();
           const day = dayOf(at, options.zone);
+          let cliText = text;
           if (!told(day)) {
-            if (day !== recordedDay) text = `${dateLine(at, options.zone)}\n\n${text}`;
-            await ctx.effect(`${DATE_EFFECT}:${uuid}`, { name: DATE_EFFECT, replay: 'safe', input: { day } }, async () => day);
+            const prefixed = day !== recordedDay;
+            if (prefixed) cliText = `${dateLine(at, options.zone)}\n\n${text}`;
+            await ctx.effect(`${DATE_EFFECT}:${uuid}`, { name: DATE_EFFECT, replay: 'safe', input: prefixed ? { day } : { day, prompt: true } }, async () => day);
           }
           // Once the transcript holds the message (its own user entry, or the `queued_command` attachment a steer becomes
           // when the CLI takes it at its next step), the host hears which submissions reached the model: a steer's record is
           // written there, after the tool call it was sent during, never when it was only queued.
           const carried = [...placed.map((p) => p.id), ...(how.covers ?? [])];
-          if (carried.length) void store.whenUser(uuid).then(() => ctx.live({ type: 'message_taken', ids: carried }));
+          // The log holds it by then: a stop drops a line that is only held, and the next turn resumes without it.
+          if (carried.length) void store.whenUser(uuid).then(() => store.flush()).then(() => ctx.live({ type: 'message_taken', ids: carried }), () => undefined);
+          if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
-          input.push(cliUserMessage(text, uuid, how.priority));
-          // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
+          machine.message?.();
+          input.push(cliUserMessage(cliText, uuid, how.priority, words));
+          // Its clients see the turn's user message as written (without the day line), whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
@@ -1058,8 +1177,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const nextTurnEnd = async (): Promise<TurnEnd> => {
           // The CLI's own words for a refused token, kept from the clients until its result says whether the turn goes on.
           let refusal: Record<string, unknown> | undefined;
-          // The words the turn ends in when the token that replaced a refused one was refused too.
+          // The words the turn ends in when the token that replaced a refused one was refused too, or the plan refused it.
           let refusedWords: string | undefined;
+          // What the provider last said of the plan in this turn, and the CLI's class of the refusal it ended on.
+          let planLimit: PlanLimit | undefined;
+          let refusedAs: unknown;
           for (;;) {
             let r: IteratorResult<unknown>;
             try {
@@ -1076,6 +1198,29 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               log('claude-agent: the SDK dropped a mirror batch', { error: String(m.error ?? '').slice(0, 200) });
               ctx.halt?.(mirrorUnmapped('a batch the Agent SDK could not keep in the log'));
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
+            }
+            // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
+            // else, and goes on: a joined terminal is told each time, the run's timeline of a failure alone, and the turn ends
+            // once the CLI tries no more.
+            if (m.type === 'system' && m.subtype === 'status') {
+              const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
+              if (summary === 'success') {
+                failedSummaries = 0;
+                if (!ctx.signal.aborted) options.attach?.said(SUMMARISED);
+              }
+              // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
+              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
+                const over = ++failedSummaries >= SUMMARY_TRIES;
+                const words = summaryFailed(why, over);
+                log('claude-agent: the CLI could not summarise its conversation', { tries: failedSummaries });
+                options.attach?.said(words);
+                if (over) {
+                  const error = new Error(words);
+                  ctx.halt?.(error);
+                  throw ctx.signal.reason ?? error;
+                }
+                ctx.live({ type: 'notice', text: words });
+              }
             }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
@@ -1100,6 +1245,24 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               options.attach?.message(m as Record<string, unknown>);
             }
             booking?.observe(m);
+            children?.observe(m);
+            if (byToken?.planRefused) {
+              const said = planLimitSaid(m);
+              if (said) {
+                planLimit = said.limit;
+                ctx.live({ type: 'plan_limit', limit: said.limit });
+                // Never a wait for the limit to reset: the turn ends as at the refusal, and the session can go on later.
+                if (said.waits) {
+                  const refused = byToken.planRefused({ why: 'plan_limit', limit: said.limit });
+                  ctx.halt?.(refused);
+                  throw ctx.signal.reason ?? refused;
+                }
+              }
+              if (m.type === 'assistant') refusedAs = m.error;
+              const { api_error_status: status, is_error: failed } = m as { api_error_status?: unknown; is_error?: unknown };
+              const refusal = m.type === 'result' && failed === true ? planRefusalOf(status, planLimit, refusedAs) : undefined;
+              if (refusal) refusedWords = byToken.planRefused(refusal).message;
+            }
             const end = transcript.observe(m);
             // A turn on a login ends once its responses are booked.
             if (end) {
@@ -1136,6 +1299,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 
         const runTurn = async () => {
           const stopSteering = steering();
+          let failed = false;
           try {
             for (;;) {
               let ended: TurnEnd;
@@ -1148,8 +1312,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                   input.end();
                   await drain(messages, CLI_EXIT_WAIT_MS);
                 }
-                // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
-                transcript.sayHeld();
+                // Cut before its result (a stop, a close, the CLI exiting): what the CLI made itself is no answer. One that
+                // exited is started again, so only a stopped turn is told.
+                transcript.cut(ctx.signal.aborted);
                 // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
                 // exited is started again and the turn goes on: nothing is said.
                 if (ctx.signal.aborted) options.attach?.turnEnded();
@@ -1157,12 +1322,32 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
               const end = capCut ? { ...ended, capCut } : ended;
-              transcript.endTurn(end);
-              // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
-              if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
+              failed = end.status === 'failed';
+              // The CLI rests the main conversation while its sub-agents work, and starts a turn of it for each answer: the
+              // session's turn ends with the last of them. What it said so far is a message of its own.
+              // One it started itself to say what a restart cut has answered none of what was sent.
+              // One that failed ends the session's turn so, and its sub-agents with it.
+              const working = (await children?.goesOn()) === true;
+              const goesOn = (working && end.status !== 'failed') || (end.unasked === true && outstanding.size > 0);
+              if (goesOn) {
+                transcript.goOn(undefined);
+                ctx.live({ type: 'text_end' });
+                // A client that joins now joins a running turn, though the CLI gave the main conversation's result.
+                options.attach?.turnStarted();
+              } else {
+                transcript.endTurn(end);
+                // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
+                if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
+              }
               if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
-              else outstanding.clear();
-              if (end.queued > 0 || outstanding.size > 0) continue;
+              else if (!end.unasked) outstanding.clear();
+              if (goesOn || end.queued > 0 || outstanding.size > 0) continue;
+              if (working) {
+                await store.flush();
+                const error = new Error(end.error ?? 'the turn failed');
+                ctx.halt?.(error);
+                throw ctx.signal.reason ?? error;
+              }
               await stopSteering();
               // A steer placed while the turn was ending starts another turn.
               if (outstanding.size === 0) break;
@@ -1173,6 +1358,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // The CLI writes its end-of-turn lines (last-prompt, mode, cost) right
           // after the result: let them ride in the turn's last batch.
           await new Promise((r) => setTimeout(r, 30));
+          // One that failed may have ended before the model read it: told again.
+          if (!failed) children?.told();
           await store.flush();
           // The note reached the model in a turn that committed: a later attach doesn't show it again (unless the Drive was lost again since).
           if (noteSent) {
@@ -1209,6 +1396,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             await send(s.text ?? '', [s]);
             await runTurn();
           }
+          // No program answers between turns: what it says now is kept for a client that asks then.
+          if (options.attach) {
+            const usage = await atMost(context().catch(() => undefined), 500);
+            options.attach.context = usage === undefined || usage === 'timeout' ? undefined : async () => usage;
+          }
           // Let the CLI exit (stdin closed) and the SDK deliver its last mirror frames.
           input.end();
           await drain(messages, 10_000);
@@ -1221,11 +1413,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A built-in the CLI never reported (it died mid-call): interrupted,
           // "may or may not have taken effect". A stopped drive's are left to
           // the kernel, which resolves them the same way.
-          if (builtins.size) await builtins.interruptAll();
+          for (const { builtins } of [main, ...(children?.talks() ?? [])]) if (builtins.size) await builtins.interruptAll();
           if (!input.closed) input.end();
+          if (options.attach?.context === context) options.attach.context = undefined;
           q.close();
           const p = proc as SessionProcess | undefined;
-          if (p?.alive()) await Promise.race([p.exited, new Promise((r) => setTimeout(r, 2000))]);
+          if (p?.alive()) await atMost(p.exited, 2000);
         }
       } finally {
         ctx.signal.removeEventListener('abort', stop);
@@ -1246,6 +1439,21 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 /** The turn goes on in another CLI, on a new token of its login: a `Restart` no crash caused, so it counts against no limit
  *  of them (each comes after an answer on the token before it: `tokenRefused`). */
 export class LoginRestart extends Restart {}
+
+/** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
+const SUMMARY_TRIES = 3;
+
+/** What a joined terminal reads when the CLI summarised the conversation. */
+const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
+
+/** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
+ *  turn ends here. */
+export function summaryFailed(why: unknown, over: boolean): string {
+  const reason = (typeof why === 'string' && why.trim() ? why.trim() : 'no reason given').replace(/\.$/, '');
+  return over
+    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
+    : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {
@@ -1305,21 +1513,24 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
 
 /**
  * The harness's recovery note, as the resuming drive's system prompt carries it, or undefined with no turn to recover:
- * only the harness's own words. Each tool call of the cut-off turn by its name, its id and its status, and never its
- * input, output or error text: those can hold what a file or a web page said, and the system prompt would give that the
- * harness's authority. Nor do they go in the user's turn, which would give it the user's.
- * `shown`: the tool uses whose result the transcript holds. A completed or failed call among them is told as in the
- * conversation, never as not shown: told so, the model runs it again (a call parked for approval, then run once on the
- * resume, was). A call made inside one (`<tool_use id>/<key>`: codemode, tools_call) is told as done inside a call whose
- * output is there, never that its own result is: a script returns what it chooses, not each call's result.
+ * only the harness's own words. A tool call of the cut-off turn is named by its name, its id and its status, and never by
+ * its input, output or error text: those can hold what a file or a web page said, and the system prompt would give that
+ * the harness's authority. Nor do they go in the user's turn, which would give it the user's.
+ * `shown`: the tool uses whose result the transcript holds. The conversation says how those ended, so they are only
+ * counted: every request until the turn ends carries this note, and a line for each would grow with the turn. They are
+ * told as in the conversation, never as not shown: told so, the model runs one again (a call parked for approval, then
+ * run once on the resume, was). The completed calls made inside one (`<tool_use id>/<key>`: codemode, tools_call) are
+ * counted too, as done inside calls whose output is there, never that their own results are: a script returns what it
+ * chooses, not each call's result. One that failed there keeps its line, as the script may not have said so.
+ * `theirs`: the calls of sub-agents (children.ts), left out.
  */
-export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set()): string | undefined {
-  const note = recoveryNote(state, { pending: [] });
-  if (!note) return undefined;
+export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), theirs: ReadonlySet<string> = new Set()): string | undefined {
+  const found = recoveryNote(state, { pending: [] });
+  if (!found) return undefined;
+  const note = { ...found, calls: found.calls.filter((call) => !theirs.has(call.callId.split('/')[0]!)) };
   const done = (c: (typeof note.calls)[number]) => c.status === 'completed' || c.status === 'failed';
   const own = (c: (typeof note.calls)[number]) => done(c) && shown.has(c.callId);
   const inside = (c: (typeof note.calls)[number]) => done(c) && !own(c) && c.callId.includes('/') && shown.has(c.callId.split('/')[0]!);
-  const carried = (c: (typeof note.calls)[number]) => own(c) || inside(c);
   const lines = [
     'The harness, not the user, adds this about the turn before this one:',
     '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
@@ -1327,28 +1538,24 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   ];
   if (note.calls.length === 0) lines.push('No tool call had started in that turn.');
   else {
-    lines.push('What the log records about the tool calls since that turn began (none was run again):');
-    for (const c of note.calls) lines.push(`- ${c.name}, call ${c.callId}: ${own(c) ? RECOVERY_SHOWN[c.status as 'completed' | 'failed'] : inside(c) ? RECOVERY_INSIDE[c.status as 'completed' | 'failed'](c.callId.split('/')[0]!) : RECOVERY_STATUS[c.status]}`);
-    const unshown = note.calls.filter((c) => !carried(c)).length;
-    if (unshown === note.calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
-    else if (unshown > 0) lines.push('', 'The output of the other calls is not shown here. Check the actual state before relying on it.');
+    const kept = note.calls.filter(own).length;
+    const nested = note.calls.filter((c) => inside(c) && c.status === 'completed').length;
+    const listed = note.calls.filter((c) => !own(c) && !(inside(c) && c.status === 'completed'));
+    if (kept) lines.push(`${counted(kept)} of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again.`);
+    if (nested) lines.push(`${counted(nested)} completed inside a call whose output is in the conversation above (it may not include each one's result). What was done there is done: do not run it again.`);
+    if (listed.length) {
+      if (kept || nested) lines.push('');
+      lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
+      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : RECOVERY_STATUS[c.status]}`);
+      if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
+    }
   }
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
 
-/** What the note says of a call whose outcome the conversation holds: where it is, so the model reads it there. */
-const RECOVERY_SHOWN = {
-  completed: 'completed. Its result is in the conversation above: use it, do not run the call again.',
-  failed: 'failed. Its error is in the conversation above.',
-} as const;
-
-/** What the note says of a call made inside a call whose output the conversation holds: the outer call's output is there,
- *  which shows what its script chose to return, not necessarily this call's result. */
-const RECOVERY_INSIDE = {
-  completed: (outer: string) => `completed inside call ${outer}, whose output is in the conversation above (it may not include this call's result). Its effect is done: do not run it again.`,
-  failed: (outer: string) => `failed inside call ${outer}, whose output is in the conversation above.`,
-} as const;
+/** A count of calls, as a sentence of the note begins. */
+const counted = (n: number): string => (n === 1 ? '1 tool call' : `${n} tool calls`);
 
 /** What the note says of a call in each status the log can give it (the shared note's words, harness-process 010). */
 const RECOVERY_STATUS: Record<NonNullable<ReturnType<typeof recoveryNote>>['calls'][number]['status'], string> = {
@@ -1434,13 +1641,20 @@ function errorResult(text: string) {
   return { content: [{ type: 'text' as const, text }], isError: true };
 }
 
+/** What `promise` answers, or 'timeout' once `ms` passed. The timer is cleared as soon as either is in. */
+function atMost<T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'timeout'>((ok) => (timer = setTimeout(() => ok('timeout'), ms)));
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 /** Read the iterator to its end (or until `ms` passed). */
 async function drain(it: AsyncIterator<unknown>, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
   for (;;) {
     const left = deadline - Date.now();
     if (left <= 0) return;
-    const r = await Promise.race([it.next().catch(() => ({ done: true as const, value: undefined })), new Promise<'timeout'>((ok) => setTimeout(() => ok('timeout'), left))]);
+    const r = await atMost(it.next().catch(() => ({ done: true as const, value: undefined })), left);
     if (r === 'timeout' || r.done) return;
   }
 }

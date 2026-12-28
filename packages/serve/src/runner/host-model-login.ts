@@ -20,7 +20,7 @@
 //
 // A Claude login's token goes to the claude-agent CLI, which sends it itself. A ChatGPT login's (hostPlanOf) stays here:
 // the run's model proxy reads it for each request it sends OpenAI, and Codex holds the proxy's session key alone.
-import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
+import type { ClaudeLoginToken, ClaudePlanRefusal } from "@parcha/agentrun-harness-claude";
 import { CredentialUnavailable } from "@parcha/agentrun-kernel/host";
 import type { PlanReader } from "../chatgpt-plan.js";
 import { MIN_SECRET } from "../redact/secrets.js";
@@ -51,6 +51,14 @@ export class HostModelLoginRefused extends ClaimRefused {
     this.code = code;
     this.host = host;
   }
+}
+
+/** The provider's refusal of a request on the login, its plan or model the reason, in this run's words. */
+function planRefused(refusal: ClaudePlanRefusal): HostModelLoginRefused {
+  if (refusal.why === "forbidden") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.forbidden, "the model's provider refused its request (HTTP 403): the login may not make it, or its plan does not include the model; the answer does not say which");
+  if (refusal.why === "model_unavailable") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.modelUnavailable, "the model's provider has no such model for it (HTTP 404)");
+  const { limit, resetsAt } = refusal.limit;
+  return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.planLimit, `a limit of its plan is reached${limit === undefined ? "" : ` (${limit})`}${resetsAt === undefined ? "" : `, which resets at ${new Date(resetsAt).toISOString()}`}`);
 }
 
 /** What the process knows of its own claim, which every answer must be bound to. */
@@ -91,6 +99,7 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
   const askOnce = async (): Promise<string> => {
     if (claim.turn === undefined) refuse(MODEL_LOGIN_FAILURES.noTurn, "its claim names no turn, which the login is bound to");
     const after = refusedLast;
+    const refusedBefore = new Set(refusedOnes);
     let answer: ModelLoginAnswer;
     try {
       answer = await options.ask({ workerPublicKey: keys.publicKey, ...(after !== undefined ? { refusedFingerprint: after } : {}) });
@@ -115,7 +124,11 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
     // Held before anything else can see it, even one refused below: a word that names it is cut either way.
     holdSecret(token);
     options.hold([token]);
-    if (refusedOnes.has(tokenFingerprint(token))) return refuse(MODEL_LOGIN_FAILURES.tokenRefused, "its host answered with the very token the model's provider refused");
+    const fingerprint = tokenFingerprint(token);
+    // Refused while this ask was out (one for the token's near end): the host was not told, and may have given the same
+    // token a later end. It is told once, by an ask that names the token.
+    if (refusedOnes.has(fingerprint) && !refusedBefore.has(fingerprint)) return askOnce();
+    if (refusedOnes.has(fingerprint)) return refuse(MODEL_LOGIN_FAILURES.tokenRefused, "its host answered with the very token the model's provider refused");
     const expiresAt = Date.parse(login.expires_at);
     if (!Number.isFinite(expiresAt) || expiresAt - now() <= HOST_LOGIN_MARGIN_MS) return refuse(MODEL_LOGIN_FAILURES.expired, "its host's answer has expired, or expires within a minute");
     if (released) return refuse(MODEL_LOGIN_FAILURES.unanswered, "its claim was let go before the answer came");
@@ -139,6 +152,7 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
       if (held?.token === sent) held = undefined;
     },
     refusedAgain: () => new HostModelLoginRefused(MODEL_LOGIN_FAILURES.tokenRefused, "the model's provider refused the new token its host gave after a refusal, too"),
+    planRefused,
     release: () => {
       released = true;
       held = undefined;

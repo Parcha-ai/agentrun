@@ -20,6 +20,8 @@ const load = () => import("../dist/archil.js");
 const descriptors = () => import("../dist/descriptors/index.js");
 const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
 const { ownerFilter, runLabels } = await import("../dist/labels.js");
+const { DEADLINE_LABEL } = await import("../dist/drift.js");
+const { packLabels, unpackLabels } = await import("../dist/hosted/values.js");
 const { releaseOlder } = await import("../dist/janitor.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
@@ -192,6 +194,60 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	made(await provider.release(computer, "delete"));
 	assert.ok(vendor.fake.rootRuns.some(({ verb }) => verb === "checkin"), "release let the folder go: checkin as root");
 	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a folder's helper that never answers a sync fails the create as not_ready, the sandbox deleted: never exclusive, never told as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, { host: { box: { reached: [], syncSilent: true } } });
+	const refused = await create(provider, archilSpec());
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "not_ready");
+	assert.match(refused.error.message, /the folder's helper in \S+ did not answer a sync within 0\.2s/);
+	assert.doesNotMatch(refused.error.message, /exclusive/);
+	assert.notEqual(refused.error.left, true, "nothing was left");
+	assert.ok(vendor.records.size > 0);
+	for (const record of vendor.records.values()) assert.equal(record.status, "deleted", "the sandbox was deleted before the failure was told");
+});
+
+test("a kept sandbox whose helper never answers a sync is not taken back, code not_ready; one whose helper answers no, or is gone, is refused as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	const { box } = vendor.machineOf(computer.id);
+	box.syncSilent = true;
+	const silent = await provider.attach({ id: computer.id });
+	assert.equal(silent.ok, false);
+	assert.equal(silent.error.code, "not_ready");
+	box.syncSilent = false;
+	for (const change of [{ syncExit: 1 }, { syncExit: 0, served: false }]) {
+		Object.assign(box, change);
+		const said = await provider.attach({ id: computer.id });
+		assert.equal(said.ok, false, JSON.stringify(change));
+		assert.equal(said.error.code, "refused", JSON.stringify(change));
+		assert.match(said.error.message, /not exclusive/);
+	}
+	// A deadline label that reads as no time is told as it is, though the helper is silent too.
+	const get = provider.host.get.bind(provider.host);
+	Object.assign(box, { served: true, syncSilent: true });
+	provider.host.get = async (...args) => {
+		const read = await get(...args);
+		return { ...read, ...packLabels({ ...unpackLabels(read.labels), [DEADLINE_LABEL]: "soon" }, computer.name, provider.host.facts.labels) };
+	};
+	const undated = await provider.attach({ id: computer.id });
+	provider.host.get = get;
+	assert.equal(undated.ok, false);
+	assert.equal(undated.error.code, "refused", "a wrong label is a mismatch, not a slow helper");
+	assert.match(undated.error.message, /deadline: the label/);
+	// What is mounted there is told as it is, whatever the helper does.
+	Object.assign(box, { served: true, syncSilent: true, mounted: { ...box.mounted, folder: "another/folder" } });
+	const elsewhere = await provider.attach({ id: computer.id });
+	assert.equal(elsewhere.ok, false);
+	assert.equal(elsewhere.error.code, "refused", "another folder is a mismatch, not a slow helper");
+	assert.match(elsewhere.error.message, /another\/folder/);
+	assert.doesNotMatch(elsewhere.error.message, /not exclusive/);
+	assert.match(elsewhere.error.message, /read back [^;]*whether exclusive not answered/, "its hold is not told as read");
+	box.mounted = undefined;
+	const bare = await provider.attach({ id: computer.id });
+	assert.equal(bare.ok, false);
+	assert.equal(bare.error.code, "refused", "nothing mounted is a refusal, not a slow helper");
 });
 
 test("the wire: the real SDK's create sends no mounts, Archil's egress deny for network none, and labels Archil takes", async (t) => {
@@ -446,6 +502,19 @@ test("Archil pauses an agent's computer at its backstop and deletes a run's, wit
 	assert.equal(vendor.records.get(run.id).status, "running");
 	made(await provider.release(run, "delete"));
 	made(await provider.release(own, "delete"));
+});
+
+test("attach to an agent's computer the vendor is still deleting answers a confirmed deletion; one that failed does not", async () => {
+	const { provider } = await setup({}, QUIET);
+	const ref = made(await create(provider, OWNED));
+	const get = provider.host.get.bind(provider.host);
+	for (const [why, goneReason, standing] of [[undefined, "provider_deleted", undefined], ["the vendor's words", undefined, "failed"]]) {
+		provider.host.get = async (...asked) => ({ ...(await get(...asked)), state: "gone", ...(why ? { why } : {}) });
+		const { error } = await provider.attach({ id: ref.id }, { claim: { run: "next", epoch: 2 } });
+		assert.deepEqual([error?.code, error?.goneReason, error?.standing], ["gone", goneReason, standing]);
+	}
+	provider.host.get = get;
+	made(await provider.release(ref, "delete"));
 });
 
 test("detach pauses once and a later claim resumes the same sandbox past its old backstop, with time to run again", async (t) => {
@@ -980,3 +1049,25 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
 	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
 });
+
+for (const [status, opens] of [["running", false], ["paused", false], ["stopping", false], ["pending", false], ["deleting", false], ["failed", true], ["exited", true], ["deleted", true]]) {
+	test(`a folder's takeover asks for every state: its last computer ${status} ${opens ? "lets the folder go" : "keeps it"}`, async () => {
+		const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+		let tries = 0;
+		const { vendor, provider } = await setup({}, { goneMs: 300, host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+		const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+		const older = made(await provider.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+		vendor.records.get(older.id).status = status;
+		const seen = [];
+		const next = await provider.create(archilSpec({ mount: PANE }), {
+			requestId: `req-${++requests}`,
+			archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? { ok: true, value: undefined } : { ok: false, error: { code: "refused", message: "not taken" } }),
+		});
+		assert.deepEqual(seen, [opens]);
+		assert.equal(next.ok, opens);
+		if (!opens) assert.ok(next.error.message.includes(older.id), next.error.message);
+		assert.equal(vendor.records.get(older.id)?.status ?? "deleted", opens ? "deleted" : status, "only one that ended is deleted");
+		const listed = made(await provider.list({}));
+		assert.equal(listed.some(({ ref }) => ref.id === older.id), ["running", "paused", "stopping"].includes(status), "list() answers as before");
+	});
+}

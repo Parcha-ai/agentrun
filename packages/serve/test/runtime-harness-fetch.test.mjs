@@ -3,7 +3,7 @@
 //     own install at the pin (AGENTRUN_BAKED_HARNESSES) when there is one, and fails, saying so, when there is none;
 //   - the image's install is used only when nobody else can write to it;
 //   - on any other server the first use is `npm ci` from the lock serve ships, every package held to its sha512;
-//   - OpenCode, which installs its plugin package from npm each time it starts, is off on an API-only server;
+//   - OpenCode is off on an API-only server;
 //   - no ACP recipe serve ships names a package runner, and no source of a runner-side package spawns one.
 // npm here is a script of the test's (npm_execpath), which writes what it was asked into a file and installs nothing.
 import assert from "node:assert/strict";
@@ -663,7 +663,7 @@ test("every lock a first use installs by pins its package at the adapter's versi
   }
 });
 
-test("OpenCode is off on an API-only server: its adapter is never loaded, so it never starts and installs its plugin from npm", async () => {
+test("OpenCode is off on an API-only server: its adapter is never loaded, so it never starts", async () => {
   let loaded = false;
   const load = async () => {
     loaded = true;
@@ -671,7 +671,7 @@ test("OpenCode is off on an API-only server: its adapter is never loaded, so it 
   };
   for (const value of ["1", "true", "typo"]) {
     const error = await adapters.opencodeOf({ AGENTRUN_API_ONLY: value }, {}, load, false).then(() => undefined, (e) => e);
-    assert.equal(error?.message, adapters.OPENCODE_FETCHES, `AGENTRUN_API_ONLY=${value}: ${error?.message}`);
+    assert.equal(error?.message, adapters.OPENCODE_OFF, `AGENTRUN_API_ONLY=${value}: ${error?.message}`);
     assert.equal(loaded, false, `AGENTRUN_API_ONLY=${value}: OpenCode's adapter was loaded`);
   }
 });

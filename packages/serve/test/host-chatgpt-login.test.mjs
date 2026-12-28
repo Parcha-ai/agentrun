@@ -17,10 +17,10 @@ import { MODEL_KEYS } from "../dist/model.js";
 import { modelAccessOf, MODEL_LOGIN_FAILURES as F } from "../dist/model-access.js";
 import { sealModelLogin, tokenFingerprint } from "../dist/model-login-envelope.js";
 import { hostModelLogin, hostPlanOf } from "../dist/runner/host-model-login.js";
-import { SECRETS_LEN_ENV } from "../dist/secrets.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { absent, filesText, relayed, standInHelper, storeText } from "./host-login-support.mjs";
-import { agent, client, follow, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
+import { absent, filesText, keepingHelper, relayed, storeText, withEnv } from "./host-login-support.mjs";
+import { agent, client, follow, startInProcessRunner, whenFree } from "./support.mjs";
 
 const CODEX_FAKE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_CODEX", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", ...MODEL_KEYS.map((row) => row.field)];
@@ -58,13 +58,13 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
     res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  endsWith(t, () => { server.closeAllConnections(); server.close(); });
   return { url: `http://127.0.0.1:${server.address().port}`, requests, tokens: () => requests.map((one) => one.token) };
 }
 
 /** A server apart from its runner, with a host and a Codex agent, its runner's runs users of their own. `env`: the
  *  server's and the runner's own settings (a key, a gateway). `plan`: the server is signed in to ChatGPT itself.
- *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its end and reads it. `codexSaw()`: every
+ *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its turn's end and reads it. `codexSaw()`: every
  *  environment, argument and config file Codex was started with, and every frame it was sent. `handed()`: the keys the
  *  runner handed each run's process over its secrets pipe. */
 async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition = {} } = {}) {
@@ -76,17 +76,14 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
   writeFileSync(codex, `#!/bin/sh\n{ env; echo "$@"; cat "$CODEX_HOME/config.toml"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CODEX_FAKE)} "$@"\n`, { mode: 0o755 });
   withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
   if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
-  // The helper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
-  const keys = join(dir, "handed-keys");
-  const helper = join(dir, "keeps-handed-keys");
-  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
+  const { helper, handed } = keepingHelper(dir);
   const openai = await fakeOpenAI(t, fake);
   const api = client(server.baseUrl, server.token);
   const lines = [];
   const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: MODEL, ...definition })));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
   /** This checkout's version is the last release's, which a server reads as a build before the login: say one after it. */
   const known = async () => {
@@ -107,16 +104,22 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
     return run.body.run_id;
   };
   const end = async (runId) => {
-    const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 100_000 });
+    const { rows: timeline } = await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
     return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
   };
   const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  const handed = () => readFileSync(keys, "utf8");
   return { ...made, api, openai, lines, known, post, start, end, close, codexSaw, handed };
 }
 
 /** What the host was asked, one line per ask: what it answered, and the refused token named. */
 const askedOf = (host, markers) => host.asks.map(({ ask, answered }) => [answered, ask.refused_fingerprint === undefined ? undefined : ask.refused_fingerprint === tokenFingerprint(markers.a) ? "a" : ask.refused_fingerprint === tokenFingerprint(markers.b) ? "b" : "another"]);
+
+/** A run its login stopped with `code`: it waits for a message, its reason typed, and nothing of it failed. */
+function stoppedBy(view, code) {
+  assert.deepEqual([view.status, view.state, view.error], ["input_required", "idle", null], JSON.stringify(view));
+  assert.deepEqual([view.pending.kind, view.pending.reason], ["stopped", code]);
+  assert.match(view.pending.message, new RegExp(`^${code}: `));
+}
 
 /** A claim's login over a host that answers each ask with the next of `answers`: a token, or a refusal's code. */
 function planOver(answers) {
@@ -240,6 +243,7 @@ test("a token OpenAI refuses is one new ask that names its fingerprint; the same
   absent(storeText(data), "the store", [markers.a, markers.b]);
 });
 
+// A refusal its person mends leaves the run for a message (MODEL_LOGIN_STOPS); every other one fails it.
 for (const [why, connection, openaiAs, code, asked, sent] of [
   ["the new token is refused too", "conn-ok", { refuses: ["a", "b"] }, "model_login_token_refused", [["sealed A", undefined], ["sealed B", "a"]], ["a", "b"]],
   ["the host answers with the refused token again", "conn-same", { refuses: ["a"] }, "model_login_token_refused", [["sealed A", undefined], ["sealed A", "a"]], ["a"]],
@@ -252,9 +256,12 @@ for (const [why, connection, openaiAs, code, asked, sent] of [
     const signIn = `fake-server-sign-in-${randomBytes(8).toString("hex")}`;
     const { start, end, openai, host, markers, data } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret" }, plan: signIn, openai: openaiAs });
     const { view } = await end(await start(connection));
-    assert.equal(view.status, "failed", JSON.stringify(view));
-    assert.match(view.error.message, new RegExp(`^${code}: `), JSON.stringify(view.error));
-    assert.equal(view.error.details.reason, "harness_signin");
+    if (code === F.tokenRefused) stoppedBy(view, code);
+    else {
+      assert.equal(view.status, "failed", JSON.stringify(view));
+      assert.match(view.error.message, new RegExp(`^${code}: `), JSON.stringify(view.error));
+      assert.equal(view.error.details.reason, "harness_signin");
+    }
     assert.deepEqual(askedOf(host, markers), asked);
     assert.deepEqual(openai.tokens(), sent);
     absent(JSON.stringify(view), "the run's read", [markers.a, markers.b]);

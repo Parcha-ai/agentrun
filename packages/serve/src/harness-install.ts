@@ -278,14 +278,19 @@ const CODEX: HarnessInstallEntry = {
   package: CODEX_PACKAGE,
   lock: fileURLToPath(serveFile("harnesses/codex/package-lock.json")),
   // The launcher at the pin, and this platform's package at the pin with its binary; and where the script jail is
-  // required, the code-mode host's jail wrapper in it (an install made before the wrapper was is not whole there).
+  // required, the code-mode host's jail wrapper in it (an install made before the wrapper was is not whole there). A file
+  // there that is not this release's wrapper is another release's, whatever the jail's setting: the adapter refuses that
+  // Codex (verify.ts), so the install is made again. The package's own host there is whole with the jail off, as the
+  // adapter takes it: told from a wrapper, a small script, by its size, since the adapter checks its sha256.
   lacking: (dir, pins) => {
     if (versionIn(dir, CODEX_PACKAGE) !== pins.version) return `${CODEX_PACKAGE}@${pins.version}`;
     const binary = codexBinaryIn(dir, pins);
     if (!binary) return `its binary for ${pins.platform}`;
     const at = process.platform === "linux" ? hostWrapperOf(binary.path) : undefined;
-    if (at && isFileAt(at.host) && codeModeHostJailOf(process.env).mode === "required" && !isHostWrapper(at.wrapper)) return "its code-mode host's jail wrapper";
-    return undefined;
+    if (!at || !isFileAt(at.host) || isHostWrapper(at.wrapper)) return undefined;
+    const jailed = codeModeHostJailOf(process.env).mode === "required";
+    const whole = !jailed && (!isFileAt(at.wrapper) || statSync(at.wrapper).size === statSync(at.host).size);
+    return whole ? undefined : "its code-mode host's jail wrapper";
   },
   // The code-mode host's jail wrapper, where Codex looks for its host first (@parcha/agentrun-harness-codex's host-jail):
   // with the script jail required, the adapter runs a code-mode model only with it there, and runs the host under the

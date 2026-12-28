@@ -6,7 +6,7 @@
 // bound: the input bound stays as it is. No network: the provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CACHE_WARM_MS, messagesCachedAfter, messagesInputAfter, responsesCachedAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { CACHE_WARM_MS, messagesCachedAfter, messagesInputAfter, responsesCachedAfter, responsesReportedCachedAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const KEY = 'session-key-for-tests';
 const tools = [{ name: 'lookup', description: 'Look a thing up.', input_schema: { type: 'object', properties: { q: { type: 'string' } } } }];
@@ -112,4 +112,37 @@ test("the wrap-up's note is asked with the expected cache the request's admissio
   assert.ok(left > CACHE_WARM_MS - 60_000 - 5_000 && left <= CACHE_WARM_MS - 60_000 + 5_000, `cold in ${left} ms`);
   assert.equal(notes[1].inputTokensCachedUntil, asked[1].inputTokensCachedUntil);
   assert.equal(asked[0].inputTokensCachedUntil, undefined, 'no cache expected: no expiry');
+});
+
+test('Responses, by what the earlier answer reported: what it read and wrote, for a request that carries it whole', () => {
+  const input = [{ role: 'user', content: [{ type: 'input_text', text: 'Find it.' }] }];
+  const body = { model: 'any-model', instructions: 'Be brief.', tools: [], input };
+  const later = { ...body, input: [...input, { type: 'function_call_output', call_id: 'c1', output: 'found' }] };
+  const earlier = { body, inputTokens: 9_000, cacheRead: 600, cacheWrite: 296 };
+  assert.equal(responsesReportedCachedAfter(earlier, later), 896, 'its writes count: the next request reads them back');
+  assert.equal(responsesReportedCachedAfter({ body, inputTokens: 9_000, cacheRead: 600 }, later), 600, 'no written figure counts 0 written');
+  assert.equal(responsesReportedCachedAfter({ body, inputTokens: 9_000, cacheWrite: 296 }, later), 296, 'a first answer that only wrote');
+  assert.equal(responsesReportedCachedAfter({ body, inputTokens: 9_000 }, later), undefined, 'nothing reported: none, whatever its prompt');
+  assert.equal(responsesReportedCachedAfter({ body, inputTokens: 9_000, cacheRead: 0, cacheWrite: 0 }, later), undefined);
+  // Not carried whole: an item dropped, an item edited, other instructions.
+  assert.equal(responsesReportedCachedAfter(earlier, { ...body, input: later.input.slice(1) }), undefined);
+  assert.equal(responsesReportedCachedAfter(earlier, { ...later, input: [{ ...input[0], role: 'developer' }, later.input[1]] }), undefined);
+  assert.equal(responsesReportedCachedAfter(earlier, { ...later, instructions: 'Be long.' }), undefined);
+  // The host's note went with the earlier one, never with the client's next: what it wrote ends past the note.
+  const noted = { ...body, input: [...input, { role: 'user', content: [{ type: 'input_text', text: 'Finish soon.' }] }] };
+  assert.equal(responsesReportedCachedAfter({ ...earlier, body: noted, clientBody: body }, later), 600);
+});
+
+test('the expected cache is read from the last answer of the same conversation and the same model alone', async (t) => {
+  const { asked, send } = await proxied(t);
+  await send(first);
+  const other = { ...first, messages: [{ role: 'user', content: 'Another conversation.' }] };
+  await send(other);
+  assert.equal(asked[1].inputTokensCached, undefined, "another conversation's first request");
+  await send(second);
+  assert.equal(asked[2].inputTokensCached, undefined, "the last answer was the other conversation's: none expected, never its figure");
+  await send({ ...second, model: 'claude-other' });
+  assert.equal(asked[3].inputTokensCached, undefined, 'another model, the same messages');
+  await send({ ...second, messages: [...second.messages, { role: 'assistant', content: 'Paris.' }, { role: 'user', content: 'Thanks.' }] });
+  assert.equal(asked[4].inputTokensCached, 896, 'its own conversation and model, past the other model between them');
 });

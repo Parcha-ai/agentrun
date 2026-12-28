@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { droppingServer, fakeClock, firings, hookServer, made, schedule, until } from "./trigger-support.mjs";
+import { armed, droppingServer, fakeClock, firings, hookServer, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 /** A firing's reason when its hook drops the connection unanswered: unreachable, with the code the fetch gave. */
 const UNREACHED = /^hook_failed \(unreachable\): the launch hook was not reached \(UND_ERR_SOCKET\)/;
@@ -349,7 +349,9 @@ test("a sent firing waiting on its host's start is never driven or handed again:
   assert.deepEqual([handed.status, handed.start_by], ["sent", "2026-06-01T00:20:00.000Z"], JSON.stringify(handed));
   assert.deepEqual((await store.triggers.pending()).map((f) => f.key), [], "a sent firing is not pending (tick's drive, arm's soonest)");
   assert.equal(await store.triggers.soonest(), Date.parse("2026-06-01T01:10:00Z"), "the store's soonest is the trigger's next time");
-  assert.ok(await until(() => clock.timer?.at === Date.parse("2026-06-01T01:10:00Z")), `the engine's timer waits for the next time: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
+  assert.ok(await until(() => onlyLooks(clock)), `the engine's timer waits for its next look: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
+  clock.to("2026-06-01T00:19:45Z");
+  assert.ok(await until(() => onlyLooks(clock)), `never for start_by, 15 s away: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
 
   clock.to("2026-06-01T00:20:01Z");
   clock.to("2026-06-01T01:10:00Z");
@@ -1244,6 +1246,136 @@ test("a release is refused in words where it does not fit: its run started (not_
   assert.equal((await api("GET", `/triggers/${other}`)).body.failures_in_a_row, 1, "counted once");
 });
 
+/** A cancelled job's release. */
+const CANCELLED = { error: "Its owner cancelled the job.", reason: "cancelled" };
+/** A max_active_runs 1 webhook trigger whose host answers 2xx and starts no run, with evt-a handed to it (`a`, `sent`). */
+async function handedFiring(t, setup) {
+  const w = await webhookHook(t, (res) => answerJson(res, 200, {}), { max_active_runs: 1 }, setup);
+  const a = await w.deliver("evt-a");
+  const sent = await w.decided(a);
+  assert.deepEqual([sent.status, sent.runId], ["sent", null], JSON.stringify(sent));
+  const streak = async () => (await w.api("GET", `/triggers/${w.id}`)).body.failures_in_a_row;
+  return { ...w, a, sent, streak };
+}
+
+test("a host releases a firing whose own job was cancelled (reason cancelled): it reads skipped with the error code cancelled and the host's words cut of the server's secrets, and takes no run after it", { timeout: 120_000 }, async (t) => {
+  const planted = `planted-${randomBytes(16).toString("hex")}`;
+  withEnv(t, { RELEASE_CASE_API_KEY: planted });
+  const w = await handedFiring(t);
+  const released = await release(w.api, w.id, w.a, { error: `Its owner cancelled the job; its log held ${planted}.`, reason: "cancelled" });
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.deepEqual([released.body.key, released.body.status, released.body.run_id, released.body.error?.code, "start_by" in released.body], [w.a, "skipped", null, "cancelled", false], JSON.stringify(released.body));
+  assert.match(released.body.error.message, /^Its owner cancelled the job; its log held \[redacted\]/);
+  assert.ok(!JSON.stringify(released.body).includes(planted), "the host's words are cut of the server's secrets");
+  assert.match(released.body.reason, /^Cancelled by the launch hook's host/);
+  const listed = (await w.api("GET", `/triggers/${w.id}/firings`)).body.firings.find((f) => f.key === w.a);
+  assert.deepEqual(released.body, listed, "answered as the firings list shows it");
+  const late = await hostStart(w.api, "triage", w.id, w.a);
+  assert.equal(late.status, 422, JSON.stringify(late.body));
+  assert.deepEqual(late.body.error.details, { reason: "host_released" }, JSON.stringify(late.body));
+  assert.match(late.body.error.message, /its host released it: Its owner cancelled the job/);
+  assert.deepEqual(await runsOf(w.api, "triage"), [], "no run written");
+});
+
+test("a cancelled release frees its trigger's room at once: the firing that waited on it is handed on the engine's next tick, long before start_by, and its run starts", { timeout: 120_000 }, async (t) => {
+  const w = await handedFiring(t);
+  const next = await w.deliver("evt-b");
+  assert.equal((await w.decided(next)).waitsOn, w.a, "the later firing waits on the handed one");
+  const released = await release(w.api, w.id, w.a, CANCELLED);
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.deepEqual(await w.store.triggers.roomTaken(w.id, w.clock.now()), [], "its room is free");
+  await w.poll();
+  assert.ok(await until(async () => (await w.firing(next)).status === "sent"), "the next firing's host took it on the engine's next tick");
+  assert.deepEqual(w.handed(), [w.a, next]);
+  assert.ok(w.clock.now() < w.sent.startBy - 9 * 60_000, `handed at ${new Date(w.clock.now()).toISOString()}, start_by ${new Date(w.sent.startBy).toISOString()}`);
+  const started = await hostStart(w.api, "triage", w.id, next);
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.deepEqual((await runsOf(w.api, "triage")).length, 1, "the next firing's run");
+});
+
+test("a cancelled release sends no trigger.failed, and neither adds to the trigger's failure streak nor resets it", { timeout: 120_000 }, async (t) => {
+  const w = await handedFiring(t, { options: { webhookPrivateTargets: true } });
+  const receiver = await hookServer(t, (res) => answerJson(res, 200, {}));
+  assert.equal((await w.api("PUT", "/settings/webhook", { url: receiver.url })).status, 201);
+  // One failure short of the auto-pause: a release that counted would turn the trigger off, one that reset would read 0.
+  await w.store.triggers.update(w.id, { failuresInARow: 4 });
+  const released = await release(w.api, w.id, w.a, CANCELLED);
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  const trigger = (await w.api("GET", `/triggers/${w.id}`)).body;
+  assert.deepEqual([trigger.failures_in_a_row, trigger.enabled], [4, true], JSON.stringify(trigger));
+  // The next firing's failure is told, so the receiver works: nothing of the cancelled one came before it.
+  const next = await w.deliver("evt-b");
+  assert.equal((await w.decided(next)).status, "sent");
+  assert.equal((await release(w.api, w.id, next)).status, 200);
+  await until(() => failedMessages(receiver).length > 0, 10_000, "no trigger.failed for the failed firing");
+  assert.deepEqual(failedMessages(receiver).map((message) => message.data.firing_key), [next], "one trigger.failed, the failed firing's");
+});
+
+test("a released firing stays as its first release left it: the same release again, or one with the other reason, answers 200 with it unchanged and counts nothing more", { timeout: 120_000 }, async (t) => {
+  const failed = { error: "The job failed at launch.", reason: "failed" };
+  const unsaid = { error: "The job failed at launch." };
+  for (const [name, first, second] of [
+    ["cancelled twice", CANCELLED, CANCELLED],
+    ["failed after cancelled", CANCELLED, failed],
+    ["a release with no reason after cancelled", CANCELLED, unsaid],
+    ["cancelled after failed", failed, CANCELLED],
+    ["cancelled after a release with no reason", unsaid, CANCELLED],
+  ]) await t.test(name, async (t) => {
+    const w = await handedFiring(t);
+    await w.store.triggers.update(w.id, { failuresInARow: 2 });
+    const one = await release(w.api, w.id, w.a, first);
+    assert.equal(one.status, 200, JSON.stringify(one.body));
+    const ends = first === CANCELLED ? ["skipped", "cancelled", 2] : ["failed", "host_released", 3];
+    assert.deepEqual([one.body.status, one.body.error?.code, await w.streak()], ends, JSON.stringify(one.body));
+    const two = await release(w.api, w.id, w.a, { ...second, error: "Other words." });
+    assert.equal(two.status, 200, JSON.stringify(two.body));
+    assert.deepEqual(two.body, one.body, "the firing unchanged");
+    assert.equal(await w.streak(), ends[2], "nothing more counted");
+  });
+});
+
+test("a release's reason is failed or cancelled: any other is a 422 on reason, a release without error is a 422 on error whatever its reason, and the firing stays sent", { timeout: 120_000 }, async (t) => {
+  const w = await handedFiring(t);
+  const error = "The job failed at launch.";
+  for (const [name, body, issue] of [
+    ["an unknown reason", { error, reason: "expired" }, ["reason", "invalid"]],
+    ["an empty reason", { error, reason: "" }, ["reason", "invalid"]],
+    ["a number", { error, reason: 7 }, ["reason", "wrong_type"]],
+    ["null", { error, reason: null }, ["reason", "wrong_type"]],
+    ["cancelled with no error", { reason: "cancelled" }, ["error", "wrong_type"]],
+    ["cancelled with blank words", { error: " ", reason: "cancelled" }, ["error", "invalid"]],
+  ]) await t.test(name, async () => {
+    const refused = await release(w.api, w.id, w.a, body);
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.deepEqual(refused.body.error.fields.map((f) => [f.field, f.reason]), [issue], JSON.stringify(refused.body));
+    assert.equal((await w.firing(w.a)).status, "sent", "the refusal left it as it was");
+  });
+});
+
+test("a release with the reason failed is a release with no reason: failed, host_released, one failure counted", { timeout: 120_000 }, async (t) => {
+  const endings = [];
+  for (const body of [{ error: "The job failed at launch." }, { error: "The job failed at launch.", reason: "failed" }]) {
+    const w = await handedFiring(t);
+    const released = await release(w.api, w.id, w.a, body);
+    assert.equal(released.status, 200, `${JSON.stringify(body)}: ${JSON.stringify(released.body)}`);
+    const { status, error, reason, run_id } = released.body;
+    endings.push({ status, error, reason, run_id, streak: await w.streak() });
+  }
+  assert.deepEqual([endings[0].status, endings[0].error?.code, endings[0].streak], ["failed", "host_released", 1], JSON.stringify(endings[0]));
+  assert.deepEqual(endings[1], endings[0], "failed is the default");
+});
+
+test("a cancelled release of a firing whose run started is refused as any release of it: not_due, naming the run, and the firing keeps its run", { timeout: 120_000 }, async (t) => {
+  const w = await handedFiring(t);
+  const started = await hostStart(w.api, "triage", w.id, w.a);
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const refused = await release(w.api, w.id, w.a, CANCELLED);
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.deepEqual([refused.body.error.fields.map((f) => [f.field, f.reason]), refused.body.error.details], [[["firing_id", "not_due"]], { reason: "run_started", run_id: started.body.run_id }], JSON.stringify(refused.body));
+  const row = await w.firing(w.a);
+  assert.deepEqual([row.status, row.runId, row.error], ["started", started.body.run_id, null], JSON.stringify(row));
+});
+
 test("a server without the launch hook refuses a firing's release: 422 not_allowed, in words", { timeout: 60_000 }, async (t) => {
   const { api } = await serve(t, {});
   await made(api, "nightly");
@@ -1301,8 +1433,7 @@ test("a hook that fails is a failed try under the trigger's retry policy: a 5xx 
 
   let firing = first;
   for (const [i, cause] of [/^hook_failed \(timeout\): the launch hook did not answer in 10 s/, /^hook_failed \(503\)/, /^hook_failed \(503\)/, /^hook_failed \(503\)/].entries()) {
-    const at = Date.parse(firing.retry_at);
-    assert.ok(await until(() => clock.timer !== null && clock.timer.at <= at), `the timer armed for its retry_at, ${firing.retry_at}`);
+    await armed(clock, Date.parse(firing.retry_at), 5_000);
     clock.to(firing.retry_at);
     if (i === 0) {
       assert.ok(await until(() => hook.got.length === 2), "the silent host has the second try");

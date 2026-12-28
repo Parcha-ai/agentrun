@@ -26,6 +26,7 @@ const b64 = (bytes) => Buffer.from(bytes).toString("base64");
 export function fakeComputer(root, options = {}) {
   const calls = [];
   const pushes = new Map();
+  let begun = 0;
   const chunk = options.chunk ?? 512 * 1024;
   const host = (path) => {
     if (path !== "/workspace" && !path.startsWith("/workspace/")) throw new Error(`the fake computer was asked for ${path}, outside /workspace`);
@@ -93,7 +94,7 @@ export function fakeComputer(root, options = {}) {
     // A tar push, held whole and extracted at its end by the system's tar, which keeps each file's mode and mtime and
     // makes dirs and links, as computerd's extraction does.
     "tar.push.begin": ({ path }) => {
-      const id = `push-${pushes.size + 1}`;
+      const id = `push-${++begun}`;
       pushes.set(id, { dir: path, bytes: [] });
       return { id };
     },
@@ -107,7 +108,10 @@ export function fakeComputer(root, options = {}) {
       if (extracted.status !== 0) throw new Error(`the fake computer's tar refused the push: ${extracted.stderr}`);
       return { entries: untar(tar).length };
     },
+    ping: () => ({}),
     "exec.run": (params) => {
+      // The claim's own question after a dead connection: when the machine's first program and one now started, in ticks.
+      if (params.argv?.[2]?.includes("/proc/1/stat")) return { exitCode: 0, stdout: b64(Buffer.from(`100 ${100 + Math.round(computer.upMs / 10)}\n`)), stderr: "", timedOut: false, truncated: false };
       const ran = options.exec?.(params) ?? { exitCode: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0), timedOut: false, truncated: false };
       return { ...ran, stdout: b64(ran.stdout), stderr: b64(ran.stderr) };
     },
@@ -134,6 +138,8 @@ export function fakeComputer(root, options = {}) {
       },
       close() {},
     },
+    /** How long the machine has been up, in ms: a test sets a small one for a machine that started again. */
+    upMs: 86_400_000,
     /** A test's answers in place of a method's: overrides[method] = (params) => value, or { result } to answer as is. */
     overrides: {},
     async readBack() {

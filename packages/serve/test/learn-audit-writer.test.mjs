@@ -25,7 +25,7 @@ test("an agent granted only built-ins that read is audited: the file read among 
 });
 
 test("an agent that can call a built-in that writes, or reaches a person, is never audited: that tool is named", () => {
-  for (const tool of ["write", "edit", "bash", "web_save", "fal", "email_draft", "email_send", "email_file", "browser", "ask_person", "subagent", "learned_workflow", "bash_background", "tools_call", "codemode", "something_new"]) {
+  for (const tool of ["write", "edit", "bash", "web_save", "fal", "email_draft", "email_send", "email_file", "browser", "ask_person", "wake", "subagent", "learned_workflow", "bash_background", "tools_call", "codemode", "something_new"]) {
     assert.equal(auditWriterOf(agent(["read", "web_search", tool])), tool, tool);
   }
   assert.equal(auditsOffWords(auditWriterOf(agent(["read", "write"]))), "audits off: write can write");

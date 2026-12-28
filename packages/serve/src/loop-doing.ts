@@ -21,17 +21,20 @@ export const DOING_NAMED = 8;
 /** The work under way and the work that ended lately, on `now`'s clock (ms, monotonic). */
 export class LoopDoing {
   readonly #now: () => number;
-  readonly #open = new Set<Work>();
+  /** The work under way, each with what underWay names it by, read when asked: a request's route is known only once it is
+   *  routed. Let go as the work ends, since a request's holds the request. */
+  readonly #open = new Map<Work, () => string>();
   readonly #ended: Work[] = [];
 
   constructor(now: () => number = () => performance.now()) {
     this.#now = now;
   }
 
-  /** Begins work `label`; the function returned ends it (once: a second call does nothing). */
-  begin(label: string): () => void {
+  /** Begins work `label`; the function returned ends it (once: a second call does nothing). `pattern`: a request's method
+   *  and route template, for underWay. */
+  begin(label: string, pattern: () => string = () => label): () => void {
     const work: Work = { label, from: this.#now() };
-    this.#open.add(work);
+    this.#open.set(work, pattern);
     return () => {
       if (!this.#open.delete(work)) return;
       work.to = this.#now();
@@ -62,16 +65,23 @@ export class LoopDoing {
   during(heldMs: number): { label: string; ms: number }[] {
     const to = this.#now();
     const from = to - heldMs;
-    const overlapped = [...this.#open, ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
-    return overlapped
-      .sort((a, b) => Number(isRequest(a.label)) - Number(isRequest(b.label)) || b.from - a.from)
-      .slice(0, DOING_NAMED)
+    const overlapped = [...this.#open.keys(), ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
+    return named(overlapped)
       .map((work) => ({ label: work.label, ms: Math.round((work.to ?? to) - work.from) }));
+  }
+
+  /** The work under way now, in during's order and bound: a request by its method and route template alone, never its path. */
+  underWay(): { label: string; ms: number }[] {
+    const now = this.#now();
+    return named([...this.#open.keys()]).map((work) => ({ label: this.#open.get(work)!(), ms: Math.round(now - work.from) }));
   }
 }
 
 /** Whether work `label` is a request served (its method and path), not a background build. */
 const isRequest = (label: string): boolean => /^[A-Z]+ \//.test(label);
+
+/** The DOING_NAMED a line names: background builds first, then requests, newest first. */
+const named = (works: Work[]): Work[] => works.sort((a, b) => Number(isRequest(a.label)) - Number(isRequest(b.label)) || b.from - a.from).slice(0, DOING_NAMED);
 
 /** This process's own: its server's requests and its background builds are begun on it. */
 export const loopDoing = new LoopDoing();

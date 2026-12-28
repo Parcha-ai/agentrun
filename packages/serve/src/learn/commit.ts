@@ -6,7 +6,8 @@
 //     oldest lines dropped when the cap needs it (corrections.ts withCorrection: the newest correction wins);
 //   - corrections.md replaced whole by a person (putCorrections), under the ETag they read.
 // A purged run's text needs no write here: its purge deletes its rows (Store.learning.purgeRun). A run's merge read at a
-// save a purge came after (its seed, a revised workflow's base) is refused whole: `purged`.
+// save a purge came after (its seed, a revised workflow's base) is refused whole: `purged`;
+// purgedSinceRead asks that before the run's compile turn.
 import type { Problem } from "./check.js";
 import { CORRECTIONS_CAP, CORRECTIONS_FILE, correctionLine, correctionsProblems, withCorrection } from "./corrections.js";
 import { type AgentLearning, blobOid, type LearningRead, type LearningWrite, LearningBusy, LearningMerged, LearningRefused, readView, type RunDiff, runMergeOf, writeLearning } from "./rows.js";
@@ -102,7 +103,7 @@ export async function learningCommit(learning: AgentLearning, change: LearningCh
     // Every save the merge's files were read at: a purge after any of them refuses it whole (its correction too). A
     // correction alone copies nothing from them (its line is the owner's new words, appended to the newest
     // corrections.md), so a purge since never refuses it; its `mustHold` still refuses it after a reset.
-    const readAt = drafts.length ? [...new Set([change.seed, change.mustHold, ...Object.values(change.bases ?? {})].filter((id): id is string => id !== undefined))] : [];
+    const readAt = drafts.length ? readAtOf({ ...change, bases: Object.values(change.bases ?? {}) }) : [];
     const done = await writeLearning<Computed>(learning, async (read) => {
       const writes = [...drafts];
       let droppedLines = 0;
@@ -131,6 +132,18 @@ export async function learningCommit(learning: AgentLearning, change: LearningCh
     if (error instanceof LearningBusy) return { ok: false, reason: "unavailable", error: error.message };
     return failure(error);
   }
+}
+
+/** The saves a run's draft is read at: its seed, the save its merge must still find, each revised workflow's base. */
+const readAtOf = (read: { seed?: string; mustHold?: string; bases?: readonly string[] }): string[] =>
+  [...new Set([read.seed, read.mustHold, ...(read.bases ?? [])].filter((id): id is string => id !== undefined))];
+
+/** Whether learningCommit would refuse a draft of this round now as `purged`: a run's purge came after a save the draft
+ *  is read at (the store's own rule, Store.learning.purgedSince). False for a round that merged already. Writes nothing;
+ *  throws when the store fails. A purge can still land after it, so the merge asks again. */
+export async function purgedSinceRead(learning: AgentLearning, read: { runId: string; round?: number; seed?: string; mustHold?: string; bases?: readonly string[] }): Promise<boolean> {
+  if (await runMergeOf(learning, read.runId, read.round)) return false;
+  return (await learning.rows.purgedSince(learning.agentId, readAtOf(read))) !== undefined;
 }
 
 /** A round that merged already, `merge` its save: `ok` with it and the paths its diff names, nothing written again. Its

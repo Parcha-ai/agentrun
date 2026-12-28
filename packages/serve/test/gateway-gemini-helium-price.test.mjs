@@ -1,5 +1,5 @@
 // The model gateway serves Gemini Helium (gemini-helium, released 2026-12-18, Gemini 4 Hydrogen's successor), which
-// pi-ai 1.11.0's catalog lists on google and OpenRouter alone, and serve prices a gateway model from its catalog (model.ts
+// pi-ai 1.12.0's catalog lists on google and OpenRouter but not on google-vertex, and serve prices a gateway model from its catalog (model.ts
 // gatewayPrices; google-vertex's row is local-models.ts ADDED_MODELS). So Helium has Google's price: the list price on google and OpenRouter, Vertex's
 // non-global price on google-vertex, and, named bare or under the gateway's prefix (agent-model/), the higher of the two,
 // as a gateway's id names no provider. A capped run on it is let through the launch check (unpricedModels, blockersOf)

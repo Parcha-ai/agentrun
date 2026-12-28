@@ -108,6 +108,23 @@ test("two runners on one data directory never run two runs on one slot at once, 
   held.push([three, again]);
 });
 
+test("a slot stays locked while its run goes on, though a stop signal is sent to every process", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  const locks = scratchDir(t, "run-slots-");
+  const children = () => readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number);
+  const before = new Set(children());
+  const one = new Slots(0, 1, locks);
+  const two = new Slots(0, 1, locks);
+  assert.equal(await one.take(), 0);
+  const [holder] = children().filter((pid) => !before.has(pid));
+  const tree = [holder, ...readFileSync(`/proc/${holder}/task/${holder}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)];
+  for (const pid of tree) process.kill(pid, "SIGTERM");
+  await sleep(300);
+  assert.equal(await two.take(), undefined, "another runner took a slot whose run goes on");
+  await one.give(0);
+  assert.equal(await two.take(), 0);
+  await two.give(0);
+});
+
 test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
   const dir = scratchDir(t, "codex-slot");
   const helper = join(dir, "helper");
@@ -770,18 +787,19 @@ test("a run whose turn's commit is past the channel's frame fails in words namin
 const KEY_ONE = `not-a-secret-${"isolated-key-one"}-5b2e71`;
 const KEY_TWO = `not-a-secret-${"isolated-key-two"}-d84c09`;
 
-/** A front for gateway `gw` on loopback that records the bearer of each POST and holds the first until `release()`. Its
+/** A front for gateway `gw` on loopback that records the bearer (`seen`) and body (`asked`) of each POST and holds the first until `release()`. Its
  *  connections are closed before it is (a box's port watcher holds one open). */
 async function heldFront(t, gw, handle) {
   let release;
   const held = new Promise((resolve) => (release = resolve));
   let first = true;
   const seen = [];
+  const asked = [];
   const front = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     if (handle?.(req, res)) return;
-    if (req.method === "POST") seen.push(req.headers.authorization);
+    if (req.method === "POST") (seen.push(req.headers.authorization), asked.push(Buffer.concat(chunks).toString()));
     if (req.method === "POST" && first) {
       first = false;
       await held;
@@ -796,7 +814,7 @@ async function heldFront(t, gw, handle) {
   });
   await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => (release(), front.closeAllConnections(), front.close(resolve))));
-  return { url: `http://127.0.0.1:${front.address().port}`, seen, release: () => release() };
+  return { url: `http://127.0.0.1:${front.address().port}`, seen, asked, release: () => release() };
 }
 
 test("a run's own model key reaches its gateway from the run's own process: the key its start handed, then, mid-turn, a message's, on the very next request; the server holds no model key", { timeout: 180_000 }, async (t) => {
@@ -815,22 +833,26 @@ test("a run's own model key reaches its gateway from the run's own process: the 
   await until(() => front.seen.length >= 1, "the turn's first request reached the gateway's front");
   const sent = await api("POST", `/runs/${runId}/messages`, { content: "And then?", model_key: KEY_TWO });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  // The message's row is taken once the run's process took it, its key read again first (the store, read-only here).
-  const taken = () => {
+  // The message is queued in the run's process, its key read again first, while the first request is held; its row is
+  // taken only once the program places it, after that request's answer (the store, read-only here).
+  const queued = () => {
     const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
     try {
-      return db.prepare("SELECT taken_at FROM commands WHERE run_id = ? AND kind = 'steer'").all(runId).some((row) => row.taken_at !== null);
+      return db.prepare("SELECT 1 FROM commands, pi_submissions WHERE commands.run_id = ? AND commands.kind = 'steer' AND pi_submissions.run_id = commands.run_id AND pi_submissions.request_id = json_quote('agentrun:command:' || commands.id)").all(runId).length === 1;
     } finally {
       db.close();
     }
   };
-  await until(taken, "the run took the message");
+  await until(queued, "the message is queued in the run's process");
+  assert.equal(front.seen.length, 1, "the first request is still the only one");
   front.release();
   let view;
   await until(async () => ["completed", "failed", "cancelled"].includes((view = (await api("GET", `/runs/${runId}`)).body).status), "the run ended", 90_000);
   assert.equal(view.status, "completed", JSON.stringify(view));
   assert.equal(front.seen[0], `Bearer ${KEY_ONE}`, "the turn began on the key its start handed");
   assert.ok(front.seen.length >= 2, `a request after the message: ${front.seen.length}`);
+  assert.deepEqual(front.asked.slice(0, 2).map((body) => body.split("And then?").length - 1), [0, 1], "the very next request holds the message, once");
+  assert.equal(front.seen[1], `Bearer ${KEY_TWO}`, "and carries its key");
   assert.deepEqual([...new Set(front.seen.slice(1))], [`Bearer ${KEY_TWO}`], "every request after the message carried its key");
   for (const key of [KEY_ONE, KEY_TWO]) assert.equal(said().includes(key), false, "no key in the server's or the runner's lines");
 });

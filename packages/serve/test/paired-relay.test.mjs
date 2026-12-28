@@ -24,7 +24,7 @@ const SERVE = new URL("../", import.meta.url);
 const at = (path) => new URL(path, SERVE);
 
 const { default: WebSocket } = await import(at("../../node_modules/ws/wrapper.mjs").href);
-const { ATTACH_PATH, ATTACH_SUBPROTOCOL, RUN_LABEL } = await import(at("../computer/dist/index.js").href);
+const { ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, RUN_LABEL } = await import(at("../computer/dist/index.js").href);
 const { agent, client, follow, printed, scratch, startServe } = await import(at("test/support.mjs").href);
 const { attachDriver, DRIVER_HELLO, pairDriver } = await import(at("test/fixtures/attach-driver.mjs").href);
 const { TYPED } = await import(at("test/fixtures/faux-attach.mjs").href);
@@ -265,6 +265,7 @@ function box(address, token, { headers = {}, answer, hashed = false } = {}) {
   const ws = new WebSocket(`${address.replace(/^http/, "ws")}${ATTACH_PATH}`, ATTACH_SUBPROTOCOL, { headers: { ...named, ...headers }, perMessageDeflate: false });
   boxes.add(ws);
   ws.on("error", () => undefined);
+  const upgraded = new Promise((resolve) => ws.once("upgrade", (res) => resolve(res.headers)));
   const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") })));
   const opened = new Promise((resolve) => {
     ws.once("open", () => resolve(true));
@@ -290,7 +291,7 @@ function box(address, token, { headers = {}, answer, hashed = false } = {}) {
       void Promise.resolve(answer).then(() => ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: DRIVER_HELLO })));
     } else if (message.method === "ping") ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} }));
   });
-  return { ws, opened, closed, asked };
+  return { ws, opened, closed, asked, upgraded };
 }
 
 test("the runner's attach listener takes a paired box's socket only with the server's proof, only by its token's hash, and only while the box's row routes it to this runner and incarnation: a row routed nowhere or elsewhere, no proof, a replay and the raw token are each 401", { timeout: 60_000 }, async (t) => {
@@ -432,6 +433,7 @@ test("a close on either side of a relayed paired socket closes the other: the bo
 
   const first = box(address, token);
   assert.equal(await first.opened, true, "the box's dial is relayed to the runner the row names");
+  assert.equal(ATTACH_REDIAL_MAX_HEADER in (await first.upgraded), false, "a paired box is named no longest wait");
   await until(async () => relay.dial.hub.online(computer), Boolean, "the runner's hub takes the box");
   first.ws.close(1000, "done");
   await until(async () => relay.dial.hub.online(computer), (online) => online === false, "the box's close takes it off the runner's hub");

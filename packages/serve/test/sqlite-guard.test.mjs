@@ -25,7 +25,7 @@ test("a test's require of node:sqlite is the guarded one too, the same class its
 test("the package's test script and the Postgres runner load the guard in every test process", () => {
   const read = (file) => readFileSync(new URL(file, import.meta.url), "utf8");
   assert.match(JSON.parse(read("../package.json")).scripts.test, /^node --test (?:\S+ )*--import=\.\/test\/fixtures\/sqlite-guard-register\.mjs /);
-  assert.match(read("../scripts/test-pg.mjs"), /spawnSync\(process\.execPath, \["--import=\.\/test\/fixtures\/sqlite-guard-register\.mjs", "--test"/);
+  assert.match(read("../scripts/test-pg.mjs"), /const flags = \["--import=\.\/test\/fixtures\/sqlite-guard-register\.mjs", [^\n]+\nprocess\.exitCode = await runTests\(\{ root, files, flags, /);
 });
 
 test("a DatabaseSync that is not readOnly on a live server's store throws, saying to use raw()", async (t) => {

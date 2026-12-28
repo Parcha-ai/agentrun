@@ -2,7 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
 import { approvalOf, entriesOf, findData, type Gate } from "../loop.js";
-import type { Command } from "../loop-contract.js";
+import type { Command, StopReason } from "../loop-contract.js";
 
 /** One claim shares the inbox and its first read of outstanding asks across passes.
  *  Each command still checks the journal of the pass that is ready to take it. */
@@ -12,7 +12,9 @@ export function createApprovalReads(live: {
   readonly gate: Gate | undefined;
   readonly harness: Harness | undefined;
   readonly context: Context;
-  readonly delivered: Promise<void> | undefined;
+  /** Done once the claim's stored commands are with the loop, or a stop was told (`reason`). */
+  readonly delivery: Promise<void>;
+  readonly reason: StopReason | undefined;
   readonly parkPending: boolean;
 }) {
   const { inbox, readyOrOver } = live;
@@ -25,13 +27,13 @@ export function createApprovalReads(live: {
 
   /** Whether a person approved the call `callId`, as answerOf reads it: its answer in the journal stands; else the
    *  approve or deny for it among the claim's commands (read once they are all with the loop, deps.delivered), which
-   *  answerOf takes next. */
+   *  answerOf takes next. Not once the run stops: the call is not to run. */
   async function approvedOf(callId: string): Promise<boolean> {
     const conversation = await live.harness!.root(live.context);
     const known = findData<AnswerData>(await entriesOf(live.gate!.journal, conversation.id, live.context), KINDS.answer, (data) => data.callId === callId);
     if (known) return known.approved;
-    await (live.delivered ?? Promise.resolve());
-    return inboxAnswer(callId)?.kind === "approve";
+    await live.delivery;
+    return live.reason === undefined && inboxAnswer(callId)?.kind === "approve";
   }
 
   /** Whether a person was asked about this call and has not answered yet (an ask in the journal, no answer): its card is

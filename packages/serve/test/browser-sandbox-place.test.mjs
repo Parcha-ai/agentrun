@@ -21,7 +21,6 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { FAUX_BROWSER_ENV } = await import("../dist/tools.js");
@@ -140,7 +139,7 @@ async function specTools(t, harness, place) {
     installSettled: async () => "installed" };
   const build = (given, run, claim) => harness === "pi" ? adapterRunSpecFromLaunch(given, run, deps, claim) : cliRunSpecFromLaunch(given, run, deps, claim).then((spec) => (got(spec.session.tools.map((tool) => tool.name)), spec), (error) => (got(Promise.reject(error)), Promise.reject(error)));
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => build(given, run, claim)) : undefined) }),
   });
   t.after(async () => {

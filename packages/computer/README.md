@@ -3356,6 +3356,15 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
     off by `requestMs` while `readyMs` has time left is asked again; only `readyMs` itself ends a phone that is slow to
     start. The `timeout` option is the timer (default `AbortSignal.timeout`).
   - Once the phone's id is known, a ledger write that fails ends the phone, and create answers in words.
+- **A connection that fails** says how in `refusal`: `connection` (the adb address took none), `device` (the adb server
+  never listed the phone as one) or `locked`. `renewLine` turns a phone's adb access off and on, once, for one that is
+  ready and whose address refuses: DELETE and then POST of `/sessions/<id>/adb`. Only the link that POST gave is used
+  from then on. Each connect reads which phone it reached (its boot id and when its first program started) before it puts
+  anything there, and one that reads otherwise than the first time gets nothing. A phone whose first connect could not
+  read a boot id gets no new way in.
+- **A phone that owes an answer and sends nothing** for 15 s is pinged once, however many calls wait. phoned answers a
+  ping while other calls run, so a long command is not silence. One that sends nothing for 15 s more loses its
+  connection: its calls answer `gone`, and the next connect makes a new transport. The `silence` option sets both times.
   - The service's refusals keep their words (`limit` for `phones_busy` and `session_limit`, `denied` for the key or
     credit) and never hold the key.
 - **The ledger.** The phone harness keeps no labels on a session, so the provider keeps each phone's labels, image and
@@ -4538,10 +4547,16 @@ pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linu
 ```
 
 `build:daemon` builds the daemon with Go 1.26.11 or newer when Go is on PATH, and records the daemon source it came from in
-`dist/computerd.json`. Without Go, it takes both binaries from this version's package on npm, but only when that
-package's `computerd.json` names the same daemon source as the checkout (`scripts/daemon-source.mjs`); otherwise it
-stops and says to install Go. Each release carries the record, so a checkout of a released version needs no Go until
-its daemon changes.
+`dist/computerd.json`. Without Go, it takes both binaries from npm, but only when the package's `computerd.json` names
+the same daemon version and source as the checkout and the files have the recorded sha256 (`scripts/daemon-source.mjs`);
+otherwise it stops and says to install Go. Each release carries the record, so a checkout of a released version needs no
+Go until its daemon changes.
+
+The daemon has a version of its own, `src/daemon-version.ts`, which its hello reports. The file also records the source
+and the sha256 of both binaries. Releases that leave it alone ship the same bytes, so a server and a runner on different
+releases accept each other's daemon. A change to the daemon's source, its Go version or its build raises the version, above
+every earlier one, and records the new values, which `build:daemon` prints; `node scripts/check-daemon-version.mjs --base
+origin/main` checks it, as CI does.
 
 ## Tests
 

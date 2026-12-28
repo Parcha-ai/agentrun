@@ -24,10 +24,14 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
-import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { logLine } from "../print.js";
+import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { WRITE_TRIES_MS } from "./archil-disk.js";
+import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
+import type { Behind, LandedOptions } from "./attach.js";
 import type { Workspace } from "./workspace.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
@@ -39,10 +43,10 @@ export interface FolderStore extends SyncSink {
    *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
   entries(onPage?: () => void): AsyncIterable<StoredEntry>;
   /** File `path`'s bytes, the `size` its listing gave (fewer where it is shorter now), in ranges as they are read: a few
-   *  MiB each, so what is held is one range, never the file. */
-  read(path: string, size: number): AsyncIterable<Uint8Array>;
-  /** The folder's modes and links as last written, or none where none were. */
-  readMeta(): Promise<FolderMeta | undefined>;
+   *  MiB each, so what is held is one range, never the file. `signal` ends it. */
+  read(path: string, size: number, signal?: AbortSignal): AsyncIterable<Uint8Array>;
+  /** The folder's modes and links as last written, or none where none were. `signal` ends the read. */
+  readMeta(signal?: AbortSignal): Promise<FolderMeta | undefined>;
 }
 
 /** What the store holds, listed whole and within the caps, and its modes and links. `linkObjects`: links an exec made
@@ -52,6 +56,13 @@ export type StoredFolder = { readonly entries: readonly StoredEntry[]; readonly 
 
 /** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES). */
 const AHEAD = 4;
+/** How many large files of one folder go into its computer at once. The first of them asks nobody, so a folder is always on
+ *  its way in; the others take turns with those of every other folder this process opens (EXTRA_AT_ONCE between them), on a
+ *  budget of their own: a computer that stops answering holds up no other's folder, and no save (syncBudget). */
+const BESIDE = 4;
+const EXTRA_AT_ONCE = 8;
+const EXTRA_BUDGET_BYTES = EXTRA_AT_ONCE * SYNC_WINDOW_BYTES;
+const extraBudget = new ByteBudget(EXTRA_BUDGET_BYTES);
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
@@ -75,7 +86,7 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
  * path no sink takes, is not the folder's. `listing`: told, once the listing is read whole, how many pages of the store's
  * it took and how many entries it listed (its step mark's fields, computer.stored).
  */
-export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void): Promise<StoredFolder> {
+export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void, signal?: AbortSignal): Promise<StoredFolder> {
   const listed: StoredEntry[] = [];
   let bytes = 0;
   let pages = 0;
@@ -86,7 +97,7 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   }
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
-  const recorded = (await store.readMeta()) ?? { modes: {}, links: {} };
+  const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
   const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
@@ -113,10 +124,12 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
       throw error;
     }
   }
-  async function* read(path: string, size: number): AsyncGenerator<Uint8Array> {
+  async function* read(path: string, size: number, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
     try {
-      yield* store.read(path, size);
+      yield* store.read(path, size, signal);
     } catch (error) {
+      // Ended by its caller: no failure of the disk's.
+      if (signal?.aborted) throw error;
       note(message(error));
       throw error;
     }
@@ -131,7 +144,7 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
     meta: (meta) => seen(store.meta(meta)),
     entries: listed,
     read,
-    readMeta: () => store.readMeta(),
+    readMeta: (signal) => store.readMeta(signal),
   };
 }
 
@@ -164,20 +177,40 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
   return first ?? (body === undefined ? new Uint8Array(0) : body.subarray(0, at));
 }
 
-/** The folder's entries as tar entries, by path (a directory before what is in it), then its links (FolderSync.push gives
- *  each file its mtime). A file up to SYNC_WINDOW_BYTES is read whole, AHEAD ahead of the one written, each under a grant
- *  of its size from `budget`, let go once the tar took it; a larger one is read in ranges as the tar takes them, under a
- *  grant of SYNC_WINDOW_BYTES, and nothing is read ahead past it. So what is held is those few, never the folder or a
- *  large file, and every push and sync of the process together hold at most the budget. */
-async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
-  const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
-  const sorted = [...entries].sort(byPath);
+const modeOf = (meta: FolderMeta, path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
+/** Whether a file is read as the tar takes it, never held whole. */
+const large = (entry: StoredEntry): boolean => entry.type === "file" && entry.size > SYNC_WINDOW_BYTES;
+
+/** The files of `queue` as tar entries, each taken off it as its turn comes, so several pushes share one queue; each is
+ *  read as the tar takes it. With a `budget`, each under a grant of SYNC_WINDOW_BYTES from it, the wait for one over once
+ *  the queue is `empty`. */
+async function* largeEntries(store: Pick<FolderStore, "read">, queue: StoredEntry[], empty: AbortController, meta: FolderMeta, budget: ByteBudget | undefined, signal: AbortSignal): AsyncGenerator<TarEntry> {
+  while (queue.length > 0) {
+    const release = await budget?.acquire(SYNC_WINDOW_BYTES, AbortSignal.any([signal, empty.signal])).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+    });
+    try {
+      const entry = queue.shift();
+      if (queue.length === 0) empty.abort();
+      if (entry === undefined) return;
+      yield { name: entry.path, type: "file", mode: modeOf(meta, entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size, signal) };
+    } finally {
+      release?.();
+    }
+  }
+}
+
+/** The folder's entries but its large files (largeEntries) as tar entries, by path (a directory before what is in it),
+ *  then its links (FolderSync.push gives each file its mtime). A file is read whole, AHEAD ahead of the one written, each
+ *  under a grant of its size from `budget`, let go once the tar took it. So what is held is those few, never the folder,
+ *  and every push and sync of the process together hold at most the budget. */
+async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
+  const sorted = entries.filter((entry) => !large(entry)).sort(byPath);
   const files = sorted.filter((entry) => entry.type === "file");
-  const whole = (entry: StoredEntry): boolean => entry.size <= SYNC_WINDOW_BYTES;
   const readWhole = async (entry: StoredEntry): Promise<{ readonly body: Uint8Array; readonly release: Release }> => {
     const release = await budget.acquire(entry.size, signal);
     try {
-      return { body: await joined(store.read(entry.path, entry.size), entry.size), release };
+      return { body: await joined(store.read(entry.path, entry.size, signal), entry.size), release };
     } catch (error) {
       release();
       throw error;
@@ -186,34 +219,22 @@ async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, 
   const reads: Promise<{ readonly body: Uint8Array; readonly release: Release }>[] = [];
   let next = 0;
   const ahead = () => {
-    for (; next < files.length && reads.length < AHEAD && whole(files[next]!); next++) reads.push(quiet(readWhole(files[next]!)));
+    for (; next < files.length && reads.length < AHEAD; next++) reads.push(quiet(readWhole(files[next]!)));
   };
   ahead();
   try {
     for (const entry of sorted) {
       if (entry.type === "dir") {
-        yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
+        yield { name: entry.path, type: "dir", mode: modeOf(meta, entry.path, DIR_MODE) };
         continue;
       }
-      if (whole(entry)) {
-        const { body, release } = await reads.shift()!;
-        try {
-          ahead();
-          yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
-        } finally {
-          release();
-        }
-        continue;
-      }
-      // Every file before it was read and let go: reads ahead stop at it.
-      next++;
-      const release = await budget.acquire(SYNC_WINDOW_BYTES, signal);
+      const { body, release } = await reads.shift()!;
       try {
-        yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size) };
+        ahead();
+        yield { name: entry.path, type: "file", mode: modeOf(meta, entry.path, FILE_MODE), body };
       } finally {
         release();
       }
-      ahead();
     }
     for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
   } finally {
@@ -225,21 +246,81 @@ async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, 
 /** The claim's synced folder: the FolderSync of the computer that holds it now, which the claim's sync (syncOf) runs.
  *  Set at the claim's start (holdSynced, or pullFolder for a kept one), and again by each new sandbox the claim starts
  *  in place of a lost one (holdSynced). */
-export type HeldFolder = { folder?: FolderSync };
+export type HeldFolder = {
+  folder?: FolderSync;
+  /** How often its syncs got further (FolderSync.sync's `moved`), counted up: two reads that differ, and one moved. */
+  moves?: number;
+  /** Told each time `moves` counts one more, while someone waits for the syncs (earlyAnswers' `open`). */
+  moved?: () => void;
+};
+
+/** What the pushes of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers (the
+ *  listing it ends with among them), each added up over calls under way at once, so it may pass the time it took. */
+export type PushFigures = { files: number; bytes: number; largest: number; diskMs: number; computerMs: number };
+
+/** `store`'s reads and `client`, with the time each is waited for added to `figures`. */
+function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigures): { readonly store: Pick<FolderStore, "read">; readonly client: ComputerClient } {
+  return {
+    store: {
+      async *read(path, size, signal) {
+        const chunks = store.read(path, size, signal)[Symbol.asyncIterator]();
+        try {
+          for (;;) {
+            const at = performance.now();
+            const step = await chunks.next().finally(() => (figures.diskMs += performance.now() - at));
+            if (step.done) return;
+            yield step.value;
+          }
+        } finally {
+          await chunks.return?.();
+        }
+      },
+    },
+    client: {
+      call: (method, params, options) => {
+        const at = performance.now();
+        return client.call(method, params, options).finally(() => (figures.computerMs += performance.now() - at));
+      },
+      close: () => client.close(),
+    },
+  };
+}
 
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
- * one streaming tar (FolderSync.push), then the computer's listing read as the manifest: the sync the claim
+ * its large files BESIDE at once into their directories, made first, then all else as one streaming tar
+ * (FolderSync.push), which gives the directories their modes, then the computer's listing read as the manifest: the sync the claim
  * holds from then on (the caller sets HeldFolder.folder to it), at the claim's start and for a new sandbox in place of a
  * lost one, whose files the old manifest does not describe. The links an exec made on the disk (linkObjects), now links
  * in the computer, are then removed from the disk. Throws in words where the push, the listing or a remove fails.
+ * `told`: what the push moved and waited for, once it landed (the computer.folder step's fields).
  */
-export async function holdSynced(store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal): Promise<FolderSync> {
-  const folder = new FolderSync(client, store);
+export async function holdSynced(store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> {
+  const sizes = stored.entries.filter((entry) => entry.type === "file").map((entry) => entry.size);
+  const figures: PushFigures = { files: sizes.length, bytes: 0, largest: 0, diskMs: 0, computerMs: 0 };
+  for (const size of sizes) {
+    figures.bytes += size;
+    figures.largest = Math.max(figures.largest, size);
+  }
+  const timed = timedPush(store, client, figures);
+  const folder = new FolderSync(timed.client, store);
   const options = signal ? { signal } : {};
+  const queue = stored.entries.filter(large).sort(byPath);
+  if (queue.length > 0) {
+    // Their directories first, by one push: two that make the same one at once refuse each other. The last push gives
+    // each its own mode.
+    const dirs = stored.entries.filter((entry) => entry.type === "dir").sort(byPath).map((entry): TarEntry => ({ name: entry.path, type: "dir", mode: DIR_MODE }));
+    const empty = new AbortController();
+    const lanes = Array.from({ length: Math.min(BESIDE, queue.length) }, (_, lane) => (stop: AbortSignal) => largeEntries(timed.store, queue, empty, stored.meta, lane === 0 ? undefined : extraBudget, stop));
+    for (const sources of [[() => (async function* () { yield* dirs; })()], lanes]) {
+      const sent = await folder.pushBeside(sources, options);
+      if (!sent.ok) throw failedWith(`the run's folder ${sent.error.message}`, sent.error);
+    }
+  }
   // An empty folder is an empty tar, as conformance pushes it.
-  const held = await folder.push(tarEntries(store, stored, syncBudget, signal), options);
+  const held = await folder.push(tarEntries(timed.store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
+  told?.({ ...figures, diskMs: Math.round(figures.diskMs), computerMs: Math.round(figures.computerMs) });
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
     if (!removed.ok) throw failedWith(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`, removed.error);
@@ -348,7 +429,7 @@ export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspac
 /** The folder's files, folders and links (sockets, pipes and devices are none of a synced folder's), at most $1 fields. */
 const LIST_SCRIPT = `find . -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf '%y %m %s %P\\0%l\\0' | head -z -n "$1"`;
 /** The most bytes the listing may say: the cap's entries at paths of a few hundred bytes each. */
-const LIST_OUTPUT_MAX = 16 * 1024 * 1024;
+const LIST_OUTPUT_MAX = 64 * 1024 * 1024;
 
 /** A failed recordMeta at release, in words. */
 export const recordWords = (why: string): string => `the run's folder's modes and links were not recorded in its sync.json (${why}), so a later claim that syncs the folder may not have them`;
@@ -373,12 +454,26 @@ export const claimHolds = (run: (runId: string) => Promise<{ readonly epoch: num
  * `store` fenced by the run's claim (Q1): each write asks `holds` (claimHolds) first, and once a later claim has taken the
  * run it is refused in words and never sent; one whose check fails is not sent either. Reads are not fenced. What is left is
  * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight.
+ * Writes asked while a check is out share the next one, begun after each was asked.
  */
 export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): FolderStore {
+  let checking: Promise<unknown> | undefined;
+  let next: Promise<boolean> | undefined;
+  /** `holds` begun after this was asked, one out at a time. */
+  const check = (): Promise<boolean> => {
+    if (next) return next;
+    const began: Promise<boolean> = (checking ?? Promise.resolve()).then(() => {
+      if (next === began) next = undefined;
+      return holds();
+    });
+    const over = began.then(() => undefined, () => undefined);
+    checking = over;
+    return (next = began);
+  };
   const fenced = async (write: () => Promise<Result<void>>): Promise<Result<void>> => {
     let held: boolean;
     try {
-      held = await holds();
+      held = await check();
     } catch (error) {
       return fail("refused", `the run's claim could not be read, so the write to the run's folder was not sent: ${message(error)}`);
     }
@@ -387,8 +482,8 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   const { putStream } = store;
   return {
     entries: (onPage) => store.entries(onPage),
-    read: (path, size) => store.read(path, size),
-    readMeta: () => store.readMeta(),
+    read: (path, size, signal) => store.read(path, size, signal),
+    readMeta: (signal) => store.readMeta(signal),
     put: (path, body) => fenced(() => store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),
@@ -397,16 +492,20 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
+/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
+export type SyncHow = { readonly last?: true; readonly quiet?: true };
+type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
+
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), and `failed` where it failed. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all. `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
-export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (asked?: SyncAsked) => Promise<Result<void>> {
-  let last: Promise<unknown> = Promise.resolve();
-  return (asked) => {
-    const run = last
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
+  let before: Promise<unknown> = Promise.resolve();
+  return (asked, how) => {
+    const run = before
       .then(async () => {
         const at = stepNow();
         const why = asked?.why ?? "claim";
@@ -414,8 +513,15 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const synced = await held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}) });
-          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
+          const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } });
+          // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
+          // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
+          // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
+          // would fail the same way.
+          const folder = held.folder;
+          let synced = await once();
+          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}) });
           return synced;
         } catch (error) {
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
@@ -424,8 +530,8 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : fail(synced.error.code, synced.error.message)), (error: unknown) => fail("refused", message(error)));
-    last = run;
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
+    before = run;
     return run;
   };
 }
@@ -435,33 +541,206 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left
  *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
  *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
- *  run. `made`: whether the final one was made, so the release after it makes none. */
-export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
+ *  run. `copy`: one made before the run's look-back, the computer still in use: a sync asked while it runs waits for it,
+ *  as for any sync, and fails once its hook gave it up (`left`, told by the hook; past FINAL_SYNC_MAX_MS whatever it
+ *  says), at once from then until it answers; the final one still waits behind it, to its own deadline. `left` is told
+ *  when the final one is given up too: every sync asked before then and not answered fails as well, so nothing of the
+ *  run's end waits behind a copy its hook left. `made`: whether the final one was made, so the release after it makes
+ *  none. */
+export function finalGuarded(sync: FolderSyncs): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; left: () => void; final: (how?: SyncHow) => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
   let answered = false;
+  /** The last copy made: whether it answered, and, once it did or its hook gave it up, whether it was given up. */
+  let copied: { answered: boolean; readonly late: Promise<boolean>; readonly leave: () => void } | undefined;
+  /** Each sync asked and not answered, let go in words. */
+  const waiting = new Set<() => void>();
+  /** `run`, answered as it answers, or as refused once a last copy was given up. */
+  const untilLeft = (run: Promise<Result<void>>): Promise<Result<void>> =>
+    new Promise((resolve, reject) => {
+      const leave = () => resolve(fail("refused", "the last copy of the run's folder was given up, so a sync asked before it is no longer waited for"));
+      waiting.add(leave);
+      run.then(resolve, reject).finally(() => waiting.delete(leave));
+    });
   return {
-    sync: async (asked) => (made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked)),
-    final: () => (made ??= sync().finally(() => void (answered = true))),
+    sync: async (asked) => {
+      const copy = copied;
+      if (copy && !copy.answered && (await copy.late)) return fail("refused", "the last copy of the run's folder has not answered, so a sync after it would wait behind it");
+      return made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : untilLeft(sync(asked));
+    },
+    copy: () => {
+      const run = sync();
+      let leave = (): void => {};
+      const gone = new Promise<LostCopy>((resolve) => void (leave = () => resolve(LATE)));
+      const late = Promise.race([gone, lostWithin(() => run, FINAL_SYNC_MAX_MS)]).then((lost) => lost?.late === true && !asked.answered);
+      const asked: NonNullable<typeof copied> = { answered: false, late, leave: () => leave() };
+      const over = () => void (asked.answered = true);
+      run.then(over, over);
+      copied = asked;
+      return run;
+    },
+    left: () => {
+      copied?.leave();
+      for (const leave of waiting) leave();
+      waiting.clear();
+    },
+    final: (how) => (made ??= sync(undefined, how).finally(() => void (answered = true))),
     made: () => made !== undefined,
   };
 }
 
-/** How long the final sync has before the run's end or park goes on without it (runner/final-sync.ts): well inside the
+/** A synced folder's syncs (`sync`, asked by the calls of its computer) with the waits behind commands answered early
+ *  (attach.ts exec): `behind` is told of each one, and `open` answers once every one of them settled and no sync a call
+ *  asked is unanswered; at once where no command was answered early. It is what the run's end and park wait for before
+ *  their final sync, as the command's call would have waited had it not answered early: with no limit while the syncs get
+ *  further. A command's end is waited for within its own bound (attach.ts END_WAIT_MS). A lost computer, or a connection
+ *  that did not come back, fails the syncs, and that ends the wait too. Syncs that stand still for `stillMs`, as long as
+ *  the store is waited for in one write, are given up: the final sync then says what it could not save. `client`: the
+ *  computer's client as the calls of a synced folder take it, `syncing` made over `under`. Once a command was answered
+ *  early, a call that asks for it (attach.ts LandedOptions) is told what the computer itself answered, while its own
+ *  answer waits for the sync. */
+export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>, held: HeldFolder, stillMs: number = WRITE_TRIES_MS): { sync: (asked?: SyncAsked) => Promise<Result<void>>; behind: Behind; open: () => Promise<void>; client: (under: ComputerClient, syncing: (under: ComputerClient) => ComputerClient) => ComputerClient } {
+  let early = false;
+  // The calls the computer answered whose own answers still wait, told once a command was answered early.
+  const untold = new Map<NonNullable<LandedOptions["landed"]>, () => void>();
+  const waited = new Set<Promise<unknown>>();
+  const add = <T>(one: Promise<T>): Promise<T> => {
+    waited.add(one);
+    const over = () => void waited.delete(one);
+    one.then(over, over);
+    return one;
+  };
+  const wait = async (): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    const still = new Promise<"still">((resolve) => void (timer = setTimeout(() => resolve("still"), stillMs)));
+    timer!.unref();
+    held.moved = () => void timer!.refresh();
+    try {
+      while (waited.size > 0) {
+        if ((await Promise.race([Promise.allSettled(waited), still])) === "still") return waited.clear();
+        // A sync that calls asked for during the one before starts as that one answers.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    } finally {
+      clearTimeout(timer);
+      held.moved = undefined;
+    }
+  };
+  let open: Promise<void> | undefined;
+  return {
+    sync: (asked) => add(sync(asked)),
+    behind: (behind) => {
+      early = true;
+      void add(Promise.resolve().then(behind));
+      for (const tell of untold.values()) tell();
+      untold.clear();
+    },
+    client: (under, syncing) => {
+      const over = syncing({
+        call: async (method, params, options?: LandedOptions) => {
+          const landed = options?.landed;
+          if (landed === undefined) return under.call(method, params, options);
+          const { landed: _landed, ...rest } = options!;
+          const answer = await under.call(method, params, rest);
+          const landedAt = Date.now();
+          // A run's own process is told across its channel: a word that does not get there is nobody's failure.
+          const tell = () => void (async () => landed(answer, Date.now() - landedAt))().catch(() => undefined);
+          if (early) tell();
+          else untold.set(landed, tell);
+          return answer;
+        },
+        close: () => under.close(),
+      });
+      return {
+        call: async (method, params, options?: LandedOptions) => {
+          try {
+            return await over.call(method, params, options);
+          } finally {
+            if (options?.landed) untold.delete(options.landed);
+          }
+        },
+        close: () => over.close(),
+      };
+    },
+    open: async () => (early ? (open ??= wait().finally(() => void (open = undefined))) : undefined),
+  };
+}
+
+/** How long the final sync may stand still before the run's end or park goes on without it (runner/final-sync.ts), and
+ *  how long it has whether it moves or not; one still moving then has longer (FINAL_SYNC_MAX_MS). Well inside the
  *  release's bound (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
+/** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
+ *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
+ *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,
+ *  and a stop's grace, grow by what is used past FINAL_SYNC_MS and by no more; a runner's close cuts it at its own window
+ *  as before. */
+export const FINAL_SYNC_MAX_MS = 45_000;
+/** How often a last copy waited on is read for having moved. */
+export const MOVED_EVERY_MS = 1_000;
 
-/** Whether `sync` landed within `ms`: false when it failed or had not answered by then. A sync still running then is
- *  left; its caller goes on without it (a park's keep keeps nothing, and the release lets the computer go). */
-export async function syncedWithin(sync: () => Promise<Result<void>>, ms: number): Promise<boolean> {
+/** How long a release waits for the last copy it makes itself: `stillMs` standing still, `maxMs` in all. `held` is told
+ *  what it takes past `stillMs` while it still moves, as it takes it (LoopDeps.releaseHeld: a stop's grace grows by it).
+ *  `sayMs`: how long the release then waits, its computer gone, for CopyLost to be told (default COPY_SAY_MS).
+ *  `last`: whether that copy tries the files not saved once more (FolderSync.sync), asked as the release begins; absent,
+ *  it does not. */
+export type ReleaseCopyBounds = { readonly openStillMs?: number; readonly stillMs?: number; readonly maxMs?: number; readonly sayMs?: number; readonly held?: (ms: number) => void; readonly last?: () => boolean };
+export const COPY_SAY_MS = 5_000;
+
+/** `copy`, the last one, waited for by the release that made it (no hook made one before the run's end or park), on the
+ *  hook's own bounds: given up once it stood still for FINAL_SYNC_MS, and at FINAL_SYNC_MAX_MS whatever it does, so a
+ *  computer is never held without a limit. `moves` reads another number each time the copy got further (HeldFolder.moves);
+ *  `cut`: whether the computer's connection is cut now, for the words alone. A copy given up is left: the computer goes,
+ *  so its reads fail, and a file on its way in pieces is never put (archil.ts putStream). `lateMs`: how long one given up
+ *  had. */
+export async function releaseCopy(copy: Promise<Result<void>>, moves: () => number, cut?: () => boolean, { stillMs = FINAL_SYNC_MS, maxMs = FINAL_SYNC_MAX_MS, held }: ReleaseCopyBounds = {}): Promise<{ readonly synced: Result<void>; readonly lateMs?: number }> {
+  const began = performance.now();
+  let seen = moves();
+  let movedAt = 0;
+  let told = 0;
+  for (;;) {
+    const waited = performance.now() - began;
+    const now = moves();
+    const past = Math.min(waited, maxMs) - stillMs - told;
+    if (past > 0) {
+      told += past;
+      held?.(past);
+    }
+    if (now !== seen) [seen, movedAt] = [now, waited];
+    const left = Math.min(movedAt + stillMs, maxMs) - waited;
+    if (left <= 0) return { synced: fail("timeout", cut?.() ? "the connection to the computer did not come back in time" : "it did not finish in time"), lateMs: Math.round(waited) };
+    const synced = await within(copy, [], Math.max(1, Math.ceil(Math.min(MOVED_EVERY_MS, left))));
+    if (synced !== undefined) return { synced };
+  }
+}
+
+/** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
+export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
+  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
+
+/** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
+ *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. */
+export type LostCopy = { readonly code: string; readonly late?: true };
+
+/** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
+ *  that makes no last copy of its own and still holds the claim says it on the run. */
+export type CopyLost = (lost: LostCopy, provider: string, deadlineMs: number) => void | Promise<void>;
+
+/** A copy that had not answered in time. */
+export const LATE: LostCopy = { code: "timeout", late: true };
+
+/** `sync`, waited for `ms` at most: undefined when it landed, else why not (one that throws answers `failed`). A sync
+ *  still running then is left; its caller goes on without it (a park's keep keeps nothing, and the release lets the
+ *  computer go). */
+export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), ms);
+  const late = new Promise<LostCopy>((resolve) => {
+    timer = setTimeout(() => resolve(LATE), ms);
     timer.unref?.();
   });
   try {
-    return await Promise.race([sync().then((synced) => synced.ok, () => false), late]);
+    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" })), late]);
   } finally {
     clearTimeout(timer);
   }

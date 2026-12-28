@@ -3,6 +3,7 @@
 // something two files share would otherwise be one folder for both: a workflow run with no data directory makes
 // <tmpdir>/agentrun-workflow-<run id> (workspace/paths.ts runTempFolder), and each file's store numbers its runs from 1.
 // sqlite-guard-register.mjs imports this first, so every test process the package's scripts start has its own.
+// packages/run-adapters-claude-agent's test script loads this directly with --import.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

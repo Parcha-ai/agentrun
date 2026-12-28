@@ -331,7 +331,13 @@ Each `evals/<case>/` is one test of the package's agent. No eval runs on the ser
   key, fails the case when it is read. Each test of a `$pattern` runs at most 2 seconds, in a worker thread: one that
   backtracks without end (`(a+)+b` on forty a's) is stopped there, and the call gets an error saying so rather than
   an answer. Any other value, a string or a mapping, is compared by equality. Each `result`
-  is an MCP tool result. A tool may also hold `search`, `{query, files: [{path,
+  is an MCP tool result. In it, `{"$spoken": "<request_id>"}`, nothing else in it, stands for the timestamps of a voice
+  job that speaks what the run sent: the fake puts there one `{characters, character_start_times_seconds,
+  character_end_times_seconds}` for each word, spelling the `input.text` of the call it answered with that
+  `request_id` (a `submit_job`; the requests of a `submit_jobs` are not read), so
+  `"timestamps": {"$spoken": "job-1"}` in a later `wait_for_jobs` answer, in its structured content or in a text that
+  is JSON. The texts are one run's and one fake's. An id no call of the run sent a text under gets the call an error
+  naming it; a marker of another form fails the case when it is read. A tool may also hold `search`, `{query, files: [{path,
   text}], limit?, note?}`: a call no answer matches is answered by searching its `query` argument over those files
   (GitHub code search's syntax, read loosely: terms every one of which a file holds, `NOT` before a term or a
   qualifier, and `path:`, `filename:`, `extension:`, `language:`; a `/.../` term is read as literal text, never as a

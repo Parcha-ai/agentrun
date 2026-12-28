@@ -102,8 +102,8 @@ test("a planted workspace: each package a pattern names, the first line and mode
     "workspace/pnpm-lock.yaml", "workspace/pnpm-workspace.yaml", "workspace/tools/package.json",
   ]);
   assert.equal(await readFile(join(out, "pnpm-version"), "utf8"), "1.2.3\n");
-  // The daemon's and phoned's builds stamp the version and read nothing else of the manifest: an edit to its scripts or
-  // dependencies changes none of this file, so it rebuilds neither.
+  // phoned's build stamps the version and reads nothing else of the manifest: an edit to its scripts or dependencies
+  // changes none of this file, so it does not rebuild it.
   assert.equal(await readFile(join(out, "computer/package.json"), "utf8"), `${JSON.stringify({ name: "@planted/computer", version: "0.4.0-beta.2" }, null, 2)}\n`);
   assert.equal(await readFile(join(out, "workspace/package.json"), "utf8"), ROOT_MANIFEST, "an install input is copied as it is");
   // Of a bin, what pnpm's install takes: the interpreter line and the file's mode. One that does not open with `#!`
@@ -148,7 +148,7 @@ test("a pattern or a list line it does not read, a missing input, a bin outside 
     [{ "packages/a/package.json": JSON.stringify({ directories: { bin: "bin" } }) }, /^build-inputs: packages\/a\/package\.json names its bins by directories\.bin, which this script does not read, so teach it that form\n$/],
     [{ "package.json": JSON.stringify({ packageManager: "npm@11.21.3" }) }, /^build-inputs: package\.json's packageManager is "npm@11\.21\.3", not pnpm@<version>, and the image installs the pnpm it pins\n$/],
     [{ "package.json": "{}" }, /^build-inputs: package\.json's packageManager is undefined, not pnpm@<version>/],
-    [{ "packages/computer/package.json": JSON.stringify({ name: "@planted/computer" }) }, /^build-inputs: packages\/computer\/package\.json has no version, and the daemon's and phoned's builds stamp it\n$/],
+    [{ "packages/computer/package.json": JSON.stringify({ name: "@planted/computer" }) }, /^build-inputs: packages\/computer\/package\.json has no version, and phoned's build stamps it\n$/],
     // A patch it cannot read, or one outside the checkout, is never left out of the install in silence.
     [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: [patches/a.patch]\n" }, /^build-inputs: pnpm-workspace\.yaml's patchedDependencies holds a line this script does not read \(left-pad@1\.3\.0: \[patches\/a\.patch\]\)/],
     [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: ../outside.patch\n" }, /^build-inputs: pnpm-workspace\.yaml patches with \.\.\/outside\.patch, outside the checkout\n$/],
@@ -164,7 +164,7 @@ test("a pattern or a list line it does not read, a missing input, a bin outside 
   }
   for (const [missing, words] of [
     ["apps/console/pnpm-lock.yaml", /^build-inputs: apps\/console\/pnpm-lock\.yaml is not in the build context, and pnpm install reads it\n$/],
-    ["packages/computer/package.json", /^build-inputs: packages\/computer\/package\.json is not in the build context, and the daemon's and phoned's builds stamp its version\n$/],
+    ["packages/computer/package.json", /^build-inputs: packages\/computer\/package\.json is not in the build context, and phoned's build stamps its version\n$/],
   ]) {
     const checkout = join(dir, `without-${missing.replaceAll("/", "-")}`);
     const { [missing]: _gone, ...rest } = base;

@@ -59,8 +59,8 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 
 # The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
 # package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
-# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which the daemon's
-# and phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one
+# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which phoned's
+# build stamps. This stage runs again for any change to the context, but its output changes only when one
 # of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
@@ -68,7 +68,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
 
 # The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
-# it, from packages/computer/daemon and the package's version alone: its build stamps that version and records the source
+# it, from packages/computer/daemon and the daemon's own version (src/daemon-version.ts) alone, so a release that leaves
+# both as they were ships the same bytes: its build stamps that version and records the source
 # it came from (dist/computerd.json). Go 1.26.11, the version both go.mod files name, from the official image pinned by
 # digest (a multi-arch index). The toolchain stays in this stage; GOTOOLCHAIN=local fetches no other. The runtime copies
 # dist as this stage leaves it, so it ends readable by all and writable by root alone (a+rX,go-w), as the build's tree
@@ -79,8 +80,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/computer
-COPY --from=inputs /out/computer/package.json ./
 COPY packages/computer/scripts/build-daemon.mjs packages/computer/scripts/daemon-source.mjs scripts/
+COPY packages/computer/src/daemon-version.ts src/
 COPY packages/computer/daemon daemon/
 RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
     node scripts/build-daemon.mjs \
@@ -155,6 +156,8 @@ COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
+COPY packages/serve/src/questions.ts packages/serve/src/
+COPY packages/serve/src/runner/failure-cause.ts packages/serve/src/runner/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
@@ -197,7 +200,7 @@ RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/con
 # digest of its files and of its lock). Each claim verifies the install at the pin and loads it directly
 # from here (AGENTRUN_BAKED_HARNESSES, below), without a link from the data volume. A refused install cannot be
 # replaced from npm. An API-only server fetches no harness at run time. A missing harness fails on first use.
-# OpenCode installs its plugin from npm on each start and is off there.
+# OpenCode is off there.
 # Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
@@ -257,8 +260,8 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
-COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/
-# dial-conformance.mjs and bundle-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
+COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/
+# dial-conformance.mjs, bundle-runner.mjs and compile-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
 # repository's scripts/ the image keeps.
 COPY scripts/is-main.mjs scripts/
 # The runner's own bundle (bundle-runner.mjs: the runner and a run's process, their dependencies and the workspace's
@@ -316,7 +319,14 @@ RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=a
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ffmpeg
 ARG BUILDARCH
 ARG TARGETARCH
-ADD --checksum=sha256:8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz /tmp/ffmpeg.tar.xz
+# Fetched by curl, five tries with a pause: ADD has one, and a connection its server drops fails the whole build.
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 30 \
+      -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
+ && echo "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+ && chmod 600 /tmp/ffmpeg.tar.xz
 ADD --checksum=sha256:de68ca43d0c6e09baeb86a38ed5cde86b0a84a21d6babcc569804201dc9df133 https://snapshot.debian.org/archive/debian/20261101T000000Z/pool/main/x/x264/x264_0.165.3223%2Bgit20250910.0480cb0.orig.tar.xz /tmp/x264.tar.xz
 ADD --checksum=sha256:4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz /tmp/zlib.tar.xz
 RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) echo "no ffmpeg for $TARGETARCH" >&2; exit 1 ;; esac \
@@ -465,6 +475,12 @@ RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
 RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
+# What a run's process compiles at its start, compiled once here (compile-runner.mjs) and kept beside the runner's bundle in
+# dist/runner-bundle/compiled/: root's, readable by every run and written by none (src/runner/run-compiled.ts). Made on this
+# tree and by this node, since Node keeps an entry under its file's path and its own version, and with no later step that
+# changes a file of the bundle; one that did not match its file would be compiled again, never used.
+RUN node /opt/agentrun/packages/serve/scripts/compile-runner.mjs \
+ && [ -z "$(find /opt/agentrun/packages/serve/dist/runner-bundle/compiled \( ! -user root -o -perm /022 \) -print -quit)" ]
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written
 # (`agentrun-serve reset-password --data /data`, on Render's Shell too). The launcher finds dist/cli.js beside itself through
 # its real path, so a link to it runs the same server CLI.

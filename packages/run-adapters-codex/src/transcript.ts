@@ -71,7 +71,30 @@ export function nextRolloutOrdinal(lines: readonly string[]): number | undefined
  *  Throws when the call does not dangle: an answered call is never rewritten. */
 export function settleCall(lines: readonly string[], callId: string, outcome: CallOutcome, now = Date.now()): string[] {
   if (!danglingCalls(lines).some((call) => call.callId === callId)) throw new Error(`Codex's rollout has no call ${callId} of the host's that it made and never got an output for`);
+  return [...lines, itemLine(lines, { type: 'function_call_output', call_id: callId, output: outcome.text }, now)];
+}
+
+/** The `token_count` line Codex writes once the calls of an answer are over, when a process that ended before that left
+ *  `lines` without it: Codex's own record of that answer's usage (`token_usage_record`) says the same. A thread resumed
+ *  without it has no size for Codex, which then sends a full conversation on without a summary. Undefined when the last
+ *  answer has its count, or a summary came after it. */
+export function lostTokenCount(lines: readonly string[], now = Date.now()): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/"(?:token_count|compacted|token_usage_record)"/.test(lines[i]!)) continue;
+    const line = parseLine(lines[i]!);
+    if (line?.type === 'compacted' || (line?.type === 'event_msg' && line.payload?.type === 'token_count')) return undefined;
+    if (line?.type !== 'token_usage_record') continue;
+    const { usage, thread_token_usage: total } = line.payload as { usage?: unknown; thread_token_usage?: unknown };
+    if (!usage || !total) return undefined;
+    const ordinal = nextRolloutOrdinal(lines);
+    const info = { total_token_usage: total, last_token_usage: usage, last_usage_includes_reasoning: false, model_context_window: null };
+    return JSON.stringify({ timestamp: new Date(now).toISOString(), ...(ordinal === undefined ? {} : { ordinal }), type: 'event_msg', payload: { type: 'token_count', info, rate_limits: null } });
+  }
+  return undefined;
+}
+
+/** The line that records `item` after the last of `lines`, as Codex records one of the model's history. */
+export function itemLine(lines: readonly string[], item: Record<string, unknown>, now = Date.now()): string {
   const ordinal = nextRolloutOrdinal(lines);
-  const output = JSON.stringify({ timestamp: new Date(now).toISOString(), ...(ordinal === undefined ? {} : { ordinal }), type: 'response_item', payload: { type: 'function_call_output', call_id: callId, output: outcome.text } });
-  return [...lines, output];
+  return JSON.stringify({ timestamp: new Date(now).toISOString(), ...(ordinal === undefined ? {} : { ordinal }), type: 'response_item', payload: item });
 }

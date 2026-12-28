@@ -8,7 +8,7 @@ import { type ComputerError, DESCRIPTORS } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { ServerCantDial } from "./computer-unoffered.js";
 import { redactSecrets } from "./redact/secrets.js";
-import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./workspace/provider-error-words.js";
+import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, NOT_READY, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
@@ -124,12 +124,13 @@ export const rateLimitedDetails = (message: string): { reason: string; provider?
   return { reason: RATE_LIMITED_REASON, ...(provider === undefined ? {} : { provider }), status: 429 };
 };
 
-/** The run's error's `details.reason` for a computer whose provider was not reached at its start, past its launch's
- *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
+/** The run's error's `details.reason` for a computer whose provider was not reached at its start, or whose computer was
+ *  not ready in time, past its launch's tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
 export const UNREACHED_REASON = "unreached";
 
-/** How an unreachedEnd ends: class down's sentence, not reached or answered with an error on its side (provider-error-words.ts). */
-const UNREACHED_TAILS = [DOWN_UNREACHED, DOWN_ANSWERED];
+/** How an unreachedEnd ends: class down's sentence, not reached or answered with an error on its side, or class
+ *  unready's, its computer made and not ready in time (provider-error-words.ts). */
+const UNREACHED_TAILS = [DOWN_UNREACHED, DOWN_ANSWERED, NOT_READY];
 
 /** The run's end once `label`'s `kind` computer could not be started because its provider was not reached (`words`:
  *  serve's sentence for a provider down, provider-error-words.ts). It begins with its code, as capacityEnd's does, so a

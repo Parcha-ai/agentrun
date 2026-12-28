@@ -81,10 +81,12 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 281);
+  assert.equal(routes.length, 284);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "8fe9944b310553db70f333ddba6fe48bddba68171355cfb20a00be4e66a8a1cc");
+  const handed = routes.filter(([, , , name]) => name === "handPullRequestEvent");
+  assert.deepEqual(handed, [["POST", /^\/runs\/([^/]+)\/pull-request-events$/.source, "", "handPullRequestEvent", undefined, undefined]]);
+  assert.equal(digest(JSON.stringify(routes)), "4e8bc5936b3495c8a5bab66a785ac24fd5b02e7ceee66d452b31dfae64d61b7d");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -117,13 +119,13 @@ async function refusal(server, path, status, code, message, authenticated = true
 }
 
 async function checkRuns(server) {
-  const waiting = await page(server, "/runs/run-1", "8fbec372da4396d8cb37395d9954a6db2ea347822e23065e145b5d7a2ffcdd86");
+  const waiting = await page(server, "/runs/run-1", "a6496f3698516e315d31b6b895fff7ec2412a696c048a54602eb7efe9f8f8a0f");
   assert.equal(waiting.state, "waiting");
   assert.equal(waiting.pending.kind, "approval");
   assert.equal(waiting.pending.call_id, "c1");
   assert.equal(waiting.console_url, "http://127.0.0.1:7340/#/runs/run-1");
 
-  const working = await page(server, "/runs/run-2", "0b5fad149ca9cb2fe7bde53a13c88150b295cae800ad2296679d85639e638342");
+  const working = await page(server, "/runs/run-2", "7ff00b5b4fc95eff90298110286ef0b30a9d1238bfd3df84c0ba70051e64ef80");
   assert.equal(working.status, "working");
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");
@@ -319,6 +321,7 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_after_message.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
   assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AttachHub, checkLifetime, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens } from "../dist/index.js";
+import { E2B as E2B_DESCRIPTOR } from "../dist/descriptors/e2b.js";
 import * as registry from "../dist/providers.js";
 import { fakeObjects } from "./fake-archil.mjs";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
@@ -27,7 +28,7 @@ const { providerFor } = registry;
 const { E2B_ENV: ENV, settingsFromEnv, createHost, dialKit } = await import("../dist/conformance/e2b.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const KEY = "e2b_fake_computer_key_0123456789";
 const COMPUTER = "agentrun.computer";
 const SPEC = { image: "desktop", lifetimeMs: 600_000, network: "none" };
@@ -672,7 +673,6 @@ test("prepareImage answers the public box template with no SDK call and no wait 
 
 // --- the operator's settings: the clouds that speak E2B's API, and a template of their own ---
 
-const { E2B: E2B_DESCRIPTOR } = await import("../dist/descriptors/e2b.js");
 const PROXY = "http://proxy.example:3128/";
 
 /** E2B's create() options from a server's keys, by its descriptor's names, as serve maps them (computer-keys.ts

@@ -10,9 +10,10 @@
 // module and the host. Every token is made up, and nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, request as forward } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,11 +22,14 @@ import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
-import { absent, filesText, relayed, spellings, standInHelper, storeText } from "./host-login-support.mjs";
-import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
+import { raw } from "./store-target.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
+import { absent, filesText, keepingHelper, relayed, spellings, standInHelper, storeText, withEnv } from "./host-login-support.mjs";
+import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree } from "./support.mjs";
+import { ofType, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
-const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
+const { modelAccessOf, modelLoginStop, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
 const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
 const { launchBody } = await import("../dist/run-launch.js");
@@ -45,6 +49,7 @@ async function heldRun(store, runId, connection, { turn = 0, before = 0 } = {}) 
   for (let i = 0; i < before; i++) await store.release(await store.claim(runId, "runner-0", { leaseMs: 60_000 }), { state: "queued" });
   return { ...(await store.claim(runId, "runner-1", { leaseMs: 300_000 })), turn };
 }
+
 
 test("the envelope's vectors: the module seals them byte for byte, opens them, and opens them under no other run, epoch, turn, connection, generation, ask, expiry or key", () => {
   const worker = envelope.newWorkerKeys(Buffer.from(VECTORS.worker_private_key, "base64url"));
@@ -117,6 +122,59 @@ test("the worker opens only what is bound to its own claim and connection: an en
     const login = hostModelLogin({ claim, access, hold: () => {}, ask: async ({ workerPublicKey }) => ({ eventId: "e", login: { envelope: envelope.sealModelLogin(token2, { eventId: "e", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt: expires }), expires_at: expires } }) });
     await assert.rejects(login.token(), (error) => error.code === code, what);
   }
+});
+
+/** A claim's login over a host that gives its asks these `answers` in order, each a token and when it ends, or a promise of
+ *  one. `asks`: the refused token each ask named. `pass(ms)` moves the clock the login reads. */
+function answering(answers) {
+  const claim = { runId: "run_worker3", epoch: 1, turn: 0 };
+  const access = accessOf("conn-ok");
+  const asks = [];
+  let clock = Date.now();
+  const login = hostModelLogin({
+    claim, access, hold: () => {}, now: () => clock,
+    ask: async ({ workerPublicKey, refusedFingerprint }) => {
+      const at = asks.push(refusedFingerprint);
+      const { token, endsIn = 3_600_000 } = await answers[at - 1];
+      const [eventId, expiresAt] = [`evt-${at}`, new Date(clock + endsIn).toISOString()];
+      return { eventId, login: { envelope: envelope.sealModelLogin(token, { eventId, ...claim, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt }), expires_at: expiresAt } };
+    },
+  });
+  return { login, asks, pass: (ms) => void (clock += ms) };
+}
+
+test("a token refused while the ask for its near end is out: the same token given again, its end moved later, is one ask more that names it, and every request goes on with what that brings", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const renewed = Promise.withResolvers();
+  const { login, asks, pass } = answering([{ token: one }, renewed.promise, { token: two }]);
+  assert.equal(await login.token(), one);
+  pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+  // One request asks as the token nears its end. Another, sent on it before that, is refused while the ask is out.
+  const waiting = login.token();
+  await login.refused(one);
+  const again = login.token();
+  renewed.resolve({ token: one, endsIn: 7_200_000 });
+  assert.deepEqual(await Promise.all([waiting, again]), [two, two]);
+  assert.deepEqual(asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
+  assert.equal(await login.token(), two);
+});
+
+test("a token refused while the ask for its near end is out: a new token answers every request with no ask more, and the refused one given again to the ask that names it stops the turn", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const near = async (...answers) => {
+    const { login, asks, pass } = answering([{ token: one }, ...answers, { token: marker("never") }]);
+    await login.token();
+    pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+    const settled = await Promise.allSettled([login.token(), login.refused(one).then(() => login.token())]);
+    return { settled, asks };
+  };
+  const fresh = await near({ token: two });
+  assert.deepEqual(fresh.settled.map((one) => one.value), [two, two]);
+  assert.deepEqual(fresh.asks, [undefined, undefined]);
+  const same = await near({ token: one, endsIn: 7_200_000 }, { token: one, endsIn: 7_200_000 });
+  // The turn's error, as the run's loop reads it: a stop, so the run waits for a message.
+  for (const { reason } of same.settled) assert.deepEqual([reason?.code, modelLoginStop(reason?.message)], [F.tokenRefused, F.tokenRefused], String(reason));
+  assert.deepEqual(same.asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
 });
 
 test("over the relay with a host in its own process: the worker's token comes sealed to its key with the run, epoch, turn, connection and generation; a refused token is one new ask carrying its fingerprint alone; the relay rows, the runner's log and the store hold only ciphertext", { timeout: 120_000 }, async (t) => {
@@ -251,21 +309,23 @@ test("an answer the server did not seal for this ask (one written into the store
   assert.equal(answer.login, undefined);
 });
 
-async function loginRun(t, connection) {
+
+async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
-  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
-  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." } }));
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5", tools })))).status, 201);
+  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, ...start }));
   assert.equal(made.status, 202, JSON.stringify(made.body));
   const runId = made.body.run_id;
   // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
   // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
-  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  // The server is up in this process and commits from this thread, so the write is raw()'s (fixtures/sqlite-guard.mjs).
+  const db = await raw(join(data, "store.sqlite"), { timeout: 10_000 });
   try {
-    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
+    await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?", JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
   } finally {
-    db.close();
+    await db.close();
   }
   return { api, runId, data, runnerData, host, markers, rows, dir };
 }
@@ -281,13 +341,13 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
 }, async t => {
   const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: {
     isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
     testModelLoginBaseUrl: fake.url,
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -331,10 +391,10 @@ test("a server with no runner of its own takes a start with model_access while i
 }, async (t) => {
   const { api, start, data, runnerData, host, dir } = await apartServer(t);
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const runId = await start();
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
@@ -345,12 +405,12 @@ test("a server with no runner of its own takes a start with model_access while i
 test("a runner that runs its runs as one user, there only after the start was taken, refuses the run at its claim and asks for no login", { timeout: 120_000 }, async (t) => {
   const { api, start, store, data, runnerData, host } = await apartServer(t);
   const before = keepPresence(store.runners, "before", null, { settings: store.settings, isolation: "uid" });
-  t.after(() => before.close());
+  endsWith(t, () => before.close());
   const runId = await start();
   await before.close();
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "failed", JSON.stringify(view));
@@ -358,12 +418,14 @@ test("a runner that runs its runs as one user, there only after the start was ta
   assert.deepEqual(host.asks, [], "the host was asked for nothing");
 });
 
-/** A run on `connection` through the pinned CLI, its model behind a gate that answers 401 to the tokens `refuses` names
- *  ("a", "b"). `reached`: the tokens the model requests came with, in order. */
-async function refusedRun(t, connection, refuses) {
-  const run = await loginRun(t, connection);
-  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+/** A run on `connection` through the pinned CLI, its model behind a gate that answers `status` (401) to the tokens `refuses` names
+ *  ("a", "b"), as it stands when a request comes. `reached`: the tokens the model requests came with, in order. `before`: run
+ *  before the first runner starts, on the helper that starts its runs' processes. */
+async function refusedRun(t, connection, refuses, { status = 401, type = "authentication_error", headers = {}, tools, start, reply = () => ({ text: "done" }), before = async () => {} } = {}) {
+  const run = await loginRun(t, connection, tools, start);
+  const helper = (await before(run)) ?? standInHelper(run.dir);
+  const fake = await fakeAnthropic({ reply });
+  endsWith(t, () => fake.close());
   const reached = [];
   const gate = createServer((req, res) => {
     const token = /-login-([ab])-/.exec(req.headers.authorization ?? "")?.[1];
@@ -371,21 +433,50 @@ async function refusedRun(t, connection, refuses) {
       if (reached.at(-1) !== token) reached.push(token);
       if (refuses.includes(token)) {
         req.resume();
-        return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "made up" } }));
+        return void res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify({ type: "error", error: { type, message: "made up" } }));
       }
     }
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
-  const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
-    isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
-    testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
-  } });
-  t.after(() => close());
-  await follow(run.api, run.runId, ["completed", "failed"], { deadlineMs: 100_000 });
-  return { ...run, reached, view: (await run.api("GET", `/runs/${run.runId}`)).body };
+  const startRunner = async () => {
+    const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
+      isolation: { kind: "uid", helper, first: 0, slots: 1 },
+      testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
+    } });
+    endsWith(t, () => close());
+    return close;
+  };
+  const stopRunner = await startRunner();
+  const settled = async () => {
+    await follow(run.api, run.runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
+    return (await run.api("GET", `/runs/${run.runId}`)).body;
+  };
+  /** The run as its next turn ends, once `content` was sent it. */
+  const send = async (content) => {
+    const sent = await whenFree(() => run.api("POST", `/runs/${run.runId}/messages`, { content }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    return settled();
+  };
+  return { ...run, fake, reached, send, settled, startRunner, stopRunner, view: await settled() };
+}
+/** A turn its login stopped under `code`: the run waits for a message, no failure on it, its runner let go and its usage final. */
+async function stoppedByLogin({ api, runId, data }, view, code) {
+  assert.deepEqual([view.status, view.state, view.error], ["input_required", "idle", null], JSON.stringify(view));
+  assert.deepEqual([view.pending.kind, view.pending.reason], ["stopped", code]);
+  assert.match(view.pending.message, new RegExp(`^${code}: `));
+  assert.match(view.completed_turn, /^\d+\.\d+$/);
+  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000, readOnly: true });
+  try {
+    assert.deepEqual({ ...db.prepare("SELECT state, runner FROM runs WHERE id = ?").get(runId) }, { state: "stopped", runner: null });
+  } finally {
+    db.close();
+  }
+  const usage = (await api("GET", `/runs/${runId}/usage`)).body;
+  assert.ok(usage.ended_at, JSON.stringify(usage));
+  for (const line of usage.lines.filter((one) => one.meter === "tokens")) assert.deepEqual([line.billing, line.usd], ["plan", 0]);
 }
 const noPinnedCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
 
@@ -403,15 +494,383 @@ for (const [connection, refuses, code, answered] of [
   ["conn-same", ["a"], "model_login_token_refused", ["sealed A", "sealed A"]],
   ["conn-cut", ["a"], "model_login_unanswered", ["sealed A", "cut"]],
 ]) {
-  test(`a refused token with no good one after it (${answered.at(-1)}) fails the run typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
-    const { view, host, reached } = await refusedRun(t, connection, refuses);
-    assert.equal(view.status, "failed");
-    assert.match(view.error.message, new RegExp(`^${code}: `));
-    assert.equal(view.error.details.reason, "harness_signin");
+  const stops = code !== "model_login_unanswered";
+  test(`a refused token with no good one after it (${answered.at(-1)}) ${stops ? "stops the turn" : "fails the run"} typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const run = await refusedRun(t, connection, refuses);
+    const { view, host, reached } = run;
+    if (stops) await stoppedByLogin(run, view, code);
+    else {
+      assert.equal(view.status, "failed");
+      assert.match(view.error.message, new RegExp(`^${code}: `));
+      assert.equal(view.error.details.reason, "harness_signin");
+    }
     assert.deepEqual(host.asks.map((one) => one.answered), answered);
     assert.deepEqual(reached, refuses);
   });
 }
+
+const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+/** The run's CLI once it starts in the network-only jail, its parent the jail that names it: never one of another run on this
+ *  machine (its config is under `folder`, this test's). Undefined where none did in a minute. */
+async function jailedCli(folder) {
+  const argvOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return []; } };
+  const jailed = () => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map((pid) => ({ pid, argv: argvOf(pid) })).find(({ pid, argv }) => {
+    if (argv[0] !== JAIL || argv[2] !== "--network-only") return false;
+    try { return readFileSync(`/proc/${pid}/environ`, "utf8").includes(folder); } catch { return false; }
+  });
+  let found;
+  for (const end = Date.now() + 60_000; !found && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) found = jailed();
+  return found;
+}
+for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGENTRUN_LOGIN_EGRESS: "required" }, {}], ["on a runner without the setting, where the run's server had it", {}, { egress: "required" }]]) test(`${where}, the run's CLI starts in the network-only jail, and a provider on this machine's loopback hears nothing from it`, { timeout: 120_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  withEnv(t, set);
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok", [], {}, kept);
+  let heard = 0;
+  const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}` } });
+  endsWith(t, () => close());
+  const found = await jailedCli(runnerData);
+  assert.ok(found, "the CLI started in the jail");
+  assert.match(found.argv[found.argv.indexOf("--") + 1], /\/claude$/);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.equal(heard, 0, "its own way to a loopback address is refused");
+  assert.equal(host.asks[0].answered, "sealed A", "it holds the token its host gave");
+  assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
+  await follow(api, runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+});
+
+for (const [what, status, type, code] of [
+  ["a 403", 403, "permission_error", "model_login_forbidden"],
+  ["a model the login has none of", 404, "not_found_error", "model_login_model_unavailable"],
+]) {
+  test(`${what} fails the run under its own code and asks its host for no new token`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const { api, runId, view, host, markers, data } = await refusedRun(t, "conn-ok", ["a"], { status, type });
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, new RegExp(`^${code}: `));
+    assert.equal(view.error.retryable, false);
+    assert.deepEqual(view.error.details, { reason: "harness_signin" });
+    assert.equal(view.plan_limit, undefined);
+    assert.deepEqual(host.asks.map((one) => one.answered), ["sealed A"]);
+    absent(storeText(data), "the store", [markers.a]);
+    const sent = await api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+    assert.deepEqual([sent.status, sent.body.error?.code], [409, "not_continuable"], JSON.stringify(sent.body));
+  });
+}
+
+const LIMITED = { status: 429, type: "rate_limit_error", headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": "4102444800", "anthropic-ratelimit-unified-representative-claim": "five_hour", "retry-after": "7200" } };
+const LIMIT = { limit: "five_hour", status: "rejected", resets_at: "2100-01-01T00:00:00.000Z" };
+const limitedBy = async (run, view) => {
+  await stoppedByLogin(run, view, "model_login_plan_limit");
+  assert.deepEqual(view.pending.plan_limit, LIMIT);
+  assert.deepEqual(view.plan_limit, LIMIT);
+  assert.match(view.pending.message, /five_hour.*2100-01-01T00:00:00\.000Z/);
+};
+
+test("a plan limit on a run's first request stops its turn: a follow-up while it holds stops the same way, and one after the reset goes on on the same login", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+  const refuses = ["a"];
+  const run = await refusedRun(t, "conn-ok", refuses, LIMITED);
+  await limitedBy(run, run.view);
+  assert.equal(run.fake.messages().length, 0, "the model answered nothing");
+  const again = await run.send("Go on.");
+  await limitedBy(run, again);
+  assert.notEqual(again.completed_turn, run.view.completed_turn, "each stopped turn is one of its own");
+  refuses.length = 0;
+  const after = await run.send("The limit has reset.");
+  assert.equal(after.status, "completed", JSON.stringify(after));
+  assert.deepEqual(run.reached, ["a"], "every turn on the same login");
+  const said = JSON.stringify(run.fake.messages().at(-1).messages);
+  for (const words of ["Do the task.", "The limit has reset."]) assert.ok(said.includes(words), words);
+  absent(storeText(run.data), "the store", [run.markers.a]);
+});
+
+for (const [code, what, options] of [
+  ["model_login_plan_limit", "its plan's limit", LIMITED],
+  ["model_login_token_refused", "its refused token", {}],
+]) {
+  test(`a run stopped by ${what}, whose follow-up its host then refuses before the turn starts, reads failed for that refusal, not for the stop before it`, { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+    const hook = await receiver(t);
+    const run = await refusedRun(t, "conn-lost", ["a"], options);
+    await stoppedByLogin(run, run.view, code);
+    assert.equal((await run.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+    const view = await run.send("Go on.");
+    assert.equal(run.host.asks.at(-1).answered, "revoked", "positive control");
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, /^model_login_refused: .*connection_revoked/);
+    assert.deepEqual(view.error.details, { reason: "harness_signin" });
+    assert.equal(view.refused_messages.length, 1, "the message its turn never took");
+    // The timeline keeps the stopped turn's error, where it happened, and has none of its own for a turn that never began.
+    const { rows } = (await run.api("GET", `/runs/${run.runId}/timeline`)).body;
+    assert.deepEqual(rows.filter((row) => row.kind === "error").map((row) => row.text.split(":")[0]), [code]);
+    // The webhook says that it failed, never why.
+    const [told] = ofType(await hook.when((got) => ofType(got, "run.ended").length > 0), "run.ended");
+    assert.deepEqual([JSON.parse(told.body).data.status, /model_login_/.test(told.body)], ["failed", false]);
+  });
+}
+
+test("a plan limit after a finished tool call: the follow-up after the reset has the call's result and does not make the call again", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-ok", refuses, { ...LIMITED, tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The limit is reached while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  const writes = async () => (await run.api("GET", `/runs/${run.runId}/timeline`)).body.rows.filter((row) => row.kind === "tool_result" && row.tool_name === "write").map((row) => row.tool_status);
+  await limitedBy(run, run.view);
+  assert.deepEqual(await writes(), ["success"], "positive control: the call ran before the limit");
+  refuses.length = 0;
+  const after = await run.send("Go on.");
+  assert.equal(after.status, "completed", JSON.stringify(after));
+  assert.deepEqual(await writes(), ["success"]);
+  const blocks = run.fake.messages().at(-1).messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
+});
+
+
+/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with
+ *  and `seen` every request as it came, without its key: when, what it asked, and the status it was answered (null: none).
+ *  `saved`: a gateway for the test to save in Settings, which the environment names for Claude's requests alone. */
+async function keyGateway(t, reply = () => ({ text: "done on the key" }), { saved = false } = {}) {
+  const fake = await fakeAnthropic({ reply });
+  endsWith(t, () => fake.close());
+  const keys = [];
+  const seen = [];
+  const server = createServer((req, res) => {
+    const one = { at: new Date().toISOString(), method: req.method, path: req.url, answered: null };
+    seen.push(one);
+    res.on("finish", () => { one.answered = res.statusCode; });
+    if (req.method === "GET" && req.url === "/v1/models") {
+      req.resume();
+      return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }));
+    }
+    if (req.method !== "POST") { req.resume(); return void res.writeHead(404).end(); }
+    keys.push(String(req.headers["x-api-key"] ?? req.headers.authorization ?? "none").replace("Bearer ", ""));
+    req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  endsWith(t, () => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  withEnv(t, { ...(saved ? {} : { AGENT_MODEL_BASE_URL: url }), ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY", ...(saved ? ["AGENT_MODEL_BASE_URL"] : [])]);
+  return { keys, seen, fake, url };
+}
+
+/** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
+async function asReleased(run) {
+  const db = await raw(join(run.data, "store.sqlite"));
+  await db.run("UPDATE runners SET version = ?", MODEL_LOGIN_FLOOR);
+  await db.close();
+}
+
+test("a run its plan's limit stopped goes on on a model key when its host asks: the same run and conversation, no login asked again, and only the key's turn is paid", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-ok", refuses, { ...LIMITED, tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The limit is reached while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  await limitedBy(run, run.view);
+  assert.deepEqual(run.view.model_payer, { now: "host_login" });
+  await asReleased(run);
+  const path = `/runs/${run.runId}/messages`;
+  const first = `not-a-secret-key-one-${randomBytes(4).toString("hex")}`;
+  const body = { content: "Go on, on credits.", model_access: { kind: "model_key" }, model_key: first };
+  const sent = await run.api("POST", path, body, { "idempotency-key": "move-1" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.deepEqual([sent.body.run_id, sent.body.mode], [run.runId, "follow_up"]);
+  const moved = await run.settled();
+  assert.equal(moved.status, "completed", JSON.stringify(moved.error));
+  assert.equal(moved.model_payer.now, "model_key");
+  assert.deepEqual([moved.model_payer.moved.after_turn, moved.model_payer.moved.message_id], [run.view.completed_turn, sent.body.message_id]);
+  assert.equal(moved.plan_limit, undefined);
+  const asked = run.host.asks.length;
+  assert.deepEqual([...new Set(gateway.keys)], [first], "every request of the turn on the run's own key");
+  assert.deepEqual(run.reached, ["a"], "nothing more on the login");
+  // The conversation went on: its first message, the finished call once, and the new message.
+  const last = gateway.fake.messages().at(-1);
+  for (const words of ["Do the task.", "Go on, on credits."]) assert.ok(JSON.stringify(last.messages).includes(words), words);
+  const blocks = last.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1]);
+  assert.equal(last.model, "claude-haiku-5-5");
+  // The same request again is the same answer; another ask to move is refused, and writes nothing.
+  const again = await run.api("POST", path, body, { "idempotency-key": "move-1" });
+  assert.deepEqual([again.status, again.body.message_id], [202, sent.body.message_id]);
+  const twice = await run.api("POST", path, { ...body, content: "Again." });
+  assert.deepEqual([twice.status, twice.body.error.details.reason], [409, "model_access_moved"], JSON.stringify(twice.body));
+  // What the login's turn used stays at zero; the key's is priced and is the whole of the run's cost.
+  const usage = (await run.api("GET", `/runs/${run.runId}/usage`)).body;
+  const tokens = usage.lines.filter((line) => line.meter === "tokens");
+  const plan = tokens.filter((line) => line.billing === "plan");
+  const paid = tokens.filter((line) => line.billing !== "plan");
+  assert.ok(plan.length && paid.length, JSON.stringify(tokens));
+  for (const line of plan) assert.deepEqual([line.billable, line.usd], [false, 0]);
+  const spent = paid.reduce((sum, line) => sum + line.usd, 0);
+  assert.ok(spent > 0, JSON.stringify(paid));
+  assert.ok(Math.abs(moved.cost.usd - spent) < 1e-9, JSON.stringify([moved.cost, spent]));
+  // A later message is any run's on a key: its own key, and never the login.
+  const second = `not-a-secret-key-two-${randomBytes(4).toString("hex")}`;
+  const later = await run.api("POST", path, { content: "One more.", model_key: second });
+  assert.equal(later.status, 202, JSON.stringify(later.body));
+  const after = await run.settled();
+  assert.equal(after.status, "completed", JSON.stringify(after.error));
+  assert.equal(gateway.keys.at(-1), second);
+  assert.deepEqual(after.model_payer, moved.model_payer);
+  assert.equal(run.host.asks.length, asked, "the host was asked for no login since");
+  absent(storeText(run.data), "the store", [run.markers.a, first, second]);
+});
+
+test("a run whose sign-in was refused goes on at a newer sign-in of the same connection, again and again: the host is asked for that generation alone, and the conversation stays", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-again", refuses, { tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The sign-in is withdrawn while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  await stoppedByLogin(run, run.view, "model_login_token_refused");
+  await asReleased(run);
+  const tokens = async () => (await run.api("GET", `/runs/${run.runId}/usage`)).body.lines.filter((line) => line.meter === "tokens");
+  const before = await tokens();
+  assert.ok(before.length, "positive control: the first turn used the plan");
+  const generations = () => run.host.asks.map(({ ask }) => ask.generation);
+  assert.deepEqual([...new Set(generations())], [5]);
+  /** The run after a message that moves it to `generation` (none: a plain one), and the generations its turn asked for. */
+  const next = async (content, generation) => {
+    const asked = run.host.asks.length;
+    const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
+    const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content, ...access });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.deepEqual([sent.body.run_id, sent.body.mode], [run.runId, "follow_up"]);
+    const view = await run.settled();
+    assert.equal(view.status, "completed", JSON.stringify(view.error));
+    return [...new Set(generations().slice(asked))];
+  };
+  assert.deepEqual(await next("I signed in again.", 6), [6]);
+  assert.deepEqual(run.reached, ["a", "b"]);
+  const last = run.fake.messages().at(-1);
+  for (const words of ["Do the task.", "I signed in again."]) assert.ok(JSON.stringify(last.messages).includes(words), words);
+  const blocks = last.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
+  const after = await tokens();
+  assert.deepEqual(after.map((line) => [line.billing, line.usd]), before.map(() => ["plan", 0]));
+  assert.ok(after[0].quantity > before[0].quantity, "what the first turn used is still counted, with the new turn's");
+  assert.deepEqual(await next("More."), [6], "a plain message stays on it");
+  assert.deepEqual(await next("And again.", 8), [8]);
+  absent(storeText(run.data), "the store", [run.markers.a, run.markers.b]);
+});
+
+test("a move to a model key sent while no runner is there: the runner that starts next runs the turn on the key and asks for no login", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);
+  await limitedBy(run, run.view);
+  const asked = run.host.asks.length;
+  await run.stopRunner();
+  const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: key });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const view = await run.settled();
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual([...new Set(gateway.keys)], [key]);
+  assert.equal(run.host.asks.length, asked);
+  assert.ok(view.cost.usd > 0, JSON.stringify(view.cost));
+});
+
+for (const moves of [true, false]) test(`where the network of a login's CLI must be held and can't be, a run its server held ${moves ? "goes on once moved to a model key: its CLI is on the runner's network, as any run's on a key" : "stays refused while it is on its login"}`, { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);
+  await limitedBy(run, run.view);
+  const asked = run.host.asks.length;
+  await run.stopRunner();
+  // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
+  endsWith(t, () => db.close());
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
+  const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const view = await run.settled();
+  assert.equal(view.status, moves ? "completed" : "failed", JSON.stringify(view));
+  if (!moves) assert.match(view.error.message, /network is held to Anthropic alone.*no jail at/);
+  assert.deepEqual([...new Set(gateway.keys)], moves ? [key] : [], "the key's requests alone reached the gateway");
+  assert.deepEqual([run.host.asks.length, run.reached], [asked, ["a"]], "no login was asked for or used again");
+});
+
+for (const [what, stop, code, generation] of [
+  ["a plan limit stopped", LIMITED, "model_login_plan_limit"],
+  ["a refused token stopped", {}, "model_login_token_refused"],
+  ["a refused token stopped, at a newer sign-in,", {}, "model_login_token_refused", 6],
+]) test(`a run ${what} goes on with its login's network held where its server held it: its next CLI starts in the network-only jail`, { timeout: 300_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  const run = await refusedRun(t, "conn-again", ["a"], stop);
+  await stoppedByLogin(run, run.view, code);
+  const [asked, reached] = [run.host.asks.length, [...run.reached]];
+  assert.deepEqual(reached, ["a"], "positive control: a CLI on the open network reaches the provider here");
+  await run.stopRunner();
+  // As a server set `required` keeps it; neither the server nor the runner is by now.
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
+  endsWith(t, () => db.close());
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
+  const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...access });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const found = await jailedCli(run.runnerData);
+  assert.ok(found, "the CLI started in the jail");
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual(run.reached, reached, "its own way to a loopback address is refused");
+  assert.deepEqual([...new Set(run.host.asks.slice(asked).map(({ ask }) => ask.generation))], [generation ?? 5]);
+  assert.ok((await run.api("POST", `/runs/${run.runId}/cancel`)).status < 300);
+  await follow(run.api, run.runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+});
+
+test("a run's cap holds the key it moved to: the turn its login ran took none of it, and one the key can't pay for waits for a raise", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const cap = 0.0001; // Less than any request on a key.
+  const refuses = [];
+  const run = await refusedRun(t, "conn-ok", refuses, { start: { max_cost_usd: cap } });
+  assert.deepEqual([run.view.status, run.view.cost.cap_usd], ["completed", cap], JSON.stringify(run.view.error));
+  assert.ok(run.fake.messages().length > 0, "positive control: the login's turn ran under the same cap");
+  await asReleased(run);
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: `not-a-secret-key-${randomBytes(4).toString("hex")}` });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const view = await run.settled();
+  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, `${JSON.stringify(view)}; the gateway saw ${JSON.stringify(gateway.seen)}`);
+  assert.deepEqual(gateway.keys, [], `nothing was spent past the cap; the gateway saw ${JSON.stringify(gateway.seen)}`);
+});
+
+test("beside a server's Anthropic key and a gateway saved in Settings, a run's process is handed neither key on its host's login, and a move gives it its model key from the next turn on", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const [server, saved, key] = [marker("server-key"), marker("gateway-key"), marker("run-key")];
+  const gateway = await keyGateway(t, undefined, { saved: true });
+  let handed;
+  const run = await refusedRun(t, "conn-ok", ["a"], { ...LIMITED, before: async ({ api, dir }) => {
+    withEnv(t, { ANTHROPIC_API_KEY: server });
+    const put = await api("PUT", "/settings/model-gateway", { base_url: `${gateway.url}/v1`, api_key: saved, models: { default: "claude-haiku-5-5" } });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    const kept = keepingHelper(dir);
+    handed = kept.handed;
+    return kept.helper;
+  } });
+  await limitedBy(run, run.view);
+  absent(handed(), "what the login's turn was handed", [server, saved]);
+  assert.deepEqual(gateway.keys, []);
+  await asReleased(run);
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: key });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const moved = await run.settled();
+  assert.equal(moved.status, "completed", JSON.stringify(moved.error));
+  assert.deepEqual([...new Set(gateway.keys)], [key], "the moved turn's requests came with the run's key");
+  absent(handed(), "what the moved turn was handed", [server, saved]);
+  // A later message that brings no key is any run's on a server that holds one: its turn is handed that key.
+  assert.equal((await run.send("One more.")).status, "completed");
+  assert.deepEqual([...new Set(gateway.keys)], [key, server]);
+  assert.ok(handed().includes(server), "positive control: what the helper keeps is what a run is handed");
+});
 
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
@@ -424,7 +883,7 @@ for (const connection of ["conn-ok", "conn-revoked"]) {
     const lines = [];
     const helper = standInHelper(dir);
     const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => void lines.push(line) } });
-    t.after(() => close());
+    endsWith(t, () => close());
     const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
     const view = (await api("GET", `/runs/${runId}`)).body;
     assert.equal(view.status, "failed", JSON.stringify(view));
@@ -477,7 +936,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
   const { runWorkflow } = await import("@parcha/agentrun-dsl");
   withEnv(t, { AGENTRUN_CLAUDE_AGENT_STANDIN: "1" });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-login-upstream-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  endsWith(t, () => rm(dir, { recursive: true, force: true }));
   // The upstream: what the CLI sends its token to.
   const seen = [];
   const upstream = createServer((req, res) => {
@@ -485,7 +944,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
     res.writeHead(200).end("{}");
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => upstream.close(resolve)));
   const recorder = join(dir, "record.mjs");
   writeFileSync(recorder, `await fetch(${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/v1/messages`)}, { method: "POST", headers: { authorization: \`Bearer \${process.env.CLAUDE_CODE_OAUTH_TOKEN}\` }, body: "{}" });\n`);
   const cli = join(dir, "claude");
@@ -554,9 +1013,10 @@ function fileHolders(dir, tokens) {
     }
     for (const name of names) {
       const path = join(at, name);
-      const stat = lstatSync(path);
-      if (stat.isDirectory()) walk(path);
-      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+      // Gone since the listing (an install's staging folder): passed over. Any other error still throws.
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isDirectory()) walk(path);
+      else if (stat?.isFile() && stat.size < 64 * 1024 * 1024) {
         try {
           const text = readFileSync(path).toString("latin1");
           if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(path.slice(dir.length + 1));
@@ -569,6 +1029,49 @@ function fileHolders(dir, tokens) {
   walk(dir);
   return found;
 }
+
+/** A folder with a planted token in a file that stays (`kept`) and a file (`staged`) on which `lstat`, when a walk
+ *  comes to it after the listing, does `then` first. */
+function walkedFolder(t, then) {
+  const dir = mkdtempSync(join(tmpdir(), "login-walk-"));
+  const token = marker("planted");
+  const staged = join(dir, "staged");
+  writeFileSync(join(dir, "kept"), token);
+  writeFileSync(staged, "staging");
+  const real = fs.lstatSync;
+  const mocked = t.mock.method(fs, "lstatSync", (path, options) => {
+    if (path === staged) then(path);
+    return real(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { dir, token };
+}
+
+for (const [walk, found, expected] of [
+  ["filesText", (dir) => filesText(dir), (token) => token],
+  ["fileHolders", (dir, token) => fileHolders(dir, [token]), () => ["kept"]],
+]) test(`a walk of the server's folder (${walk}) passes over a file gone since its listing, and still finds a token in one that stays`, (t) => {
+  let gone = 0;
+  const { dir, token } = walkedFolder(t, (path) => {
+    fs.unlinkSync(path);
+    gone++;
+  });
+  assert.deepEqual(found(dir, token), expected(token));
+  assert.equal(gone, 1, "the file went under the walk");
+});
+
+test("a walk of the server's folder fails on any error but a file that is gone", (t) => {
+  const { dir, token } = walkedFolder(t, () => {
+    throw Object.assign(new Error("made up"), { code: "EIO" });
+  });
+  assert.throws(() => filesText(dir), { code: "EIO" });
+  assert.throws(() => fileHolders(dir, [token]), { code: "EIO" });
+});
 
 /** The forms a model's words could carry `token` in. Each is the whole of the model's text, as a script of replies. */
 const printed = {
@@ -589,7 +1092,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     const one = said[Math.min(turn++, said.length - 1)];
     return typeof one === "function" ? one(request) : typeof one === "string" ? { text: one } : one;
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const lines = [];
   const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: {
@@ -597,7 +1100,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     testModelLoginBaseUrl: fake.url,
     log: (line) => void lines.push(line),
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const { pages } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -668,10 +1171,10 @@ async function scriptedRun(t) {
     const input = scripts[turn++];
     return input ? { tool: { name: request.tools.find((name) => name.endsWith("__codemode")), input } } : { text: "done" };
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -687,7 +1190,6 @@ test("on a runner that jails no script, a run on its host's login runs none in e
   for (const answer of await scriptedRun(t)) assert.match(answer, /can't run here.*AGENTRUN_SCRIPT_JAIL.*Nothing was run\./s);
 });
 
-const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
 test("on a runner that jails its scripts, a run on its host's login runs them in either language, jailed as any run's", { timeout: 240_000, skip: skipNoCli || (!JAIL && "needs AGENTRUN_SCRIPT_JAIL_PATH, a built agentrun-jail (CI's runas job sets it)") }, async (t) => {
   withEnv(t, { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: JAIL });
   for (const answer of await scriptedRun(t)) assert.match(answer, /\b42\b/);

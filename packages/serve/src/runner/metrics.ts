@@ -34,10 +34,11 @@ import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
  *  rule (turnCostOf), however it ended: the plan pays for it, so no reader counts it unpriced. Counted as `requests` is:
  *  a request booked twice is one. */
 /** `stopped`: of its requests with a known figure, those our side stopped part way (bookRequest's rule `stopped`: a person's
- *  cancel or stop, the cap) and the sum of their figures, in `usd`: each its estimate of what streamed (its input, its
- *  output so far) at its price, or its hold. A provider's meter keeps no usage for such a request on some routes, so a
- *  host that bills by its meter reads these to bill what the meter lacks. Absent when there is none. */
-export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number } };
+ *  cancel or stop, the cap) and, in `stopped.usd`, the sum of their estimates of what they used: each its input and
+ *  written tokens at its price (`stoppedCostUsd`), at most its figure in `usd`; a record without one, that figure. A provider's meter keeps no usage for such a request on some routes, so a
+ *  host that bills by its meter reads these to bill what the meter lacks. `cachedTokens`: of their input, what counted as
+ *  read from the cache (the kernel's stoppedCachedOf). Absent when there is none. */
+export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number; readonly cachedTokens: number } };
 
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
@@ -142,6 +143,46 @@ export function sessionConversations(entries: readonly EntryLike[]): Map<string,
   return out;
 }
 
+/** What the run's cap counts for the requests among `entries` (one usage line's runner.request and runner.turn records)
+ *  that have no figure of their own, summed: each one bookedSpend counts in the `unpriced` its line says beside an unknown
+ *  cost, at its figure for the cap by the kernel's one rule (sessionSpendOf: what it was booked at, else its hold). A
+ *  request cut at its hold (turnCostOf's `atMost`) is one of them there, and in no known part. Undefined: every request
+ *  has a figure. Null: one counts at none (a run with no cap). It bounds what they can have cost, and is never a cost. */
+export function heldForUnpriced(entries: readonly EntryLike[]): number | null | undefined {
+  const sessions = new Map<string, EntryLike[]>();
+  for (const e of entries) {
+    const key = String(e.conversationId);
+    const own = sessions.get(key);
+    if (own) own.push(e);
+    else sessions.set(key, [e]);
+  }
+  let held = 0;
+  let found = false;
+  for (const own of sessions.values()) {
+    const counted = new Map(sessionSpendOf(own as unknown as readonly SessionRecord[]).figures.map(({ turn, usd }) => [turn, usd]));
+    const booked = new Set<unknown>();
+    const unpriced: unknown[] = [];
+    for (const e of own) {
+      if (e.kind !== RUNNER_RECORDS.turn) continue;
+      const d = (e.data ?? {}) as Parameters<typeof turnCostOf>[0] & { turn?: unknown; givenBack?: unknown; unsent?: unknown };
+      if (rebooked(booked, d.turn) || d.givenBack === true || d.unsent === true) continue;
+      const cost = turnCostOf(d);
+      if (cost.usd === null || cost.atMost) unpriced.push(d.turn);
+    }
+    for (const e of own) {
+      const turn = (e.data as { turn?: unknown } | undefined)?.turn;
+      if (e.kind === RUNNER_RECORDS.request && !booked.has(turn) && !billedToPlan(e.data)) unpriced.push(turn);
+    }
+    for (const turn of unpriced) {
+      const usd = typeof turn === "number" ? counted.get(turn) : undefined;
+      if (typeof usd !== "number") return null;
+      held += usd;
+      found = true;
+    }
+  }
+  return found ? floatNoiseOff(held) : undefined;
+}
+
 /** What the run's booking (the kernel's runner.request and runner.turn records, the model proxy's own) says its requests
  *  cost, over `entries`, every conversation of the run's journal: its model requests (`model`: every session but the
  *  paid-tools one, TOOL_SESSION, and the decisions one, DECISION_SESSION), its paid tool calls (`paid`: the paid-tools
@@ -181,7 +222,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   let estimated = 0;
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const plan = { requests: 0, tokens: 0 };
-  const stopped = { requests: 0, usd: 0 };
+  const stopped = { requests: 0, usd: 0, cachedTokens: 0 };
   // Each request is booked once, as the kernel's sessionSpendOf reads it: a second runner.turn of a turn already booked
   // (two bookings of one session that each read it open, a cut written twice) counts no money and no request again.
   const booked = new Set<string>();
@@ -199,7 +240,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     }
     if (e.kind !== RUNNER_RECORDS.turn) continue;
     if (rebooked(booked, typeof (e.data as { turn?: unknown } | undefined)?.turn === "number" ? turnOf(e) : undefined)) continue;
-    const d = (e.data ?? {}) as { usd?: unknown; bookedUsd?: unknown; rule?: unknown; cut?: unknown; atMost?: unknown; givenBack?: unknown; unsent?: unknown; free?: unknown; billing?: unknown; estimated?: unknown; aggregate?: unknown; tableUsd?: unknown; usage?: Partial<Record<keyof typeof tokens, unknown>> };
+    const d = (e.data ?? {}) as { usd?: unknown; bookedUsd?: unknown; rule?: unknown; cut?: unknown; atMost?: unknown; givenBack?: unknown; unsent?: unknown; free?: unknown; billing?: unknown; estimated?: unknown; aggregate?: unknown; tableUsd?: unknown; stoppedCachedTokens?: unknown; stoppedCostUsd?: unknown; usage?: Partial<Record<keyof typeof tokens, unknown>> };
     if (d.givenBack === true || d.unsent === true) continue;
     requests += 1;
     count(e);
@@ -212,7 +253,13 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     else if (own.atMost) (bounded += own.usd), (atMost += 1);
     else known += own.usd;
     // One our side stopped part way, at a figure: counted apart too (BookedSpend.stopped). A plan's costs the run nothing.
-    if (own.usd !== null && d.rule === "stopped" && d.billing !== "plan") (stopped.requests += 1), (stopped.usd += own.usd);
+    if (own.usd !== null && d.rule === "stopped" && d.billing !== "plan") {
+      stopped.requests += 1;
+      // What it used, its written part in tokens (bookRequest's stoppedCostUsd), where the record has it; else its figure.
+      const used = d.stoppedCostUsd;
+      stopped.usd += typeof used === "number" && Number.isFinite(used) && used >= 0 && used <= own.usd ? used : own.usd;
+      if (Number.isSafeInteger(d.stoppedCachedTokens) && (d.stoppedCachedTokens as number) > 0) stopped.cachedTokens += d.stoppedCachedTokens as number;
+    }
     // How its figure was reached (costBasisOf): a price table's (the proxy's `estimated`, or a hold), or the provider's own
     // (the proxy keeps the table's figure beside a reported one, `tableUsd`). A native or SDK task's one booking for the whole
     // task (`aggregate`, native-loop.ts and sdk-loop.ts) carries its harness's own figure, an estimate. A plan's request

@@ -4,6 +4,7 @@ import { HAND_BACKS_KEPT_MS } from "./schema.js";
 import { writeUnclaimedEnd } from "./journal/storage.js";
 import type { EndData } from "../runner/journal-kinds.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
+import { followableTurn } from "./run-life-sql.js";
 import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
 import type { Claim, ReleasedState, RunState } from "./store.js";
 
@@ -60,16 +61,16 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
   if (change.kind === "reopen") {
     const { runId, endedAt, epoch } = change;
     // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
-    // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
+    // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
-    const turn = epoch === undefined ? "" : " AND epoch = ? AND state = 'ended'";
+    const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
     return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;
     const n = storeNow(tx.dialect, () => at);
     const row = await tx.get<RunRecord>(
-      `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
+      `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state IN ('queued', 'running') AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
       summary, at, ...n.params, id,
     );
     if (!row) return false;
@@ -80,7 +81,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     return true;
   }
   if (change.kind === "stopUnclaimed") {
-    // Only a run no runner ever claimed (queued, epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
+    // Only a run no runner ever claimed (queued, or waiting for a new runner; epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
     // folder mounted, so the store ends it in its runner's place. A claim that won the race moved its epoch, and this
     // changes nothing (false). Its stop or cancel is taken, as a runner's end takes it; the end's words are endedBy's
     // (loop-contract.ts), outcome 'cancelled' as every pane's stop (never reopened by a message). Its cost is a known $0
@@ -91,7 +92,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     const row = await tx.get<RunRecord>(
       `UPDATE runs SET state = 'stopped', outcome = 'cancelled', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1,
         cost_usd = CASE WHEN cost_usd IS NULL AND ${SPENT_NOTHING} THEN 0 ELSE cost_usd END
-        WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL
+        WHERE id = ? AND state IN ('queued', 'running') AND epoch = 0 AND runner IS NULL
         AND EXISTS (SELECT 1 FROM commands c WHERE c.run_id = runs.id AND c.kind IN ('stop', 'cancel') AND c.refused IS NULL) RETURNING ${RUN_COLUMNS}`,
       cancel ? "cancelled" : "stopped by a person", at, ...n.params, id,
     );

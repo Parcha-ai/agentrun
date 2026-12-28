@@ -8,6 +8,7 @@
 // there starts no sub-agent whatever the setting says, as before. Every child runs on the session's one model proxy, so
 // its requests are booked on the run's ledger and held under the run's cap like its parent's.
 import { CLAUDE_CLI, CODEX_CLI } from "./attach-clis.js";
+import type { AdapterFacts } from "@parcha/agentrun-kernel";
 import type { InputIssue } from "./errors.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -42,8 +43,13 @@ export const SUBAGENTS_DEFAULT_ENV = "AGENTRUN_SUBAGENTS_DEFAULT";
 
 /** The pane CLIs whose sub-agents follow the setting (runner/codex-attach.ts, runner/claude-attach.ts). */
 export const SUBAGENTS_PANES: readonly string[] = [CODEX_CLI, CLAUDE_CLI];
-/** The headless harnesses whose sub-agents follow it: none yet (each keeps its sub-agents off, or pi's grant). */
-export const SUBAGENTS_HARNESSES: readonly string[] = [];
+/** The headless harnesses the operator lets run their own sub-agents: their ids, comma-separated. Unset: none, whatever a
+ *  run's setting says. */
+export const SUBAGENTS_HARNESSES_ENV = "AGENTRUN_SUBAGENTS_HARNESSES";
+/** Whether a headless run on harness `id` follows the setting: its adapter runs its own sub-agents (AdapterFacts.subagents)
+ *  and the operator lets it. */
+export const harnessSubagents = (env: NodeJS.ProcessEnv, id: string, facts: Pick<AdapterFacts, "subagents"> | undefined): boolean =>
+  facts?.subagents !== undefined && (env[SUBAGENTS_HARNESSES_ENV] ?? "").split(",").some((name) => name.trim() === id);
 
 /** The server's default as `env` sets it. */
 export function serverSubagents(env: NodeJS.ProcessEnv): Required<SubagentsSetting> {
@@ -96,7 +102,7 @@ export function claimSubagents(launch: { readonly subagents?: SubagentsSetting; 
 }
 
 /** What capabilities say of the setting (`features.subagents`): the server's default, the bounds a setting takes, and the
- *  pane CLIs and headless harnesses that honour it. */
-export function subagentsCapability(env: NodeJS.ProcessEnv) {
-  return { default: serverSubagents(env), max_depth: SUBAGENTS_MAX_DEPTH, max_threads: SUBAGENTS_MAX_THREADS, panes: [...SUBAGENTS_PANES], harnesses: [...SUBAGENTS_HARNESSES] };
+ *  pane CLIs and headless harnesses (`harnesses`: harnessSubagents) that honour it. */
+export function subagentsCapability(env: NodeJS.ProcessEnv, harnesses: readonly string[] = []) {
+  return { default: serverSubagents(env), max_depth: SUBAGENTS_MAX_DEPTH, max_threads: SUBAGENTS_MAX_THREADS, panes: [...SUBAGENTS_PANES], harnesses: [...harnesses] };
 }

@@ -1,9 +1,10 @@
 import { embedKind } from "./artifact";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { Marked, type MarkedExtension } from "marked";
 import type { MouseEvent } from "react";
 import { PLAN_NO_DOLLARS } from "./chatgpt";
 import { LOGIN_NO_DOLLARS } from "./claudeLogin";
+import { markCitations } from "./citations";
 import { chipRedactions } from "./redaction";
 import { isTerminalStatus } from "./run-status";
 import type { Cost } from "./v2";
@@ -22,17 +23,43 @@ const keeps = (name: string) => {
 };
 const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+const WORKSPACE = "/workspace/";
+/** The start of an HTML tag's address of a workspace file: its `sandbox:` goes, as a Markdown link's does (AS_READ). */
+const WORKSPACE_ADDRESS = /(\s(?:href|src)\s*=\s*["']?)sandbox:(?=\/workspace\/)/gi;
+
 // Markdown as the console reads it, everywhere it renders some (markdown() below). A single line break is a break: an
 // answer asked for in three lines shows three (marked joined them into one). A tag the sanitizer would drop is text: an
 // agent's placeholder ("Customer: <name>", "$<amount>") or a <script> it quotes reads as written, where marked passed it
 // through as HTML and DOMPurify then removed it unseen. Tags DOMPurify keeps (<b>, <br>, <img>, a table's cells) stay
 // HTML, and DOMPurify stays the last pass over everything. A block marked read as HTML that turns wholly into text (a
 // template whose first line is "<name>") is a paragraph, its lines kept as `breaks` keeps a paragraph's.
-marked.use({ breaks: true, renderer: { html: ({ text, block }) => {
-  let kept = 0;
-  const out = text.replace(/<\/?([A-Za-z][\w:-]*)[^<>]*>/g, (tag, name: string) => (keeps(name) ? (kept++, tag) : escapeHtml(tag)));
-  return block && !kept && out !== text ? `<p>${out.trim().replace(/\n/g, "<br>\n")}</p>\n` : out;
-} } });
+const AS_READ: MarkedExtension = {
+  breaks: true,
+  // Both spellings go through the same path check after sanitization. Keep the leading slash to distinguish workspace/x.
+  walkTokens(token) {
+    if ((token.type === "link" || token.type === "image") && token.href.startsWith("sandbox:" + WORKSPACE)) {
+      token.href = token.href.slice("sandbox:".length);
+    }
+  },
+  renderer: { html: ({ text, block }) => {
+    let kept = 0;
+    const out = text.replace(/<\/?([A-Za-z][\w:-]*)[^<>]*>/g, (tag, name: string) => (keeps(name) ? (kept++, tag.replace(WORKSPACE_ADDRESS, "$1")) : escapeHtml(tag)));
+    return block && !kept && out !== text ? `<p>${out.trim().replace(/\n/g, "<br>\n")}</p>\n` : out;
+  } },
+};
+const plain = new Marked(AS_READ);
+// A report's own source line written `[S1]: https://…` is Markdown for a link definition: marked would draw no line and
+// make each `[S1]` a link off the page. In a report it is a line of the source list, a paragraph of its own.
+const SOURCE_LINE = /^ {0,3}(\[S\d{1,4}\]:[ \t]*\S[^\n]*)(?:\n|$)/;
+const cites = new Marked(AS_READ, { extensions: [{
+  name: "sourceLine",
+  level: "block",
+  start: (src) => { const m = /\n {0,3}\[S\d{1,4}\]:/.exec(src); return m ? m.index + 1 : undefined; },
+  tokenizer(src) {
+    const m = SOURCE_LINE.exec(src);
+    return m ? { type: "paragraph", raw: m[0], text: m[1]!, tokens: this.lexer.inline(m[1]!) } : undefined;
+  },
+}] });
 
 /** A run's short label, the one every place that shows one uses: the id's last 8 characters. Run ids are UUIDv7s, whose
  *  leading digits are the start time (the same for runs started within about a minute); the tail is random. */
@@ -191,10 +218,17 @@ export type LinkedFiles = { paths: readonly string[]; from?: string; images?: fa
    *  so it is never shown twice. */
   shown?: string };
 
-/** The run file a relative link names, resolved from `from` as a browser would (./, ../, %20; no query or fragment), or
- *  null when it names none (a link no URL parser takes included). A path from the root (/x) is the server's, never a run
- *  file. The folder is a path, not a URL: each of its names is encoded, so a #, ? or % in one is a character of it. */
+/** A /workspace/ path starts at the run root. Other absolute paths belong to the server. Relative links resolve
+ *  from the document folder as in a browser, with each folder name encoded so #, ? and % stay literal. */
 function runFile(href: string, files: LinkedFiles): string | null {
+  if (href.startsWith(WORKSPACE)) {
+    // Read as written, never through a URL parser, which would collapse ".." and drop a query: it is one of the run's
+    // files to the letter, or none.
+    try {
+      const path = decodeURIComponent(href.slice(WORKSPACE.length));
+      return files.paths.includes(path) ? path : null;
+    } catch { return null; }
+  }
   // A URL with a scheme (https://cdn/images/x.png) is elsewhere, never the run file its path happens to share.
   if (href.startsWith("/") || href.startsWith("#") || /^[a-z][a-z\d+.-]*:/i.test(href)) return null;
   const from = files.from ? `${files.from.replace(/\/*$/, "").split("/").map(encodeURIComponent).join("/")}/` : "";
@@ -204,12 +238,15 @@ function runFile(href: string, files: LinkedFiles): string | null {
   } catch { return null; }
 }
 
+// Only the console may mark a file for the viewer or an embed.
+const FILE_ATTRIBUTES = ["data-run-file", "data-run-embed"];
+
 /** With images off (a shared run's page): no element or attribute the sanitizer would keep that loads a URL. An <img>
  *  stays, its source gone, to be drawn as its alt text; an SVG image, a video's poster, an image button, a picture's
  *  sources, audio, a table's background and an inline style are dropped. */
 const NO_IMAGES = {
   FORBID_TAGS: ["svg", "image", "video", "audio", "picture", "source", "track", "input"],
-  FORBID_ATTR: ["src", "srcset", "poster", "background", "style", "xlink:href"],
+  FORBID_ATTR: [...FILE_ATTRIBUTES, "src", "srcset", "poster", "background", "style", "xlink:href"],
 };
 
 /** Markdown from a run, as safe HTML: parsed by marked, then sanitized (no scripts, no handlers, no foreign frames).
@@ -217,17 +254,24 @@ const NO_IMAGES = {
  *  own address and take its tab away (a fragment changes its route), so it is never a link here: one that names a run
  *  file in `files` becomes a button carrying `data-run-file` (the page opens the file on its click), any other reads as
  *  its text. A link to a page (http:, https:, ftp:) opens in a new tab, with no opener and no referrer; one that hands off
- *  to another app (mailto:, tel:) is as marked and the sanitizer leave it. */
-export function markdown(text: string, files?: LinkedFiles): string {
-  const body = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { RETURN_DOM: true, ...(files?.images === false ? NO_IMAGES : {}) }) as HTMLElement;
+ *  to another app (mailto:, tel:) is as marked and the sanitizer leave it. `cited`: a run's report, whose `[S1]` leads to
+ *  its source (citations.tsx), one of these ids or a line of its own list. */
+export function markdown(text: string, files?: LinkedFiles, cited?: ReadonlySet<string>): string {
+  const html = (cited ? cites : plain).parse(text, { async: false }) as string;
+  const config = files?.images === false ? NO_IMAGES : { FORBID_ATTR: FILE_ATTRIBUTES };
+  const body = DOMPurify.sanitize(html, { RETURN_DOM: true, ...config }) as HTMLElement;
   if (files?.images === false) for (const img of [...body.querySelectorAll("img")]) img.replaceWith(img.getAttribute("alt") ?? "");
   // An image that names a run file is one of the run's deliverables, embedded: an image draws from the file's route, a
   // video or a sound plays from it, and anything else (a page, a PDF, a deck) is a button that opens it in the viewer,
   // as a link to it is. Built here, after the sanitizer, from the path alone: nothing the Markdown said is kept but its
-  // alt text. One that names no run file is as the sanitizer left it.
-  if (files && files.images !== false) for (const img of [...body.querySelectorAll("img[src]")]) {
-    const path = runFile(img.getAttribute("src")!.trim(), files);
-    if (!path) continue;
+  // alt text. A missing workspace image reads as its alt text.
+  if (files?.images !== false) for (const img of [...body.querySelectorAll("img[src]")]) {
+    const src = img.getAttribute("src")!.trim();
+    const path = files && runFile(src, files);
+    if (!files || !path) {
+      if (src.startsWith(WORKSPACE)) img.replaceWith(img.getAttribute("alt") ?? "");
+      continue;
+    }
     if (path === files.shown) { img.remove(); continue; }
     const alt = img.getAttribute("alt") ?? "";
     const kind = embedKind(path);
@@ -270,6 +314,7 @@ export function markdown(text: string, files?: LinkedFiles): string {
       a.replaceWith(open);
     } else a.replaceWith(...a.childNodes);
   }
+  if (cited) markCitations(body, cited);
   return body.innerHTML;
 }
 

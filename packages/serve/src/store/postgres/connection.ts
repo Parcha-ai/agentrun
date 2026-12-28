@@ -38,6 +38,10 @@ export interface PgConnectionOptions {
   readonly schema: string;
   /** Take the owner lock (a server): waited for while another server holds the schema (ownerWaitMs), StoreOwned past it. */
   readonly owner?: boolean;
+  /** Take the owner lock shared (AGENTRUN_SHARED_STORE): beside every other server that does, never beside one that takes
+   *  it alone (a server with the switch off, or a build from before it), which waits for them all to let go, as they wait
+   *  for it. */
+  readonly shared?: boolean;
   /** How long a server waits for the owner lock another server holds, at its open and to take its own back once its
    *  lock's connection is lost (OWNER_WAIT_MS by default; 0 refuses at once). */
   readonly ownerWaitMs?: number;
@@ -235,9 +239,11 @@ type OwnerConfig = {
   /** Why the schema, as the lock is taken back, is not one this build serves (another server migrated it meanwhile), or
    *  undefined when it is: PgConnectionOptions.ownerCheck. */
   readonly check: ((client: pg.Client) => Promise<string | undefined>) | undefined;
+  /** PgConnectionOptions.shared. */
+  readonly shared: boolean;
 };
 /** One ask for the owner lock: taken, or held by a backend (undefined when none holds it now: let go meanwhile). */
-type OwnerTry = { readonly taken: OwnerSession } | { readonly heldBy: { readonly pid: number; readonly startedAt: string | null } | undefined };
+type OwnerTry = { readonly taken: OwnerSession } | { readonly heldBy: LockHolder | undefined };
 
 /** How long one ask for the owner lock may wait for the database's answer once connected (ms): a connection that stays
  *  open but never answers is destroyed past it, so a wait or a take-back always reaches its own end. */
@@ -262,19 +268,23 @@ export type OwnerHandoff = {
  *  owner lets it go, not at the next ask. */
 const STANDBY_SLICE_MS = 1_000;
 /** The second key of each advisory lock a server takes on its schema (the first is hashtext(schema)): the owner lock; the
- *  standby's mark, held while a server waits to take over (PgConnection.standbyWaiting); and the owner's word that it
- *  drains (PgConnection.markDraining), on the owner's session. */
-type LockKey = "owner" | "standby" | "draining";
+ *  standby's mark, held while a server waits to take over (PgConnection.standbyWaiting); and, on the owner's session, its
+ *  word that it drains (PgConnection.markDraining) and, of one that shares the store, that its start is done and it
+ *  answers callers (PgConnection.markServing). */
+type LockKey = "owner" | "standby" | "draining" | "serving";
 /** pg_lock_not_available: a lock not granted within the session's lock_timeout. */
 const LOCK_NOT_AVAILABLE = "55P03";
 
-/** Who holds `key` on `schema` in this database now (a granted advisory lock, its two keys as pg_locks shows them), or
- *  undefined. */
-async function holderOf(client: pg.Client, schema: string, key: LockKey): Promise<{ pid: number; startedAt: string | null } | undefined> {
-  const row = (await answered(client.query(`SELECT l.pid, a.backend_start::text AS started FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+/** A session holding one of a schema's advisory locks: its backend (pid and start), and whether it holds it shared. */
+type LockHolder = { readonly pid: number; readonly startedAt: string | null; readonly shared: boolean };
+
+/** Who holds `key` on `schema` in this database now (granted advisory locks, their two keys as pg_locks shows them): one
+ *  session, or each server that shares the lock. */
+async function holdersOf(client: pg.Client, schema: string, key: LockKey): Promise<LockHolder[]> {
+  const rows = (await answered(client.query(`SELECT l.pid, l.mode = 'ShareLock' AS shared, a.backend_start::text AS started FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
     WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-      AND l.classid::bigint = (hashtext($1)::bigint & 4294967295) AND l.objid::bigint = (hashtext($2)::bigint & 4294967295)`, [schema, key]), OWNER_ASK_MS, `the ${key} lock's holder`)).rows[0] as { pid: number; started: string | null } | undefined;
-  return row ? { pid: Number(row.pid), startedAt: row.started ?? null } : undefined;
+      AND l.classid::bigint = (hashtext($1)::bigint & 4294967295) AND l.objid::bigint = (hashtext($2)::bigint & 4294967295)`, [schema, key]), OWNER_ASK_MS, `the ${key} lock's holder`)).rows as { pid: number; shared: boolean; started: string | null }[];
+  return rows.map((row) => ({ pid: Number(row.pid), startedAt: row.started ?? null, shared: row.shared }));
 }
 
 /** How many times its own length of wall-clock time a bound on getting a connection may take at most, however much of
@@ -403,7 +413,7 @@ async function endSession(url: string, pid: number, connectMs: number): Promise<
 
 /** Asks for `schema`'s owner lock once, on a connection of its own: kept open, holding the lock, when taken. Bounded: its
  *  connect by `connectMs`, each of its statements by OWNER_ASK_MS (Unanswered past it, the connection destroyed). */
-async function tryOwner(url: string, schema: string, connectMs: number, where: string): Promise<OwnerTry> {
+async function tryOwner(url: string, schema: string, connectMs: number, where: string, shared: boolean): Promise<OwnerTry> {
   const client = new (storeClient(connectMs))({ connectionString: url, types, options: OWNER_SESSION, application_name: `agentrun-store-owner:${schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
   // A lost owner connection lets the lock go: its error is never left unhandled (the store watches its end).
   client.on("error", () => undefined);
@@ -414,12 +424,12 @@ async function tryOwner(url: string, schema: string, connectMs: number, where: s
     throw connectTimedOut(error) ? connectDeadline(where, connectMs) : typed(error);
   }
   try {
-    const asked = (await answered(client.query("SELECT pg_try_advisory_lock(hashtext($1), hashtext('owner')) AS held, pg_backend_pid() AS pid, (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS started", [schema]), OWNER_ASK_MS, "the owner lock's ask")).rows[0] as { held: boolean; pid: number; started: string };
+    const asked = (await answered(client.query(`SELECT pg_try_advisory_lock${shared ? "_shared" : ""}(hashtext($1), hashtext('owner')) AS held, pg_backend_pid() AS pid, (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS started`, [schema]), OWNER_ASK_MS, "the owner lock's ask")).rows[0] as { held: boolean; pid: number; started: string };
     if (asked.held === true) return { taken: { client, pid: Number(asked.pid), startedAt: String(asked.started) } };
-    // Who holds it (holderOf: advisory locks are per database; pg_locks shows the whole cluster's).
-    const holder = await holderOf(client, schema, "owner");
+    // Who holds it (holdersOf: advisory locks are per database; pg_locks shows the whole cluster's).
+    const holders = await holdersOf(client, schema, "owner");
     await client.end().catch(() => undefined);
-    return { heldBy: holder };
+    return { heldBy: holders.find((holder) => !holder.shared) ?? holders[0] };
   } catch (error) {
     await destroyed(client);
     throw error instanceof Unanswered ? error : typed(error);
@@ -433,7 +443,8 @@ async function tryOwner(url: string, schema: string, connectMs: number, where: s
  *  it go. Between two slices it reads whether the owner said it drains: past takeoverAfterMs from the first such reading,
  *  it ends the owner's lock session (the owner's store then refuses every call and its process exits: #retake). Past
  *  waitMs it refuses (StoreOwned), as the polling wait does. */
-async function waitAsStandby(url: string, schema: string, connectMs: number, where: string, waitMs: number, handoff: OwnerHandoff, onOwnerWait: ((message: string) => void) | undefined): Promise<OwnerSession> {
+async function waitAsStandby(url: string, schema: string, connectMs: number, where: string, waitMs: number, handoff: OwnerHandoff, onOwnerWait: ((message: string) => void) | undefined, shared: boolean): Promise<OwnerSession> {
+  const mode = shared ? "_shared" : "";
   const client = new (storeClient(connectMs))({ connectionString: url, types, options: OWNER_SESSION, application_name: `agentrun-store-owner:${schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
   client.on("error", () => undefined);
   try {
@@ -447,7 +458,7 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
     const ask = (text: string, what: string, ms = OWNER_ASK_MS) => answered(client.query(text, [schema]), ms, what);
     const self = (await answered(client.query("SELECT pg_backend_pid() AS pid, (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS started"), OWNER_ASK_MS, "the standby's session")).rows[0] as { pid: number; started: string };
     const session: OwnerSession = { client, pid: Number(self.pid), startedAt: String(self.started) };
-    if ((await ask("SELECT pg_try_advisory_lock(hashtext($1), hashtext('owner')) AS held", "the owner lock's ask")).rows[0].held === true) return session;
+    if ((await ask(`SELECT pg_try_advisory_lock${mode}(hashtext($1), hashtext('owner')) AS held`, "the owner lock's ask")).rows[0].held === true) return session;
     try {
       // Bounded, as it reads tables another session may have locked: past its bound the start fails, and the owner serves on.
       if (handoff.readyCheck) await answered(handoff.readyCheck(client), OWNER_ASK_MS, "the standby's check of the schema");
@@ -459,13 +470,13 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
     onOwnerWait?.(`another server holds the store in the Postgres schema ${schema}: standing by up to ${Math.round(waitMs / 1000)} s to take it over as it hands over`);
     handoff.onStandby?.();
     const until = Date.now() + waitMs;
-    let drainingSince: number | undefined;
+    const drainingSince = new Map<number, number>();
     for (;;) {
       const left = until - Date.now();
       if (left <= 0) throw new StoreOwned(`another server holds the store in the Postgres schema ${schema}, and still held it after ${Math.round(waitMs / 1000)} s`);
       const slice = Math.max(1, Math.min(STANDBY_SLICE_MS, left));
       await answered(client.query(`SET lock_timeout = ${slice}`), OWNER_ASK_MS, "the standby's wait bound");
-      const taken = await ask("SELECT pg_advisory_lock(hashtext($1), hashtext('owner'))", "the owner lock's wait", slice + OWNER_ASK_MS).then(() => true, (error: { code?: string }) => {
+      const taken = await ask(`SELECT pg_advisory_lock${mode}(hashtext($1), hashtext('owner'))`, "the owner lock's wait", slice + OWNER_ASK_MS).then(() => true, (error: { code?: string }) => {
         if (error?.code === LOCK_NOT_AVAILABLE) return false;
         throw error;
       });
@@ -475,17 +486,16 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
         return session;
       }
       // Still held. An owner that said it drains and still holds it past the bound hangs: its session is ended.
-      const owner = await holderOf(client, schema, "owner");
-      const draining = owner ? await holderOf(client, schema, "draining") : undefined;
-      if (!owner || draining?.pid !== owner.pid) {
-        drainingSince = undefined;
-        continue;
-      }
-      drainingSince ??= Date.now();
-      if (Date.now() - drainingSince < handoff.takeoverAfterMs) continue;
-      await answered(client.query("SELECT pg_terminate_backend($1)", [owner.pid]), OWNER_ASK_MS, "the end of the draining owner's session");
+      // Each on its own clock: servers that share the store may drain at once.
+      const owners = new Set((await holdersOf(client, schema, "owner")).map((holder) => holder.pid));
+      const draining = owners.size > 0 ? (await holdersOf(client, schema, "draining")).map((holder) => holder.pid).filter((pid) => owners.has(pid)) : [];
+      for (const pid of drainingSince.keys()) if (!draining.includes(pid)) drainingSince.delete(pid);
+      for (const pid of draining) if (!drainingSince.has(pid)) drainingSince.set(pid, Date.now());
+      const hung = draining.find((pid) => Date.now() - drainingSince.get(pid)! >= handoff.takeoverAfterMs);
+      if (hung === undefined) continue;
+      await answered(client.query("SELECT pg_terminate_backend($1)", [hung]), OWNER_ASK_MS, "the end of the draining owner's session");
       handoff.onTakeover?.(`the server draining the store in the Postgres schema ${schema} still held it ${Math.round(handoff.takeoverAfterMs / 1000)} s after it said it drains: its owner lock's session was ended, and this server takes the store over`);
-      drainingSince = undefined;
+      drainingSince.delete(hung);
     }
   } catch (error) {
     await destroyed(client);
@@ -645,6 +655,8 @@ export class PgConnection implements StoreConnection {
   /** Set while the owner lock is not held (its connection ended or failed, and it is being taken back), and for good once
    *  another server has the schema: every call is refused with it meanwhile. */
   #ownerLost: StoreOwned | undefined;
+  /** Whether markServing was called: said again on the session a lost lock is taken back on. */
+  #serving = false;
   /** Calls in flight: close waits for them. */
   readonly #inFlight = new Set<Promise<unknown>>();
   /** Each unique index's columns, in its order, read from the catalog once (a unique violation names its index). */
@@ -704,7 +716,7 @@ export class PgConnection implements StoreConnection {
     const until = Date.now() + OWNER_RETAKE_DELAY_MS + config.waitMs;
     await sleep(OWNER_RETAKE_DELAY_MS);
     while (!this.#closed) {
-      const asked = await tryOwner(config.url, this.schema, this.#connectMs, this.where).catch(() => undefined);
+      const asked = await tryOwner(config.url, this.schema, this.#connectMs, this.where, config.shared).catch(() => undefined);
       if (asked && "taken" in asked) {
         if (this.#closed) return void (await asked.taken.client.end().catch(() => undefined));
         // While the lock was not held, a newer server may have taken the schema, migrated it and let it go: this build
@@ -719,13 +731,17 @@ export class PgConnection implements StoreConnection {
         this.#owner = asked.taken;
         this.#watch(asked.taken);
         this.#ownerLost = undefined;
+        // The mark was on the lost session.
+        if (this.#serving) await this.markServing();
         return;
       }
       const holder = asked?.heldBy;
       if (holder && holder.pid === old.pid && holder.startedAt === old.startedAt) {
         // This server's own session, its client gone but its backend not: ended, so its lock comes back.
         await endSession(config.url, old.pid, this.#connectMs);
-      } else if (holder) {
+      } else if (holder && !(config.shared && holder.shared)) {
+        // One that shares the store takes nothing from this server: only a server waiting to hold it alone keeps this
+        // one from its share for a moment, and it asks again.
         return this.#lostForGood(new StoreOwned(`another server took the store in the Postgres schema ${this.schema} after this server's owner lock was lost: this server no longer holds it`));
       }
       if (Date.now() >= until) {
@@ -742,7 +758,7 @@ export class PgConnection implements StoreConnection {
   }
 
   /** The pool on `url` in `schema`, and (owner) the owner lock: StoreOwned when another server holds the schema. */
-  static async open({ url, schema, owner = false, busyTimeoutMs = 10_000, poolSize = 10, testClock = false, connectTimeoutMs = STORE_CONNECT_TIMEOUT_MS, poolWaitMs = STORE_WRITE_DEADLINE_MS, ownerWaitMs = OWNER_WAIT_MS, onOwnerWait, onOwnerLost, ownerCheck, handoff }: PgConnectionOptions): Promise<PgConnection> {
+  static async open({ url, schema, owner = false, shared = false, busyTimeoutMs = 10_000, poolSize = 10, testClock = false, connectTimeoutMs = STORE_CONNECT_TIMEOUT_MS, poolWaitMs = STORE_WRITE_DEADLINE_MS, ownerWaitMs = OWNER_WAIT_MS, onOwnerWait, onOwnerLost, ownerCheck, handoff }: PgConnectionOptions): Promise<PgConnection> {
     if (!SCHEMA_NAME.test(schema)) throw new TypeError(`the store's schema is a lower-case name of letters, digits and underscores, not ${JSON.stringify(schema)}`);
     // The database's end of the keepalives (KEEPALIVE_IDLE_S): a vanished client's session, and its locks, ended in ~25 s.
     const keepalives = `-c tcp_keepalives_idle=${KEEPALIVE_IDLE_S} -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3`;
@@ -764,14 +780,14 @@ export class PgConnection implements StoreConnection {
     let lock: OwnerSession | undefined;
     const waitMs = Math.max(0, Math.floor(ownerWaitMs));
     if (owner && handoff) {
-      lock = await waitAsStandby(url, schema, connectMs, where, waitMs, handoff, onOwnerWait);
+      lock = await waitAsStandby(url, schema, connectMs, where, waitMs, handoff, onOwnerWait, shared);
     } else if (owner) {
       // Another server's lock is waited for (a deploy's old server draining and stopping), asked again every
       // OWNER_POLL_MS, up to waitMs; past it StoreOwned. Its keepalives: OWNER_SESSION.
       const until = Date.now() + waitMs;
       let told = false;
       for (;;) {
-        const asked = await tryOwner(url, schema, connectMs, where);
+        const asked = await tryOwner(url, schema, connectMs, where, shared);
         if ("taken" in asked) {
           lock = asked.taken;
           break;
@@ -810,7 +826,7 @@ export class PgConnection implements StoreConnection {
       each.on("error", () => undefined);
       each.on("connect", (fresh) => fresh.on("error", () => undefined));
     }
-    const made = new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    const made = new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck, shared } : undefined);
     made.#url = url;
     return made;
   }
@@ -1343,15 +1359,33 @@ export class PgConnection implements StoreConnection {
   async markDraining(): Promise<void> {
     const client = this.#owner?.client;
     if (!client || this.#closed || this.#ownerLost) return;
-    await answered(client.query("SELECT pg_try_advisory_lock(hashtext($1), hashtext('draining'))", [this.schema]), OWNER_ASK_MS, "the draining mark").catch(() => undefined);
+    await answered(client.query(`SELECT pg_try_advisory_lock${this.#ownerConfig?.shared ? "_shared" : ""}(hashtext($1), hashtext('draining'))`, [this.schema]), OWNER_ASK_MS, "the draining mark").catch(() => undefined);
   }
 
-  /** Whether a standby waits to take this schema over now (its standby mark held: waitAsStandby). Read on the owner lock's
+  /** Says this server answers callers now, to the others that share its store (standbyWaiting): held shared on the owner
+   *  lock's session. A mark that cannot be made only costs a draining server its full wait for another. */
+  async markServing(): Promise<void> {
+    this.#serving = true;
+    const client = this.#owner?.client;
+    if (!client || !this.#ownerConfig?.shared || this.#closed || this.#ownerLost) return;
+    await answered(client.query("SELECT pg_try_advisory_lock_shared(hashtext($1), hashtext('serving'))", [this.schema]), OWNER_ASK_MS, "the serving mark").catch(() => undefined);
+  }
+
+  /** Whether another server is there for this schema's callers once this one stops: a standby waiting to take it over
+   *  (its standby mark held: waitAsStandby), or one that shares the store, answers callers (its serving mark: one still
+   *  starting holds the owner lock before it can) and does not drain. Read on the owner lock's
    *  session; false when it cannot be read, so a drain that cannot tell waits as one with no standby does. */
   async standbyWaiting(): Promise<boolean> {
     const client = this.#owner?.client;
     if (!client || this.#closed || this.#ownerLost) return false;
-    return (await holderOf(client, this.schema, "standby").catch(() => undefined)) !== undefined;
+    try {
+      if ((await holdersOf(client, this.schema, "standby")).length > 0) return true;
+      if (!this.#ownerConfig?.shared) return false;
+      const draining = new Set((await holdersOf(client, this.schema, "draining")).map((holder) => holder.pid));
+      return (await holdersOf(client, this.schema, "serving")).some((holder) => holder.pid !== this.#owner?.pid && !draining.has(holder.pid));
+    } catch {
+      return false;
+    }
   }
 
   async close(): Promise<void> {

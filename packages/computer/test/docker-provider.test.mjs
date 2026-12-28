@@ -358,6 +358,20 @@ test("connect() opens the daemon over docker exec and says hello", async () => {
 	assert.equal(after.error.code, "gone");
 });
 
+test("connect() that fails says the container stopped only where inspect reads it exited or dead; any other state, or an inspect that fails, says nothing of it", async () => {
+	const name = "computer-0123456789ab";
+	const at = (Status) => { const one = container({ name, running: Status === "running" || Status === "paused" }); one.State.Status = Status; return one; };
+	const failed = async (options) => {
+		const { provider } = fakeDocker({ noDaemon: true, ...options });
+		const { ok, error } = await provider.connect({ id: idOf(name), name });
+		assert.equal(ok, false);
+		return [error.code, error.standing];
+	};
+	for (const status of ["exited", "dead"]) assert.deepEqual(await failed({ containers: [at(status)] }), ["vendor", "stopped"], status);
+	for (const status of ["running", "paused", "restarting", "created", "removing"]) assert.deepEqual(await failed({ containers: [at(status)] }), ["vendor", undefined], status);
+	assert.deepEqual(await failed({ containers: [at("exited")], inspectFails: [name] }), ["vendor", undefined], "an inspect that fails");
+});
+
 test("connect() refuses a daemon of another version, kind or groups, and closes the stream", async () => {
 	const ref = { id: "f".repeat(64), name: "computer-0123456789ab" };
 	for (const [hello, words] of [

@@ -198,3 +198,33 @@ test("an end that waits to be told holds the run for 30 s, never for good; a com
   await lookBackground(hands, new Set(), 0, at + 50_000);
   assert.equal(backgroundWatched(hands, at + 3_000_000), true);
 });
+
+test("an answer that says a process ended names it, for the run's record: none for one still running", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  await r.invoke("bash_background", { command: "exit 3" }, { hands });
+  await r.invoke("bash_background", { command: "sleep 30" }, { hands });
+  await until(async () => (await hands.processes.list()).filter((one) => !one.running).length === 1, "one to end");
+  const keys = new Map((await hands.processes.list()).map((one) => [one.argv[4], `${one.argv[4]}@${one.startedAt}`]));
+  const read = async (name, args) => (await r.invoke(name, args, { hands })).endsRead;
+  assert.deepEqual(await read("bash_output", { id: "1" }), [keys.get("1")]);
+  assert.deepEqual(await read("bash_output", { id: "2" }), []);
+  assert.deepEqual(await read("bash_list", {}), [keys.get("1")]);
+  assert.deepEqual(await read("bash_signal", { id: "2", signal: "TERM" }), [keys.get("2")]);
+});
+
+test("what the computer adds to say follows each background tool's own words", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  for (const name of ["start", "read", "write"]) {
+    const real = hands.processes[name].bind(hands.processes);
+    hands.processes[name] = async (...args) => ({ ...(await real(...args)), note: "f is not saved" });
+  }
+  for (const [tool, args] of [["bash_background", { command: "cat" }], ["bash_input", { id: "1", text: "hi\n" }], ["bash_output", { id: "1" }]]) {
+    const answer = await r.invoke(tool, args, { hands });
+    assert.match(answer.text, /[^\n]\n+\[f is not saved\]$/, tool);
+    assert.notEqual(answer.isError, true, tool);
+  }
+});

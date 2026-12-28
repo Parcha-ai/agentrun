@@ -8,12 +8,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { stopEnd } = await import("../dist/runner/loop-contract.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
@@ -67,7 +67,7 @@ async function runnerWithRun(t, extra = {}, childExtra = {}, { unheard = false, 
   } : loops;
   const watched = (listen) => store.watchCommands((event) => (event.what === "written" ? undefined : listen(event)));
   const claiming = unheard ? new Proxy(store, { get: (target, key) => (key === "watchCommands" ? watched : typeof target[key] === "function" ? target[key].bind(target) : target[key]) }) : store;
-  runner = startRunner({ store: claiming, name: "runner-a", live: false, ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent: (event) => events.push(event), ...extra, ...(unheard ? { commandPollMs: 600_000 } : {}) });
+  runner = startRunner({ store: claiming, name: "runner-a", live: false, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent: (event) => events.push(event), ...extra, ...(unheard ? { commandPollMs: 600_000 } : {}) });
   const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")), "the run's process started");
   return { server, runner, pid, events, dir };
 }
@@ -191,7 +191,6 @@ for (const [kind, order] of [["stop", "close, then the signal"], ["stop", "the s
 // $0.50: the end at the close books the cut request once, at its hold, and keeps the run's booking as its cost
 // (runner.ts bookedOf), as every end with no loop does. No next claim runs to book it, and a cost an earlier end left on
 // the row (a run reopened by a follow-up) is never its final cost.
-const { commitWrites } = await import("@earendil-works/pi-durable/testing");
 const HARNESS_SESSION = "harness";
 /** Appends, under the claim that holds `journal`, a request answered at `usd` for each of `answered`, then one sent and
  *  never answered, held at `heldUsd`: the run's conversations and its session first, when `fresh`. */

@@ -16,7 +16,7 @@ import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const KEY = "daytona_fake_computer_key_0123456789";
 const BARE = "daytona_bare_key_must_never_be_used";
 const API = "https://api.daytona.test/api";
@@ -429,6 +429,10 @@ test("the read-back: Daytona's states as the adapter's, its end, its GPUs and it
 	assert.equal((await read({ state: "error", errorReason: "no capacity" })).why, "no capacity");
 	assert.equal((await read({ state: "build_failed" })).why, "Daytona reads the sandbox build_failed, with no reason given", "a failed sandbox with no reason still carries a why");
 	assert.equal((await read({ state: "destroying" })).why, undefined);
+	assert.equal((await read({ state: "destroying" })).deleting, true);
+	assert.equal((await read({ state: "started", desiredState: "destroyed" })).deleting, true);
+	assert.equal((await read({ state: "build_failed", desiredState: "destroyed" })).deleting, undefined, "failed: its delete is asked again");
+	assert.equal((await read({ state: "started" })).deleting, undefined);
 	assert.equal(await read({ state: "destroyed" }), undefined, "a destroyed sandbox is one Daytona no longer has");
 	assert.equal(Object.hasOwn(await read({ snapshot: "daytona-gpu", gpu: 1, gpuType: "H100", autoDeleteInterval: 0 }), "gpu"), false, "a GPU is the adapter's label, not a read-back");
 	const { provider } = setup({ [`GET /api/sandbox/${REF.id}`]: { status: 404, body: { statusCode: 404, message: "not found" } } });

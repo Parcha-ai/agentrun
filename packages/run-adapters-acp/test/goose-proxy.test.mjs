@@ -137,6 +137,12 @@ test('under a cap, a request is admitted with its output limited to what is left
   assert.ok(ends[0].usd > 0.09);
 });
 
+test('the policy estimates the tokens of thinking, text and tool input as they stream', () => {
+  const policy = goosePolicy({ model: MODEL, tools: ['echo'] });
+  const tokens = (delta) => policy.contentTokensOf(`data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta })}\n\n`);
+  assert.deepEqual([tokens({ type: 'thinking_delta', thinking: 'abcd' }), tokens({ type: 'text_delta', text: '漢字' }), tokens({ type: 'input_json_delta', partial_json: '{"a":"b"}' }), tokens({ type: 'signature_delta', signature: 'abcd' })], [1, 1.25, 2.25, 0]);
+});
+
 test('the policy: a body as Goose sends it passes with its max_tokens clamped, and its output limit and usage are read as the API writes them', () => {
   const policy = goosePolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
   assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /v1/models (here, 200)', 'POST /v1/messages']);

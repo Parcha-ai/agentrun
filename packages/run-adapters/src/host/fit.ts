@@ -14,6 +14,11 @@
 // items the conversation has appended since, so successive requests leave the same items out until one no longer fits
 // and the part grows by a block. Their prefix stays the same, and a later request's bound on its bill
 // (responsesInputAfter) and the provider's cache still hold across them.
+//
+// The other bound is the model's window. A code-mode script says itself how much it prints, and Codex looks at its
+// conversation's size only once the script's output is in it: one large output takes the request for the summary past the
+// window (fitResponsesResults).
+import { boundTo } from "../process/tools.js";
 
 /** The line an image's data is replaced by, in an item fitting left out. */
 export const IMAGE_LEFT_OUT = "[an image from earlier in this conversation was left out to keep the request within its size limit]";
@@ -116,4 +121,40 @@ export function fitResponsesBody(body: Record<string, unknown>, max: number): { 
   // The running figure is exact (JSON.stringify writes an array as its items and commas); measured once all the same.
   if (after > max) return undefined;
   return { body: fitted, report: { ...counts, items: end, before, after } };
+}
+
+/** The input items that answer the model's calls. */
+const isResult = (item: unknown): item is Record<string, unknown> => plain(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
+/** The input items the model said: what follows the last of them is new since its last answer. */
+const isSaid = (item: unknown): boolean => plain(item) && (item.type === "reasoning" || item.type === "function_call" || item.type === "custom_tool_call" || item.role === "assistant");
+
+/**
+ * `body` (a Responses request) with the results that follow the model's last answer held to `max` characters together: as
+ * it is when they are within it; else the longest cut to one length, each at its start with the line a result cut to its
+ * window ends with (boundTo), and every shorter one whole. Nothing else is touched.
+ */
+export function fitResponsesResults(body: Record<string, unknown>, max: number): Record<string, unknown> {
+  const input = body.input;
+  if (!Array.isArray(input)) return body;
+  const since = input.findLastIndex(isSaid) + 1;
+  const lengths: number[] = [];
+  /** `output` with each of its texts through `change`. */
+  const texts = (output: unknown, change: (text: string) => string): unknown => {
+    if (typeof output === "string") return change(output);
+    if (!Array.isArray(output)) return output;
+    return output.map((part) => (plain(part) && typeof part.text === "string" ? { ...part, text: change(part.text) } : part));
+  };
+  const results = input.slice(since).filter(isResult);
+  for (const item of results) texts(item.output, (text) => (lengths.push(text.length), text));
+  if (lengths.reduce((sum, length) => sum + length, 0) <= max) return body;
+  // The one length: each text shorter than an even share of what is left leaves the rest of its share to the longer ones.
+  let left = max;
+  let each = 0;
+  lengths.sort((a, b) => a - b);
+  for (const [i, length] of lengths.entries()) {
+    each = Math.floor(left / (lengths.length - i));
+    if (length > each) break;
+    left -= length;
+  }
+  return { ...body, input: input.map((item, i) => (i >= since && isResult(item) ? { ...item, output: texts(item.output, (text) => boundTo(text, each).text) } : item)) };
 }

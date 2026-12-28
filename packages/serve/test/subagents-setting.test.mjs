@@ -8,7 +8,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, scratch, serve, whenFree } from "./support.mjs";
 
-const { claimSubagents, resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
+const { claimSubagents, harnessSubagents, resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
+const { factsOf, harnessIds } = await import("../dist/harness-table.js");
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
 
 const reasons = (issues) => issues.map((issue) => [issue.field, issue.reason]);
@@ -38,6 +39,19 @@ test("a bad setting is refused field by field: wrong_type, not_allowed, not_an_o
   assert.deepEqual(reasons(subagentsIssues({ max_threads: 17 }, "subagents")), [["subagents.max_threads", "not_an_option"]]);
   assert.deepEqual(reasons(subagentsIssues({ depth: 1 }, "definition.subagents")), [["definition.subagents.depth", "not_allowed"]]);
   assert.deepEqual(subagentsCapability({}), { default: { enabled: true, max_depth: 1, max_threads: 4 }, max_depth: 1, max_threads: 16, panes: ["codex", "claude"], harnesses: [] });
+});
+
+test("a headless harness runs its own sub-agents only where the operator lists it and its adapter runs them", () => {
+  const able = { subagents: { stopsOne: true, limits: { number: true, depth: false } } };
+  const listed = { AGENTRUN_SUBAGENTS_HARNESSES: "made-up, other" };
+  assert.equal(harnessSubagents(listed, "made-up", able), true);
+  assert.equal(harnessSubagents(listed, "made-up", {}), false, "its adapter runs none");
+  assert.equal(harnessSubagents(listed, "made", able), false);
+  assert.equal(harnessSubagents({}, "made-up", able), false, "off until the operator lists it, whatever the default says");
+  const ids = harnessIds({});
+  assert.ok(ids.some((id) => factsOf({}, id)?.subagents), "a built-in harness could run its own");
+  for (const env of [{}, { AGENTRUN_SUBAGENTS_HARNESSES: "" }, { AGENTRUN_SUBAGENTS_HARNESSES: " , " }, { AGENTRUN_SUBAGENTS_DEFAULT: "on" }])
+    assert.deepEqual(ids.filter((id) => harnessSubagents(env, id, factsOf(env, id))), [], `none with ${JSON.stringify(env)}`);
 });
 
 test("the launch keeps the run's setting and reads it back; a hand-written bad one reads as none", () => {

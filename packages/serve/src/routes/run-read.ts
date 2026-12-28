@@ -23,6 +23,8 @@ import { privateBudget } from "../turn-limits.js";
 import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { type CheckedReceipts, billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
+import type { RunCut } from "../run-cut.js";
+import { runWakesOf } from "../run-wake-view.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
 
@@ -42,11 +44,15 @@ interface RunReadDeps {
   rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
   traceOf(id: string): Promise<RunTrace>;
   readonly log: ((line: string) => void) | undefined;
+  /** A run's cut (run-cut.ts runCutValues), which its wake's reason is cut by. */
+  runCut(runId: string): Promise<RunCut>;
+  /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
+  readonly wakes?: boolean;
 }
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log, runCut, wakes = false,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -97,9 +103,9 @@ export function runReadRoutes({
     return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
-  /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */
-  const runRead = async (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
+  /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`; `readAgain` as runViewOverStore reads it. */
+  const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
+    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
     const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
@@ -127,6 +133,9 @@ export function runReadRoutes({
     const waiting = await waitingForRunner(readSources.store, String(run.run_id), Date.now() - Date.parse(String(run.updated_at))).catch(() => undefined);
     return waiting ? { ...run, waiting } : run;
   }
+
+  /** The wake a completed run has still to come, and the one it missed (run-wake-view.ts), added to this read alone, as withWaiting's. */
+  const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut)).get(String(run.run_id));
 
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
     let host_scope: HostScope | undefined;
@@ -173,11 +182,13 @@ export function runReadRoutes({
         return { body: run, final: run.poll_after_ms === 0 };
       });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
-      return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
+      const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
+      return host_scope || wake ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake || {}) }) : sendJson(res, 200, kept);
     }
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
-    const run = await withWaiting(read);
+    const wake = wakes && (await wakeNow(read));
+    const run = { ...(await withWaiting(read)), ...(wake || {}) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 

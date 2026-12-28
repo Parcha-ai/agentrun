@@ -23,6 +23,7 @@ import { test } from "node:test";
 import { builtConsole, call, serve } from "./support.mjs";
 import { unixHome } from "./scrub-positives.mjs";
 import { receiver } from "./webhook-support.mjs";
+import { scrub } from "../dist/secret-cut.js";
 
 /** One GET of / at the host, as the box's probe of a new loopback listener makes: its status. */
 async function portProbe(url) {
@@ -280,7 +281,6 @@ test("the host scrubs the whole stored body and each of its strings in cut mode 
   assert.deepEqual(sharesIn(s.shares), []);
 });
 
-const { scrub } = await import("../dist/secret-cut.js");
 /** A synthetic home folder and a synthetic password assignment: a personal and a label value the real scrubber finds. */
 const plantedRestorable = () => {
   const user = `qa${randomBytes(3).toString("hex").replace(/[0-9]/g, "x")}`;

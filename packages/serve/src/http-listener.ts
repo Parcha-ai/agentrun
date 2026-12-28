@@ -60,7 +60,7 @@ const LIVE_PATH = /^\/v2\/runs\/([^/]+)\/(computer|browser)\/live(\/.*)$/;
 /** The HTTP and upgrade callbacks for one server. The loopback names are known only after bind. */
 export function httpListener(deps: ListenerDeps) {
   const {
-    callerOf, observeRequest, markRoute, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
+    callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
     fileContent, route, shareRoute, ownerRoute, mcp, page, observation, liveRoute, upgrades, upgradeViewer,
   } = deps;
   // Every request is served as its caller (run-caller.ts), read when a run is started: a run it starts records it.
@@ -68,7 +68,7 @@ export function httpListener(deps: ListenerDeps) {
   const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
     // Under way until its answer is sent or its connection goes, for a stall's line (loop-doing.ts): its method and path,
     // as its request line says them, never its query.
-    res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${rawPathOf(req)}`));
+    res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${rawPathOf(req)}`, () => routeLabel(req)));
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
     observeRequest(req, res, requestId);

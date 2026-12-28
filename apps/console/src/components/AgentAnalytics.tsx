@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AnalyticsFilter, MissionAnalytics } from "@/components/MissionAnalytics";
 import type { Agent } from "@/lib/agentForm";
-import { type Client, follow, problemOf } from "@/lib/client";
+import { type Client, follow, newestRuns, problemOf } from "@/lib/client";
 import { hasAnalyticsActivity, rangeFrom, type Stats, type StatsRange } from "@/lib/mission";
 import { PERSON_WAIT, QUEUED_OR_WORKING } from "@/lib/run-status";
 import { isFinal } from "@/workflow-ui/lib/runGraph";
@@ -77,7 +77,7 @@ export function AnalyticsTab({ agent, v2, now = Date.now, stats: first }: { agen
   useEffect(() => {
     const ctl = new AbortController();
     const filter = (status: RunStatus) => ({ status, ...(agent.archived_at ? { archived: true } : {}) });
-    Promise.allSettled(GOING.map((status) => v2.listAgentRuns(agent.agent_id, FOLLOWED, null, filter(status)))).then((reads) => {
+    Promise.allSettled(GOING.map((status) => newestRuns((limit, cursor) => v2.listAgentRuns(agent.agent_id, limit, cursor, filter(status)), FOLLOWED))).then((reads) => {
       if (ctl.signal.aborted) return;
       const going = reads.flatMap((r) => (r.status === "fulfilled" ? r.value.runs : [])).filter((x) => !isFinal(x.status));
       for (const run of going.slice(0, FOLLOWED)) {

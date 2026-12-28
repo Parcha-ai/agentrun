@@ -269,6 +269,9 @@ export type ComputeMeterOptions = {
    *  computer, for the run's next claim to book at those prices). */
   readonly owed?: (provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]) => Promise<void>;
   readonly now?: () => number;
+  /** How long a computer has been silent, in ms (0 or undefined: it answers): its time is booked up to its last answer.
+   *  What is not booked is no one's until the computer answers again, and is booked then, once. */
+  readonly silentFor?: (provider: string, providerId: string) => Promise<number | undefined>;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
   readonly log?: (line: string) => void;
@@ -309,6 +312,11 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   };
   /** Whether the run's cap can judge a step now: false while the run's spec, whose cap it is, is built. */
   const judging = () => ledger.judges?.() !== false;
+  /** Up to when `one`'s time may be booked now (ComputeMeterOptions.silentFor), never before its last booking. */
+  const upToOf = async (one: { readonly provider: string; readonly providerId: string; readonly from: number }): Promise<number> => {
+    const silent = (await options.silentFor?.(one.provider, one.providerId).catch(() => undefined)) ?? 0;
+    return Math.max(one.from, now() - silent);
+  };
   const stretchUsd = (priced: readonly Priced[]) => microUsd(priced.reduce((sum, one) => sum + one.usdPerSecond, 0) * COMPUTE_STRETCH_S);
   const basisOf = (provider: string, priced: readonly Priced[]) =>
     `${provider}'s computer time for its next ${COMPUTE_STRETCH_S} s: ${priced.map((one) => `${one.perSecond} ${COMPUTE_UNITS[one.resource].replace("_second", "")}${one.gpuType ? ` ${one.gpuType}` : ""} at $${one.rate} a ${COMPUTE_UNITS[one.resource].replace(/^[a-z]+_/, "")}`).join(", ")}`;
@@ -343,7 +351,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     // A stretch that passes while the run's spec is still built (a long image build) waits for the next: what ran is
     // booked from where it was then.
     if (!judging()) return;
-    await book(one, now());
+    await book(one, await upToOf(one));
     // The stretch just booked is no longer ahead: its hold is given back, and the ledger has it back, before the next
     // stretch is asked for. Else the cap would count that stretch twice (booked and still held), and refuse a next one
     // it has room for.
@@ -351,7 +359,10 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     one.hold = undefined;
     await last?.drop();
     if (endingNow) return;
-    const next = await holdOf(one.provider, stretchUsd(one.priced), basisOf(one.provider, one.priced));
+    // Time that ran and could not be booked (its computer has not answered since) still counts against the run's cap: it
+    // is held beside the next stretch, and booked or given back once it is known.
+    const waiting = Math.max(0, now() - one.from) / (COMPUTE_STRETCH_S * 1000);
+    const next = await holdOf(one.provider, microUsd(stretchUsd(one.priced) * (1 + (options.silentFor ? waiting : 0))), basisOf(one.provider, one.priced));
     // The end began while the ledger answered: a hold given then is let go, and a refusal pauses nothing.
     if (endingNow) {
       if ("hold" in next) await next.hold.drop();
@@ -379,7 +390,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // Let go while the run's spec is built (its cap can't judge yet): its time is booked once the cap can, the ledger's
       // steps waiting for it, and never waited for here, where the build may be what lets it go (a computer deleted
       // because the build failed). A spec never built books none: book says so on the log.
-      const to = now();
+      const to = await upToOf(one);
       // Only a recorded start needs a stop. An evidence failure cannot
       // cancel money already owed or prevent release of the advance hold.
       if (one.custody) {

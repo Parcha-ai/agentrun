@@ -113,7 +113,7 @@ final class SchemaTests: XCTestCase {
 			Case(method: "files.stat", params: [FilesStatParams(path: "/a", follow: true), FilesStatParams(path: "/a")], results: [
 				stat, FileStat(type: .file, size: 1, mode: 0o644, mtimeMs: 1, uid: 0, gid: 0, target: nil),
 			]),
-			Case(method: "files.list", params: [FilesListParams(path: "/a", depth: 2, offset: 3), FilesListParams(path: "/a")], results: [
+			Case(method: "files.list", params: [FilesListParams(path: "/a", depth: 2, offset: 3), FilesListParams(path: "/a", after: "/a/b"), FilesListParams(path: "/a")], results: [
 				FilesListResult(entries: [FileEntry(path: "/a/b", stat)], truncated: true),
 			]),
 			Case(method: "files.mkdir", params: [FilesMkdirParams(path: "/a", parents: true, mode: 0o700), FilesMkdirParams(path: "/a")], results: [Empty()]),

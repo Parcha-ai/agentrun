@@ -4,7 +4,7 @@
 // never which image it is: the image is the provider's own (a Docker box's is AGENTRUN_DOCKER_IMAGE's, else the
 // default recipe's). The claim checks them in the box it started (computer-for-claim.ts), before the run's first model
 // request; a box that lacks one, or that cannot be asked, is let go and the claim refuses it, so the run ends failed
-// (run_failed) in words naming what is missing and how to give the box an image that has it. Never a fallback: a run
+// (run_failed) in words naming what is missing and what to do about it. Never a fallback: a run
 // whose box lacks something it needs does not start its work.
 import type { ComputerClient, ProviderEntry } from "@parcha/agentrun-computer";
 import type { InputIssue } from "./errors.js";
@@ -68,24 +68,27 @@ export async function missingNeeds(client: ComputerClient, needs: readonly strin
 /** How to give the Docker box an image that has what a sandbox needs. */
 export const DOCKER_IMAGE_FIX = `Set AGENTRUN_DOCKER_IMAGE to an image that has them and restart the server. For video (chrome, ffmpeg, ffprobe, hyperframes), build the media image: docker build -t agentrun-media:<first 12 hex of its sha256> - < ${MEDIA_RECIPE_PATH}, and name that tag. For decks, documents and sheets (python-pptx, python-docx, openpyxl, pptxgenjs, docx, exceljs), build the documents image: docker build -t agentrun-documents:<first 12 hex of the sha256 of its Dockerfile and documents.sh> ${DOCUMENTS_RECIPE_DIR}, and name that tag.`;
 
-/** How to give `entry`'s box an image that has what it lacks: a Docker box's is AGENTRUN_DOCKER_IMAGE (the media or
- *  documents image), a provider that names its image by a setting (imageEnv) by that one, any other its own image. */
-function fixFor(entry: Pick<ProviderEntry, "label" | "local" | "imageEnv"> | undefined): string {
-  if (entry?.local) return DOCKER_IMAGE_FIX;
-  if (entry?.imageEnv) return `Set ${entry.imageEnv} to an image of ${entry.label}'s that has them and restart the server, or run this agent on the Docker box with an image that has them (AGENTRUN_DOCKER_IMAGE).`;
-  return `Give this agent a computer whose image has them: on the Docker box, set AGENTRUN_DOCKER_IMAGE to such an image (the media image, ${MEDIA_RECIPE_PATH}, has chrome, ffmpeg, ffprobe and hyperframes).`;
-}
+/** Where a server's operator reads how its sandboxes get another image: no setting is named, since a run's words reach
+ *  people who run no server. */
+const OWN_SERVER = `On a server of your own, "What a sandbox needs" in the serve README says how to give its sandboxes an image that has them.`;
+/** What the agent's owner can do about a vendor's sandbox that lacks what the agent needs, short enough to be read whole
+ *  where a run's words are clipped. */
+const OWNER_FIX = `Take them out of computer.needs and have the agent install them in its run, without root, where npm or pip has them, or use a sandbox that has them. ${OWN_SERVER}`;
+
+/** What to do about what `entry`'s box lacks: this machine's Docker box is its operator's own, so its image setting (the
+ *  media or documents image); a vendor's box is read by the agent's owner. */
+const fixFor = (entry: Pick<ProviderEntry, "label" | "local"> | undefined): string => (entry?.local ? DOCKER_IMAGE_FIX : OWNER_FIX);
 
 /** The words a run ends with when its setting has needs but is no sandbox (`what`: "none", "a desktop on E2B"):
  *  only a sandbox's box is checked for them, so nothing ran. The validator keeps needs to a sandbox; a stored body and a
  *  launch's computer are read as given, so the claim refuses this too, never running without them. */
 export function needsNoSandboxWords(needs: readonly string[], what: string): string {
   const list = new Intl.ListFormat("en", { type: "conjunction" }).format(needs);
-  return `This agent needs ${list} in a sandbox (computer.needs), and its computer is ${what}, which is not checked for them, so nothing ran. Make its computer a sandbox on the Docker box. ${DOCKER_IMAGE_FIX}`;
+  return `This agent needs ${list} in a sandbox (computer.needs), and its computer is ${what}, which is not checked for them, so nothing ran. Make its computer a sandbox that has them, or take them out of computer.needs. ${OWN_SERVER}`;
 }
 
 /** The words a run ends with when its box lacks what its agent needs, or could not be asked: nothing ran. */
-export function needsWords(answer: NeedsAnswer, needs: readonly string[], entry: Pick<ProviderEntry, "label" | "local" | "imageEnv"> | undefined): string {
+export function needsWords(answer: NeedsAnswer, needs: readonly string[], entry: Pick<ProviderEntry, "label" | "local"> | undefined): string {
   const box = `This agent's sandbox${entry ? ` on ${entry.label}` : ""}`;
   if ("unchecked" in answer) return `${box} could not be checked for what it needs (${needs.join(", ")}): ${answer.unchecked.replace(/[.!?]+$/, "")}. Nothing ran.`;
   const list = new Intl.ListFormat("en", { type: "conjunction" }).format(answer.missing);

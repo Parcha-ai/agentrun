@@ -356,3 +356,24 @@ test("a stream of tiny pieces is redacted a window at a time, not once a piece: 
   assert.ok(calls < text.length / 4 / 32, `${calls} redactions for ${text.length / 4} pieces`);
   assert.ok(Date.now() - started < 20_000, `${Date.now() - started} ms`);
 });
+
+test("a sub-agent's turn that ends while the main thread streams sends none of the held value's first half, and the stream goes on", () => {
+  const { redact, held } = redactorOf([S1]);
+  const screen = clientStreams(redact, held);
+  screen.sent(started("main"));
+  const ended = (threadId) => ({ method: "turn/completed", params: { threadId, turn: { id: "tu" } } });
+  const out = [delta(`Before ${S1.slice(0, 12)}`, "main"), ended("child"), delta(`${S1.slice(12)} after`, "main"), ended("th")].flatMap((message) => screen(message));
+  assert.deepEqual(out.map(({ method }) => method), ["turn/completed", "item/agentMessage/delta", "turn/completed"]);
+  assert.equal(out[1].params.delta, "Before [redacted] after");
+});
+
+test("a sub-agent's item under the id of the main thread's own ends alone: the held value's halves are still sent as one, redacted", () => {
+  const { redact, held } = redactorOf([S1]);
+  const screen = clientStreams(redact, held);
+  const child = ({ method, params }) => ({ method, params: { ...params, threadId: "child" } });
+  screen.sent(started());
+  const out = [delta(`Before ${S1.slice(0, 12)}`)].flatMap((message) => screen(message));
+  screen.sent(child(started()));
+  out.push(...[child(delta("child")), child(completed()), delta(`${S1.slice(12)} after`), completed()].flatMap((message) => screen(message)));
+  assert.deepEqual(out.filter(({ params }) => params.delta).map(({ params }) => [params.threadId, params.delta]), [["child", "child"], ["th", "Before [redacted] after"]]);
+});

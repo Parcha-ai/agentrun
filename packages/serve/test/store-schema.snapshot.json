@@ -620,6 +620,12 @@
         "default": "0",
         "collation": null
       },
+      "connected_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
       "cpus": {
         "type": "float64",
         "nullable": true,

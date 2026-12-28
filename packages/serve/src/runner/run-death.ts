@@ -217,6 +217,26 @@ export function killTreeNow(root: number, tree: (root: number) => readonly { rea
   }
 }
 
+/** SIGSTOPs `root` and every process under it (treeNow), at once, and again what a read finds that the one before did not
+ *  (started while it was read), until nothing is new: none of them runs or starts another from then on. What an end for
+ *  memory does before its kill. A SIGKILL ends a stopped process as any other. Never this process. */
+export function stopTreeNow(root: number, tree: (root: number) => readonly { readonly pid: number }[] = treeNow, kill: (pid: number, signal: NodeJS.Signals) => void = (pid, signal) => void process.kill(pid, signal)): void {
+  const stopped = new Set<number>([process.pid]);
+  for (let found = true; found; ) {
+    found = false;
+    for (const { pid } of tree(root)) {
+      if (stopped.has(pid)) continue;
+      stopped.add(pid);
+      found = true;
+      try {
+        kill(pid, "SIGSTOP");
+      } catch {
+        // Gone meanwhile.
+      }
+    }
+  }
+}
+
 /** Each run's deaths on one runner (its child loops', childLoops): counted at each death, forgotten once a claim of the
  *  run ends with its process alive to its loop's end. At most DEATHS_KEPT runs, the oldest forgotten first. The count only
  *  on a store that keeps no attempts (no Claim.deaths): where the store counts, its per-turn count alone decides, and one

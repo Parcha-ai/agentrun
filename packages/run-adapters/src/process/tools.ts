@@ -3,6 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type ToolOutput } from '../kernel/index.js';
 import { type GateAnswer, type GateCall, HOST_RESULT_MAX_CHARS, type HostTool as AdapterTool, type JsonValue, type NestedCalls, type ToolImage } from '../types.js';
+import { hostToolDefs } from '../kernel/registry/defs.js';
 import { TurnBudget } from './turn-budget.js';
 
 /**
@@ -82,6 +83,9 @@ export interface ToolBridgeOptions {
   /** What the harness's model can take of one result (its context window): every result is held to `resultMaxChars` of
    *  it, and, with its turn, a call the model made to its share of what the turn has left. Absent: HOST_RESULT_MAX_CHARS alone. */
   budget?: ResultBudget;
+  /** The turn budget a call claims on, read at each call, in place of `budget.turn`: a sub-agent's own (ChildTurns), which
+   *  comes with its first answer. None at a call: the per-result bound alone. */
+  turnNow?: () => TurnBudget | undefined;
   /** A call whose result goes to something of the harness's own, not to the model (a code-mode script's call, which the
    *  script reads): held to the per-result bound alone, never a claim on the turn, whose split is the model's calls'. */
   outsideTurn?: (callId: string) => boolean;
@@ -116,11 +120,23 @@ export interface ResultBound {
   kept: number;
   whole: number;
   max: number;
+  /** Absent on character cuts, including records from before line paging. */
+  firstLine?: number;
+}
+
+// The host binds each definition's parameters directly as inputSchema. A custom tool can share its name.
+const lineSchemas = new Set(hostToolDefs({ shell: 'none', maxExecS: 0 }).filter((tool) => tool.lineOffset).map((tool) => tool.parameters));
+
+export function firstLineOf(schema: object | undefined, args: unknown): number | undefined {
+  if (!schema || !lineSchemas.has(schema)) return undefined;
+  const offset = (args as { offset?: number } | null)?.offset ?? 1;
+  return Number.isSafeInteger(offset) && offset > 0 ? offset : undefined;
 }
 
 const isBound = (value: unknown): value is ResultBound => {
   const v = value as Partial<ResultBound> | null;
-  return typeof v === 'object' && v !== null && [v.kept, v.whole, v.max].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
+  return typeof v === 'object' && v !== null && (v.firstLine === undefined || (Number.isSafeInteger(v.firstLine) && v.firstLine > 0))
+    && [v.kept, v.whole, v.max].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
 };
 
 /** A call the gate parked: held, never answered here, until `signal` is aborted (the run parked and this process lets
@@ -137,9 +153,12 @@ function parkedUntilAborted(signal: AbortSignal, tool: string): Promise<never> {
  * The host's gate, asked about a call before anything of it is written: the first step of every harness's tool bridge
  * (this one's, and the faux harness's, run-adapters/testing). Undefined when it allows the call; the refusal for a deny,
  * whose words are the call's answer; a park holds the call until `signal` is aborted (the run parked and this process
- * lets go of it), then rejects, so the harness is never handed a result for it.
+ * lets go of it), then rejects, so the harness is never handed a result for it. With `signal` aborted already it rejects
+ * and the gate is not asked.
  */
 export async function askGate(gate: (call: GateCall) => Promise<GateAnswer>, call: GateCall, signal: AbortSignal): Promise<{ deny: string } | undefined> {
+  // Its turn was stopped while it waited for another call: nobody is asked about a call that will not run.
+  if (signal.aborted) throw new Error(`${call.tool} was not asked about: its turn was stopped`);
   const answer = await gate(call);
   if (answer === 'allow') return undefined;
   if ('deny' in answer) return answer;
@@ -167,17 +186,17 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
    * (not one nested in a tool's), to its claim on the turn. A cut is recorded by its lengths (`boundKey`), once; a call
    * whose cut is recorded is cut again by that record, so a replay hands the harness what the first run did.
    */
-  const deliver = async (callId: string, whole: string, nested?: true, error?: true): Promise<{ text: string; truncated?: true }> => {
+  const deliver = async (callId: string, whole: string, nested?: true, error?: true, firstLine?: number): Promise<{ text: string; truncated?: true }> => {
     const key = boundKey(callId);
     const recorded = ctx.state().effects.get(key);
     const known = recorded?.status === 'completed' && isBound(recorded.output) ? recorded.output : undefined;
     // A call a script made (nested in a tool's, or one the harness says is outside the model's turn): what it is handed is
     // the script's to compute on, not the model's to read.
     const script = Boolean(nested || options.outsideTurn?.(callId));
-    const claims = known || script ? undefined : turn;
+    const claims = known || script ? undefined : options.turnNow ? options.turnNow() : turn;
     if (claims) await claims.ready();
     const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
-    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error) });
+    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error), firstLine: known ? known.firstLine : firstLine });
     claims?.settle(callId, text.length);
     await claims?.kept();
     if (bound && !known) await ctx.effect(key, { name: 'bound', replay: 'safe', input: null }, async () => bound);
@@ -235,7 +254,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
         );
         // A tool answers in text, or in text with images (a screenshot) and its value: they come back as recorded.
         const { text: whole, images, structured } = typeof output === 'object' && output !== null ? (output as ToolOutput) : { text: String(output), images: undefined, structured: undefined };
-        const { text, truncated } = await deliver(callId, String(whole), nested);
+        const { text, truncated } = await deliver(callId, String(whole), nested, undefined, firstLineOf(tool.inputSchema, args));
         if (fresh && live) ctx.live({ type: 'tool_end', name: tool.name, callId, result: text, ...(truncated ? { truncated } : {}) });
         return { text, isError: false, ...(images?.length ? { images } : {}), ...(structured !== undefined ? { structured } : {}), ...(truncated ? { truncated } : {}) };
       } catch (err) {
@@ -273,7 +292,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
       // effect's failure does, so the harness is never handed it.
       const handed = async (whole: string, error?: true): Promise<{ text: string; truncated?: true }> => {
         try {
-          return await deliver(callId, whole, nested, error);
+          return await deliver(callId, whole, nested, error, firstLineOf(tool.inputSchema, args));
         } catch (err) {
           ctx.halt?.(err);
           throw err;
@@ -342,9 +361,6 @@ export interface ResultBudget {
   baseInputTokens?: number;
   /** The session's turn budget (turn-budget.ts): what the window has left this turn, which a bridge's calls share. */
   turn?: TurnBudget;
-  /** The most one result may take, where it is known for that result alone (its claim on `turn`, for a result a harness
-   *  builds from its log, not through the bridge): the bound never passes it. */
-  maxChars?: number;
   /** The most UTF-8 bytes the harness itself hands its model of one result (Grok Build writes a longer one to a file):
    *  the bridge cuts a result past it, its note counted. Absent: no bound in bytes. */
   maxBytes?: number;
@@ -384,16 +400,19 @@ export function resultMaxChars(budget?: ResultBudget): number {
   if (typeof window !== 'number' || !Number.isFinite(window) || window <= 0) return HOST_RESULT_MAX_CHARS;
   const base = budget?.baseInputTokens;
   const room = Math.max(0, window - (typeof base === 'number' && Number.isFinite(base) && base > 0 ? base : 0));
-  const own = budget?.maxChars;
-  const max = Math.min(HOST_RESULT_MAX_CHARS, Math.floor(room * RESULT_WINDOW_SHARE * RESULT_CHARS_PER_TOKEN));
-  return typeof own === 'number' && Number.isFinite(own) && own >= 0 ? Math.min(max, Math.floor(own)) : max;
+  return Math.min(HOST_RESULT_MAX_CHARS, Math.floor(room * RESULT_WINDOW_SHARE * RESULT_CHARS_PER_TOKEN));
 }
 
 /** A harness's `resultBudget` option for a model of `contextWindow`, with the session's turn budget (its fixed text,
  *  `system`, counted while no answer is read), or none when no window is known (the host's bound alone): what each
  *  adapter spreads into its harness's options, the session's window or its own. Its `turn` is what the adapter hands
- *  the session's model proxy (ModelProxyOptions.turn), which reads each answer's facts into it. */
-export const windowBudget = (contextWindow: number | undefined, system: readonly string[] = []): { resultBudget?: ResultBudget } => (contextWindow ? { resultBudget: { contextWindow, turn: new TurnBudget(system) } } : {});
+ *  the session's model proxy (ModelProxyOptions.turn), which reads each answer's facts into it. `share`: the part of what is
+ *  left that one turn's results may take (TurnBudget); default all. */
+export const windowBudget = (contextWindow: number | undefined, system: readonly string[] = [], share?: number): { resultBudget?: ResultBudget } => (contextWindow ? { resultBudget: { contextWindow, turn: new TurnBudget(system, share) } } : {});
+
+/** A harness's `resultBudget` option where each result has its own bound alone (resultMaxChars) and a turn's results
+ *  together have none: for a program that sums its conversation up by itself when its window fills. */
+export const eachResultBudget = (contextWindow: number | undefined): { resultBudget?: ResultBudget } => (contextWindow ? { resultBudget: { contextWindow } } : {});
 
 /** The line a cut result ends with: the host's bound's, as it always read, or the window's, which says why and how to go on. */
 function cutNote(kept: number, total: number, windowed: boolean): string {
@@ -458,10 +477,24 @@ function isJsonDocument(text: string): boolean {
  *  when it was. The window's note wherever `max` is under HOST_RESULT_MAX_CHARS. `script`: a code-mode script's read,
  *  which computes on what it is handed: a JSON document past the bound is handed as a note alone (scriptCutNote).
  *  `error`: a failed call's error, which a refusal never hides whole: its first line stays (errorRefusedNote). */
-export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean } = {}): { text: string; truncated?: true; bound?: ResultBound } {
+export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean; firstLine?: number } = {}): { text: string; truncated?: true; bound?: ResultBound } {
   if (text.length <= max || text.length <= RESULT_ALWAYS_WHOLE_CHARS) return { text };
   if (how.script && !how.error && isJsonDocument(text)) return { text: scriptCutNote(text.length, max, max < HOST_RESULT_MAX_CHARS), truncated: true, bound: { kept: 0, whole: text.length, max } };
   const windowed = max < HOST_RESULT_MAX_CHARS;
+  const { firstLine } = how;
+  if (firstLine !== undefined && !how.error) {
+    const why = windowed ? " to fit this model's context window" : '';
+    const prefix = text.slice(0, max);
+    let next = firstLine + (prefix.match(/\n/g)?.length ?? 0);
+    for (let end = prefix.lastIndexOf('\n'); end >= 0; end = prefix.lastIndexOf('\n', end - 1)) {
+      const note = `[kept lines ${firstLine}-${next - 1}: the rest was cut${why}. Use offset=${next} to continue.]`;
+      if (end + 1 + note.length <= max) {
+        return { text: prefix.slice(0, end + 1) + note, truncated: true, bound: { kept: end + 1, whole: text.length, max, firstLine } };
+      }
+      if (end === 0) break;
+      next--;
+    }
+  }
   // The note's own length counted at the bound: what is kept is never longer than that, so neither is its note.
   let kept = max - cutNote(max, text.length, windowed).length;
   if (kept < RESULT_LEAST_KEPT_CHARS) return { text: how.error ? errorRefusedNote(text, max) : refusedNote(text.length, max), truncated: true, bound: { kept: 0, whole: text.length, max } };
@@ -469,9 +502,11 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
 
-/** At most `max` characters, with a marker when cut. */
+/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its halves. */
 export function clip(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}… [${text.length - max} more characters]`;
+  if (text.length <= max) return text;
+  const kept = (text.charCodeAt(max - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(max) & 0xfc00) === 0xdc00 ? max - 1 : max;
+  return `${text.slice(0, kept)}… [${text.length - kept} more characters]`;
 }
 
 /** What a harness adds to the one conversion of a host tool into the bridge's (`bridgeTool`): each is absent where it has none. */

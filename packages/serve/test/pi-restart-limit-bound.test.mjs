@@ -120,7 +120,7 @@ test("pi, a 16k window: a host tool cut off at pi's restart limit, its live outp
   const read = lastResult(requests);
   heldToWindow(read, WINDOW_NOTE);
   assert.ok(read.output.includes("attempt-2") && !read.output.includes("attempt-1"), "the last attempt's output alone: pi cleared the slot for the rerun");
-  assert.match(read.harness, /interrupted 2 times in a row; it is not run again/, "written by pi's restart limit (endCutOff)");
+  assert.match(read.harness, /interrupted before it reported an outcome.*may still be running/, "written by pi's restart limit (endCutOff), told as every cut-off call is");
 });
 
 test("pi, a 16k window: a host tool's call stopped on abort's last attempt is written from its slot with no hooks, and the model's next request reads its 2 MB of live output within the per-model bound", async (t) => {

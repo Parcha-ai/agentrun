@@ -144,10 +144,8 @@ export type ExecOptions = {
   /** Ends the call: the whole process group is killed, and exec rejects with the signal's reason (an AbortError). A
    *  signal already aborted runs nothing. */
   readonly signal?: AbortSignal;
-  /** "deny": the program reaches no network (a bash policy's shell, run-tools.ts). Archil's serverless exec sends it as
-   *  the container's network policy; where Archil's plan takes none, the program runs with the network open and its
-   *  stderr starts with a line saying so (archil.ts). A backend that cannot deny a program's network refuses the call
-   *  (REFUSED) and runs nothing. */
+  /** "deny": the program reaches no network (a bash policy's shell, run-tools.ts). A backend that cannot
+   *  enforce this refuses the call (REFUSED). Never retry the command with the network open. */
   readonly network?: "deny";
 };
 
@@ -162,7 +160,12 @@ export type ExecResult = {
   readonly timedOut: boolean;
   /** stdout or stderr went past `maxOutput`, and was cut. */
   readonly truncated: boolean;
+  /** What the computer's folder has to say after the command (a file not saved), shown after its output (noteLine). */
+  readonly note?: string;
 };
+
+/** A note as a line of its own, behind a command's output. */
+export const noteLine = (note: string): string => `\n[${note}]\n`;
 
 /** The most bytes one read returns (a read asking for more, or of a bigger file with no `length`, is TOO_LARGE). */
 export const READ_MAX = 64 * 1024 * 1024;
@@ -179,8 +182,9 @@ export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
 /** A run's folder: every path is relative to its root. */
 export interface Workspace {
-  /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). */
-  read(path: string, range?: { readonly offset?: number; readonly length?: number }): Promise<Uint8Array>;
+  /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). `signal`, the
+   *  caller's (a tool call's): a read that waits for others (pieced.ts) is let go when it aborts. */
+  read(path: string, range?: { readonly offset?: number; readonly length?: number; readonly signal?: AbortSignal }): Promise<Uint8Array>;
   /** File `path` replaced by `data` (a string is UTF-8), atomically and durably; its parent directories made. An
    *  existing file keeps its mode. */
   write(path: string, data: Uint8Array | string): Promise<void>;

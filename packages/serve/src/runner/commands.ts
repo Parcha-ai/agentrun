@@ -110,4 +110,4 @@ export async function sendCommand(store: CommandSink, runId: string, input: Comm
 
 /** The reason a command still untaken when its run ended is refused with: the store's own words (the write that makes a
  *  run final refuses such rows itself). */
-export { endedReason } from "../store/store.js";
+export { endedReason, refusedByEnd } from "../store/store.js";

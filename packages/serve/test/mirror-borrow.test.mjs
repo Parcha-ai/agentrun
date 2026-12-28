@@ -7,7 +7,8 @@
 // a pane see the mirror at (/mnt/archil/mirror, /ws/<key>) are this folder's own here. Git's HTTP server stands in for
 // GitHub: no network.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -73,7 +74,8 @@ test("a clone borrows from the workspace's mirror: alternates at /ws/<key>/objec
   assert.equal(made.cloned, true, made.note);
   assert.match(made.note, /borrows every object from the workspace's mirror of the repository at \/ws\/repos\/acme\/private\.git/);
   assert.equal(minted, 0, "no token: nothing is fetched from GitHub");
-  const clone = s.execs.at(-1);
+  const [clone, land] = s.execs.slice(-2);
+  assert.equal(land.options.mounts, undefined, "the rename that puts its .git in place borrows nothing");
   assert.deepEqual(clone.options.mounts, { mirror: "repos/acme/private.git" });
   assert.deepEqual(clone.argv.slice(-2), ["/mnt/archil/mirror", "/ws/repos/acme/private.git"], "the exec reads its own mount, the pane /ws");
   const folder = join(s.disk, "agents/a/workspace");
@@ -93,6 +95,170 @@ test("with no mirror (none yet, or a keep that failed), the clone is today's par
   assert.equal(made.cloned, true, made.note);
   assert.match(made.note, /partial clone/);
   assert.equal(git(join(s.disk, "agents/a/workspace"), "config", "remote.origin.partialclonefilter"), "blob:none");
+});
+
+/** `workspace` with a git first in its exec's PATH that takes every folder for another user's (git's own switch), its
+ *  caller's repository named outright, as a repository git is told of is never asked whose it is. */
+function othersMirror(dir, workspace) {
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "git"), `#!/bin/sh\n[ -d .git ] && export GIT_DIR="$PWD/.git" GIT_WORK_TREE="$PWD"\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec ${real} "$@"\n`, { mode: 0o755 });
+  return { ...workspace, exec: (argv, options) => workspace.exec(argv, { ...options, env: { ...options.env, PATH: `${bin}:${options.env.PATH}` } }) };
+}
+
+/** The clones among `s.execs` (their scripts' own words), and access that counts its tokens and lines. */
+const clonesOf = (s) => s.execs.filter(({ argv }) => /mirror=\$\{6:-\} borrow=/.test(argv[2]));
+function counted(s) {
+  const seen = { minted: 0, held: [], revoked: [], said: [], order: [] };
+  return {
+    seen,
+    access: {
+      ...s.access,
+      mint: async (...a) => (seen.minted++, s.access.mint(...a)),
+      hold: (secrets) => { seen.held.push(...secrets); seen.order.push("hold"); },
+      revoke: async (token) => { seen.revoked.push(token); seen.order.push("revoke"); },
+      say: (line) => seen.said.push(line),
+    },
+  };
+}
+const nothingLeft = (folder) => assert.deepEqual(readdirSync(folder).filter((name) => name.startsWith(".git")), [], "nothing of a clone is left");
+
+test("a clone borrows from a mirror whose folder is another user's", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  const { seen, access } = counted(s);
+  const made = await cloneAgentRepo({ ...access, workspace: othersMirror(dir, s.open("agents/a/workspace")), repo: "acme/private", mirror: kept.current });
+  assert.match(made.note, /borrows every object from the workspace's mirror/);
+  assert.equal(made.cloned, true);
+  assert.deepEqual([seen.minted, seen.said, clonesOf(s).length], [0, [], 1], "one clone, no token");
+  const folder = join(s.disk, "agents/a/workspace");
+  assert.equal(git(folder, "rev-parse", "HEAD"), s.pull.base);
+  assert.equal(git(folder, "rev-parse", "refs/remotes/origin/main"), s.pull.base);
+  assert.equal(git(folder, "rev-list", "--count", "HEAD"), "5", "the whole history");
+  assert.equal(git(folder, "status", "--porcelain"), "");
+});
+
+/** How a borrow fails: what is done to the mirror, or to the workspace's exec. */
+const FAILS = {
+  "no HEAD": (mirror) => rmSync(join(mirror, "HEAD")),
+  "a branch with no commit": (mirror) => { rmSync(join(mirror, "packed-refs"), { force: true }); rmSync(join(mirror, "refs/heads"), { recursive: true }); mkdirSync(join(mirror, "refs/heads")); },
+  "a commit the mirror has not": (mirror) => { rmSync(join(mirror, "packed-refs"), { force: true }); mkdirSync(join(mirror, "refs/heads"), { recursive: true }); writeFileSync(join(mirror, "refs/heads/main"), `${"1".repeat(40)}\n`); },
+  "no objects": (mirror) => { renameSync(join(mirror, "objects"), join(mirror, "gone")); mkdirSync(join(mirror, "objects")); },
+};
+for (const [what, spoil] of Object.entries(FAILS)) {
+  test(`a clone that cannot borrow from the mirror (${what}) is made from GitHub, once: its token held before it is used and revoked`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const s = await setup(t, dir);
+    const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+    spoil(join(s.disk, kept.current));
+    const { seen, access } = counted(s);
+    const made = await cloneAgentRepo({ ...access, workspace: s.open("agents/a/workspace"), repo: "acme/private", mirror: kept.current });
+    assert.equal(made.cloned, true, made.note);
+    assert.match(made.note, /partial clone/);
+    assert.deepEqual([seen.minted, seen.revoked.length, clonesOf(s).length], [1, 1, 2]);
+    assert.deepEqual(seen.order, ["hold", "revoke"]);
+    assert.equal(seen.said.length, 1, seen.said.join("; "));
+    assert.match(seen.said[0], /did not borrow from the workspace's mirror, so it is made from GitHub: exit 1[0-3]/);
+    const folder = join(s.disk, "agents/a/workspace");
+    assert.equal(git(folder, "rev-parse", "HEAD"), s.pull.base);
+    assert.equal(existsSync(join(folder, ".git/objects/info/alternates")), false, "it borrows nothing");
+  });
+}
+
+test("a borrowing clone whose command could not run: what it left in the workspace goes before GitHub is asked", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  const { seen, access } = counted(s);
+  const open = s.open("agents/a/workspace");
+  const folder = join(s.disk, "agents/a/workspace");
+  let atSecond;
+  const workspace = { ...open, exec: async (argv, options) => {
+    if (options.mounts) {
+      mkdirSync(join(folder, `.git.agentrun-${argv[6]}/objects`), { recursive: true });
+      throw new Error("the exec was lost");
+    }
+    atSecond ??= readdirSync(folder);
+    return open.exec(argv, options);
+  } };
+  const made = await cloneAgentRepo({ ...access, workspace, repo: "acme/private", mirror: kept.current });
+  assert.equal(made.cloned, true, made.note);
+  assert.deepEqual(atSecond, [], "the first try's folder is gone");
+  assert.match(seen.said[0], /its command could not run: the exec was lost/);
+
+  const other = s.open("agents/b/workspace");
+  const stuck = { ...other, exec: async () => { throw new Error("the exec was lost"); }, remove: async () => { throw new Error("busy"); } };
+  const before = seen.minted;
+  const none = await cloneAgentRepo({ ...access, workspace: stuck, repo: "acme/private", mirror: kept.current });
+  assert.equal(none.cloned, false);
+  assert.match(none.note, /could not be removed: busy/);
+  assert.equal(seen.minted, before, "no second try over what could not be removed");
+});
+
+test("neither the mirror nor GitHub gives the repository (GitHub refuses, or the run has no token): two tries, no third, nothing of it in the workspace, and GitHub is what is named", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  rmSync(join(s.disk, kept.current, "HEAD"));
+  for (const [name, mint] of [["refused", async () => ({ ok: true, token: "ghs_wrong", expires_at: Date.now() + 3600_000 })], ["none", async () => ({ ok: false, reason: "no_token", message: "the hook gave no token" })]]) {
+    const { access } = counted(s);
+    const before = clonesOf(s).length;
+    const made = await cloneAgentRepo({ ...access, mint, workspace: s.open(`agents/${name}/workspace`), repo: "acme/private", mirror: kept.current });
+    assert.equal(made.cloned, false, made.note);
+    assert.ok(made.note.includes(`${s.server.url}/acme/private named no default branch`), made.note);
+    assert.equal(clonesOf(s).length - before, 2);
+    const folder = join(s.disk, `agents/${name}/workspace`);
+    assert.deepEqual(readdirSync(folder), [], "none of its files");
+    nothingLeft(folder);
+  }
+});
+
+test("a borrowing clone the workspace's own file is in the way of, one cut by its time, and one that finds a .git: no second try", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  const { seen, access } = counted(s);
+  const file = git(s.pull.bare, "ls-tree", "--name-only", "-r", "main").split("\n")[0];
+  const held = s.open("agents/held/workspace");
+  mkdirSync(join(s.disk, "agents/held/workspace", file, ".."), { recursive: true });
+  writeFileSync(join(s.disk, "agents/held/workspace", file), "the agent's own\n");
+  const clash = await cloneAgentRepo({ ...access, workspace: held, repo: "acme/private", mirror: kept.current });
+  assert.match(clash.note, /the workspace already holds/);
+  assert.equal(readFileSync(join(s.disk, "agents/held/workspace", file), "utf8"), "the agent's own\n");
+
+  const ended = (code, more = {}) => ({ code, signal: undefined, timedOut: false, stdout: new Uint8Array(), stderr: "", ...more });
+  let execs = 0;
+  const answers = (name, answer, before = () => {}) => ({ ...s.open(`agents/${name}/workspace`), exec: async () => (execs++, before(join(s.disk, `agents/${name}/workspace`)), answer) });
+  const slow = await cloneAgentRepo({ ...access, workspace: answers("slow", ended(undefined, { timedOut: true })), repo: "acme/private", mirror: kept.current });
+  assert.match(slow.note, /it took more than/);
+  for (const [code, words] of [[15, /came into the workspace/], [16, /could not give its files their names/]]) {
+    const got = await cloneAgentRepo({ ...access, workspace: answers(`own-${code}`, ended(code)), repo: "acme/private", mirror: kept.current });
+    assert.match(got.note, words);
+  }
+  const stands = await cloneAgentRepo({ ...access, workspace: answers("stands", ended(11), (folder) => { mkdirSync(join(folder, ".git"), { recursive: true }); writeFileSync(join(folder, ".git/HEAD"), "ref: refs/heads/main\n"); }), repo: "acme/private", mirror: kept.current });
+  assert.match(stands.note, /It holds a git repository/);
+  assert.equal(execs, 4, "one command each");
+  assert.deepEqual([seen.minted, seen.said], [0, []]);
+});
+
+test("a stop during a borrowing clone, or between it and the clone from GitHub, ends both: a token made by then is held and revoked, and no command gets it", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  rmSync(join(s.disk, kept.current, "HEAD"));
+  const { seen, access } = counted(s);
+  const during = new AbortController();
+  const first = s.open("agents/a/workspace");
+  await assert.rejects(cloneAgentRepo({ ...access, signal: during.signal, workspace: { ...first, exec: async (...a) => { const got = await first.exec(...a); during.abort(new Error("stopped")); return got; } }, repo: "acme/private", mirror: kept.current }), /stopped/);
+  assert.deepEqual([seen.minted, seen.order], [0, []], "no token is made after a stop");
+  const between = new AbortController();
+  const before = clonesOf(s).length;
+  await assert.rejects(cloneAgentRepo({ ...access, signal: between.signal, mint: async (...a) => { const got = await access.mint(...a); between.abort(new Error("stopped")); return got; }, workspace: s.open("agents/b/workspace"), repo: "acme/private", mirror: kept.current }), /stopped/);
+  assert.equal(clonesOf(s).length - before, 1, "the second command never went out");
+  assert.deepEqual([seen.minted, seen.order], [1, ["hold", "revoke"]]);
+  for (const name of ["a", "b"]) nothingLeft(join(s.disk, `agents/${name}/workspace`));
 });
 
 test("a push from a borrowing workspace carries the borrowed objects through the server's own mount of its mirror, never a path the agent wrote", { timeout: 120_000 }, async (t) => {
