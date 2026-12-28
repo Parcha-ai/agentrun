@@ -4079,6 +4079,12 @@
         "default": null,
         "collation": "binary"
       },
+      "task_key": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
       "template": {
         "type": "text",
         "nullable": false,
@@ -4096,6 +4102,12 @@
         "nullable": true,
         "default": null,
         "collation": null
+      },
+      "workspace": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
       }
     },
     "primaryKey": [
@@ -4106,7 +4118,7 @@
         "label"
       ],
       [
-        "task_id"
+        "task_key"
       ]
     ],
     "foreignKeys": [],
