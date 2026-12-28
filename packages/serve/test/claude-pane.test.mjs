@@ -19,7 +19,8 @@ import { endsWith } from "./fixtures/endings.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { linkScript } = await import("../dist/workspace/folder-link.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");

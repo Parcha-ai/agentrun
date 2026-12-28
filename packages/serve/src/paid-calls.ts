@@ -35,6 +35,8 @@ export type Ledger = {
   call: string;
   /** This one execution of the call, made where its work begins (bookedIn): a model may give two calls of a run one id. */
   execution?: string;
+  /** The sub-agent the call is of; none for the main conversation's. */
+  conversation?: string;
   /** Aborted once nobody waits for the answers of the work it is set around any more (readUntil). */
   unread?: AbortSignal;
   /** The run's one ledger (the kernel cap's paid tool calls, the adapter loop's): a paid request is admitted and settled
@@ -146,7 +148,7 @@ export const unbookedRefusal = (name: string): string => `${name} was not sent: 
  *  sent and settled there; none outside one. */
 export const ledgerOf = (call: string): Ledger => {
   const outer = ledgers.getStore();
-  return { call, ...(outer?.execution !== undefined && outer.call === call ? { execution: outer.execution } : {}), ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
+  return { call, ...(outer?.execution !== undefined && outer.call === call ? { execution: outer.execution } : {}), ...(outer?.conversation !== undefined ? { conversation: outer.conversation } : {}), ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
 };
 
 /** `tool` with each call's paid requests booked under it: its execute runs with the call's ledger set. */
@@ -217,10 +219,11 @@ export const answerRead = (outside: boolean): boolean => {
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  const { paid, call, execution, unread, pause, raises, refused } = ledger;
+  const { paid, call, execution, conversation, unread, pause, raises, refused } = ledger;
   return {
     call,
     ...(execution !== undefined ? { execution } : {}),
+    ...(conversation !== undefined ? { conversation } : {}),
     ...(unread ? { unread } : {}),
     ...(paid ? { paid: {
       admit: (request) => paid.admit(request),
@@ -246,13 +249,13 @@ const carriedBookings = new WeakMap<PaidBooking, { runner: object; child: PaidBo
  *  run's cap and what the runner itself has spent for the run; with no `own`, it is not used, and a paid request is
  *  refused unsent. What does not read as a carried ledger runs outside any ledger, where a paid request is refused. */
 export const withinCarried = (carried: unknown, run: () => unknown, own?: { over(child: PaidBooking): PaidBooking }): unknown => {
-  const given = carried as { call?: unknown; execution?: unknown; unread?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
+  const given = carried as { call?: unknown; execution?: unknown; conversation?: unknown; unread?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
   if (paid && own) carriedBookings.set(paid, { runner: own, child: given.paid as PaidBooking });
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   const refused = typeof given.refused === "function" ? (given.refused as Ledger["refused"]) : undefined;
-  return ledgers.run({ call: given.call, ...(typeof given.execution === "string" ? { execution: given.execution } : {}), ...(given.unread instanceof AbortSignal ? { unread: given.unread } : {}), ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
+  return ledgers.run({ call: given.call, ...(typeof given.execution === "string" ? { execution: given.execution } : {}), ...(typeof given.conversation === "string" ? { conversation: given.conversation } : {}), ...(given.unread instanceof AbortSignal ? { unread: given.unread } : {}), ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
 };
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
@@ -260,6 +263,8 @@ export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.pai
 export const paidCallId = (): string | undefined => ledgers.getStore()?.call;
 /** The one execution of that call the current work is of (Ledger.execution). */
 export const callExecution = (): string | undefined => ledgers.getStore()?.execution;
+/** The sub-agent that call is of (Ledger.conversation); undefined for the main conversation's. */
+export const callConversation = (): string | undefined => ledgers.getStore()?.conversation;
 
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the

@@ -38,7 +38,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   t.after(() => provider.close());
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
   w.open = async (signal = new AbortController().signal, as = gate) => {
-    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}), ...(search ? { webSearch: true } : {}), attach: true });
+    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents: { ...subagents, ...w.notes } } : {}), ...(search ? { webSearch: true } : {}), attach: true });
     const writer = await w.store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
@@ -157,6 +157,56 @@ for (const background of [true, false]) {
     await c.close();
   });
 }
+
+// The CLI gives a sub-agent a system prompt of its own, so what the host says of the workspace, or of a computer replaced
+// since, reaches it in its own messages.
+test('a sub-agent reads the host\'s words as it starts, and one that goes on those for a later session, once, before its first step', { skip, timeout: 120_000 }, async (t) => {
+  const w = await world(t, async (who, k) => {
+    if (who !== MAIN) return { text: `answer of ${who} ${k}` };
+    const next = w.next;
+    w.next = undefined;
+    return next ?? { text: 'main rests' };
+  });
+  const turn = async (session, next) => {
+    w.next = next;
+    await session.send('go');
+    await completed(session);
+    assert.equal(w.next, undefined);
+  };
+  const ofChild = (name) => w.bodies.filter((one) => one.who === `CHILD-${name}`);
+  const count = (one, words) => one.text.split(words).length - 1;
+  const id = (name) => w.children().get(name).id;
+
+  w.notes = { startNote: 'STARTS IN HERE' };
+  const a = await w.open();
+  await turn(a, { tools: [spawn('a'), spawn('b')] });
+  for (const name of ['a', 'b']) assert.equal(count(ofChild(name)[0], 'STARTS IN HERE'), 1, 'with its first request');
+  await a.close();
+
+  w.notes = { startNote: 'STARTS IN HERE', resumeNote: 'ANOTHER COMPUTER' };
+  const b = await w.open();
+  await turn(b, { tools: [send(id('a')), spawn('c')].map((one) => one.tool ?? one) });
+  assert.equal(ofChild('a').length, 2);
+  assert.match(ofChild('a')[1].text, /<system-reminder>ANOTHER COMPUTER<\/system-reminder>.*go on please/s, 'ahead of the work it is sent');
+  assert.equal(count(ofChild('c')[0], 'STARTS IN HERE'), 1);
+  assert.equal(count(ofChild('c')[0], 'ANOTHER COMPUTER'), 0, 'one started since knows no other');
+  for (const name of ['a', 'c']) {
+    await turn(b, send(id(name)));
+    assert.equal(count(ofChild(name).at(-1), 'ANOTHER COMPUTER'), name === 'a' ? 1 : 0, `${name}: not again in a later turn`);
+    assert.equal(count(ofChild(name).at(-1), 'STARTS IN HERE'), 1);
+  }
+  await b.close();
+
+  // One that was sent nothing in that session is told in the next, though that one brings no words of its own.
+  w.notes = { startNote: 'STARTS IN HERE' };
+  const c = await w.open();
+  for (const again of [false, true]) {
+    await turn(c, send(id('b')));
+    assert.equal(count(ofChild('b').at(-1), 'ANOTHER COMPUTER'), 1, again ? 'once' : 'kept until it goes on');
+  }
+  await c.close();
+  for (const one of w.bodies.filter((body) => body.who === MAIN)) assert.doesNotMatch(one.text + system(one), /STARTS IN HERE|ANOTHER COMPUTER/, 'the main conversation reads its own call as it made it');
+});
 
 // The person stopped the run after its process was lost, and then wrote again: the host settles the open turn as stopped.
 // A call the lost turn left is answered once, in its own conversation, and the message's turn runs none of them.
