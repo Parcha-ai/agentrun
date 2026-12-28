@@ -16,7 +16,7 @@ async function two(t) {
   const second = await storeOn(t, { file: first.file, clock: first.clock, role: "runner" });
   return { a: first.store.taskComputers, b: second.store.taskComputers, clock: first.clock };
 }
-const fresh = (n, fields = {}) => ({ id: `c${n}`, taskId: `task-${n}`, label: `label${n}`, template: "template-1", limitMs: 6 * HOUR, cause: "test", ...fields });
+const fresh = (n, fields = {}) => ({ id: `c${n}`, workspace: "ws-1", taskId: `task-${n}`, label: `label${n}`, template: "template-1", limitMs: 6 * HOUR, cause: "test", ...fields });
 const start = (id, fields = {}) => ({ id: `start-${id}`, kind: "start", holder: "server-a", leaseMs: LEASE, from: ["new", "failed"], cause: "agent", machineName: nameOf(id), mostRunning: 10, ...fields });
 const pause = (fields = {}) => ({ id: "pause-1", kind: "pause", holder: "server-a", leaseMs: LEASE, from: ["ready"], cause: "idle", ...fields });
 const wake = (fields = {}) => ({ id: "wake-1", kind: "wake", holder: "server-a", leaseMs: LEASE, from: ["paused"], cause: "visitor", mostRunning: 10, ...fields });
@@ -38,8 +38,33 @@ test("a task has one computer, whoever asks and however often", async (t) => {
   assert.equal(new Set(made.map(({ row }) => row.id)).size, 1);
   const { row } = made[0];
   assert.deepEqual([row.state, row.runnerCount, row.computerCount, row.machine, row.runningSince, row.change], ["new", 0, 0, null, null, null]);
-  assert.deepEqual(await b.ofTask("task-1"), row);
+  assert.deepEqual(await b.ofTask("ws-1", "task-1"), row);
   assert.equal(await b.get("nobody"), undefined);
+});
+
+test("the same task name in two workspaces, and in none, is three tasks, and none finds or takes another's computer", async (t) => {
+  const { a, b } = await two(t);
+  const scopes = ["ws-1", "null", null];
+  const made = await Promise.all(scopes.map((workspace, i) => (i % 2 ? a : b).make(fresh(i + 1, { workspace, taskId: "same" }))));
+  assert.deepEqual(made.map((one) => [one.made, one.row.id, one.row.workspace]), [[true, "c1", "ws-1"], [true, "c2", "null"], [true, "c3", null]]);
+  for (const [i, workspace] of scopes.entries()) {
+    assert.equal((await a.make(fresh(9, { workspace, taskId: "same" }))).row.id, `c${i + 1}`, "asked again, each finds its own");
+    assert.equal((await b.ofTask(workspace, "same")).id, `c${i + 1}`);
+    for (const id of ["c1", "c2", "c3"]) {
+      const taken = await a.takeOver(id, { workspace, runId: `run-${i}`, cause: "claimed" });
+      assert.equal(taken?.id, id === `c${i + 1}` ? id : undefined);
+    }
+  }
+  assert.equal(await a.ofTask("ws-3", "same"), undefined);
+  for (const [i, id] of ["c1", "c2", "c3"].entries()) assert.deepEqual([(await a.get(id)).runnerCount, (await a.get(id)).runId], [1, `run-${i}`], "taken over once, by its own");
+});
+
+test("an id or a label in use makes no computer", async (t) => {
+  const { a } = await two(t);
+  await a.make(fresh(1));
+  await assert.rejects(a.make(fresh(1, { taskId: "task-2", label: "label2" })), /unique|duplicate/i);
+  await assert.rejects(a.make(fresh(2, { label: "label1" })), /unique|duplicate/i);
+  assert.equal(await a.ofTask("ws-1", "task-2"), undefined);
 });
 
 test("two servers that ask for the same change get one yes, and the other is told it is busy", async (t) => {
@@ -121,6 +146,46 @@ test("a machine nobody could read as stopped goes on counting as running", async
   assert.deepEqual([failed.state, failed.error, failed.runningSince, failed.ranMs], ["failed", "the vendor did not say", T0, 0]);
 });
 
+test("a machine found running that the record had as paused counts from when that was written", async (t) => {
+  const { a, clock } = await two(t);
+  await ready(a, 1);
+  await a.begin("c1", pause());
+  await a.end("c1", "pause-1", { state: "paused", running: false });
+  clock.now += HOUR;
+  await a.begin("c1", pause({ id: "found", from: ["paused"], cause: "found running" }));
+  const unsure = await a.end("c1", "found", { state: "pausing", running: true, error: "no clear answer" });
+  assert.deepEqual([unsure.state, unsure.runningSince, unsure.ranMs], ["pausing", T0 + HOUR, 0]);
+  await a.make(fresh(2));
+  assert.equal((await a.begin("c2", start("c2", { mostRunning: 1 }))).why, "full", "it takes a place");
+});
+
+test("a change that may start a machine says how many may run, and is not begun without it", async (t) => {
+  const { a } = await two(t);
+  await ready(a, 1);
+  const before = await a.get("c1");
+  for (const kind of ["start", "wake", "rebuild"]) {
+    for (const mostRunning of [undefined, null, Number.NaN]) await assert.rejects(a.begin("c1", { ...pause(), kind, mostRunning }), /how many may run/);
+  }
+  assert.deepEqual(await a.get("c1"), before);
+});
+
+test("a task whose machines ran for its whole limit gets none started, by a start, a wake or a rebuild, and is told why", async (t) => {
+  const { a, clock } = await two(t);
+  await ready(a, 1, { limitMs: HOUR });
+  clock.now += HOUR - 1;
+  await a.begin("c1", pause());
+  await a.end("c1", "pause-1", { state: "paused", running: false });
+  const last = await a.begin("c1", wake());
+  assert.equal(last.ok, true, "a millisecond is left");
+  await a.end("c1", "wake-1", { state: "waking", running: true, error: "no clear answer" });
+  clock.now += 1;
+  assert.equal((await a.begin("c1", wake({ id: "wake-2", from: ["waking"] }))).why, "time_up", "one that is still at it is told the same");
+  assert.equal((await a.begin("c1", pause({ id: "pause-2", from: ["waking"] }))).ok, true, "a pause is still taken");
+  await a.end("c1", "pause-2", { state: "failed", running: false });
+  for (const change of [start("c1"), start("c1", { kind: "rebuild" }), wake({ from: ["failed"], mostRunning: 0 })]) assert.equal((await a.begin("c1", change)).why, "time_up");
+  assert.equal((await a.begin("c1", close())).ok, true, "and a close");
+});
+
 test("no more run at once than may, whichever servers start them", async (t) => {
   const { a, b, clock } = await two(t);
   for (const n of [1, 2, 3, 4]) await a.make(fresh(n));
@@ -138,16 +203,47 @@ test("no more run at once than may, whichever servers start them", async (t) => 
   assert.equal((await a.begin(started.id, wake({ mostRunning: 2 }))).why, "full", "a wake is held to it too");
 });
 
+test("a start taken over keeps the place it has, though fewer may run by now", async (t) => {
+  const { a, b, clock } = await two(t);
+  await ready(a, 1);
+  await a.make(fresh(2));
+  await a.begin("c2", start("c2"));
+  clock.now += LEASE;
+  const { machineName: _, ...again } = start("c2", { id: "again", from: ["starting"], mostRunning: 1 });
+  const taken = await b.begin("c2", again);
+  assert.deepEqual([taken.ok, taken.row?.runningSince, taken.row?.machine.name], [true, T0, "agentrun-task-c2-1"]);
+});
+
 test("another machine of the task has another count and another name, and the running time goes on", async (t) => {
   const { a, clock } = await two(t);
   await ready(a, 1);
   clock.now += HOUR;
-  const begun = await a.begin("c1", { ...start("c1"), id: "again", kind: "rebuild", from: ["ready"] });
-  assert.deepEqual([begun.row.state, begun.row.computerCount, begun.row.machine, begun.row.ranMs, begun.row.runningSince], ["rebuilding", 2, { name: "agentrun-task-c1-2", id: null }, HOUR, T0 + HOUR]);
+  const again = start("c1", { id: "again", kind: "rebuild", from: ["ready", "failed"] });
+  assert.equal((await a.begin("c1", again)).why, "running", "the one it has may still run");
+  await a.begin("c1", pause());
+  await a.end("c1", "pause-1", { state: "failed", running: true, error: "no clear answer" });
+  assert.equal((await a.begin("c1", again)).why, "running", "failed says nothing of whether it runs");
+  assert.deepEqual([(await a.get("c1")).computerCount, (await a.get("c1")).runningSince], [1, T0], "it still counts");
+  await a.begin("c1", pause({ id: "pause-2", from: ["failed"] }));
+  await a.end("c1", "pause-2", { state: "failed", running: false });
+  clock.now += HOUR;
+  const begun = await a.begin("c1", again);
+  assert.deepEqual([begun.row.state, begun.row.computerCount, begun.row.machine, begun.row.ranMs, begun.row.runningSince], ["rebuilding", 2, { name: "agentrun-task-c1-2", id: null }, HOUR, T0 + 2 * HOUR]);
   assert.equal(begun.row.label, "label1", "the address stays");
   clock.now += 1_000;
   const replaced = await a.replace("c1", "again", nameOf("c1"), "its rule did not read deny");
   assert.deepEqual([replaced.computerCount, replaced.machine, replaced.change.id, replaced.ranMs], [3, { name: "agentrun-task-c1-3", id: null }, "again", HOUR + 1_000]);
+});
+
+test("a wake whose machine is gone goes on with another, and the record says it is being rebuilt", async (t) => {
+  const { a, clock } = await two(t);
+  await ready(a, 1);
+  await a.begin("c1", pause());
+  await a.end("c1", "pause-1", { state: "paused", running: false });
+  await a.begin("c1", wake());
+  clock.now += 1_000;
+  const replaced = await a.replace("c1", "wake-1", nameOf("c1"), "the vendor has it no more");
+  assert.deepEqual([replaced.state, replaced.computerCount, replaced.change.id, replaced.runningSince], ["rebuilding", 2, "wake-1", T0 + 1_000]);
 });
 
 test("a pause for idleness does not begin when the agent or a visitor came back meanwhile", async (t) => {
@@ -169,7 +265,7 @@ test("a pause for idleness does not begin when the agent or a visitor came back 
 test("each runner that takes the computer over gets a higher count, and the machine stays", async (t) => {
   const { a, b } = await two(t);
   const row = await ready(a, 1);
-  const counts = (await Promise.all([a.takeOver("c1", { runId: "run-1", cause: "claimed" }), b.takeOver("c1", { runId: "run-1", cause: "claimed again" })])).map((one) => one.runnerCount);
+  const counts = (await Promise.all([a.takeOver("c1", { workspace: "ws-1", runId: "run-1", cause: "claimed" }), b.takeOver("c1", { workspace: "ws-1", runId: "run-1", cause: "claimed again" })])).map((one) => one.runnerCount);
   assert.deepEqual(counts.toSorted(), [1, 2]);
   const after = await a.get("c1");
   assert.deepEqual([after.runId, after.runnerCount, after.computerCount, after.machine, after.state], ["run-1", 2, 1, row.machine, "ready"]);
@@ -186,7 +282,7 @@ test("once its task has closed, nothing but a close takes the computer", async (
   assert.equal((await b.begin("c1", close())).why, "busy", "the pause under way ends first");
   await a.end("c1", "pause-1", { state: "paused", running: false });
   assert.equal((await a.begin("c1", wake())).why, "closing");
-  assert.equal(await a.takeOver("c1", { runId: "run-2", cause: "claimed" }), undefined);
+  assert.equal(await a.takeOver("c1", { workspace: "ws-1", runId: "run-2", cause: "claimed" }), undefined);
   assert.equal((await b.begin("c1", close())).ok, true);
   await b.end("c1", "close-1", { state: "closed", running: false });
   assert.deepEqual((await a.open()).rows, []);
@@ -196,7 +292,7 @@ test("once its task has closed, nothing but a close takes the computer", async (
 test("every write says what was done, who asked and in what order", async (t) => {
   const { a } = await two(t);
   await ready(a, 1);
-  await a.takeOver("c1", { runId: "run-1", cause: "claimed" });
+  await a.takeOver("c1", { workspace: "ws-1", runId: "run-1", cause: "claimed" });
   const events = await a.events("c1");
   assert.deepEqual(events.map(({ kind }) => kind), ["new", "starting", "machine", "limit", "ready", "taken_over"]);
   assert.deepEqual(events.map(({ revision }) => revision), [1, 2, 3, 4, 5, 6]);

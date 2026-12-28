@@ -2,12 +2,17 @@
 -- happened to each (task_computer_events), as store/schema.ts keeps them on SQLite (TASK_COMPUTERS). Applied once, after
 -- 0052, inside the transaction migrate.ts opens. Never edit this file once applied: a change is a new file.
 --
+-- task_key is the task's workspace and name as one value, never null: a task's name is its workspace's own, or its own
+-- among those of no workspace.
+--
 -- Expand only: two new tables. No server or runner of the release before reads or writes either, and no row is copied.
 --
 -- Made only where missing, so a store whose record of this file was lost applies it again unharmed.
 CREATE TABLE IF NOT EXISTS task_computers (
   id TEXT COLLATE "C" PRIMARY KEY,
-  task_id TEXT COLLATE "C" NOT NULL UNIQUE,
+  workspace TEXT COLLATE "C",
+  task_id TEXT COLLATE "C" NOT NULL,
+  task_key TEXT COLLATE "C" NOT NULL UNIQUE,
   label TEXT COLLATE "C" NOT NULL UNIQUE,
   run_id TEXT COLLATE "C",
   repo TEXT COLLATE "C",
