@@ -2,4 +2,4 @@
 packages: repo
 kind: ci
 ---
-Split harness recipe checks and runner tests into separate files so CI can run them on different shards.
+Split the 107 harness recipe tests between recipe checks and runner behavior so CI can schedule each file separately. Both files also run in the Postgres jobs.
