@@ -390,6 +390,38 @@ test("compact JSON past a piece with no whitespace is read in pieces cut at its 
   assert.equal(redactedAnswer(holding, [CUT_KEY]), holding.replace(CUT_KEY, "[redacted]"));
 });
 
+test("a long list or prose with line breaks and no space is read in pieces inside JSON too, as it is by itself; a held value in it is cut in place", () => {
+  const paths = Array.from({ length: 900 }, (_, i) => `packages/app/src/part-${i}/index.ts`).join("\n");
+  const prose = Array.from({ length: 400 }, () => "\u6587\u7ae0\u306e\u7d9a\u304d\u306f\u3053\u3053\u306b\u3042\u308a\u307e\u3059\u3002".repeat(3)).join("\n");
+  const numbered = Array.from({ length: 4000 }, (_, i) => i).join("\n");
+  const framed = (text) => JSON.stringify({ message: { type: "user", content: [{ type: "tool_result", content: text }] } });
+  for (const secrets of [[], [CUT_KEY]]) {
+    for (const text of [paths, prose, numbered, `C:\\new\n${paths}`]) {
+      assert.ok(text.length > 8192 && !/ /.test(text), "one run past a piece in JSON");
+      assert.equal(redactedAnswer(text, secrets), text);
+      assert.equal(redactedAnswer(framed(text), secrets), framed(text));
+      assert.equal(refusal.redactedCall(framed(text), secrets, 120_000), framed(text));
+    }
+  }
+  // A held value in a line, or lines' ends beside it: cut in place, wherever the pieces are cut.
+  for (const lines of [10, 170, 171, 172, 173, 600]) {
+    const at = paths.split("\n");
+    at.splice(lines, 0, CUT_KEY);
+    assert.equal(redactedAnswer(framed(at.join("\n")), [CUT_KEY]), framed(at.join("\n").replace(CUT_KEY, "[redacted]")));
+  }
+  // A backslash and an "n" of the text's own is no line break: nowhere to cut, so the run is withheld as before.
+  assert.equal(redactedAnswer(framed("dir\\new\\n".repeat(1200)), []), "[redacted]");
+  // A line of its own past a piece is unread, as it is without JSON.
+  assert.ok(!redactedAnswer(framed(`${paths}\n${"x".repeat(9000)}\n${paths}`), []).includes("xxxx"));
+  // A private key's body reads on across its line breaks, so a run that holds its header is not cut at one.
+  const header = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+  const key = framed(`${"a/b\n".repeat(1500)}${header}\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n".repeat(200)}`);
+  assert.ok(!redactedAnswer(key, []).includes("MIIEvQ"));
+  // Never inside a URL's authority: a password that holds a line break is not split.
+  const login = ["alice", "prefix"].join(":");
+  assert.ok(!redactedAnswer(framed(`${"a/b\n".repeat(1580)}https://${login}\nrest${"q".repeat(3000)}@host.example/${"z".repeat(3000)}`), []).includes("prefix"));
+});
+
 test("an sk- run, a key after a dash inside it, and a held value inside one are redacted as before", () => {
   const tail = "A".repeat(24);
   assert.equal(redactedAnswer(`pre sk-sk-sk-${tail} post`, []), "pre [redacted] post");

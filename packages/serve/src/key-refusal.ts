@@ -158,7 +158,8 @@ export const answerPasses = { count: 0 };
  *  read across whitespace, a Bearer scheme and its token, is never cut between the two (endsInScheme); nor is a private
  *  key block, cut whole by its shape from its BEGIN line to its END line (keyWhole). A run with no
  *  whitespace past a piece is cut at the end of a JSON string in it (never in a URL's user and password), or, a run of
- *  a JSON array's numbers only, after a comma (runCut), so compact JSON reads in pieces too. A run of more than ANSWER_PIECE characters with neither is no
+ *  a JSON array's numbers only, after a comma, or after a line break a JSON string writes "\n" (runCut), so compact JSON
+ *  reads in pieces too. A run of more than ANSWER_PIECE characters with none of them is no
  *  person's text and is shown as "[redacted]", unread, from where its run starts. A value or a secret shape split across
  *  a cut, or a form only found across pieces, still shows to one pass over the joined pieces (heldIn: holds over
  *  them as they came, and secretShapes over them redacted; with the head of each run left unread, where the rest of a
@@ -564,8 +565,9 @@ function runEnd(text: string, at: number): number {
 
 /** Where a run with no whitespace in text[from, to) may be cut, or -1: after the last quote in it that ends a JSON
  *  string (no backslash before it; a comma, colon or closing bracket after it) and is in no URL's authority
- *  (authorities); or, a run of a JSON array's numbers only, after its last comma. The one secret shape that may hold a
- *  quote is a URL's user and password, so no cut splits a shape, whatever its length: a run with no other place to cut
+ *  (authorities); or, a run of a JSON array's numbers only, after its last comma; or lineCut's. The one secret shape
+ *  that may hold a quote is a URL's user and password, so no cut splits a shape, whatever its length: a run with no other
+ *  place to cut
  *  is read to its end, or unread from its start. A held value cut there still shows to the pass over the joined pieces
  *  (heldIn), and withholds the text whole. Each search keeps to text[from, to), but for where a URL's authority ends,
  *  which is read once per URL, to the end of its run at most. */
@@ -582,7 +584,29 @@ function runCut(text: string, from: number, to: number): number {
     if (!inUrl && (at > 0 ? head[at - 1] : text[from - 1]) !== "\\" && /[,:\]}]/.test(text[from + at + 1] ?? "")) return from + at + 1;
   }
   const comma = head.lastIndexOf(",");
-  return comma > 0 && /^\s?[-+.\deE,[\]{}:]+$/.test(head) ? from + comma + 1 : -1;
+  if (comma > 0 && /^\s?[-+.\deE,[\]{}:]+$/.test(head)) return from + comma + 1;
+  return lineCut(text, from, head, urls);
+}
+
+/** runCut's place in a run with no quote to cut at: after the last line break in `head` (text from `from`) that a JSON
+ *  string writes "\n" (an even number of backslashes before it, so it is no backslash and an "n"), or -1. It is
+ *  whitespace in the text the string holds, where that text read by itself is cut: a list of paths, or prose in a script
+ *  that writes no spaces. Never in a URL's authority, as a quote; and none where a private key's header stands in
+ *  `head`, whose body reads on across such line breaks. */
+function lineCut(text: string, from: number, head: string, urls: readonly [number, number][]): number {
+  // Read twice: for the header, and back from its end for each line break and the backslashes before it.
+  scanned.chars += 2 * head.length;
+  if (head.includes("-----BEGIN")) return -1;
+  let url = urls.length - 1;
+  for (let at = head.lastIndexOf("\\n"); at >= 0; ) {
+    let first = from + at;
+    while (first > 0 && text[first - 1] === "\\") first--;
+    while (url >= 0 && urls[url]![0] >= at) url--;
+    if ((from + at - first) % 2 === 0 && !(url >= 0 && at < urls[url]![1])) return from + at + 2;
+    const before = first - from - 1;
+    at = before >= 0 ? head.lastIndexOf("\\n", before) : -1;
+  }
+  return -1;
 }
 
 /** Each URL authority in `head` (text from `from`) that holds a user and password, as [start, end) in `head`: from its
