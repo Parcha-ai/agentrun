@@ -210,6 +210,25 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.equal(seen.creates.length, 1, "--run starts nothing");
 });
 
+test("the TUI is launched on the run's effort, for a new run and for --run, by one read of the run; the person's own never, and a read refused or unanswered still opens it", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-effort");
+  // `answers: [404]`: no session at the first dial, so the wait reads the run, and that read is the one used.
+  const start = async (options, ...flags) => {
+    const { seen, base } = await standIn(t, options);
+    const out = await cli({ ...env, CLAUDE_CODE_EFFORT_LEVEL: "max" }, ["claude", ...flags, "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    return [saw().env.CLAUDE_CODE_EFFORT_LEVEL, seen.reads.length];
+  };
+  const low = { status: "queued", effort: "low" };
+  for (const flags of [["--agent", "coder"], ["--run", "run-7"]]) {
+    assert.deepEqual(await start({ first: low }, ...flags), ["low", 1], flags[0]);
+    assert.deepEqual(await start({ first: low, answers: [404] }, ...flags), ["low", 1], `${flags[0]}, after a wait`);
+    assert.deepEqual(await start({}, ...flags), [undefined, 1], `${flags[0]}, a run with no effort`);
+    assert.deepEqual(await start({ first: low, runAnswers: [403] }, ...flags), [undefined, 1], `${flags[0]}, the read refused`);
+  }
+  assert.equal((await start({ first: low, stall: true }, "--run", "run-7"))[0], undefined, "a read never answered");
+});
+
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
   const { ownModel } = await import("../lib/claude.mjs");
   const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
@@ -684,28 +703,32 @@ test("left having typed nothing, no read of the run after the TUI; a read after 
 
 test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and an end no message goes on from is still said", { timeout: 60_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-limited");
-  const run = { status: "running" };
-  const { base, seen } = await standIn(t, { first: run, runAnswers: [{ status: 429, headers: { "retry-after": "8" } }] });
-  const ended = until(() => seen.reads.length > 0).then(() => Object.assign(run, { status: "cancelled" }));
-  const out = await cli({ ...env, FAKE_STAY_MS: "40000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
-  await ended;
-  assert.equal(out.code, 0, out.err);
-  assert.match(out.err, /agentrun claude: run run-7 ended \(cancelled\)/);
-  assert.doesNotMatch(out.err, /rate_limited/);
-  assert.ok(seen.reads[1] - seen.reads[0] >= 8_000, `read again ${seen.reads[1] - seen.reads[0]} ms after the 429`);
+  // The 429 on the read for the effort, then, that one answered, on the first watching read.
+  for (const before of [[], [200]]) {
+    const run = { status: "running" };
+    const at = before.length;
+    const { base, seen } = await standIn(t, { first: run, runAnswers: [...before, { status: 429, headers: { "retry-after": "8" } }] });
+    const ended = until(() => seen.reads.length > at).then(() => Object.assign(run, { status: "cancelled" }));
+    const out = await cli({ ...env, FAKE_STAY_MS: "40000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+    await ended;
+    assert.equal(out.code, 0, out.err);
+    assert.match(out.err, /agentrun claude: run run-7 ended \(cancelled\)/);
+    assert.doesNotMatch(out.err, /rate_limited/);
+    assert.ok(seen.reads[at + 1] - seen.reads[at] >= 8_000, `read again ${seen.reads[at + 1] - seen.reads[at]} ms after the 429`);
+  }
 });
 
 test("a 429 on the read that tells a paused run from one gone closes nothing: the TUI stays, and the run is read again after the wait it asks for", { timeout: 60_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-paused-limited");
   // The connection lost, and the run paused meanwhile: the dial after it finds no session, and the run's read says why.
-  const { base, seen } = await standIn(t, { closeWith: { code: 1012, reason: "restarting", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", state: "idle", idle_paused: true }, runAnswers: [{ status: 429, headers: { "retry-after": "2" } }] });
+  const { base, seen } = await standIn(t, { closeWith: { code: 1012, reason: "restarting", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", state: "idle", idle_paused: true }, runAnswers: [200, { status: 429, headers: { "retry-after": "2" } }] });
   const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_STAY_MS: "40000" }, stdio: "ignore" });
   const closed = once(job, "close");
   t.after(() => job.kill("SIGKILL"));
-  await until(() => job.exitCode !== null || seen.reads.length > 1);
+  await until(() => job.exitCode !== null || seen.reads.length > 2);
   await sleep(1_000);
   assert.equal(job.exitCode, null, "the TUI stays");
-  assert.ok(seen.reads[1] - seen.reads[0] >= 2_000, `read again ${seen.reads[1] - seen.reads[0]} ms after the 429`);
+  assert.ok(seen.reads[2] - seen.reads[1] >= 2_000, `read again ${seen.reads[2] - seen.reads[1]} ms after the 429`);
   job.kill("SIGTERM");
   await closed;
 });
