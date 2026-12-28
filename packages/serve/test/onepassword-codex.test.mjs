@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,13 +33,9 @@ const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { codexRelay, GRANT_MS, secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
-/** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
- *  and the pinned Codex is fetched from npm as the runner fetches it. */
-const scratch = (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "onepassword-codex-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
+/** A folder under the process's own temporary folder, removed when it exits. Not support.mjs's scratch: support.mjs
+ *  points npm at no registry, and the pinned Codex is fetched from npm as the runner fetches it. */
+const scratch = () => mkdtempSync(join(tmpdir(), "onepassword-codex-"));
 const LINUX = process.platform === "linux" || "the pinned Codex's exec-server is fetched for linux";
 let pinned;
 const codexBinary = () => (pinned ??= runnerCodex(process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex")));

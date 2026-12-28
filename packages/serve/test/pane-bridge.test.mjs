@@ -4,7 +4,7 @@
 // this machine over a folder bound at /workspace (workspace-fake-processes.mjs).
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,7 +26,6 @@ const pi = await import("@earendil-works/pi-coding-agent");
 async function bridged(t, extra = {}) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-bridge-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-bridge-private-"));
-  t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const clock = activityClock();
