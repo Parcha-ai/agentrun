@@ -204,7 +204,8 @@ test("credentials a moving message leaves out are gone in its write: none is the
   await api("POST", "/agents", agent("mover", V1));
   const key = Buffer.from(readFileSync(join(data, "seal", "seal.key"), "utf8").split("\n")[0].trim(), "base64");
   const opened = async (run) => openRunLaunch(key, run, (await store.runs.launch(run)).sealed);
-  const HELD = { mcp: { gw: { headers: { authorization: "Bearer not-a-secret-server" } } }, keys: { HELD_TOOL_KEY: "not-a-secret-tool" }, onepassword: "not-a-secret-account" };
+  const [SERVER, TOOL, ACCOUNT] = ["not-a-secret-server", "not-a-secret-tool", "not-a-secret-account"];
+  const HELD = { mcp: { gw: { headers: { authorization: `Bearer ${SERVER}` } } }, keys: { HELD_TOOL_KEY: TOOL }, onepassword: ACCOUNT };
   // A turn's end erases what the run held; this one holds it still, as a run whose end did not.
   const holding = async () => {
     const run = await start("mover");
@@ -223,7 +224,7 @@ test("credentials a moving message leaves out are gone in its write: none is the
   assert.equal((await send(moves, { content: "Go on.", revision: two })).status, 202);
   const { retired, ...held } = await opened(moves);
   assert.deepEqual(held, {});
-  for (const value of ["not-a-secret-server", "not-a-secret-tool", "not-a-secret-account"]) assert.ok(retired.some((one) => one.includes(value)), value);
+  for (const value of [SERVER, TOOL, ACCOUNT]) assert.ok(retired.some((one) => one.includes(value)), value);
 });
 
 test("in the store the version, the launch and the message are one write: one that fails in the middle leaves the run whole on the version it was on", async (t) => {

@@ -343,7 +343,7 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
 /** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes
  *  the version and leaves a harness's conversation on the instructions and tools it began with. Set past
  *  the newest release as the change lands, by LOWER_CAP_FLOOR's rule. */
-export const REVISION_MOVE_FLOOR = "0.1.0-beta.1550";
+export const REVISION_MOVE_FLOOR = "0.1.0-beta.1553";
 const knowsRevisionMove = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(REVISION_MOVE_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 /** Refuses a message sent with `revision` while a runner that does not know it is there. 503 `unavailable`, retryable:
