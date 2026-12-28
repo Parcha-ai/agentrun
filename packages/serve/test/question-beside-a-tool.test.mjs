@@ -627,7 +627,8 @@ const heldBeside = async (run) => {
 };
 describe("codex: a question asked from a script", { concurrency: 3 }, () => {
   for (const [name, round, calls] of [
-    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk]), [ASKED]]),
+    // Never given back before it has asked, however slow the machine: a second request here is one sent past the question.
+    ...[1, 2, 3].map((n) => [`alone, ${n} of 3`, script([toAsk], { yieldMs: 30_000 }), [ASKED]]),
     ["alone, the script ending after it was given back", script([toAsk], { after: sleep(5_000) }), [ASKED]],
     ["alone, the script never ending", script([toAsk], { after: sleep(600_000) }), [ASKED]],
     ["beside a call that ends after it", script([toAsk, inAMoment(toWrite)]), [ASKED, WROTE]],
