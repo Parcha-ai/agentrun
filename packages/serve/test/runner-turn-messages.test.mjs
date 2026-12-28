@@ -103,10 +103,10 @@ for (const [name, pages, limits] of [
   });
 }
 
-for (const [name, newest, abortedUnattached] of [
-  ["a newer non-command input", input("agentrun:continue", 71), "completed"],
-  ["an input without an id", input(undefined, 72), "completed"],
-  ["a command input", input(command, 73), "failed"],
+for (const [name, newest, abortedUnattached, abortedIdleAttached] of [
+  ["a newer non-command input", input("agentrun:continue", 71), "completed", "completed"],
+  ["an input without an id", input(undefined, 72), "completed", "completed"],
+  ["a command input", input(command, 73), "failed", "interrupted"],
 ]) {
   test("idle recovery judges " + name + " by its own submission (done, failed, aborted with and without clients)", async () => {
     const journal = { scanSubmissions: () => ({ items: [newest, input("agentrun:command:11", 70)] }) };
@@ -116,8 +116,8 @@ for (const [name, newest, abortedUnattached] of [
       [undefined, { status: "unanswered", reason: "failed" }, "failed"],
       [{ held: () => true }, { status: "unanswered", reason: "failed" }, "failed"],
       [undefined, { status: "unanswered", reason: "aborted" }, abortedUnattached],
-      [{ held: () => false }, { status: "unanswered", reason: "aborted" }, abortedUnattached],
-      [{ held: () => true, woken: true }, { status: "unanswered", reason: "aborted" }, abortedUnattached],
+      [{ held: () => false }, { status: "unanswered", reason: "aborted" }, abortedIdleAttached],
+      [{ held: () => true, woken: true }, { status: "unanswered", reason: "aborted" }, abortedIdleAttached],
       [{ held: () => true }, { status: "unanswered", reason: "aborted" }, "interrupted"],
     ]) {
       const seenIds = [];
@@ -138,6 +138,25 @@ for (const [name, newest, abortedUnattached] of [
     }
   });
 }
+
+test("turnOfRequest treats an aborted submission as interrupted whenever attached is set, and failed when not", async () => {
+  for (const [attached, expected] of [
+    [undefined, "failed"],
+    [{ held: () => false }, "interrupted"],
+    [{ held: () => true, woken: true }, "interrupted"],
+    [{ held: () => true }, "interrupted"],
+  ]) {
+    const { turnOfRequest } = createTurnMessages({
+      context: BACKGROUND_CONTEXT,
+      specNow: attached ? { attached } : undefined,
+    });
+    const on = {
+      commit: () => ({ id: 81 }),
+      submission: () => ({ wait: async () => ({ status: "unanswered", reason: "aborted" }) }),
+    };
+    assert.deepEqual(await turnOfRequest(on, root, command), { status: expected });
+  }
+});
 
 test("a missing row waits for idle with the current context, a missing handle completes directly", async () => {
   const live = { context: "lookup" };

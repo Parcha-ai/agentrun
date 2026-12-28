@@ -273,13 +273,21 @@ export function createTurnMessages(live: {
     await Promise.all(steeredIn.filter((id) => takenIds.has(id)).map((id) => cliSteers.get(id)?.recorded));
   };
 
+  const abortedCommand = (): TurnEnd["status"] => (live.specNow?.attached ? "interrupted" : "failed");
+
+  const abortedOther = (): TurnEnd["status"] => {
+    const attached = live.specNow?.attached;
+    if (!attached || attached.woken) return "completed";
+    return typeof attached.held === "function" ? (attached.held() ? "interrupted" : "completed") : "interrupted";
+  };
+
   /** How the claim's turn ended when its session opened idle: the newest input's own submission, whatever its request id,
    *  so a resumed turn ends as that submission ended rather than reading as completed when it failed; with no input found,
    *  completed. */
   async function idleTurnOf(on: Harness, conversation: Conversation): Promise<TurnEnd> {
     const last = await lastTurnInput(conversation);
     if (!last) return { status: "completed" };
-    return turnOfSubmission(on, last, last.requestId?.startsWith(COMMAND_REQUEST_PREFIX) ? "failed" : "completed");
+    return turnOfSubmission(on, last, last.requestId?.startsWith(COMMAND_REQUEST_PREFIX) ? abortedCommand : abortedOther);
   }
 
   /** How the turn of the root's submission `requestId` ended (a steer of the idle session, which no session tracks). */
@@ -289,21 +297,14 @@ export function createTurnMessages(live: {
       await on.waitForIdle(live.context);
       return { status: "completed" };
     }
-    return turnOfSubmission(on, found, "failed", requestId);
+    return turnOfSubmission(on, found, abortedCommand, requestId);
   }
-
-  /** Whether clients are currently attached to hold after a client-stopped turn (not a wake from an idle pause). */
-  const holdingForClients = (): boolean => {
-    const attached = live.specNow?.attached;
-    if (!attached || attached.woken) return false;
-    return typeof attached.held === "function" ? attached.held() : true;
-  };
 
   /** How a submission's turn ended, waiting for it to settle if it has not yet. */
   async function turnOfSubmission(
     on: Harness,
     found: SubmissionRecord,
-    abortedUnattached: "completed" | "failed",
+    onAborted: () => TurnEnd["status"],
     requestId = found.requestId,
   ): Promise<TurnEnd> {
     const submission = await on.submission(found.id, live.context);
@@ -316,7 +317,7 @@ export function createTurnMessages(live: {
     if (record.status === "unanswered" && record.reason === "aborted") {
       // Cut with clients attached: a client's stop, as the session's own turns end on one (PiSessionIO.attached). A person's
       // stop ends the run before this is read.
-      return { status: holdingForClients() ? "interrupted" : abortedUnattached };
+      return { status: onAborted() };
     }
     return { status: "failed" };
   }
