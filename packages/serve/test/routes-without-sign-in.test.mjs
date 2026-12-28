@@ -105,7 +105,7 @@ for (const [mode, options] of [["a server", {}], ["a server with accounts", { ac
 }
 
 /** No credential, one of no known shape, and one of each shape the routes above take, given to nobody. */
-const MADE_UP = [undefined, "made-up", "art_made-up", "ar_connector_made-up", "ar_cli_made-up"];
+const MADE_UP = [undefined, "made-up", "art_made-up", "ar_connector_made-up", "ar_cli_made-up", "ar_cli_run_made-up", "ar_sdk_made-up"];
 
 test("every route with a credential of its own refuses a missing and a made-up one", async (t) => {
   const { port } = await serve(t, { runner: false });
