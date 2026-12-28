@@ -82,6 +82,17 @@ test("only the workspace's backend, naming a person, makes a code; a key, a trig
   assert.deepEqual((await list()).body, { computers: [] });
 });
 
+test("the longest names are taken, also from a backend whose JSON escapes everything outside ASCII", async (t) => {
+  const { server, token, whose } = await fixture(t);
+  const longest = "\u{1F33F}".repeat(128);
+  const body = JSON.stringify({ account: longest, place: longest }).replace(/[^\x00-\x7f]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16)}`);
+  assert.ok(body.length > 3072, String(body.length));
+  const made = await fetch(`${server.baseUrl}/owned-computers/pairings`, { method: "POST", headers: { ...ADA, authorization: `Bearer ${token}`, "content-type": "application/json" }, body });
+  assert.equal(made.status, 201);
+  const shown = (await whose((await made.json()).code)).body;
+  assert.deepEqual([shown.account, shown.place], [longest, longest]);
+});
+
 test("the computer is shown whose it will be, says it back, and is that person's in that workspace whatever else it sends", async (t) => {
   const { issue, whose, pair, list, plain } = await fixture(t);
   const { code } = (await issue()).body;

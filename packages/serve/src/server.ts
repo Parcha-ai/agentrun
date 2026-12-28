@@ -4988,7 +4988,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const owner = { workspace, person };
         const fresh = { "cache-control": "no-store" };
-        if (found.name === "createOwnedPairing") return send(res, 201, await attach.createOwnedPairing(owner, await bodyOf(req, 2048)), fresh);
+        // Two names of 128 characters each are 3 KiB when a backend's JSON escapes every one as a surrogate pair.
+        if (found.name === "createOwnedPairing") return send(res, 201, await attach.createOwnedPairing(owner, await bodyOf(req, 4096)), fresh);
         if (found.name === "withdrawOwnedComputers") return send(res, 200, await attach.withdrawOwned(owner), fresh);
         if (found.name === "deleteOwnedComputer") {
           await attach.removeOwned(id, owner);
