@@ -781,6 +781,152 @@ test("a Mode 2 filing made while the run's first start is underway waits for it 
   await answer.release();
 });
 
+/** Rejects with `promise`'s error within `ms`, or fails the test if `promise` does not settle in time. */
+async function rejectsWithin(promise, ms, message) {
+  let timer;
+  const outcome = await Promise.race([
+    promise.then(() => ({ settled: "resolved" }), (error) => ({ settled: "rejected", error })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ settled: "timed_out" }), ms); }),
+  ]).finally(() => clearTimeout(timer));
+  assert.equal(outcome.settled, "rejected", `${message} (${outcome.settled})`);
+  return outcome.error;
+}
+
+/** Minimal ExecOptions for a command on a Workspace. */
+const EXEC = { env: {}, timeoutMs: 10_000 };
+
+test("a stopped command does not wait for a sandbox still being made: it rejects with its signal's reason at once, sends no process.start when the create finishes, and the next command uses that same sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("turn stopped");
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo stopped-cmd"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    const t0 = Date.now();
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.ok(Date.now() - t0 < 1_000, "rejected within a second");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const second = await inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo second-cmd"], EXEC));
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    assert.equal(second.code, 0);
+    assert.match(Buffer.from(second.stdout).toString("utf8"), /second-cmd/);
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("stopped-cmd")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("second-cmd")), true, "the second command ran in that sandbox");
+  } finally {
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("two commands wait for the same sandbox start and one is stopped: the stopped one rejects at once and the other runs in that sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("first command stopped");
+  let second;
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-one"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    second = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-two"], EXEC));
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const ran = await second;
+    assert.equal(ran.code, 0);
+    assert.match(Buffer.from(ran.stdout).toString("utf8"), /cmd-two/);
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-one")), false, "no process.start for the stopped command");
+  } finally {
+    second?.catch(() => {});
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a command called with a signal already aborted rejects with its reason and starts no sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  const stop = new AbortController();
+  const reason = new Error("already aborted");
+  stop.abort(reason);
+  try {
+    const error = await rejectsWithin(inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal })), 1_000, "aborted beforehand");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.deepEqual(record.requests, [], "no create asked for");
+    assert.equal(await answer.computer.lazy.made(), false);
+  } finally {
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a sandbox create that fails after its command was stopped ends the run in the start's words once, with no unhandled rejection", async () => {
+  const { record, answer, inTool, paused, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  record.refuse = 3;
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("stopped before create failed");
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    open();
+    await until(() => paused.length > 0);
+    await answer.computer.lazy.starting();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(paused.length, 1, "the run was stopped once");
+    assert.match(paused[0].refuse, /Modal couldn't be reached/, paused[0].refuse);
+    assert.equal(paused[0].forGood, true, "stopped for good");
+    assert.deepEqual(unhandled, [], "no unhandled rejection");
+  } finally {
+    open?.();
+    process.off("unhandledRejection", onUnhandled);
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a run that ends while its sandbox is being made lets that sandbox go once the create answers", async () => {
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], EXEC)).then(() => undefined, (error) => error);
+    await until(() => record.requests.length === 1);
+    hands.ending();
+    await answer.release();
+    open();
+    await first;
+    await until(() => record.released.length === 1);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was released");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its time ended");
+  } finally {
+    open?.();
+  }
+});
+
 /** A lazy synced claim's first start, its first sandbox answering `error` to a push's write, as `options` set the claim. */
 async function firstPush(error, { on = "tar.push.write", releaseFails = false, before, setUp, diskFails = false, ...options } = {}) {
   const disk = new FakeArchilDisk();
