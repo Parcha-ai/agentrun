@@ -23,7 +23,7 @@ stand-in session with the CLI's own recorded output:
 - `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
-  (`get_context_usage`); after a turn stopped with Esc `/context` is refused until the next turn. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
+  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
   reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
   so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
 
@@ -50,9 +50,10 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
   turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
   attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it.
-- **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says fills its
-  context (a summary that asks no model), or between turns with what it last said; before the first turn, and with a
-  `detail` (`/memory`), it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
+- **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
+  context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
+  files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
+  next answer. With a `detail` (`/memory`) it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
   other control request is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
   on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI

@@ -78,6 +78,7 @@ const SHOWN = new Set(['user', 'assistant', 'result']);
 
 export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
+const CONTEXT_LATER = "agentrun: the run has nothing to count right now. Ask again after its next answer";
 const MODEL_KEPT = 'agentrun: this run keeps the model it was started with. For another one, start another run';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
 export const COMPACT_REFUSED = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
@@ -224,6 +225,22 @@ function commandRefusal(text: string): string | undefined {
   if (whole === '/mcp') return MCP_REFUSED;
   if (whole === '/agents') return AGENTS_REFUSED;
   return /^\/compact(?: .+)?$/.test(whole) ? COMPACT_REFUSED : undefined;
+}
+
+const plain = (from: unknown, keys: string[]) => Object.fromEntries(keys.map((key) => [key, (from as Record<string, unknown>)[key]] as const).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value)));
+/** How full the context is, by kind, for a client's `/context`. Made of these fields alone, never the program's object:
+ *  that one also names files, tools and servers, and a later program's may name more. */
+function fullness(usage: unknown, model: string | undefined) {
+  const { categories, gridRows } = usage as { categories: unknown[]; gridRows: unknown[][] };
+  const sums = plain(usage, ['totalTokens', 'maxTokens', 'rawMaxTokens', 'percentage', 'autoCompactThreshold', 'isAutoCompactEnabled']);
+  if (typeof sums.totalTokens !== 'number' || typeof sums.maxTokens !== 'number') throw new Error('not a count');
+  return {
+    ...sums,
+    model,
+    categories: categories.map((row) => plain(row, ['id', 'name', 'tokens', 'color', 'kind', 'isDeferred'])),
+    gridRows: gridRows.map((row) => row.map((square) => plain(square, ['color', 'isFilled', 'categoryName', 'tokens', 'percentage', 'squareFullness']))),
+    memoryFiles: [], mcpTools: [], agents: [], apiUsage: null,
+  };
 }
 
 /** A refusal in words for the client, whole: the host redacts the frame, and a cut made before that could leave part of a
@@ -480,9 +497,11 @@ export class ClaudeAttachHub implements AttachTap {
       const subtype = request?.subtype;
       const reply = (error?: string, response?: unknown) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId, ...(response === undefined ? {} : { response }) } : { subtype: 'error', request_id: requestId, error } } });
       // With a `detail` it is `/memory`'s: refused, as the program's list names no memory file (the run reads CLAUDE.md itself).
-      if (subtype === 'get_context_usage' && request?.detail === undefined && this.context) {
+      if (subtype === 'get_context_usage' && request?.detail === undefined) {
         // Not waited for: the client's next request (a stop) goes at once.
-        void this.context().then((usage) => (reply(undefined, usage), done()), () => (reply(NOT_OFFERED), done()));
+        void (this.context?.() ?? Promise.reject(new Error('no program to ask')))
+          .then((usage) => reply(undefined, fullness(usage, this.source.model)), () => reply(CONTEXT_LATER))
+          .catch(() => reply(NOT_OFFERED)).then(done);
         return false;
       }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
