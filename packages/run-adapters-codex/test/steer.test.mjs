@@ -157,7 +157,7 @@ test('a steer that comes after the turn\'s inbox read empty and before its drive
 
 const pendingIds = (state) => state.submissions.filter((x) => x.kind !== 'withdraw' && !state.placed.has(x.id) && !state.withdrawn.has(x.id)).map((x) => x.id);
 
-test('a steer during a stop is refused; one written before the stop and not yet placed is dropped by the settle, never carried into the next message', { timeout: 60_000 }, async () => {
+test('a steer that comes during a stop waits for its end; it and one written before the stop, neither placed, are dropped by the settle, never carried into the next message', { timeout: 60_000 }, async () => {
   const { tool, begun } = waiting();
   const s = await session(['call wait {}', 'say after'], [tool]);
   const a = await s.open();
@@ -165,15 +165,15 @@ test('a steer during a stop is refused; one written before the stop and not yet 
   await begun;
   await a.steer('before the stop', 'steer-3');
   const stopping = a.interrupt();
-  await assert.rejects(a.steer('during the stop', 'steer-4'), /stopping/);
+  const during = a.steer('during the stop', 'steer-4');
   await stopping;
+  await during;
   await a.turnEnd();
   if (a.state === 'open_turn') await a.settleOpenTurn();
   await a.send('and now?');
   await a.turnEnd();
   const state = await s.folded();
-  assert.ok(!state.placed.has('steer-3') && state.withdrawn.has('steer-3'), 'the unplaced steer was dropped');
-  assert.ok(!state.submissions.some((x) => x.id === 'steer-4'), 'the refused one was never written');
+  for (const id of ['steer-3', 'steer-4']) assert.ok(!state.placed.has(id) && state.withdrawn.has(id), `the unplaced ${id} was dropped`);
   const last = state.submissions.filter((x) => state.placed.has(x.id)).at(-1);
   assert.equal(last.text, 'and now?', 'the next message carries no steer');
   await a.close();
