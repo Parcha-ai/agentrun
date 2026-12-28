@@ -86,7 +86,8 @@ class CleanRedactsShippedShapesTest(TestCase):
                 self.assertEqual(json.loads(clean(json.dumps(text), ())), wanted)
             assigned = "pass" + 'word="' + "A1b2C3d4" * 4 + '"'
             self.assertEqual(secret_redact.redact_shapes(f"found {code}{assigned} here"), f"found {code}[redacted] here")
-            self.assertEqual(clean(f"{code}postgres://user:{token}@db.example/x", ()), f"{code}postgres://user:[redacted]@db.example/x")
+            address = f"{code}postgres://app:"
+            self.assertEqual(clean(address + token + "@db/x", ()), address + "[redacted]@db/x")
         for word in ("[32m", "5m", "1K"):
             self.assertEqual(clean(word + token, ()), word + token)
 
