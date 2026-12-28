@@ -380,6 +380,9 @@ test("a message is refused only on an answer that says so: with none, a fault, o
   const working = [409, "idempotency_in_progress"];
   assert.deepEqual(await typed(undefined, working, TOOK), [3, undefined, undefined]);
   for (const answer of [undefined, working, [503, "unavailable"], [408, "timeout"]]) assert.deepEqual(await typed(answer, answer, answer), [3, "Not confirmed", true], String(answer));
+  const limited = [429, "rate_limited"];
+  assert.deepEqual(await typed(limited), [1, "Not sent: wor", undefined]);
+  assert.deepEqual(await typed(undefined, limited, limited), [3, "Not confirmed", true]);
   assert.deepEqual(await typed(undefined, [409, "question_moved_on"]), [2, "Not sent: wor", undefined]);
 });
 

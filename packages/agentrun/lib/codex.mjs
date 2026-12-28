@@ -438,7 +438,8 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
     for (let n = 1; ; n++) {
       const { answer, refused } = await send();
       if (answer) return undefined;
-      if (refused && !unsaid(refused)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+      // Turned away for its rate after a try with no answer: that says nothing of the first.
+      if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
       if (n === POSTS) return { words: UNSURE, unsure: true };
       await sleep(againMs);
     }
