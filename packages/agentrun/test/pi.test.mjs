@@ -931,6 +931,24 @@ test("a lost answer, not yet for a short wait, then taken: three POSTs under one
   assert.doesNotMatch(screen, /send the same words again/, screen);
 });
 
+test("a refusal is still said, once, under a history that comes without the message having gone in", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || stand.run.status === "running" ? undefined : 404),
+    status: "completed",
+    onMessage: (_entry, { json }) => json(402, { error: { code: "payment_required", message: "Out of credits." } }),
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "Out of credits.");
+  // Another person's message starts the run again.
+  stand.run.status = "running";
+  await drawn(run);
+  const screen = await onOneLine(run);
+  assert.equal(screen.split("Out of credits.").length - 1, 1, screen);
+  assert.match(screen, /go on/, "its words are still in the editor");
+});
+
 test("a message refused again after its wait is not sent a third time: the server's words, the text in the editor", { timeout: 60_000 }, async (t) => {
   for (const second of [[503, later(200, "Still busy.")], [500, { error: { code: "internal", message: "Still busy." } }]]) {
     const { stand, run } = await endedRun(t, [[503, later(200)], second]);

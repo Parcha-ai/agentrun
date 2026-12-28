@@ -357,14 +357,17 @@ export class PiScreen {
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
    *  have taken) is said again once one is: the history clears the chat. */
-  say(said, kind = "info", cut = inertPlain, hold = true) {
+  say(said, kind = "info", cut = inertPlain) {
     // Cut as a name or refusal is: the words may be the dial's (an error it threw, a phase), not this file's own.
     const text = cut(String(said));
-    if (kind === "error" && !this.synced && hold) this.held.push(text);
+    if (kind === "error" && !this.synced) this.held.push(text);
     this.chat.addChild(new T.Spacer(1));
     this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
     this.ui.requestRender();
   }
+
+  /** Why a message sent by POST did not go in, or is not known to have. */
+  notSent(said, kind = "error") { this.say(said, kind), (this.saidOf = inertPlain(String(said))); }
 
   get asleep() { return this.park !== undefined; }
   /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
@@ -377,7 +380,8 @@ export class PiScreen {
   outgoing(raw, { mode, id, at } = {}) {
     const text = raw.trim();
     const { key, asked, had } = this.lost?.text === text ? this.lost : { asked: at, had: this.attached ? this.mine.get(text) ?? 0 : Infinity };
-    if (this.lost) this.held = this.held.filter((line) => line !== this.lost.said);
+    // What was said of the last one is over: it is not said again under the next history.
+    this.held = this.held.filter((line) => line !== this.saidOf);
     this.lost = undefined;
     this.sending = text;
     return { text, raw, key, asked, had, park: mode, id, at };
@@ -390,17 +394,17 @@ export class PiScreen {
     if (this.sending === send.text) this.sending = undefined;
     if (!why) return;
     this.restore(raw);
-    this.say(why.say, "error", inertPlain, Boolean(why.lost));
-    if (why.lost) this.lost = { ...send, said: inertPlain(String(why.say)) };
+    this.notSent(why.say);
+    if (why.lost) this.lost = send;
     this.seen();
   }
 
   /** The lost message is drawn, once more than before it was sent: its words leave the editor, and are new from here on. */
   seen() {
     if (!this.lost || (this.mine.get(this.lost.text) ?? 0) <= this.lost.had) return;
-    const { text, said } = this.lost;
+    const { text } = this.lost;
     this.lost = undefined;
-    this.held = this.held.filter((line) => line !== said);
+    this.held = this.held.filter((line) => line !== this.saidOf);
     if (this.queued?.text.trim() === text) this.queued = undefined;
     if (this.editor.getText().trim() === text) this.editor.setText("");
     this.say("agentrun: the run has your message.");
@@ -764,8 +768,8 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       if (!ws || ws.park || parked) {
         ws?.close?.(1000);
         if (ws?.restore) screen.restore(ws.restore);
-        if (ws?.say) screen.say(ws.say, ws.kind ?? "error", inertPlain, Boolean(ws.lost));
-        if (ws?.lost) screen.lost = { ...asked, said: inertPlain(String(ws.say)) };
+        if (ws?.say) screen.notSent(ws.say, ws.kind);
+        if (ws?.lost) screen.lost = asked;
         // A read parked it while a connection came: its park stands.
         if (ws?.park || !parked) pause(ws?.park ?? "paused", ws ?? {});
         continue;
