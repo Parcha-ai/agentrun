@@ -2,13 +2,15 @@
 // person, showing every question it asked, and sends nothing until they answer. The same rows for every program, through
 // the real store, runner and loop, against a stand-in model on loopback.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { CODEX_SCRIPT, model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
+import { atTestEnd } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -88,7 +90,40 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
 } });
 
 function removeRun(t, dir, remove = rmSync) {
-  remove(dir, { recursive: true, force: true });
+  try {
+    remove(dir, { recursive: true, force: true });
+  } catch (error) {
+    const entries = [];
+    try {
+      for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+        const path = relative(dir, join(entry.parentPath, entry.name));
+        try {
+          const { size, mtime } = lstatSync(join(dir, path));
+          entries.push(`${JSON.stringify(path)} ${size} bytes mtime ${mtime.toISOString()}`);
+        } catch {
+          entries.push(`${JSON.stringify(path)} metadata unavailable`);
+        }
+      }
+    } catch {
+      entries.push("listing unavailable");
+    }
+    error.message += `\nremaining: ${entries.join("\n") || "none"}\nchildren: ${children()}`;
+    // node:test stops at the first thrown after-hook. Postgres already has a final cleanup queue.
+    const fail = () => { throw error; };
+    if (!atTestEnd(fail, t)) t.after(fail);
+  }
+}
+
+function children() {
+  const ps = spawnSync("ps", ["-A", "-o", "ppid=,pid=,comm="], { encoding: "utf8" });
+  if (ps.status !== 0) return "listing unavailable";
+  const names = [];
+  for (const line of ps.stdout.split("\n")) {
+    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+    if (match && Number(match[1]) === process.pid && Number(match[2]) !== ps.pid)
+      names.push(`${match[2]} ${basename(match[3])}`);
+  }
+  return names.join(", ") || "none";
 }
 
 test("a failed removal reports the late file after later cleanups run", async (t) => {
