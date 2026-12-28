@@ -2408,6 +2408,10 @@ export const RUNNER_ROWS_KEPT_MS = 24 * 60 * 60_000;
  *  included. */
 export const RUNNER_STALE_MS = 30_000;
 
+/** A draining runner keeps its row for its relay and kept computers. This settings key, suffixed with the
+ *  row's incarnation, tells the drain hand-back rule alone that it no longer takes new runs. */
+export const RUNNER_DRAIN_PREFIX = "runner.draining.v1.";
+
 /** How long a run its runner handed back for its drain (run_attempts.cut 'drain') waits for a runner of another build,
  *  on the store's clock from the hand-back. In a roll the runners of the build being replaced drain one at a time, and one
  *  not yet told to drain would take the run and be drained in turn: while a runner of another build is there (its row

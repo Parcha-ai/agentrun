@@ -18,7 +18,7 @@ import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
 import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
 import { IMAGE_ENV } from "../place-offers.js";
-import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
+import { RUNNER_DRAIN_PREFIX, RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
 
@@ -57,6 +57,8 @@ export interface Presence {
    *  every put again: a runner that cannot serve the runs this store holds for a while (runner.ts claimGate) says so where
    *  the server reads it (runnersRefused). Rejects when that write fails, which the renewals then try again. */
   refuse(words: string | null): Promise<void>;
+  /** Stops counting for drain hand-backs without refusing starts or dropping the row. */
+  drain(): void;
   /** Stops renewing it and removes the row (its incarnation's alone). */
   close(): Promise<void>;
   /** Stops renewing it and leaves the row to go stale, as a crash would. */
@@ -91,6 +93,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   const again = async () => {
     if (!(await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS }))) return;
     announce(true);
+    await sayDrain(true);
     await sayIsolation(true);
   };
   // After the row, since a mark with no row is reaped (announceMark). Until it lands, each renewal tries it again.
@@ -106,6 +109,18 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       isolationSaid = true;
     } catch (error) { failed(error); }
   };
+  // A drain is no refusal. Say it once beside the live row, again if the row had to be restored, and retry
+  // a failed write at the next renewal. A replacement of the same name has its own incarnation.
+  let draining = false;
+  let drainSaid = false;
+  const sayDrain = async (replaced: boolean) => {
+    if (!settings || !draining || (drainSaid && !replaced)) return;
+    drainSaid = false;
+    try {
+      await announceMark(runners, settings, RUNNER_DRAIN_PREFIX, incarnation, runner);
+      drainSaid = true;
+    } catch (error) { failed(error); }
+  };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
   let unsaid = false;
@@ -118,6 +133,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
     if (unsaid) return void (await sayRefusal());
     if (!(await runners.renew(runner, incarnation, at))) return void (await again());
     announce(false);
+    await sayDrain(false);
     await sayIsolation(false);
   };
   // The probe must never delay claims, the relay, or renewal of an ordinary runner.
@@ -179,13 +195,22 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       writing = wrote.catch(failed);
       return wrote;
     },
+    drain() {
+      if (stopped || draining) return;
+      draining = true;
+      // Follow the first put, so a mark never precedes its row. The drain itself need not wait for the write.
+      writing = writing.then(() => sayDrain(false)).catch(failed);
+    },
     async close() {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
       media.abort();
       await writing;
-      await runners.remove(runner, incarnation).catch(() => undefined);
+      try {
+        await runners.remove(runner, incarnation);
+        if (draining && settings) await settings.removeIf(RUNNER_DRAIN_PREFIX + incarnation, runner);
+      } catch { /* A row left behind stays marked until it goes stale. announceMark reaps orphan marks. */ }
       if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
       if (settings && isolation) await settings.removeIf(POLICY_PREFIX + incarnation, script).catch(() => undefined);
       if (probe && settings) {
