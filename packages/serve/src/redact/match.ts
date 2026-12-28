@@ -440,10 +440,11 @@ const PRIVATE_KEY: Pick<Shape, "scan"> = {
   },
 };
 
-/** Where the private key block whose "-----BEGIN" stands at `at` ends, past its END line, or -1: no key's header there,
- *  or no END line in reach, as PRIVATE_KEY reads it whole. key-refusal.ts reads it so that no piece of an answer ends
- *  inside a block. Whether any "-----" stands within KEY_BODY_MAX of the header is read back from there first (the
- *  header's own closing dashes stop that read), so a header with none after it reads no further. */
+/** Where the private key block whose "-----BEGIN" stands at `at` ends, as PRIVATE_KEY cuts it: past its END line, or, with
+ *  none in reach, past its body's lines, or its header alone; -1 with no key's header there. key-refusal.ts reads it so
+ *  that no piece of an answer ends inside a block. Whether any "-----" stands within KEY_BODY_MAX of the header is read
+ *  back from there first (the header's own closing dashes stop that read), so a header with none after it reads its
+ *  body's lines alone. */
 export function privateKeyEnd(text: string, at: number): number {
   if (!text.startsWith("-----BEGIN", at)) return -1;
   const header = armorEnd(text, at, 10);
@@ -451,7 +452,8 @@ export function privateKeyEnd(text: string, at: number): number {
   const reach = Math.min(text.length, header + KEY_BODY_MAX);
   const last = text.lastIndexOf("-----", reach);
   scanned.chars += reach - Math.max(last, header - 5);
-  return last < header ? -1 : keyEndLine(text, header);
+  const whole = last < header ? -1 : keyEndLine(text, header);
+  return whole >= 0 ? whole : Math.max(header, keyBodyLines(text, header));
 }
 
 /** A JWT: three base64url parts, the first two JSON objects ("eyJ"), each 8 characters or more after it. It starts at
