@@ -302,6 +302,10 @@ export interface ProviderPolicy {
    *  whether the request is the turn's answer request (`answers`) or a side call beside it. `planLimit`: it is a limit of
    *  the person's plan the request was made on, and what the provider said of it (ModelProxyOptions.planRefused). */
   finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string; planLimit?: PlanLimit } | undefined;
+  /** The event a stream's client is sent in place of the provider's own error event, once the answer began and the host has
+   *  words for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
+   *  on. Absent: such an event reaches the client as it came. */
+  finalEvent?(final: { message: string; code: string }): string;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
    *  with its error's type on a 400 that gave one; 502 where it gave none, or one that broke off), for a client that would
    *  ask that request again and again where it can go on without it. Only the client's answer: the log and the booking read
@@ -1040,8 +1044,9 @@ export interface ModelProxyOptions {
   credentialRefused?: (credential: string, refusal: { readonly again: boolean }) => string | void | Promise<string | void>;
   /** The credential is a person's plan, and the provider refused a request on it for the plan or the model (PlanRefusal),
    *  not for the credential: the words the turn ends in (`onFinal`) and the request's client is answered, in place of the
-   *  policy's or the provider's. A limit reached after the answer began, as its stream's error, is told too. Undefined:
-   *  the refusal goes as it would without this. */
+   *  policy's or the provider's. A limit reached after the answer began, as its stream's error, is told too, and the client
+   *  is sent the policy's `finalEvent` in place of that event and of whatever follows it. Undefined: the refusal goes as it
+   *  would without this. */
   planRefused?: (refusal: PlanRefusal) => string | undefined;
   /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
    *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
@@ -1488,6 +1493,67 @@ export function openRouterGenerationOf(text: string): string | undefined {
 
 /** A provider's error inside a stream it began with a 200: its words, and whether it is a rate limit. */
 export type StreamError = { words: string; rateLimit: boolean };
+
+/** An event's end: its last line's and the blank line's. A CR may be the first half of a CRLF, never a line end beside it. */
+const EVENT_END = String.raw`(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r)`;
+/** Passes a stream's text on as it came, byte for byte, an event at a time: `instead` reads each event's data before
+ *  anything of it is passed, and what it answers is passed in the event's place and nothing after it. An event past
+ *  EVENT_MAX_CHARS is not read: it passes where its data's type, which comes first, is no error's; else nothing more is
+ *  passed, so its client has an answer cut short and never the event. `end`: what the answer ended on with no blank line.
+ *  A stream that breaks off is never ended, and what was held of its last event never passed. */
+function eventGate(instead: (data: string) => string | undefined): { push(text: string): string; end(): string } {
+  const ends = new RegExp(EVENT_END, "g");
+  /** What came of the event still coming, and how much of it was looked through for its end. */
+  let held = "";
+  let looked = 0;
+  /** The event coming passes unread (it is long, and no error), or nothing more passes at all. */
+  let mode: "read" | "passing" | "over" = "read";
+  const dataOf = (event: string): string => event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+  const judged = (event: string): string => {
+    if (mode === "passing") {
+      mode = "read";
+      return event;
+    }
+    const other = event.includes("error") ? instead(dataOf(event)) : undefined;
+    if (other !== undefined) mode = "over";
+    return other ?? event;
+  };
+  return {
+    push(text) {
+      if (mode === "over") return "";
+      held += text;
+      let out = "";
+      let from = 0;
+      ends.lastIndex = Math.max(0, looked - 3);
+      for (let end = ends.exec(held); end; end = ends.exec(held)) {
+        out += judged(held.slice(from, ends.lastIndex));
+        from = ends.lastIndex;
+        if ((mode as string) === "over") {
+          held = "";
+          return out;
+        }
+      }
+      held = held.slice(from);
+      if (mode === "read" && held.length > EVENT_MAX_CHARS) {
+        const type = TYPE_FIRST.exec(dataOf(held.slice(0, 4096)))?.[1];
+        mode = type === undefined || ERROR_TYPES.has(type) ? "over" : "passing";
+      }
+      if (mode === "over") held = "";
+      if (mode === "passing") {
+        // Its last characters are kept: they may begin the event's end.
+        out += held.slice(0, -3);
+        held = held.slice(-3);
+      }
+      looked = held.length;
+      return out;
+    },
+    end() {
+      const rest = held;
+      held = "";
+      return mode === "over" || rest === "" ? "" : judged(rest);
+    },
+  };
+}
 
 /** A provider's error answer as the host is told it (ModelProxyOptions.providerError). */
 export type ProviderError = { status: number; words: string; type?: string };
@@ -3104,25 +3170,28 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** The host's words for the plan's limit this request met after its answer began: its booking keeps them in place of
      *  the provider's own, which may name the person or their account. */
     let planSaid: string | undefined;
-    /** Ends the turn on a plan's limit the provider met after its answer began (`event`, the stream's error): before the
-     *  client has the event, which it would ask again on, and until the harness opens its next turn no other is sent. */
-    const tellPlanLimit = (event: string): void => {
-      if (!options.planRefused || !policy.finalError || route.free) return;
+    /** The event the client is sent in place of the one with this `data`, where that is a plan's limit the provider met
+     *  after its answer began: the turn ends on it before the client has it, and until the harness opens its next turn no
+     *  other request is sent. Nothing of the provider's own event is passed on. */
+    const planEnd = (data: string): string | undefined => {
       let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
       try {
-        const data = JSON.parse(event.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5)).join("\n")) as { error?: unknown; response?: { error?: unknown } | null };
+        const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
+        const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
         // The status such an error has where no answer began.
-        final = policy.finalError(429, JSON.stringify({ error: data.response?.error ?? data.error ?? data }), { answering });
+        final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
       } catch {
-        return;
+        return undefined;
       }
       const words = final?.planLimit && planWords({ why: "plan_limit", limit: final.planLimit });
-      if (!final || words === undefined) return;
+      if (!final || words === undefined) return undefined;
       planSaid = words;
-      if (stopTold !== undefined) return;
-      say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
-      stopTold = "stopped at a limit of the plan it runs on";
-      tellFinal(words, final.code);
+      if (stopTold === undefined) {
+        say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
+        stopTold = "stopped at a limit of the plan it runs on";
+        tellFinal(words, final.code);
+      }
+      return policy.finalEvent!({ message: words, code: final.code });
     };
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
      *  reads the answer's end, so the two never disagree on an event, and whether this proxy had aborted then. And when its
@@ -3134,7 +3203,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const phase = finish.phase;
       if (phase.kind === "reading" && phase.read.firstError === undefined && event.text.includes("error") && streamErrorOf(event.text) !== undefined) {
         move({ kind: "stream-error", aborted: controller.signal.aborted });
-        tellPlanLimit(event.text);
       }
       if (event.data.length > 1) tellStops([...event.text.split("\n").filter((each) => !each.startsWith("data:")), `data: ${event.data.join(" ")}`].join("\n"));
     };
@@ -3298,6 +3366,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       );
       const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
       const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
+      // A stream on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
+      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd) : undefined;
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
@@ -3325,7 +3395,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           downstream.holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
-          const passed = rewritten ? rewritten.push(text) : text;
+          const allowed = gate ? gate.push(text) : text;
+          const passed = rewritten ? rewritten.push(allowed) : allowed;
           watched(passed);
           // The provider's content-filter stop, and its cut at the output limit, read before the client has the piece that
           // carries it: the harness ends the turn before its client acts on the stop (asks for the answer again, or ends
@@ -3380,13 +3451,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // The usage is at the start, the end, or both: keep those, not the whole answer.
           length += text.length;
           // What the provider wrote is what it bills, whatever the client was given in its place.
-          sentOf.push(rewritten ? text : out);
+          sentOf.push(rewritten || gate ? text : out);
           if (head.length < USAGE_WINDOW) head += text.slice(0, USAGE_WINDOW - head.length);
           tail += text;
           if (tail.length > 2 * window) tail = tail.slice(-window);
         }
         if (downstream.stalled) throw controller.signal.reason;
         downstream.holdStall();
+        const last = gate?.end() ?? "";
+        if (last !== "") {
+          const passed = rewritten ? rewritten.push(last) : last;
+          watched(passed);
+          await downstream.write(relay.push(passed));
+        }
         const unended = policy.rewritesUnended ? rewritten?.end() : undefined;
         if (unended) {
           watched(unended);
@@ -3396,7 +3473,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const rest = relay.end();
         writeHead();
         await downstream.write(rest);
-        if (!rewritten) sentOf.push(rest);
+        if (!rewritten && !gate) sentOf.push(rest);
       }
       downstream.stopKeepAlive();
       writeHead();

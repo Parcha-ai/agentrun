@@ -611,6 +611,12 @@ export { ANSWER_TOKENS_LEAST, REASONING_TOKENS_ALLOWED, addResponsesNote, limitR
  *  Codex itself reads as the plan's limit (`usage_limit_reached`). */
 const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "usage_limit_reached", "subscription_sharing_usage_limit_exceeded"]);
 
+/** The end of an answer's stream in the host's words, in place of the provider's own error (ProviderPolicy.finalEvent), with
+ *  the run's code as its type. `invalid_prompt`: a code Codex ends its turn on in the error's message as it is
+ *  (codex-api sse/responses_error.rs); on one it does not know, it asks again. */
+const failedEvent = ({ message, code }: { message: string; code: string }): string =>
+  `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { object: "response", status: "failed", error: { type: code, code: "invalid_prompt", message } } })}\n\n`;
+
 /** A ChatGPT plan's 429 past its limit (PLAN_LIMIT_ERRORS, as the error's `code` or `type`): final, in PLAN_LIMIT_WORDS.
  *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). `planLimit`:
  *  the limit, by OpenAI's code for it, and when it resets only where the error says so (`resets_at`, Unix seconds): the
@@ -698,7 +704,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     // Codex sends a call's arguments back as the model sent them. A script (its exec) is plain text: never counted.
     brokenCalls: (body) => responsesBrokenRow(body),
     taskOf: turnOf,
-    ...(plan ? { finalError: planLimitOf } : {}),
+    ...(plan ? { finalError: planLimitOf, finalEvent: failedEvent } : {}),
     filtered,
     cut,
     ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => childThread(context) } : {}),

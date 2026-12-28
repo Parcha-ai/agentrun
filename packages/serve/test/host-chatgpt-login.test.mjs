@@ -30,8 +30,8 @@ const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
 /** OpenAI's Responses API, in this process. Each request is kept: which of the host's tokens it came with (`token`: "a",
  *  "b", or the bearer's own text when it is neither), its path and its body. One with a token of `refuses` is a 401; any
  *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
- *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins and then fails with
- *  that error, as a limit met mid-answer does. Every answer begins with reasoning sealed for who paid for it (the login, or
+ *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins (`says`: with that
+ *  text) and then fails with that error, as a limit met mid-answer does, in `response.failed` or a `bare` error event. Every answer begins with reasoning sealed for who paid for it (the login, or
  *  each key), and a request that carries another's is refused as OpenAI refuses it, taking no reply. It is a model gateway
  *  too, for a run on a key: `GET /v1/models` lists its models, and is not kept. */
 async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
@@ -55,7 +55,7 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
     if (reply.status) return void res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.detail ? { detail: reply.detail } : { error: reply.error }));
     const id = `${answered}`;
     if (reply.breaks) {
-      const events = [{ type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } }, { type: "response.failed", response: { id: `resp_${id}`, status: "failed", output: [], error: reply.breaks } }];
+      const events = [{ type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } }, ...(reply.says ? [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: `msg_${id}`, delta: reply.says }] : []), reply.bare ? { type: "error", error: reply.breaks } : { type: "response.failed", response: { id: `resp_${id}`, status: "failed", output: [], error: reply.breaks } }];
       return void res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
     }
     const item = reply.call
@@ -299,7 +299,8 @@ const RESETS = Math.floor(Date.now() / 1000) + 7_200;
 for (const [why, reply, limit, code = "model_login_plan_limit"] of [
   ["a limit of the plan with its reset time", { status: 429, error: { type: "usage_limit_reached", code: "usage_limit_exceeded", message: RAW, plan_type: "plus", resets_at: RESETS } }, { limit: "usage_limit_exceeded", status: "rejected", resets_at: new Date(RESETS * 1000).toISOString() }],
   ["a limit of the plan with no reset time", { status: 429, error: { type: "insufficient_quota", code: "subscription_sharing_usage_limit_exceeded", message: RAW } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
-  ["a limit of the plan after its answer began", { breaks: { code: "subscription_sharing_usage_limit_exceeded", message: RAW } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
+  ["a limit of the plan in a bare error event after its answer began", { says: "Six times seven", bare: true, breaks: { type: "usage_limit_reached", code: "usage_limit_exceeded", message: RAW, resets_at: RESETS } }, { limit: "usage_limit_exceeded", status: "rejected", resets_at: new Date(RESETS * 1000).toISOString() }],
+  ["a limit of the plan after its answer began", { says: "Six times seven", breaks: { code: "subscription_sharing_usage_limit_exceeded", message: RAW } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
   ["a request the plan may not make (403)", { status: 403, detail: RAW }, undefined, "model_login_forbidden"],
   ["an account whose plan may not be used here", { status: 403, error: { type: "invalid_request_error", code: "subscription_sharing_user_not_eligible", message: RAW } }, undefined, "model_login_forbidden"],
   ["a model outside the plan (400)", { status: 400, error: { type: "invalid_request_error", code: "subscription_sharing_unsupported_capability", param: "model", message: RAW } }, undefined, "model_login_model_unavailable"],

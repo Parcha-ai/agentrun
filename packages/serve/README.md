@@ -7373,7 +7373,9 @@ The server, the store's relay and the runner carry ciphertext alone.
      `model_login_token_refused`; a host that refuses or doesn't answer ends it with that item 5 code.
    - **Refusals.** The three codes of item 5 that are not about the token read OpenAI's answer: a used-up plan is
      `model_login_plan_limit`, HTTP 403 (an account whose plan can't be used here, for one) is `model_login_forbidden`, and
-     a 400 or 404 that refuses the model is `model_login_model_unavailable`. OpenAI's own words are not kept. A limit reached after the answer began to stream counts too. `pending.plan_limit`
+     a 400 or 404 that refuses the model is `model_login_model_unavailable`. OpenAI's own words are not kept. A limit
+     reached after the answer began to stream counts too: Codex is sent this server's words in place of OpenAI's error
+     event, which may name the person, and keeps what was said before it. `pending.plan_limit`
      has `resets_at` only when OpenAI's answer gives the time. The run's own `plan_limit` is written by such a refusal
      alone, as OpenAI's other answers don't say where the plan stands: it stays after a later turn that went well.
    - **To a model key and back.** The move of item 8 takes the run to OpenAI's model of the same id

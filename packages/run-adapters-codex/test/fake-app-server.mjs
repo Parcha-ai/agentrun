@@ -58,7 +58,9 @@
  * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
  * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
- * Codex 0.164's is ("Incomplete response returned, reason: ...").
+ * Codex 0.164's is ("Incomplete response returned, reason: ..."), and one that
+ * ends `response.failed` ends the turn on a code Codex 0.180 never retries
+ * (`invalid_prompt`), in the error's words, and is retried on any other.
  *
  * For the sandbox tier's tests (docs/workspaces.md §11.4 A6) it also plays
  * the parts of Codex the harness relies on there:
@@ -296,6 +298,7 @@ async function modelTurn(turnId) {
     const execs = [];
     let completed = false;
     let incomplete;
+    let failed;
     // The answer's text, told as it comes (Codex's item/agentMessage/delta), its item started at the first piece.
     // The provider's own id for it, as Codex keeps it, or one of the stand-in's (`FAKE_CODEX_WORDS=own`).
     let itemId = `msg_${randomUUID().slice(0, 8)}`;
@@ -327,14 +330,19 @@ async function modelTurn(turnId) {
         else if (event.type === 'response.completed') {
           completed = true;
           break read;
+        } else if (event.type === 'response.failed') {
+          const { code, message } = event.response?.error ?? {};
+          if (code === 'invalid_prompt') throw new Error(message ?? 'Invalid request.');
+          failed = message ?? 'response.failed event received';
+          break read;
         } else if (event.type === 'response.incomplete') incomplete = event.response?.incomplete_details?.reason ?? 'unknown';
       }
     }
-    if (incomplete) {
+    if (incomplete || failed !== undefined) {
       // As Codex 0.164 does: an incomplete response is a stream error ("Incomplete response returned, reason: ..."), retried
       // after a backoff up to its stream retries; a turn/interrupt meanwhile ends the turn there, interrupted. The answer's
       // item never completes: no line of it is written.
-      const message = `Incomplete response returned, reason: ${incomplete}`;
+      const message = failed ?? `Incomplete response returned, reason: ${incomplete}`;
       if (retries >= STREAM_RETRIES) throw new Error(message);
       retries++;
       notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: true });

@@ -18,7 +18,7 @@
 // `model_access_moves`, each move and the login it left. The model stays the same through every move.
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { Revision } from "./agent-rows.js";
-import { HOST_LOGIN, hostLoginModel, type ModelAccess, keptModelAccessOf, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { HOST_LOGIN, HOST_LOGIN_HARNESSES, hostLoginModel, type ModelAccess, keptModelAccessOf, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessBody, modelAccessOf } from "./model-access.js";
 import { gatewayRefusesKey } from "./model-gateway.js";
 import { MODEL_PROVIDER, NoModelHere } from "./model.js";
 import { HarnessUnavailable, providerFor } from "./provider.js";
@@ -134,8 +134,8 @@ export async function keyMoveOf(
   // Its computer is checked in the region of the disk the run is on, whatever disk its agent has by now.
   const disk = launch.archilDisk;
   await deps.runnable(asRun, launch.place, { capped: launch.maxCostUsd !== undefined, carried: keys, agent: entry.agent.id, ...(disk ? { namedDisk: disk.diskId } : {}), ...(disk?.region ? { diskRegion: disk.region } : {}) });
-  const [wire, harness] = provider === "chatgpt" ? (["openai-responses", "codex"] as const) : (["anthropic-messages", "claude-agent"] as const);
-  const sentAs = providerFor(wire, withRunModelKey(env, { origin: runModelOrigin(env)!, key: () => key }), target.model, harness).modelId;
+  const wire = provider === "chatgpt" ? "openai-responses" : "anthropic-messages";
+  const sentAs = providerFor(wire, withRunModelKey(env, { origin: runModelOrigin(env)!, key: () => key }), target.model, HOST_LOGIN_HARNESSES[provider]).modelId;
   const lacks = await gatewayRefusesKey(env, key, sentAs);
   if (lacks !== undefined) throw refuse(`${lacks}.`);
   // Its tools' providers stay as its start resolved them: only the ranking the login kept off comes back.
