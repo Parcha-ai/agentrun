@@ -14,7 +14,7 @@ import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { fakeClock, firings, until } from "./trigger-support.mjs";
+import { armed, fakeClock, firings, until } from "./trigger-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
@@ -36,8 +36,9 @@ async function server(t, options = {}) {
   // A run's wake is set by its runner, on the machine's clock: time goes on from there, however long the run took to start,
   // and only once the timer is armed, since a look under way would miss it.
   const on = async (seconds) => {
-    await until(() => clock.timer !== null, 30_000, "the timer is armed");
-    clock.to(new Date(Math.max(clock.now(), Date.now()) + seconds * 1000).toISOString());
+    const at = Math.max(clock.now(), Date.now()) + seconds * 1000;
+    await armed(clock, at, 30_000);
+    clock.to(new Date(at).toISOString());
   };
   return { api, store, clock, on };
 }
