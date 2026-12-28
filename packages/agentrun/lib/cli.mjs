@@ -765,14 +765,11 @@ const parse = (argv, options, command) => {
   }
 };
 
-const quotedWords = (args) => args.map((word) => JSON.stringify(word)).join(" ");
-const extraWords = (args) => args.length ? ` Unexpected: ${quotedWords(args)}.` : "";
-
+/** Too many or too few words after a command. It says how many, never which: a word too many can be a token (an unquoted
+ *  header's, or one meant for stdin), and stderr is kept in logs. */
 function argumentError(entry, args, help) {
   const count = entry.pathParams.length;
-  // A misplaced login argument may be the token intended for stdin.
-  const extra = entry.command[0] === "login" ? "" : extraWords(args.slice(count));
-  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.${extra}`);
+  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
 }
 
 const checkHeader = (name, value) => {
@@ -783,7 +780,7 @@ async function api(argv, env, io) {
   const { values, positionals } = parse(argv, { ...GLOBAL, body: { type: "string" }, header: { type: "string", multiple: true } }, ["api"]);
   const [, method, path] = positionals;
   if (values.help || method === undefined) return io.stdout.write(`Usage: agentrun api METHOD PATH [${BODY}] [--header 'NAME: VALUE']...\n\nAny route of the server; PATH is under the base URL (/agents, /runs/RUN_ID).\n`), values.help ? 0 : 2;
-  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError(`Usage: agentrun api METHOD PATH [--body JSON|@FILE|-]; PATH starts with /${extraWords(positionals.slice(3))}`);
+  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError(`Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word`);
   // fetch resolves `.` and `..` (and their encoded forms) against the base URL's own path, which may be longer than /v2.
   const segments = path.split(/[?#]/)[0].split("/").slice(1).map((segment) => segment.replace(/%2e/gi, "."));
   if (segments.some((segment, i) => segment === "." || segment === ".." || (segment === "" && i < segments.length - 1))) throw usageError("agentrun api: PATH may not hold a . or .. segment or an empty one (//).");
@@ -1245,7 +1242,7 @@ async function local(entry, argv, env, io) {
   // An entry that passes its arguments to a program of its own (`codex resume`, `codex -- ARGS`) takes any number.
   if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) {
     if (["claude", "pi", "grok", "muse"].includes(entry.command[0])) {
-      throw usageError(`${usageOf(entry)}: unexpected ${quotedWords(args)}. For a first message, use --task "...".`);
+      throw usageError(`${usageOf(entry)} takes no arguments. For a first message, use --task "...".`);
     }
     throw argumentError(entry, args, helpOf(entry, entry.help));
   }

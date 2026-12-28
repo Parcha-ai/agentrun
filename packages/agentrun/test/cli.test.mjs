@@ -85,9 +85,11 @@ for (const [args, expected, helpArgs] of [
   [["api", "--he"], "agentrun api has no flag --he. agentrun api --help lists its flags."],
   ...["claude", "pi", "grok", "muse"].map((name) => [
     [name, "hello"],
-    `agentrun ${name}: unexpected "hello". For a first message, use --task "...".`,
+    `agentrun ${name} takes no arguments. For a first message, use --task "...".`,
   ]),
-  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2. Unexpected: "two".', ["runs", "get"]],
+  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2.', ["runs", "get"]],
+  // An unquoted header: its value arrives as words of its own, and none of them is said again.
+  [["api", "GET", "/runs", "--header", "X-Sample:", "first", "second"], "Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word"],
   [["login", "sample"], "agentrun login takes no arguments, given 1.", ["login"]],
   [["login", "--share", "https://example.test", "--", "first", "second"], "agentrun login takes no arguments, given 2.", ["login"]],
 ]) {
