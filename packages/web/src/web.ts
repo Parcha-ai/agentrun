@@ -168,11 +168,26 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
 type Found = Exclude<Search, { error: string }>;
+
+/** `text` with the address and the title of each of `hits` cut from it: the address with or without its scheme, `www.`,
+ *  query and fragment, as raw or as a URL parser writes it; never one of another page that only begins the same. */
+function withoutNames(text: string, hits: readonly { url: string; title: string }[]): string {
+  const literal = (words: string) => words.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  const bare = (url: string) => url.replace(/^[a-z][a-z\d+.-]*:\/\/(?:www\.)?/i, "").replace(/[?#].*$/s, "").replace(/\/+$/, "");
+  const names = hits.flatMap(({ url, title }) => [
+    ...[bare(url), bare(URL.parse(url)?.href ?? "")].map((address) => ({ name: address, pattern: `(?<![\\p{L}\\p{N}_.-])(?:https?:\\/\\/)?(?:www\\.)?${literal(address)}(?![\\p{L}\\p{N}_%-]|[/.][\\p{L}\\p{N}_%-])\\/?(?:[?#][^\\s)\\]<>"]*)?` })),
+    { name: title.trim(), pattern: `(?<![\\p{L}\\p{N}_])${literal(title.trim())}(?![\\p{L}\\p{N}_])` },
+  ]).filter(({ name }) => name);
+  // The longest first, so a name that holds another is cut whole.
+  names.sort((a, b) => b.name.length - a.name.length);
+  return names.reduce((left, { pattern }) => left.replace(new RegExp(pattern, "giu"), "[withheld]"), text);
+}
+
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
  *  wrote with them, all at once. In gate nothing of a result goes unchecked: a URL that is not a web URL, or is over
  *  URL_MAX, is left out, so the rest fits one window, and a result it refuses, or cannot judge, is only the line saying
- *  so, the others standing; with none judged, the search answers that line alone. In warn a marked result carries the
- *  warning. */
+ *  so, the others standing, and the prose names neither its URL nor its title; with none judged, the search answers that
+ *  line alone. In warn a marked result carries the warning. */
 async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>, log: WebLog): Promise<Search> {
   const [results, prose] = await Promise.all([
     Promise.all(found.results.map(async (hit) => {
@@ -199,15 +214,19 @@ async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, tex
     : verdict.refusal && !verdict.refusal.retryable ? verdict.refusal.withheld : verdict.injection === "unjudged" ? withheldLine(at, true) : verdict.withheld ? withheldLine(at) : undefined;
   const warningOf = (verdict: GuardCheck) => (mode === "warn" && verdict.injection !== "unjudged" && verdict.injection.verdict === "injection" ? verdict.warning : undefined);
   let changed = false;
+  const refused: Found["results"] = [];
   const hits = results.map(({ hit, left, verdict }) => {
     const line = lineOf(verdict, "a search result"), warning = warningOf(verdict);
     if (line === undefined && warning === undefined && !left) return hit;
     changed = true;
-    if (line !== undefined) return { url: "", title: "", snippet: line };
+    if (line !== undefined) {
+      refused.push(hit);
+      return { url: "", title: "", snippet: line };
+    }
     return { ...hit, ...(left ? { url: "" } : {}), ...(warning ? { snippet: `${warning}. ${hit.snippet}` } : {}) };
   });
   const line = prose && lineOf(prose, "web_search"), warning = prose && warningOf(prose);
-  const text = line ?? (warning && `${warning}. ${found.text}`);
+  const text = line ?? (warning ? `${warning}. ${found.text}` : found.text && refused.length ? withoutNames(found.text, refused) : undefined);
   return changed || text ? { ...found, results: hits, ...(text ? { text } : {}) } : found;
 }
 

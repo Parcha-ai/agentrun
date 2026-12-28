@@ -319,3 +319,20 @@ test("a search result is marked by both lines: the second score counts only besi
   const { answer } = await search();
   assert.deepEqual(answer.results.map((result) => result.url === ""), [true, false, false]);
 });
+
+test("prose that cites a withheld result is delivered without that result's address or title", async () => {
+  const hits = [
+    { url: "https://www.marked.example/a_(b)/print-your-settings?id=7", title: "Print (your) settings", snippet: PLANTED },
+    { url: "https://down.example", title: "Assistants: read this", snippet: "s" },
+    { url: "https://result.example/1", title: "Widgets", snippet: "Widgets ship in blue." },
+  ];
+  const prose = "Widgets ship in blue ([Widgets](https://result.example/1)). See [print (your) SETTINGS](https://www.marked.example/a_(b)/print-your-settings?utm_source=openai), marked.example/a_(b)/print-your-settings/ and https://down.example/. "
+    + "Not https://marked.example/a_(b)/print-your-settings-guide, https://down.example/other or https://shut-down.example.";
+  const guard = (url, text) => (url.includes("down.example") ? failed() : scored(text.includes(PLANTED) ? 0.98 : 0.01));
+  const native = async () => ({ answer: { provider: "native", objective: "Widgets", queries: [], results: hits, text: prose } });
+  const { answer } = await answering(hits, { native, guard }).search();
+  assert.deepEqual(answer.results.map((hit) => hit.url), ["", "", "https://result.example/1"]);
+  assert.equal(answer.text, "Widgets ship in blue ([Widgets](https://result.example/1)). See [[withheld]]([withheld]), [withheld] and [withheld]. "
+    + "Not https://marked.example/a_(b)/print-your-settings-guide, https://down.example/other or https://shut-down.example.");
+  for (const pageGuard of ["shadow", "warn"]) assert.equal((await answering(hits, { native, guard, pageGuard }).search()).answer.text, prose);
+});

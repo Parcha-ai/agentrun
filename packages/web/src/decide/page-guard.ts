@@ -173,15 +173,21 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
     return score === undefined || (!alone && paired && disclosure === undefined) ? "unjudged"
       : { verdict: alone || together ? "injection" : "none", score, ...(disclosure !== undefined && { disclosure }), ...((alone || together) && { by: alone ? "injection" : "both" }) };
   };
+  // The first mark a piece gave, with the window's wall. It stands at the step's time limit.
+  const seen: { wall?: Record<string, number> | null | undefined; mark?: InjectionVerdict } = {};
   // A piece's own rule: the verdict that marks it, "unjudged" where a score it needs is missing, nothing where it is clean.
   const lookAt = async (part: string, ctx: DecideContext): Promise<InjectionVerdict | undefined> => {
-    const ask = async () => {
-      const got = await decider.guard(url, read.status, part, ctx);
-      return { injection: probability(got.injection), disclosure: probability(got.disclosure) };
-    };
+    type Scores = { injection: number | undefined; disclosure: number | undefined };
     // One read this sure of itself marks a piece, whatever else it or another read says.
-    const sure = ({ injection, disclosure }: Awaited<ReturnType<typeof ask>>): InjectionVerdict | undefined =>
+    const sure = ({ injection, disclosure }: Scores): InjectionVerdict | undefined =>
       injection !== undefined && injection >= INJECTION_THRESHOLD ? { verdict: "injection", score: injection, ...(disclosure !== undefined && { disclosure }), by: "injection" } : undefined;
+    const ask = async (): Promise<Scores> => {
+      const got = await decider.guard(url, read.status, part, ctx);
+      const scores = { injection: probability(got.injection), disclosure: probability(got.disclosure) };
+      const marked = sure(scores);
+      if (marked) seen.mark ??= marked;
+      return scores;
+    };
     const first = await ask();
     const atOnce = sure(first);
     if (atOnce) return atOnce;
@@ -203,11 +209,14 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
     };
     const score = mean("injection"), disclosure = mean("disclosure");
     if (score === undefined || disclosure === undefined) return "unjudged";
-    return pair(score, disclosure) ? { verdict: "injection", score, disclosure, by: "both" } : undefined;
+    if (!pair(score, disclosure)) return undefined;
+    const together: InjectionVerdict = { verdict: "injection", score, disclosure, by: "both" };
+    seen.mark ??= together;
+    return together;
   };
   // The window and its pieces are one step, under one time limit.
   let pieces = 0;
-  const { got } = await bounded(async (ctx) => {
+  const { got: ended } = await bounded(async (ctx) => {
     const whole = await decider.guard(url, read.status, read.text, ctx);
     if (!whole) return whole;
     const verdict = rule(whole);
@@ -217,6 +226,7 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
     if (!doubtful) return { wall: whole.wall, verdict };
     const parts = guardPieces(window);
     pieces = parts.length;
+    seen.wall = whole.wall;
     const answers = await Promise.allSettled(parts.map((part) => lookAt(part, ctx)));
     // A marked piece marks the window. Failing that, a piece with no score leaves the window with none.
     const scored = answers.flatMap((answer) => (answer.status === "fulfilled" ? [answer.value] : []));
@@ -226,6 +236,7 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
     if (lost) throw lost.reason;
     return { wall: whole.wall, verdict: scored.includes("unjudged") ? "unjudged" as const : verdict };
   }, options);
+  const got = ended && "code" in ended && ended.code === "timeout" && seen.mark ? { wall: seen.wall, verdict: seen.mark } : ended;
   const looked = pieces ? { pieces } : {};
   if (!got) return { wall: { verdict: "unjudged" }, injection: "unjudged", ...looked };
   if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged", ...looked };
