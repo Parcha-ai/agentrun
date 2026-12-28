@@ -50,11 +50,18 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
   turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
   attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it.
+- **Stopping a background command.** `x` on a command in the terminal's list (`/bashes`) is a `stop_task` with the run's
+  own number for it, taken through the door's `stopTask`: whoever may stop the turn may, and a person who may not attach
+  cannot. It ends that one command as the run's end ends each (TERM, then KILL 3 s later), and a turn in flight goes on.
+  The model is told once: `stopped by the person at the terminal`, or, when the command ended by itself first (or ended
+  with a code of its own after the signal), that end, and the terminal reads that it had ended already. A sub-agent in
+  the same list, and any id the run has no command under, is refused in one sentence. With a door that has no
+  `stopTask`, the terminal is told to ask the agent.
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
   next answer. With a `detail` (`/memory`) it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
-  other control request is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
+  other control request but `interrupt` and `stop_task` is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
   on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
   exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
@@ -92,8 +99,8 @@ as a first one is, and it does not open a run that has ended.
   client wait at once, and an ack still waiting is refused again.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
-  keep theirs. The hub answers `interrupt`, `get_context_usage` and `list_models`, and refuses `set_model` and every
-  other control request in words for the person at the terminal.
+  keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage` and `list_models`, and refuses `set_model`
+  and every other control request in words for the person at the terminal.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to
