@@ -1151,6 +1151,36 @@ test("a person's command recorded after a stop waits for the next message's driv
   tui.close();
 });
 
+for (const [how, fails] of [['is answered by its turn\'s drive', false], ['is refused at once when the door refuses the message', true]]) test(`a request sent right behind the person's next message, still on its way through the door, ${how}`, { timeout: 60_000 }, async (t) => {
+  const { s, tui, door } = await stoppedFromTerminal(t);
+  const { submit } = door;
+  let arrive;
+  const way = new Promise((resolve) => (arrive = resolve));
+  door.submit = async (text, id) => {
+    await way;
+    if (fails) throw new Error('not queued');
+    return submit(text, id);
+  };
+  const started = tui.ask('turn/start', { input: [{ type: 'text', text: 'next' }] });
+  let listed;
+  const list = tui.ask('thread/list', {}).then((one) => (listed = one));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(listed, undefined, JSON.stringify(listed));
+  const arrived = Date.now();
+  arrive();
+  await list;
+  if (fails) {
+    assert.match((await started).error?.message ?? '', /not queued/);
+    assert.match(listed.error?.message ?? JSON.stringify(listed), STOPPED_WORDS);
+    assert.ok(Date.now() - arrived < 10_000, `refused at once, not after the 20 s link wait: ${Date.now() - arrived} ms`);
+  } else {
+    assert.equal(listed.result?.data.length, 1, JSON.stringify(listed));
+    assert.ok((await started).result?.turn?.id);
+    assert.equal((await s.session.turnEnd()).status, 'completed');
+  }
+  tui.close();
+});
+
 // Neither is a person's stop: the host recovers the turn by itself, so the terminal waits for it.
 for (const [how, cut] of [
   ['a lost runner', async (s) => {

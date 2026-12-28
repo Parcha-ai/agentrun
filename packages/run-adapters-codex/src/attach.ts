@@ -259,7 +259,8 @@ export class CodexAttachHub implements AttachPoint {
 
   /** As refuseWaiting, the clients' requests alone: the host's own wait (record) stays for the next message's drive. */
   refuseRequests(reason: string): void {
-    if (this.live) return;
+    // A client's own next message is on its way: its turn's drive answers them.
+    if (this.live || this.starts.size > 0) return;
     for (const refuse of this.asking) refuse(new Refused(INVALID_REQUEST, reason));
   }
 
@@ -465,6 +466,8 @@ export class CodexAttachHub implements AttachPoint {
           await door.submit(text, id);
         } catch (error) {
           this.starts.delete(id);
+          // What waited for its drive is asked about again.
+          if (this.asking.size > 0) this.options.wake?.();
           throw error;
         }
         took();
