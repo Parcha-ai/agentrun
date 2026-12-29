@@ -48,7 +48,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { promotionsOf, putGrade, GRADER_PROMPT, graderVerdictOf, gradeAnswers, compareAnswers, answersPair, COMPARE_UNREAD, COMPARE_CAP_HELD, COMPARE_STALE } = await import("../dist/learn/promote.js");
 const { answerJudged, answerOf, checkScoreOf, decideCheck, differentDecisionWords, notDecidedWords, unreadWords, NEVER_WORD_FOR_WORD } = await import("../dist/runner/promotion.js");
-const { graderAsk } = await import("../dist/runner/compare-end.js");
+const { compareEndOfRun, graderAsk } = await import("../dist/runner/compare-end.js");
 const { check: checkFields, READABLE_MIN } = await import("../dist/learn/field-check.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf } = await import("../dist/learn/rows.js");
@@ -556,6 +556,16 @@ test("(16) a correction the checks refused (a hidden character) was never taken:
   assert.equal(record.decided, "promote", record.reason);
   assert.deepEqual(record.check.fields.answer.by, { agent: { n: 3, workflow_right: 3, agent_right: 3 } });
   assert.equal(w.graderRequests().length, 0, "equal answers: no model asked");
+});
+
+test("a comparison whose earlier run holds where a person is asks no model, for a replay started before it was given too", async () => {
+  for (const launch of [{ replay: { of: "earlier", workflow: "flow", digest: "d" } }, { audit: { of: "earlier", workflow: "flow", digest: "d" } }]) {
+    const logs = [], asked = [];
+    const settings = { get: async (key) => (key === "run_holds_place:earlier" ? true : undefined) };
+    const step = compareEndOfRun({ input: { question: "Where?" }, ...launch }, { store: { settings }, redact: (text) => text, log: (line) => logs.push(line) });
+    assert.equal(await step({ runId: "now", outcome: "completed", grader: "fast", grade: (request) => asked.push(request) }), undefined);
+    assert.deepEqual([asked, logs], [[], []], "nothing asked, and nothing else of it read");
+  }
 });
 
 test("the grader's verdict: one JSON object, bare or the whole of one fence; anything else is none", () => {

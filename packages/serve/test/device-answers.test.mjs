@@ -68,7 +68,7 @@ test("a place finer than the question asked for is refused, and what is no place
   for (const [given, field, reason] of [
     [{ ...place, latitude: 52.5201 }, ".latitude", "not_allowed"], [{ ...place, longitude: 13.401 }, ".longitude", "not_allowed"],
     [{ ...place, latitude: 91 }, ".latitude", "wrong_type"], [{ ...place, longitude: "13" }, ".longitude", "wrong_type"], [{ ...place, accuracy_m: -1 }, ".accuracy_m", "wrong_type"],
-    [{ ...place, at: "now" }, ".at", "wrong_type"], [{ ...place, at: "2026-02-31T10:00:00Z" }, ".at", "wrong_type"], [{ ...place, at: new Date(Date.now() + 3_600_000).toISOString() }, ".at", "not_allowed"], [{ ...place, at: undefined }, ".at", "missing"], [{ ...place, name: "x" }, "", "not_allowed"],
+    [{ ...place, at: "now" }, ".at", "wrong_type"], [{ ...place, at: "2026-02-31T10:00:00Z" }, ".at", "wrong_type"], [{ ...place, at: "2020-01-01T24:00:00Z" }, ".at", "wrong_type"], [{ ...place, at: new Date(Date.now() + 3_600_000).toISOString() }, ".at", "not_allowed"], [{ ...place, at: undefined }, ".at", "missing"], [{ ...place, name: "x" }, "", "not_allowed"],
     [{ place: "here" }, "", "not_allowed"], [{}, ".latitude", "missing"], [{ ...place, at: "x".repeat(5000) }, "", "too_long"],
   ]) refused(await run.post([{ question: 0, given }]), `answers[0].given${field}`, reason);
   assert.equal((await store.commands(run.id, 0)).length, 0);
@@ -89,11 +89,15 @@ test("given is refused where the question wants nothing, and beside a pick", { t
 });
 
 test("off, the tool, the questions, an answer and the document are as without it", { timeout: 120_000 }, async t => {
-  const { api, ask } = await setup(t, { faux });
+  const { api, ask, store } = await setup(t, { faux });
   assert.ok(!("device_answers" in (await api("GET", "/capabilities")).body.features));
   const run = await ask({ ...where, exact: true });
   assert.deepEqual(run.pending.questions, [{ question: where.question, multiSelect: false }]);
   refused(await run.post([{ question: 0, given: place }]), "answers[0].given", "not_allowed");
+  // Its team was given one while it was on: the run says so, though its own launch knows no such kind.
+  assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
+  await store.settings.put(`run_holds_place:${run.id}`, true);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, "location");
   assert.equal(askPerson.parameters, askParameters);
   assert.ok(!JSON.stringify(askPerson.parameters).includes("wants"));
   assert.deepEqual(questionsOf({ questions: [where] }), [{ question: where.question, multiSelect: false }]);

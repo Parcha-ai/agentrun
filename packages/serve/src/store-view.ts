@@ -5,7 +5,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
-import { holdsPlace } from "./given-place.js";
+import { showsPlace } from "./given-place.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -1493,7 +1493,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
-    ...(launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) && (await holdsPlace(store, runId)) ? { not_exportable: "location" as const } : {}),
+    ...((await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true)) ? { not_exportable: "location" as const } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a

@@ -3,7 +3,8 @@
 // as the message that gave it goes when its run is deleted, and what the others read of it does not.
 import { holdsWhatStays } from "./device-kinds/index.js";
 import type { Store } from "./store/index.js";
-import { workerOf } from "./team-proof.js";
+import { type Labels, workerOf } from "./team-proof.js";
+import { WORKER_LABEL } from "./team.js";
 import { type Workers, workersOf } from "./team-workers.js";
 
 type Places = Workers & Pick<Store, "settings">;
@@ -37,6 +38,11 @@ export async function holdsPlace(store: Places, runId: string): Promise<boolean>
   }
   return false;
 }
+
+/** Whether run `runId`'s view says so. Asked at each read of a run, so one with no team that could not ask for a place is
+ *  told by its own mark alone. */
+export const showsPlace = async (store: Places, runId: string, labels: Labels, asks: boolean): Promise<boolean> =>
+  asks || labels?.[WORKER_LABEL] !== undefined ? holdsPlace(store, runId) : (await store.settings.get(markOf(runId))) !== undefined;
 
 /** Marks run `runId` and its whole team, and says which had no mark yet. */
 async function markPlace(store: Places, runId: string, made: string[] = []): Promise<void> {
