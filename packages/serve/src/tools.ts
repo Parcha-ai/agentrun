@@ -69,8 +69,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askParametersWith, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
-import type { DeviceKind } from "./device-answers.js";
+import { askParametersWith, type DeviceKind, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's

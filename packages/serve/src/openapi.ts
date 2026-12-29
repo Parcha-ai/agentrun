@@ -1,5 +1,5 @@
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import type { DeviceKind } from "./device-answers.js";
+import type { DeviceKind } from "./questions.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";

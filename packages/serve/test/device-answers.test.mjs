@@ -9,7 +9,7 @@ import { deviceAnswersFrom } from "../dist/device-answers.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { askParameters, questionsOf } from "../dist/questions.js";
-import { withoutGiven } from "../dist/run-export.js";
+import { runExport, withoutGiven } from "../dist/run-export.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { Uploads } from "../dist/uploads.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -17,13 +17,14 @@ import { agent, answered, call as ring, client, cookieOf, follow, runDir, serve 
 import { hookServer } from "./trigger-support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
+const reading = new URL("./fixtures/faux-given-reads.mjs", import.meta.url).pathname;
 const ON = { faux, messageFiles: true, deviceAnswers: "photo, file,scan" };
 const plan = { question: "Which plan?", wants: "file" };
 const photo = { question: "What does it look like?", wants: "photo" };
 
-async function setup(t, options = ON) {
+async function setup(t, { agentTools = ["ask_person", "read"], ...options } = ON) {
   const server = await serve(t, options);
-  await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person", "read"] })), 201);
+  await answered(server.api("POST", "/agents", agent("forms", { tools: agentTools })), 201);
   const call = async (method, path, { caller = "ana", type, body, headers } = {}) => {
     const response = await fetch(server.baseUrl + path, { method, body: type ? body : body && JSON.stringify(body), headers: { authorization: `Bearer ${server.token}`, "agentrun-caller": caller, "content-type": type ?? "application/json", ...headers } });
     return { status: response.status, body: await response.json() };
@@ -34,7 +35,9 @@ async function setup(t, options = ON) {
     return body.file.file_id;
   };
   const ask = async (...questions) => {
-    const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } }), 202)).body.run_id;
+    // Questions, or for the agent that reads what it is given: a list of them and the calls it makes then.
+    const content = Array.isArray(questions[0]) ? { questions: questions[0], calls: questions[1] } : [{ questions }];
+    const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify(content) } }), 202)).body.run_id;
     await follow(server.api, id, ["input_required", "failed"]);
     const { pending } = (await server.api("GET", `/runs/${id}`)).body;
     return { id, pending, post: (answers, more = {}) => call("POST", `/runs/${id}/messages`, { ...more, body: { answers, question_asked_at: pending.asked_at, ...more.body } }) };
@@ -184,13 +187,83 @@ test("a file's record names its sender only when told, and no answer shows them"
   assert.equal(await uploads.sentBy(reserved.file_id), "ben");
 });
 
-test("a share leaves a given file, its folder and the line that names it out", () => {
+test("the export of a run that was given a file holds neither its text, its name nor its folder, whatever the agent read it with", { timeout: 120_000 }, async t => {
+  const { api, data, ask, upload } = await setup(t, { ...ON, faux: reading, agentTools: ["ask_person", "read", "write"] });
+  // The question or the answer so long that the row a person reads ends before it names the file.
+  const long = "word ".repeat(700).trim();
+  const cases = {
+    "a short answer": [plan, {}],
+    "an answer over 2,000 characters": [plan, { text: long }],
+    "a long question with a short answer": [{ ...plan, question: long }, {}],
+  };
+  await Promise.all(Object.entries(cases).map(async ([name, [question, more]]) => {
+    const run = await ask([question], [["read", { path: "$DIR/$NAME" }], ["read", { path: "./$DIR/../../$DIR/$NAME" }], ["write", { path: "beside.txt", content: "beside it" }]]);
+    const file = await upload("family-plan.txt", { body: "blue-heron-41 is written in the file" });
+    const sent = await run.post([{ question: 0, given: { file }, ...more }]);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const { rows } = await follow(api, run.id, ["completed", "failed"]);
+    const own = JSON.stringify(rows);
+    assert.ok(own.includes("blue-heron-41"), `${name}: the agent read it: ${own.slice(0, 3000)}`);
+    const { status, body } = await api("GET", `/runs/${run.id}/export`);
+    assert.equal(status, 200, JSON.stringify(body));
+    const shared = JSON.stringify(body);
+    for (const word of ["blue-heron-41", "family-plan", sent.body.message_id, file]) assert.ok(!shared.includes(word), `${name}: ${word} in ${shared.slice(Math.max(0, shared.indexOf(word) - 300), shared.indexOf(word) + 200)}`);
+    // What the run did beside it is there, and so is each call that touched it, as a call.
+    assert.ok(shared.includes("beside.txt") && shared.includes("Done."), shared);
+    assert.equal(body.rows.filter(one => one.kind === "tool_result").length, rows.filter(one => one.kind === "tool_result").length);
+    assert.equal(body.rows.filter(one => one.kind === "tool_use" && one.summary.endsWith("not shared: it touched files given to this run")).length, 2, shared);
+  }));
+});
+
+test("a share without what a person gave: by the messages' folders, and by all of inputs/ where one is not known", () => {
   const text = ["The person answered the agent's questions:", 'Question 1: "Which?"', "Given: a file, number 1 in the list of files below", 'Text: "Files for this message"', "", 'Files for this message: "inputs/m1/a.txt" (1 B).'].join("\n");
   const files = ["inputs/m1/a.txt", "inputs/m10/b.txt", "out.md"].map(path => ({ path, size: 1 }));
   const plain = { kind: "user_message", text: 'Given: mine\nFiles for this message: "inputs/m10/b.txt" (1 B).' };
-  const shared = withoutGiven([{ kind: "user_message", text, answers: [{ question: 0, given: { file: "f" }, text: "Files for this message" }] }, plain, null], files);
-  assert.deepEqual(shared.files.map(one => one.path), ["inputs/m10/b.txt", "out.md"]);
-  assert.deepEqual(shared.rows[0].answers, [{ question: 0, text: "Files for this message" }]);
-  assert.equal(shared.rows[0].text, [...text.split("\n").slice(0, 2), "Given: something from their device, not shared", 'Text: "Files for this message"'].join("\n"));
-  assert.deepEqual(shared.rows.slice(1), [plain, null]);
+  const row = { kind: "user_message", text, answers: [{ question: 0, given: { file: "f" }, text: "Files for this message" }] };
+  const call = (id, input, output, more) => [{ kind: "tool_use", tool_name: "run", tool_use_id: id, tool_input: input, tool_input_preview: JSON.stringify(input), summary: "run", ...more }, { kind: "tool_result", tool_name: "run", tool_use_id: id, tool_result_preview: output, summary: "run: ok" }];
+  const share = (rows, folders, unknown = false) => {
+    const { rows: shared, files: kept, contexts } = withoutGiven({ rows, files, contexts: new Map(rows.filter(one => one?.kind === "tool_use").map(one => [one.tool_use_id, { command: "x" }])) }, rows, { folders, unknown });
+    return { rows: shared, files: kept.map(one => one.path), calls: [...contexts.keys()] };
+  };
+  const known = share([row, plain, null], ["inputs/m1"]);
+  assert.deepEqual(known.files, ["inputs/m10/b.txt", "out.md"]);
+  assert.deepEqual(known.rows[0].answers, [{ question: 0, text: "Files for this message" }]);
+  assert.equal(known.rows[0].text, [...text.split("\n").slice(0, 2), "Given: something from their device, not shared", 'Text: "Files for this message"'].join("\n"));
+  assert.deepEqual(known.rows.slice(1), [plain, null]);
+  // Its answers can't be shown, or its text ends inside the name: the folder is known all the same.
+  const { answers: _answers, ...bare } = row;
+  assert.ok(!JSON.stringify(share([bare], ["inputs/m1"]).rows).includes("inputs/"));
+  assert.ok(!JSON.stringify(share([{ ...bare, text: text.slice(0, -14) }], ["inputs/m1"]).rows).includes("inputs/"));
+  // No message says which folder: none of what was given to the run is shared.
+  assert.deepEqual([share([row], []).files, share([bare], [], true).files], [["out.md"], ["out.md"]]);
+  // Nothing given: the same rows, files and contexts.
+  assert.deepEqual(share([plain, ...call("a", { command: "cat inputs/m10/b.txt" }, "b")], []).calls, ["a"]);
+  // By the arguments, by the output, by a call it made, and where its arguments can't be read.
+  const rows = [
+    ...call("args", { command: "cd ./inputs && cat */*" }, "secret 1"), ...call("out", { command: "grep -r x ." }, "./inputs/m1/a.txt:secret 2"),
+    ...call("script", { code: "readIt()" }, "secret 3"), ...call("nested", { path: "inputs/m1/a.txt" }, "secret 4", { parent_tool_use_id: "script" }),
+    ...call("withheld", undefined, "secret 5"), ...call("long", { code: "x".repeat(130_000) }, "secret 6"), { kind: "phase", id: "approval:args:outcome", text: "secret 7", summary: "Ran: secret 7", tool_use_id: null },
+    ...call("fine", { command: "echo my-inputs/x reads inputs.json" }, "the inputs are fine"),
+  ];
+  const cut = share(rows, ["inputs/m1"]);
+  assert.ok(!/secret|m1/.test(JSON.stringify(cut.rows)), JSON.stringify(cut.rows));
+  assert.deepEqual([cut.calls, cut.rows.length, cut.rows.slice(-2)], [["fine"], rows.length, rows.slice(-2)]);
+});
+
+test("a whole export after the agent printed or searched the folder with a command holds nothing of the file", async () => {
+  const said = "Files for this message: \"inputs/m1/family-plan.txt\" (36 B).";
+  const call = (n, input, output) => [{ id: `${n}:call`, kind: "tool_use", tool_name: "bash", tool_use_id: n, summary: `bash: ${input.command}`, tool_input_preview: JSON.stringify(input) }, { id: `${n}:result`, kind: "tool_result", tool_name: "bash", tool_use_id: n, tool_status: "failed", tool_result_preview: output, summary: output }];
+  for (const [command, output] of [["cat inputs/*/*", "blue-heron-41"], ["ls -R", "inputs\nm1\nfamily-plan.txt"], ["grep -r heron .", "./inputs/m1/family-plan.txt:blue-heron-41"], ["cd inputs; cat */*", "blue-heron-41"]]) {
+    const rows = [{ id: "0", kind: "user_message", text: `Given: a file, number 1 in the list of files below\n\n${said}`, summary: "You: Given" }, ...call("a", { command }, output), ...call("b", { command: "echo beside it" }, "beside it"), { id: "9", kind: "final_answer", text: "Done.", summary: "Done." }];
+    const file = { path: "inputs/m1/family-plan.txt", size: 13, read: async () => Buffer.from("blue-heron-41") };
+    const reads = {
+      view: async () => ({ kind: "agentic", status: "completed", state: "completed", title: "Look", agent_id: "a", poll_after_ms: 0 }), withheld: async () => false, rows: async () => rows,
+      calls: async () => rows.map(one => (one.kind === "tool_use" ? { ...one, tool_input: JSON.parse(one.tool_input_preview) } : one)), graph: async () => null, files: async () => ({ files: [file], truncated: false }),
+      agentName: async () => "forms", cut: async () => ({ values: [] }), given: async () => ({ folders: ["inputs/m1"], unknown: false }),
+    };
+    const { body } = await runExport("run_given", reads, { restore: [], version: "0.0.0" });
+    assert.ok(!/heron|family|m1|inputs\//.test(body) && body.includes("echo beside it") && body.includes("Done."), `${command}: ${body}`);
+    // The same run with nothing given is as it was.
+    assert.ok((await runExport("run_given", { ...reads, given: async () => ({ folders: [], unknown: false }) }, { restore: [], version: "0.0.0" })).body.includes("family-plan"));
+  }
 });

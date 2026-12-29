@@ -1,4 +1,6 @@
-import { DEVICE_KINDS, type DeviceKind } from "./device-answers.js";
+/** What a question can want from the person's device (device-answers.ts). Kept here, where the console reads it too. */
+export const DEVICE_KINDS = ["file", "photo", "scan"] as const;
+export type DeviceKind = (typeof DEVICE_KINDS)[number];
 
 /** What a person hands over from their device (device-answers.ts): a file, by the id its upload gave. */
 export type Given = { file: string };

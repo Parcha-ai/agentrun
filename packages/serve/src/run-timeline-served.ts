@@ -12,7 +12,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
-import type { DeviceKind } from "./device-answers.js";
+import type { DeviceKind } from "./questions.js";
 import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";

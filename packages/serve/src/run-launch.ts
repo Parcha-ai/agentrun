@@ -1,5 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
-import { type DeviceKind, deviceKindsOf } from "./device-answers.js";
+import { deviceKindsOf } from "./device-answers.js";
+import type { DeviceKind } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";

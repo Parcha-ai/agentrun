@@ -7,12 +7,11 @@
 // is kept here: it answers one question of one run, for good, and only for the caller who sent its bytes.
 import { isDeepStrictEqual } from "node:util";
 import { type InputIssue, invalid } from "./errors.js";
+import { DEVICE_KINDS, type DeviceKind } from "./questions.js";
 import type { Settings } from "./store/index.js";
 import type { UploadStore } from "./uploads.js";
 
 export const DEVICE_ANSWERS_ENV = "AGENTRUN_DEVICE_ANSWERS";
-export const DEVICE_KINDS = ["file", "photo", "scan"] as const;
-export type DeviceKind = (typeof DEVICE_KINDS)[number];
 
 /** The content_type of a file each kind takes, as the upload named it. */
 const TAKES: Record<DeviceKind, RegExp> = { file: /^/, photo: /^image\//i, scan: /^(image\/|application\/pdf\b)/i };

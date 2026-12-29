@@ -25,6 +25,8 @@ import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { GIVEN } from "./question-answers.js";
 import { cutFileText } from "./run-file-cut.js";
 import { UNREAD_FILES } from "./run-manifest.js";
+import { INPUTS_DIR } from "./inputs-dir.js";
+import { CALL_RESULT_CHARS } from "./timeline/index.js";
 import { keyShaped } from "./secret-name.js";
 import { stable } from "./validate.js";
 
@@ -255,26 +257,77 @@ function rowsShared(rows: readonly unknown[]): unknown[] {
   });
 }
 
-/** `rows` and `files` without what a person gave from their device as an answer (device-answers.ts): the
- *  file, its message's whole folder and the line that names the folder's files. The row says that something was given and
- *  is not shared. What the agent said of it since is the agent's words, and stays. */
-export function withoutGiven(rows: readonly unknown[], files: readonly ExportFile[]): { rows: readonly unknown[]; files: readonly ExportFile[] } {
-  const folders = new Set<string>();
-  const kept = rows.map((row) => {
-    const { answers, text } = (row ?? {}) as { answers?: unknown; text?: unknown };
-    if (!Array.isArray(answers) || !answers.some((one) => one?.given)) return row;
-    const lines = typeof text === "string" ? text.split("\n") : [];
-    // Ours, and never a person's words: each of theirs is quoted after a start of our own (answerText).
-    const named = lines.findIndex((line) => line.startsWith("Files for this message") || line.startsWith(UNREAD_FILES));
-    const folder = named < 0 ? undefined : /"(inputs\/[^"/]+\/)/.exec(lines[named]!)?.[1];
-    if (folder) folders.add(folder);
-    return {
-      ...(row as object),
-      answers: answers.map(({ given: _given, ...one }) => one),
-      ...(typeof text === "string" ? { text: lines.filter((_, i) => i !== named).map((line) => (line.startsWith(GIVEN) ? `${GIVEN}something from their device, not shared` : line)).join("\n").trimEnd() } : {}),
-    };
+/** What a person gave to a run from their device as an answer, as the run's own messages keep it (run-export-store.ts):
+ *  the folder of each such message; `unknown`, whether one of them names none. */
+export type Given = { readonly folders: readonly string[]; readonly unknown: boolean };
+
+/** The folder of a run's given files as a path, in a call's arguments: `inputs/...`, or `inputs` as a word of its own. */
+const IN_ARGUMENTS = /(?:^|\\[nrt]|[^\w.-])inputs(?![\w.-])/i;
+/** The same in what a call printed, where the bare word is prose unless a line holds nothing else. */
+const IN_OUTPUT = /(?:^|\\[nrt]|[^\w.-])inputs[\\/]|^\s*inputs\s*$/im;
+const says = (value: unknown, what: RegExp): boolean =>
+  typeof value === "string" ? what.test(value) : value !== null && typeof value === "object" && Object.entries(value).some(([key, item]) => IN_OUTPUT.test(key) || says(item, what));
+/** The rows that are somebody's words: a person's, and the agent's own. Every other row tells of a call or of the server. */
+const WORDS = new Set(["user_message", "text_block", "thinking", "final_answer"]);
+/** What a row of a call that touched a given file keeps: where it stands, which tool it was, how it ended and what it cost. */
+const CALL_KEEPS = ["id", "timestamp", "created_at", "kind", "agent_label", "tool_name", "tool_use_id", "tool_status", "seq", "conversation_id", "round", "parent_tool_use_id", "origin", "source", "phase", "refused", "interrupted", "usage"] as const;
+const NOT_SHARED = "not shared: it touched files given to this run";
+/** A message's line that lists its files. Ours, and never a person's answer: each of those is quoted after a start of our
+ *  own (answerText). */
+const FILES_LINE = (line: string) => line.startsWith("Files for this message") || line.startsWith(UNREAD_FILES);
+
+/** What a share carries of a run where a person gave something from their device as an answer (device-answers.ts), without it:
+ *  the files of its message's folder, the line that lists them, and the arguments and output of every call that touched
+ *  the folder of given files. The row says that something was given and is not shared. What the agent wrote of it stays. */
+export function withoutGiven<T extends { rows: readonly unknown[]; files: readonly ExportFile[]; contexts: ReadonlyMap<string, CallContext> }>(shared: T, calls: readonly unknown[], given: Given): T {
+  type Row = Record<string, unknown>;
+  const isRow = (row: unknown): row is Row => row !== null && typeof row === "object" && !Array.isArray(row);
+  const gave = (row: Row) => Array.isArray(row.answers) && row.answers.some((one) => one?.given);
+  const { folders } = given;
+  // A row that says something was given, in a run whose messages name no folder for it: nothing given to the run is shared.
+  const every = given.unknown || (!folders.length && shared.rows.some((row) => isRow(row) && gave(row)));
+  if (!every && !folders.length) return shared;
+  const theirs = (path: string) => path.startsWith(`${INPUTS_DIR}/`) && (every || folders.some((folder) => path.startsWith(`${folder}/`)));
+
+  // The calls that touched the folder, by either their arguments or their output. One whose arguments can't be read did, and so did the
+  // call that made one that did: its output may hold the other's.
+  const touched = new Set<string>();
+  const parents = new Map<string, Set<string>>();
+  const touches = (row: Row) => says([row.tool_input, row.tool_input_preview], IN_ARGUMENTS) || says([row.tool_result_text, row.tool_result_preview, row.text, row.summary, row.path], IN_OUTPUT);
+  for (const row of [...calls, ...shared.rows]) {
+    if (!isRow(row) || typeof row.tool_use_id !== "string") continue;
+    const { tool_use_id: id, parent_tool_use_id: parent } = row;
+    if (typeof parent === "string") parents.set(id, (parents.get(id) ?? new Set()).add(parent));
+    if (touches(row)) touched.add(id);
+  }
+  for (const row of calls) if (isRow(row) && row.kind === "tool_use" && typeof row.tool_use_id === "string" && unread(row.tool_input)) touched.add(row.tool_use_id);
+  for (const id of touched) for (const parent of parents.get(id) ?? []) touched.add(parent);
+
+  const callOf = (row: Row) => (typeof row.tool_use_id === "string" ? row.tool_use_id : typeof row.id === "string" ? /^approval:(.+?)(?::after)?(?::outcome)?$/.exec(row.id)?.[1] : undefined);
+  const rows = shared.rows.map((row) => {
+    if (!isRow(row)) return row;
+    if (row.kind === "user_message") return messageShared(row, gave(row), folders, every);
+    if (WORDS.has(String(row.kind))) return row;
+    const call = callOf(row);
+    if (!(call !== undefined && touched.has(call)) && !touches(row)) return row;
+    const kept: Row = Object.fromEntries(Object.keys(row).filter((key) => row[key] === null).map((key) => [key, null]));
+    for (const key of CALL_KEEPS) if (key in row) kept[key] = row[key];
+    return { ...kept, summary: `${typeof row.tool_name === "string" ? row.tool_name : "A step"}: ${NOT_SHARED}`, text: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
   });
-  return { rows: kept, files: folders.size ? files.filter((one) => ![...folders].some((folder) => one.path.startsWith(folder))) : files };
+  return { ...shared, rows, files: shared.files.filter((one) => !theirs(one.path)), contexts: new Map([...shared.contexts].filter(([id]) => !touched.has(id))) };
+}
+
+/** Whether a call's arguments were withheld, or are long enough to have been cut before their end (timeline.ts inputShown). */
+const unread = (input: unknown): boolean => input === undefined || JSON.stringify(input).length >= CALL_RESULT_CHARS;
+
+/** A person's message in a share: without the line that lists its files, unless every folder it names is another message's
+ *  (a message cut short may end inside the name), and with no more than that something was given. */
+function messageShared(row: Record<string, unknown>, gave: boolean, folders: readonly string[], every: boolean): unknown {
+  const named = (line: string) => [...line.matchAll(/"(inputs\/[^"/]+)\//g)].map((one) => one[1]!);
+  const listed = (line: string) => FILES_LINE(line) && (gave || every || !named(line).length || named(line).some((folder) => folders.includes(folder)));
+  const clean = (text: unknown) => (typeof text !== "string" ? text : text.split("\n").filter((line) => !listed(line)).map((line) => (gave && line.startsWith(GIVEN) ? `${GIVEN}something from their device, not shared` : line)).join("\n").trimEnd());
+  const answers = gave ? { answers: (row.answers as Record<string, unknown>[]).map(({ given: _given, ...one }) => one) } : {};
+  return { ...row, ...answers, ...("text" in row ? { text: clean(row.text) } : {}), ...("summary" in row ? { summary: clean(row.summary) } : {}) };
 }
 
 /** The bundle of one ended run: its body (canonical JSON, byte-identical for the same run) and its sha256. Throws
@@ -570,6 +623,8 @@ export interface ExportReads {
   graph(): Promise<Readonly<Record<string, unknown>>>;
   /** Its files as listed, each readable, and whether the list was cut at its cap. */
   files(): Promise<{ files: readonly ExportFile[]; truncated: boolean }>;
+  /** What a person gave to the run from their device, as its messages keep it. */
+  given(): Promise<Given>;
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
   /** The run's cut set (run-cut.ts runCutValues). */
@@ -586,14 +641,15 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   if (view.poll_after_ms !== 0) throw new ApiError("run_not_final", `The run ${runId} has not ended: a run exports once it has.`);
   if (await reads.withheld()) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   const rows = await reads.rows();
-  const contexts = callContexts(await reads.calls());
+  const calls = await reads.calls();
+  const contexts = callContexts(calls);
   const graph = view.kind === "workflow" ? await reads.graph() : null;
   const { files, truncated } = await reads.files();
-  const shared = withoutGiven(rows, files);
+  const shared = withoutGiven({ rows, files, contexts }, calls, await reads.given());
   const name = (typeof view.agent_id === "string" ? await reads.agentName(view.agent_id) : undefined) ?? "";
   const cut = await reads.cut();
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // `make`: the server's export worker (export-pool.ts exportOffLoop); exportBundle on this thread where none is given.
   const { make = exportBundle, ...rest } = options;
-  return make({ runId, agent: { name }, view, ...shared, contexts, graph, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...rest });
+  return make({ runId, agent: { name }, view, ...shared, graph, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...rest });
 }
