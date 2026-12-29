@@ -4424,17 +4424,17 @@ class SqliteStore implements Store, LeaseStore {
     });
   }
 
-  async release(claim: Claim, { state, messagesWait, forMessage, wakeAt = null, backoffUntil = null, passOn, cut, died, fault }: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<void> {
+  async release(claim: Claim, { state, messagesWait, forMessage, wakeAt = null, backoffUntil = null, passOn, cut, died, fault }: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<readonly number[]> {
     // The end commit is the one write that makes a run final (applyRunPatch: the leftover rows refused and the run_live
     // row deleted with it). A release never does: asked to, it is refused before anything is written.
     if (isFinalRunState(state)) throw new TypeError(`a release never makes a run final (asked for ${state}): only the run's end commit does, refusing its leftover rows with it`);
-    await this.#db.transaction(async (tx) => {
+    const refused = await this.#db.transaction(async (tx): Promise<readonly number[]> => {
       // A run its end already made final was released by that end (applyRunPatch): this release is a no-op, no second
       // move of its epoch and no error, whatever its claim's lease says now. The release moves the epoch: the row is held
       // against every write under the claim (dialect lockRow "update"), so one in flight lands first.
       await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
       const final = await tx.get<{ state: RunState; runner: string | null }>("SELECT state, runner FROM runs WHERE id = ?", claim.runId);
-      if (final && isFinalRunState(final.state) && final.runner === null) return;
+      if (final && isFinalRunState(final.state) && final.runner === null) return [];
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
@@ -4443,7 +4443,7 @@ class SqliteStore implements Store, LeaseStore {
         const waiting = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", claim.runId);
         for (const { id, body } of waiting) await tx.run("UPDATE commands SET body = ? WHERE id = ?", json({ ...JSON.parse(body), wakes: false }), id);
       }
-      if (forMessage && backoffUntil === null) await waitAtPark(tx, claim.runId, this.#now(), wakesPark(tx.dialect, "(SELECT summary FROM runs WHERE runs.id = commands.run_id)"), IDLE_PAUSED_WORDS);
+      const refused = forMessage && backoffUntil === null ? await waitAtPark(tx, claim.runId, this.#now(), wakesPark(tx.dialect, "(SELECT summary FROM runs WHERE runs.id = commands.run_id)"), IDLE_PAUSED_WORDS) : [];
       // Why the claim let its run go unfinished, on its own row, in the release's transaction: the next claim reads it.
       // A death's hand-back says how the run's process died on the same row, in this same write (after the fenced move of
       // the epoch above: a claim that lost the run writes neither), so the next claim's count of deaths (Claim.deaths) is
@@ -4451,6 +4451,7 @@ class SqliteStore implements Store, LeaseStore {
       // hand-back carries one cause: a death, when given, is the cause, and a fault in a dying process's last commit only
       // its symptom.
       if (cut !== undefined) await tx.run("UPDATE run_attempts SET cut = ?, died = ?, fault = ? WHERE run_id = ? AND epoch = ? AND cut IS NULL", cut, died ?? null, died === undefined ? (fault ?? null) : null, claim.runId, claim.epoch);
+      return refused;
     }, { full: true });
     // The released claim's journal is dead (its epoch moved on): the store keeps it no longer, and refuses it from now.
     this.#journals.delete(journalKey(claim));
@@ -4458,6 +4459,7 @@ class SqliteStore implements Store, LeaseStore {
     this.#released.delete(claim.runId);
     this.#released.set(claim.runId, claim.epoch);
     if (this.#released.size > RELEASED_KEPT) this.#released.delete(this.#released.keys().next().value!);
+    return refused;
   }
 
   // The underlying commit has succeeded. A missed observation must not

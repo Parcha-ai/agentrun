@@ -190,19 +190,20 @@ async function askingRun(t, [name, specOf, close], asks) {
     };
   };
   await queue(server, "run");
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 10, resumeBackoffMs: 10 });
+  const events = [];
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 10, resumeBackoffMs: 10, onEvent: (event) => events.push(event) });
   t.after(async () => { await runner.close(); await close(); });
   const rests = (count) => until(async () => { const now = await server.runs.get("run"); return seen.claims === count && now.state === "parked" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
   const final = () => until(async () => { const now = await server.runs.get("run"); return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null ? now : undefined; }, "the run to end", 20_000);
   const view = () => viewOverStore(server, "run", VIEW_DEPS);
   await rests(1);
   const refused = async (id) => until(async () => (await commandRow(server, "run", id)).refused ?? undefined, "the refusal", 20_000);
-  return { server, clock, seen, ran, rests, final, view, refused, asked: (await view()).pending };
+  return { server, clock, seen, events, ran, rests, final, view, refused, asked: (await view()).pending };
 }
 
 for (const harness of HARNESSES) {
   test(`${harness[0]}: an answer no claim can hand over is refused after its pauses, the question still waits, and the next answer counts`, { timeout: 90_000 }, async (t) => {
-    const { server, clock, seen, rests, final, view, refused, asked } = await askingRun(t, harness, "question");
+    const { server, clock, seen, events, rests, final, view, refused, asked } = await askingRun(t, harness, "question");
     const row = await sendCommand(server, "run", steer("Oregon.", { message_id: "m-1", reopens: false }));
     for (const [i, pause] of PAUSES.entries()) {
       const ahead = left(await rests(i + 3), clock);
@@ -215,8 +216,13 @@ for (const harness of HARNESSES) {
     assert.equal(asked.kind, "question");
     assert.deepEqual([now.status, now.pending], ["input_required", asked], "asked, not answered");
     assert.deepEqual((await server.refusedMessages("run")).map(({ body }) => [body.message_id, body.text]), [["m-1", "Oregon."]]);
-    seen.shut = false;
+    // The next answer is left once too: the run rests again, and the refusal before it is not said a second time.
     await sendCommand(server, "run", steer("Virginia.", { message_id: "m-2", reopens: false }));
+    await rests(9);
+    assert.deepEqual(events.filter((event) => event.type === "refused").map(({ commandId, reason }) => [commandId, reason]), [[row.id, NEVER_DELIVERED]]);
+    assert.deepEqual(events.filter((event) => event.type === "error"), []);
+    seen.shut = false;
+    clock.skewMs += PAUSES[0];
     assert.equal((await final()).state, "ended");
     const answer = messagesOf(await journalEntries(server.readJournal("run"), BACKGROUND_CONTEXT)).findLast((message) => message.role === "model").text;
     assert.match(answer, /Virginia\./);

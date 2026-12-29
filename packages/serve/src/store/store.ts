@@ -2839,9 +2839,9 @@ export interface Store {
    *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
-   *  after a pause, and is refused after the last (run-patch.ts waitAtPark).
+   *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
    *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

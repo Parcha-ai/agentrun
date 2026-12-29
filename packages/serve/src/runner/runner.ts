@@ -2052,7 +2052,7 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
-      await release(claim, {
+      const refusedAtPark = await release(claim, {
         // Parked again with nothing written (LoopEnd `again`): the release parks the row, its words left as they stood.
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
         ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
@@ -2071,10 +2071,9 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(held.faultedBack && died === undefined && end.state === "interrupted" ? { fault: "store" as const } : {}),
       }).catch((error: unknown) => {
         if (!held.fence.state.landed || !isFenced(error)) throw error;
+        return [];
       });
-      if (end.state === "parked" && end.forMessage) {
-        for (const row of await store.commands(claim.runId, 0)) if (row.refused === NEVER_DELIVERED) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
-      }
+      for (const commandId of refusedAtPark) emit({ type: "refused", runId: claim.runId, commandId, reason: NEVER_DELIVERED });
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: shutdown.closed && !closedItself ? "drain" : "interrupted" });
@@ -2381,19 +2380,18 @@ export function startRunner(options: RunnerOptions): Runner {
    *  sweep must not take them for claims nothing holds. */
   const endingClaims = new Set<string>();
   /** store.release, but a release answered Unanswered (it may or may not have landed) is read back: a claim still held at
-   *  its epoch is released again (fenced on that epoch, as every write is), one gone is done. */
-  const release = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<void> => {
+   *  its epoch is released again (fenced on that epoch, as every write is), one gone is done, what it refused unread. */
+  const release = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<readonly number[]> => {
     try {
-      await store.release(claim, options);
+      return await store.release(claim, options);
     } catch (error) {
       if (!(error instanceof Unanswered)) throw error;
       for (let attempt = 0; attempt < UNKNOWN_READS; attempt++) {
         const mine = await readClaims();
         if (!mine) throw error;
-        if (!mine.some((held) => held.runId === claim.runId && held.epoch === claim.epoch)) return;
+        if (!mine.some((held) => held.runId === claim.runId && held.epoch === claim.epoch)) return [];
         try {
-          await store.release(claim, options);
-          return;
+          return await store.release(claim, options);
         } catch (again) {
           if (!(again instanceof Unanswered)) throw again;
         }
