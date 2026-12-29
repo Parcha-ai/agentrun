@@ -1212,6 +1212,15 @@ test("a large new folder is pulled as several tars at once, cut at its directori
 	for (const one of seen.pulled) assert.ok(!seen.pulled.some((other) => other.startsWith(`${one}/`)), `${one} is pulled, and so is something under it`);
 });
 
+test("large files beside each other in a cut folder are pulled four at once too, those of no directory of their own among them", async () => {
+	const files = new Map(Array.from({ length: 12 }, (_, i) => [`data/f${i}.bin`, Buffer.alloc(1024 * 1024, `${i};`)]));
+	const { client, seen } = pulling(files);
+	const sink = keeping();
+	assert.equal((await new FolderSync(client, sink).sync()).ok, true);
+	sameFiles(sink, files);
+	assert.deepEqual([seen.pulled.length, seen.most], [12, 4]);
+});
+
 test("a large new folder with every file in one directory, in very many small ones, or with most of it in one file, is one tar", async () => {
 	for (const [files, tar] of [[new Map(Array.from({ length: 400 }, (_, i) => [`flat/f${i}.js`, Buffer.alloc(40_000, `${i};`)])), "flat"], [project(900, 2, 9000), "repo"], [new Map([["t/big.bin", Buffer.alloc(12_000_000, "b")], ["t/a/small", Buffer.from("s")], ["t/b/small", Buffer.from("s")]]), "t"]]) {
 		const { client, seen } = pulling(files);

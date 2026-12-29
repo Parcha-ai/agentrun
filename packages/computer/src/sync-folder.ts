@@ -765,11 +765,15 @@ export class FolderSync {
 		}
 		// One large tree would come a piece at a time: it is cut at its directories, so several come at once.
 		const partTrees = new Set<string>();
+		const partFiles = new Set<string>();
 		for (const [dir, wanted] of [...wantedIn]) {
 			const parts = treesOf(dir, wanted);
 			if (parts === undefined) continue;
 			wantedIn.delete(dir);
-			for (const path of wanted.keys()) treed.delete(path);
+			for (const path of wanted.keys()) {
+				treed.delete(path);
+				partFiles.add(path);
+			}
 			for (const [part, files] of parts) {
 				wantedIn.set(part, files);
 				partTrees.add(part);
@@ -875,7 +879,8 @@ export class FolderSync {
 			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry))));
 		};
 		for (const dir of trees) tasks.push(tree(dir, wantedIn.get(dir) as Map<string, FileEntry>));
-		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));
+		const single = (path: string, entry: FileEntry) => (partFiles.has(path) ? partPulls.run(() => alone(path, entry)) : alone(path, entry));
+		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(single(path, entry));
 		const summed = again.length === 0 ? undefined : this.#summed(again, signal);
 		await Promise.all(tasks);
 		if (summed !== undefined) {
@@ -890,13 +895,15 @@ export class FolderSync {
 			const together = mostlyRead(listing, differ, treed, cut);
 			const inTree = new Set<string>();
 			for (const [dir, wanted] of together) {
-				for (const [part, files] of treesOf(dir, wanted) ?? [[dir, wanted] as const]) {
-					if (part !== dir) partTrees.add(part);
+				const parts = treesOf(dir, wanted);
+				if (parts !== undefined) for (const path of wanted.keys()) partFiles.add(path);
+				for (const [part, files] of parts ?? [[dir, wanted] as const]) {
+					if (parts !== undefined) partTrees.add(part);
 					for (const path of files.keys()) inTree.add(path);
 					read.push(tree(part, files));
 				}
 			}
-			for (const [path, entry] of differ) if (!inTree.has(path)) read.push(alone(path, entry));
+			for (const [path, entry] of differ) if (!inTree.has(path)) read.push(single(path, entry));
 			await Promise.all(read);
 		}
 
