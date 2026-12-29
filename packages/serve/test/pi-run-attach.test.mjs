@@ -592,16 +592,15 @@ for (const [later, asked, before] of [[false, false, false], [true, false, false
       await pauseAsBefore(served, id);
       await tui.closed;
       const again = await attachPi(t, url, token, id, WAKE);
-      const said = transcript(again);
-      // The woken claim's runner is lost: the next one holds the run to its idle bound, and never goes on with the stopped turn.
+      assert.equal(transcript(again).filter((line) => line === `user: ${words}`).length, 1, "the conversation as it stood");
+      // The woken claim's runner is lost: the next one ends the run at its idle bound, and never goes on with the stopped turn.
       const { epoch } = await store.runs.get(id);
       await loseClaim(data, id);
       await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
-      const last = await attachPi(t, url, token, id, WAKE);
-      assert.deepEqual(transcript(last), said, "nothing sent to the model by a wake with no message");
-      assert.ok(!answered(last, "Done slowly."));
     }
     await endedIdle(api, id);
+    const ended = (await api("GET", `/runs/${id}/timeline`)).body.rows;
+    assert.deepEqual(answers(ended.slice(ended.findLastIndex((row) => row.kind === "user_message"))), [], "the stopped turn has no answer");
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the stop" })).status, 202);
     await until(async () => {
       const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;

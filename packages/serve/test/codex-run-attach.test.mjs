@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 // for its clients only within its bounds.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -22,7 +23,7 @@ import { launchBody } from "../dist/run-launch.js";
 import { RunFinal } from "../dist/store/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { pauseAsBefore } from "./idle-support.mjs";
-import { armed, fakeClock } from "./trigger-support.mjs";
+import { armed, fakeClock, LOOK_MS } from "./trigger-support.mjs";
 import { WAKE_BEHIND_TURN, WAKE_WORDS } from "../dist/run-wakes.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
@@ -35,6 +36,8 @@ import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { summarizeRollout } from "../../run-adapters-codex/dist/rollout.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { rawConversations } from "../dist/runner/journal-reader.js";
+
+const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
 // (CI) it fails.
@@ -2193,11 +2196,17 @@ test("a wake the run set itself comes due with its TUI left open: the run ends a
   await until(async () => (await store.triggers.firings("own-wake"))[0]?.reason === WAKE_BEHIND_TURN, "the wake waits behind the held run");
   assert.equal(askedWith(gw, NOTE), 0);
   assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
+  await endedSoon(server, id);
+  // The server's next look at what waits.
+  const look = clock.now() + LOOK_MS;
+  await armed(clock, look);
+  clock.to(new Date(look).toISOString());
   await until(() => askedWith(gw, NOTE) === 1, "the wake's turn on the model", 60_000);
   const again = await dial(t, server, id);
   assert.ok(again, "a TUI attached to the wake's turn");
   dialled.resolve();
-  const answers = () => again.got.filter((m) => m.method === "item/completed" && m.params?.item?.type === "agentMessage" && m.params.item.text === "The build has ended.").length;
+  // The stand-in's words at a TUI are the turn's own input.
+  const answers = () => again.got.filter((m) => m.method === "item/completed" && m.params?.item?.type === "agentMessage" && m.params.item.text.includes(NOTE)).length;
   await until(() => answers() === 1, "the wake's answer at the TUI", 60_000);
   await endedSoon(server, id);
   assert.deepEqual([answers(), askedWith(gw, NOTE)], [1, 1], "answered once");
@@ -2206,6 +2215,52 @@ test("a wake the run set itself comes due with its TUI left open: the run ends a
   const said = (await api("GET", `/runs/${id}/timeline`)).body.rows.filter((one) => JSON.stringify(one).includes(NOTE));
   assert.ok(said.length === 1 && JSON.stringify(said[0]).includes(WAKE_WORDS) && JSON.stringify(said[0]).includes("own-wake"), JSON.stringify(said));
 });
+
+test("a run a person stopped while it stood idle with its TUI open stays stopped past the idle bound", { timeout: 170_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { id, tui } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "its turn over", 60_000);
+  assert.equal((await server.api("POST", `/runs/${id}/stop`, {})).status, 200);
+  await tui.closed;
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  const { state, outcome } = await server.store.runs.get(id);
+  assert.deepEqual([state, outcome], ["stopped", "stopped"]);
+});
+
+// A webhook conversation's run with its TUI left open: the conversation's next event opens it again.
+for (const how of ["after its turn", "after an Esc"]) {
+  test(`a webhook conversation's next event goes on once with its run, which ended idle ${how} with its TUI open`, { timeout: 300_000 }, async (t) => {
+    const dialled = Promise.withResolvers();
+    const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => (await dialled.promise, "Codex answered."));
+    const { api, baseUrl, gw, store } = server;
+    const made = await api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "coder", input: { content: "Answer the thread." }, max_cost_usd: 0.5 } });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    /** An event of the one conversation, and what became of it: [its firing's status, its run]. */
+    const event = async (text) => {
+      const [body, id, at] = [JSON.stringify({ conversation: "T01:C02", text }), `msg_${randomUUID()}`, new Date()];
+      const headers = { "content-type": "application/json", "webhook-id": id, "webhook-timestamp": String(Math.floor(at.getTime() / 1000)), "webhook-signature": new Webhook(made.body.signing_secret).sign(id, at, body) };
+      const { key } = await (await fetch(`${baseUrl}/hooks/${made.body.id}`, { method: "POST", headers, body })).json();
+      const firing = async () => (await api("GET", `/triggers/${made.body.id}/firings/${key}`)).body;
+      await until(async () => (await firing()).status !== "due", `the event "${text}" settled`, 60_000);
+      return [(await firing()).status, (await firing()).run_id];
+    };
+    const [status, id] = await event("first event");
+    assert.equal(status, "started");
+    await until(() => askedWith(gw, "first event") === 1, "its turn on the model", 60_000);
+    const tui = await dial(t, server, id);
+    assert.ok(tui, "a TUI attached to its turn");
+    if (how === "after an Esc") await tui.ask("turn/interrupt", { threadId: "any", turnId: tui.resumed.result.thread.turns.at(-1).id });
+    dialled.resolve();
+    await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
+    await endedSoon(server, id);
+    const { epoch } = await store.runs.get(id);
+    assert.deepEqual(await event("next event"), ["sent", id], "the same run");
+    await endedAgain(server, id, epoch);
+    assert.deepEqual([askedWith(gw, "first event"), askedWith(gw, "next event")], [1, 1], "each asked once");
+    const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+    assert.equal(rows.filter((row) => row.kind === "final_answer").length, how === "after an Esc" ? 1 : 2, JSON.stringify(rows.map((row) => [row.kind, row.summary ?? row.text])));
+  });
+}
 
 test("a client attaching is a use of the run: the idle bound counts from it", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
