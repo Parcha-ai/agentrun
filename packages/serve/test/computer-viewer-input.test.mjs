@@ -33,8 +33,9 @@ class FakeElement {
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; }
 }
 
-/** The viewer's script on a fake page, its WebSocket open and ready for `input` with the person holding the computer. */
-function viewer(input, hash = "#t=token", globals = {}) {
+/** The viewer's script on a fake page, its WebSocket open and ready for `input` with the person holding the computer
+ *  (`ready` false: never opened). */
+function viewer(input, hash = "#t=token", globals = {}, ready = true) {
   const elements = new Map();
   const el = (id) => { if (!elements.has(id)) elements.set(id, new FakeElement(id)); return elements.get(id); };
   const sent = [];
@@ -42,6 +43,7 @@ function viewer(input, hash = "#t=token", globals = {}) {
   class FakeWebSocket {
     constructor() { this.readyState = 1; socket = this; }
     send(data) { sent.push(JSON.parse(data)); }
+    close() { this.readyState = 2; }
   }
   const window = { addEventListener() {} };
   const context = vm.createContext({
@@ -61,8 +63,8 @@ function viewer(input, hash = "#t=token", globals = {}) {
     ...globals,
   });
   vm.runInContext(computerViewerAssets.js, context);
-  socket.onopen();
-  socket.onmessage({ data: JSON.stringify({ type: "ready", kind: input === "desktop" ? "desktop" : "phone", input, held: true, drive: "person" }) });
+  if (ready) socket.onopen();
+  if (ready) socket.onmessage({ data: JSON.stringify({ type: "ready", kind: input === "desktop" ? "desktop" : "phone", input, held: true, drive: "person" }) });
   sent.length = 0;
   const sink = el("sink");
   /** A key as a browser delivers it to the focused sink: keydown, then (unless it was cancelled) beforeinput. */
@@ -241,4 +243,86 @@ test("a park's end says the run waits and the computer is kept until a time, Tak
   const late = viewer("android", "#t=token", { setTimeout: () => assert.fail("no timer once the time passed") });
   late.socket.onmessage({ data: JSON.stringify({ type: "ended", reason: "parked", message: "Waiting for your answer. The phone is kept for 10 minutes.", keptMs: 0, lapsed: "The phone wasn't kept: 10 minutes passed. A new one starts when the run goes on." }) });
   assert.equal(late.notice.textContent, "The phone wasn't kept: 10 minutes passed. A new one starts when the run goes on.");
+});
+
+test("a connection lost while the session goes on: the page asks for itself until the server answers, then loads itself anew with the same link; one that is gone, not this person's any more, or that never got through says to open it again", async () => {
+  const run = async (statuses, lose = (v) => v.socket.onclose()) => {
+    const asked = [];
+    const urls = [];
+    let reloads = 0;
+    const page = viewer("desktop", "#t=token&hands=page", {
+      location: { hash: "#t=token&hands=page", pathname: "/v2/runs/r/computer/live/v/x", search: "?viewer=c", protocol: "http:", host: "h", reload: () => void (reloads += 1) },
+      history: { replaceState: (_state, _title, url) => void urls.push(url) },
+      AbortSignal,
+      setTimeout: (fn) => setImmediate(fn),
+      fetch: async (url) => {
+        asked.push(url);
+        const status = statuses.shift();
+        if (status === undefined) throw new Error("no server");
+        return { status, redirected: false };
+      },
+    });
+    lose(page);
+    const said = page.notice.textContent;
+    for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r));
+    return { asked, urls, reloads, said, last: page.notice.textContent, sent: page.sent };
+  };
+  const here = "/v2/runs/r/computer/live/v/x?viewer=c";
+  const back = await run([503, 502, 200]);
+  assert.match(back.said, /Reconnecting/);
+  assert.deepEqual(back.asked, [here, here, here]);
+  assert.equal(back.reloads, 1);
+  assert.match(back.urls.at(-1), /^\/v2\/runs\/r\/computer\/live\/v\/x\?viewer=c#t=token&hands=page&until=\d+$/, "the same link, its token in the fragment alone, and when to stop");
+  assert.deepEqual(back.sent, [], "nothing is sent on the way");
+  for (const status of [401, 403, 404]) {
+    const over = await run([status]);
+    assert.equal(over.reloads, 0, `${status}`);
+    assert.equal(over.asked.length, 1, `${status} is not asked again`);
+    assert.match(over.last, /Open the live view again/, `${status}`);
+  }
+  const refused = await run([200], (v) => { v.socket.onmessage({ data: JSON.stringify({ type: "refused", reason: "released" }) }); v.socket.onclose(); });
+  assert.deepEqual([refused.asked.length, refused.reloads], [0, 0], "a refusal is final");
+});
+
+test("a page that came back goes on trying until the time it carries, whether the run is not reached yet or drops it at once; a connection that held starts that time over, and a link's first load that never got through is not tried again", async () => {
+  /** A load of the page at `now`, its link carrying `until`: ready or not, then lost after `held` ms. */
+  const load = async ({ until, ready, held = 0, lost = true }) => {
+    let deadline;
+    let now = 1_000_000;
+    let reloads = 0;
+    let url;
+    const hash = `#t=token&hands=page${until === undefined ? "" : `&until=${until}`}`;
+    const page = viewer("desktop", hash, {
+      location: { hash, pathname: "/v", search: "", protocol: "http:", host: "h", reload: () => void (reloads += 1) },
+      history: { replaceState: (_state, _title, to) => void (url = to) },
+      AbortSignal,
+      Date: { now: () => now },
+      setTimeout: (fn, ms) => { if (ms >= 10_000) deadline = { fn, ms }; else setImmediate(fn); },
+      fetch: async () => ({ status: 200, redirected: false }),
+    }, ready);
+    now += held;
+    if (lost) page.socket.onclose();
+    else deadline.fn();
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
+    return { reloads, until: Number(new URLSearchParams(url.split("#")[1]).get("until")), said: page.notice.textContent, wait: deadline?.ms, open: page.socket.readyState === 1 };
+  };
+  const unreached = await load({ until: 1_050_000, ready: false });
+  assert.deepEqual([unreached.reloads, unreached.until], [1, 1_050_000], "not reached yet: tried again, by the same time");
+  const dropped = await load({ until: 1_050_000, ready: true, held: 1_000 });
+  assert.deepEqual([dropped.reloads, dropped.until], [1, 1_050_000], "ready and lost at once: the same time still");
+  const steady = await load({ until: 1_050_000, ready: true, held: 40_000 });
+  assert.deepEqual([steady.reloads, steady.until], [1, 1_160_000], "one that held gets two minutes of its own");
+  const far = await load({ until: 9_000_000_000, ready: false });
+  assert.equal(far.until, 1_120_000, "a link never carries more than two minutes");
+  const stalled = await load({ until: 1_050_000, ready: false, lost: false });
+  assert.deepEqual([stalled.wait, stalled.reloads, stalled.open], [50_000, 0, false], "a socket that says nothing is given up at that time");
+  assert.match(stalled.said, /Open the live view again/);
+  const connected = await load({ until: 1_050_000, ready: true, lost: false });
+  assert.deepEqual([connected.said, connected.open], ["", true], "one that is ready by then is left alone");
+  assert.equal((await load({ until: 999_999, ready: false })).wait, 10_000, "a page loaded as the time ran out still gets a last try");
+  for (const over of [{ until: 999_999, ready: false }, { until: 999_999, ready: true, held: 1_000 }, { until: "x", ready: false }, { ready: false }]) {
+    const page = await load(over);
+    assert.equal(page.reloads, 0, JSON.stringify(over));
+    assert.match(page.said, /Open the live view again/, JSON.stringify(over));
+  }
 });
