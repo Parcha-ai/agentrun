@@ -163,7 +163,7 @@ test("a worker the server keeps going has not ended: open in the list, its end t
 
 test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
-  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w1: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
   const run = await one.worker("a", "Hello.", { agentId: "w2" });
   await stoppedOf(one, run);
   const told = async (of) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${of}`)).length;
@@ -180,9 +180,21 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });
 
+test("a worker whose turn broke off is cancelled as it sleeps: its lead hears that once, and not that it waits", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  await one.stop(run);
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).map((text) => text.split("\n").filter((line) => line.includes(`Run ${run}`)));
+  await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.deepEqual(await told(), [[`Run ${run} ended: cancelled.`]]);
+});
+
 test("a worker its own wakes opened three times with no answer waits for its person: its lead hears of it once, at that end", { timeout: 280_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
-  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
   const run = await one.worker("a", "Hello.", { agentId: "w2" });
   const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
   const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
@@ -192,7 +204,9 @@ test("a worker its own wakes opened three times with no answer waits for its per
     if (!over) assert.equal(heard, 0);
   }
   await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears of it");
-  for (let n = 0; n < 3; n++) await one.tick();
+  // The wake its last turn set comes due, opens nothing, and is no second news.
+  await until(async () => (await one.tick(), (await one.store().triggers.list("w2")).every(({ target, enabled }) => target.run_id !== run || !enabled)), 60_000, "its last wake is over");
+  for (let n = 0; n < 2; n++) await one.tick();
   assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });

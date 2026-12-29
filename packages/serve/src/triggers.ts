@@ -1245,8 +1245,8 @@ export class Triggers {
    *  waits for it is told, since no change of the run will. */
   private async sleptOut(agentId: string, runId: string): Promise<void> {
     const run = await this.store.runs.get(runId);
-    // One whose turn broke off waits for its person now.
-    const brokeOff = run?.state === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
+    // One whose turn broke off waits for its person now. A cancelled one has ended, and is told as that.
+    const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
     if (!run || (run.state !== "ended" && !brokeOff)) return;
     // Now's time as the marker: this end is news however long ago the run's turn ended.
     await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, new Date().toISOString())
