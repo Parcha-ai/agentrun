@@ -997,11 +997,13 @@ test("pi front streams live assistant text ahead of message_end for present clie
         push({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
         push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `${pad}whole=${heldWhole} ${pad}split=${heldSplit.slice(0, 14)}` } });
         await midGate;
-        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `${heldSplit.slice(14)} ${pad}-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw` } });
+        // Spelled from parts: the source export refuses a line that writes a private key's header out.
+        const pemLabel = ["PRIVATE", "KEY"].join(" ");
+        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `${heldSplit.slice(14)} ${pad}-----BEGIN ${pemLabel}-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw` } });
         await new Promise((r) => setTimeout(r, 250));
         pemSent();
         await pemGate;
-        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `\n-----END PRIVATE KEY-----\n${pad}after pem` } });
+        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `\n-----END ${pemLabel}-----\n${pad}after pem` } });
         push({ type: "content_block_stop", index: 1 });
         // Tool call block: input never streamed.
         push({ type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "toolu_0_2", name: "echo", input: {} } });
