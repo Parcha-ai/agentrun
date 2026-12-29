@@ -11,6 +11,9 @@ import type { PlanReader } from "./chatgpt-plan.js";
 export const GO_PROVIDER = "opencode-go";
 /** Who a run on the plan is billed by, so its requests are never read as the key's, nor priced at the key's rates. */
 export const GO_LOGIN_PROVIDER = "opencode-go-login";
+/** The provider a host names a person's plan by when it supplies the login (RunCreate `model_access`): the login's own
+ *  word, never the harness's, which it is spelled like. */
+export const GO_HOST_LOGIN = "opencode";
 /** The harness that runs on it. */
 export const GO_HARNESS = "opencode";
 /** Go's inference base: its Responses API is under `/openai`, its usage endpoint beside that (goUsageUrl). */

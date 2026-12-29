@@ -29,6 +29,7 @@ import type { PlanReader } from "../chatgpt-plan.js";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { holdSecret } from "../secrets.js";
 import { type HostLoginProvider, MODEL_LOGIN_FAILURES, type ModelAccess } from "../model-access.js";
+import { GO_HOST_LOGIN } from "../opencode-go.js";
 import { fingerprintShaped, newWorkerKeys, publicKeyShaped, tokenFingerprint, type WorkerKeys } from "../model-login-envelope.js";
 import { type AskStore, type ModelLoginAnswer, modelLoginOf } from "../learning-judge.js";
 import { logLine } from "../print.js";
@@ -39,7 +40,7 @@ export const HOST_LOGIN_MARGIN_MS = 60_000;
 
 /** The furthest off a login's expiry may be, for a provider whose login is a long-lived key: a host lets no run hold one it
  *  gives a longer life, or none. A provider with none here hands out tokens that end by themselves. */
-export const HOST_KEY_MAX_MS: Readonly<Partial<Record<HostLoginProvider, number>>> = { opencode: 90 * 24 * 60 * 60_000 };
+export const HOST_KEY_MAX_MS: Readonly<Partial<Record<HostLoginProvider, number>>> = { [GO_HOST_LOGIN]: 90 * 24 * 60 * 60_000 };
 
 /** A token as the CLI is handed it: printable ASCII with no space, long enough for the redactor to cut, short enough to be
  *  a token. */

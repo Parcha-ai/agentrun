@@ -21,6 +21,7 @@
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { Revision } from "./agent-rows.js";
 import { HOST_LOGIN, HOST_LOGIN_HARNESSES, hostLoginModel, type ModelAccess, keptModelAccessOf, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { GO_HOST_LOGIN } from "./opencode-go.js";
 import { gatewayRefusesKey } from "./model-gateway.js";
 import { MODEL_PROVIDER, NoModelHere } from "./model.js";
 import { HarnessUnavailable, providerFor } from "./provider.js";
@@ -116,7 +117,7 @@ export async function keyMoveOf(
   const own = launch.model!;
   const refuse = (why: string) => invalid([issue(MODEL_ACCESS_CODES.moveModel, `Not moved: the run stays on ${own.modelId}, and ${why}`, "not_an_option", "model_key")]);
   const { provider } = launch.modelAccess;
-  if (provider === "opencode") throw refuse("no route here takes a key for an OpenCode Go plan's model.");
+  if (provider === GO_HOST_LOGIN) throw refuse("no route here takes a key for an OpenCode Go plan's model.");
   // A ChatGPT login's agent names a plan's model, which no key pays for: on a key it is OpenAI's model of the same id, as
   // an agent that names that one is routed here.
   const keyed = provider === "chatgpt" ? ({ ...revision, body: { ...revision.body, model: `${OPENAI_MODELS}/${own.modelId}` } } as Revision) : revision;

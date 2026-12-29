@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
 import { POLICY_VERSION } from "../timeline/sandbox.js";
 import { HOST_LOGIN_PROVIDERS, type HostLoginProvider, isolationIssue, LOGIN_CLI_WORDS, MODEL_ACCESS_CODES } from "../model-access.js";
+import { GO_HOST_LOGIN } from "../opencode-go.js";
 import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
 import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
 import { IMAGE_ENV } from "../place-offers.js";
@@ -438,7 +439,7 @@ const MEDIA_PREFIX = "runner.media.v1.";
 const ISOLATION_PREFIX = "runner.run_isolation.v1.";
 /** What a runner set to hold a login's CLI (login-egress.ts) found, for each login: its jail holds it, or it can't. A runner
  *  that is not set so, or of a build before the setting (or before its jail could hold Codex or OpenCode), says nothing. */
-const EGRESS_PREFIX: Readonly<Record<HostLoginProvider, string>> = { claude: "runner.login_egress.v1.", chatgpt: "runner.login_egress_chatgpt.v1.", opencode: "runner.login_egress_opencode.v1." };
+const EGRESS_PREFIX: Readonly<Record<HostLoginProvider, string>> = { claude: "runner.login_egress.v1.", chatgpt: "runner.login_egress_chatgpt.v1.", [GO_HOST_LOGIN]: "runner.login_egress_opencode.v1." };
 const EGRESS_HELD = "held";
 const EGRESS_CANNOT = "cannot";
 
@@ -587,7 +588,7 @@ export function knowsOpenCodeLogin(version: string | null, server: string = RUNN
   return knowsSince(OPENCODE_LOGIN_FLOOR, version, server);
 }
 
-const KNOWS_LOGIN: Readonly<Record<HostLoginProvider, (version: string | null, server: string) => boolean>> = { claude: knowsModelLogin, chatgpt: knowsChatGPTLogin, opencode: knowsOpenCodeLogin };
+const KNOWS_LOGIN: Readonly<Record<HostLoginProvider, (version: string | null, server: string) => boolean>> = { claude: knowsModelLogin, chatgpt: knowsChatGPTLogin, [GO_HOST_LOGIN]: knowsOpenCodeLogin };
 
 /** The providers of `model_access` every runner seen within RUNNER_STALE_MS runs, or all of them with none there:
  *  features.model_login_providers, where the server takes `model_access` at all. */
@@ -600,7 +601,7 @@ export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, b
  *  could claim the run and run it on a key, or fail it. 503 `unavailable`, retryable: nothing is written. */
 export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
   if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
-  if (provider === "opencode") return refuseWhileEarlierRunner(runners, build, knowsOpenCodeLogin, "model_access on an OpenCode Go login", OPENCODE_LOGIN_FLOOR, "it could claim this run and can't run it on its host's OpenCode Go login");
+  if (provider === GO_HOST_LOGIN) return refuseWhileEarlierRunner(runners, build, knowsOpenCodeLogin, "model_access on an OpenCode Go login", OPENCODE_LOGIN_FLOOR, "it could claim this run and can't run it on its host's OpenCode Go login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
 }
 

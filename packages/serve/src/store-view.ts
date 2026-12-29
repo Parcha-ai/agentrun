@@ -22,6 +22,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { webRankingOf } from "./tool-plane.js";
 import { modelPayerOf } from "./model-access-move.js";
+import { GO_HOST_LOGIN } from "./opencode-go.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
@@ -982,7 +983,7 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // (claude-login.ts), and any other, on the ChatGPT sign-in. Read with its model
   // requests (bookedSpend "model"): a request booked twice is one, as it is one request.
   const plan = run.model.plan.requests ? run.model.plan : undefined;
-  const on = run.view.modelLogin === "opencode" ? "opencode_go" : run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
+  const on = run.view.modelLogin === GO_HOST_LOGIN ? "opencode_go" : run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
   // Beside its figure: while it is unknown, what is known so far; at $0 with every model request on a free model (and no
   // decision of its own), that it is free.
   const soFar = counted ?? (imported || decisions?.requests ? undefined : freeOf(run.rows, usd));
