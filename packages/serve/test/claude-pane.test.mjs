@@ -135,7 +135,7 @@ test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (
 
 test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks again after a model's refusal, so its retry is not refused as a sign-in failure", async () => {
   const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
-  // Recorded behind the run's proxy (CLI 2.1.355): the request after a `stop_reason: "refusal"`, which the CLI sends
+  // Recorded behind the run's proxy (CLI 2.1.358): the request after a `stop_reason: "refusal"`, which the CLI sends
   // "continuing once with that noted"; refused, it reads the 403 as "Please run /login".
   const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
   assert.equal(policy.header("anthropic-beta", retry), retry);

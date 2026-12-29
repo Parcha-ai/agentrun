@@ -50,7 +50,7 @@ export function claudePaneBuiltins(subagents?: SubagentPolicy): readonly string[
   return subagents && !subagents.enabled ? CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent") : CLAUDE_PANE_BUILTINS;
 }
 
-/** The pinned CLI's (2.1.355) own bounds on its sub-agents, from the setting: how deep they nest
+/** The pinned CLI's (2.1.358) own bounds on its sub-agents, from the setting: how deep they nest
  *  (CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH, the CLI's default 3; at the bound an Agent call is refused with "Subagent nesting
  *  limit reached") and how many run at once (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, its default 20; past it, "Concurrent
  *  subagent limit reached"). None when they are off (no Agent to call) or there is no setting. */
@@ -60,7 +60,7 @@ export function claudeSubagentEnv(subagents?: SubagentPolicy): Record<string, st
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
-/** The beta the pinned CLI's terminal UI (2.1.355) adds to its side requests that ask a structured answer (its
+/** The beta the pinned CLI's terminal UI (2.1.358) adds to its side requests that ask a structured answer (its
  *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
  *  alone, beside CLAUDE_PANE_BETA. */
 export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";
@@ -101,7 +101,7 @@ export function claudeCompactEnv(model: string, cost?: { tiers?: readonly { inpu
  *  has (the session's file server's read, write and edit; the run's web_search and web_fetch), the context it wraps the
  *  words in, and the provider's tool prompt. Measured on CLI 2.1.286 as 45,340 for a working directory of 50 characters,
  *  a pane's being longer, and kept about 1% under that (the date and the system it names differ by machine); the pinned
- *  2.1.355 sends about 1,800 more: a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
+ *  2.1.358 sends about 1,800 more: a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
  *  measure). */
 export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_900;
 
