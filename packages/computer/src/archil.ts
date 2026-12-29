@@ -9,8 +9,8 @@
 // process API, no PTY: stdout and stderr apart, stdin as bytes, the exit code, a kill. Its argv is passed in env, never
 // quoted into the command. The SDK's slice and its sources, named S and T here: ./archil-sdk.ts.
 //
-// The sandboxes that outlive a run (a coding task's) are ./archil-lasting.ts, under a name of their own: nothing here lists,
-// attaches or deletes one.
+// The sandboxes that outlive a run are ./archil-lasting.ts, under a name of their own: nothing here lists, attaches or
+// deletes one.
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
@@ -320,7 +320,8 @@ export class ArchilHost implements MachineHost {
 	 * A process through the sandbox's process API: argv in env (AGENTRUN_ARGV_0..n) with PATH the system's directories,
 	 * no PTY, no output kept by the SDK. Its output goes to stdout and stderr by the stream each chunk names, as it
 	 * comes; write is sendInput, end is closeStdin, kill is the SDK's kill; its exit code is the process's, or -1 when
-	 * it was killed or none was read.
+	 * it was killed or none was read. A kill wakes no sandbox: over a connection that is gone it is sent only to one that
+	 * reads running, and the process of any other is left as it is.
 	 */
 	async exec(id: string, argv: readonly string[], _ctx: HostCall): Promise<MachineProcess> {
 		if (argv.length === 0) throw new HostError("invalid", "exec needs a command: argv is empty");
@@ -369,7 +370,7 @@ export class ArchilHost implements MachineHost {
 			},
 			wait: () => exited,
 			kill: async () => {
-				if (!detached) await proc.kill().catch(() => {});
+				if (!detached && (proc.connected || (await this.#runs(id)))) await proc.kill().catch(() => {});
 				out.end();
 				err.end();
 			},
@@ -440,6 +441,11 @@ export class ArchilHost implements MachineHost {
 			this.#sandboxes.delete(id);
 			return undefined;
 		}
+	}
+
+	/** Whether sandbox id reads running, by a read that wakes none; false where it can't be read. */
+	async #runs(id: string): Promise<boolean> {
+		return this.#client.sandboxes.get(id).then(({ status }) => status === "running", () => false);
 	}
 
 	async #sandbox(id: string): Promise<SdkSandbox> {

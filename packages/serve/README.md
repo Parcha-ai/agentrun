@@ -5311,9 +5311,8 @@ auto_paused}`, its `webhook-id` made from the firing's key, so a restart never s
 the trigger runs as, which every trigger has: a `start_run` target's agent, or the agent of the run a `message_run`
 target names; `agent_name` is that agent's name as the message is built, or its id when it has none. Five failed firings in a row turn the
 trigger off (`disabled: {reason: "auto_paused"}`); a firing tried again (a busy server) counts once, when it fails,
-however many tries it took. A firing that starts its run resets the count, and so does turning
-it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing: one that
-starts its run resets it, one that fails adds to it. A trigger whose cron line or zone no longer reads here (after an
+however many tries it took. A firing its host was too busy to take is not counted. A firing that starts its run resets the count, and so does turning
+it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing. A trigger whose cron line or zone no longer reads here (after an
 upgrade of the cron library or of the time zone data), or whose `every_s` a hand edit of its row put out of range, is
 turned off alone, at a start or when it comes due
 (`disabled: {reason: "source_unreadable", detail}`), and every other schedule goes on firing; turning it on again takes a
@@ -5617,7 +5616,8 @@ the lead's folder under `team/<worker>/`, at a place the server chooses, over no
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
 each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers.
+person's stop of the lead ends its workers. The lead's run says how many workers it started, as `team: {workers}`, and a
+worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
@@ -6300,7 +6300,8 @@ serves these routes alone:
   (`GET /triggers/{id}`), its firings (`GET /triggers/{id}/firings`), and its turn on or off
   (`PATCH /triggers/{id}` with `{"enabled": true}` or `{"enabled": false}`; from the CLI,
   `agentrun triggers update <id> --enabled` or `--no-enabled`). A trigger whose firings failed 5 times in
-  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. With this
+  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in.
+  A firing its host was too busy to take is not counted. With this
   token and no workspace, the PATCH takes `enabled` alone (any other field is `422 not_allowed`; a request in a
   workspace changes any field, [below](#workspaces)), and turns on only a schedule, a feed or a
   webhook (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start
@@ -6910,7 +6911,8 @@ then. The firing's `error.code` is `hook_failed`, and its `reason` names the cau
 firing due with `retry_at`, tried again on the trigger's backoff under the same `webhook-id`; any other answer, a
 redirect included (it is not followed), fails it at once. A firing counts once toward the trigger's failure streak,
 when it fails, however many tries it took: 5 failed firings in a row turn the trigger off, and a firing that fails
-sends `trigger.failed`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
+sends `trigger.failed`. A firing its host was too busy to take is not counted. If the launch hook answers 429 on
+the last try, the streak stays unchanged and the notice has `auto_paused: false`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
@@ -6919,7 +6921,7 @@ A host that took a firing and will start no run for it releases it, so the trigg
 and optionally `reason`, what ended its job.
 
 - `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
-  streak and sends `trigger.failed`, as any failed firing does.
+  streak and sends `trigger.failed`.
 - `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
   `trigger.failed` goes out, and the streak is neither added to nor reset.
 
@@ -7611,6 +7613,17 @@ calls it, and a proxy serving the document's operations never hands it on.
 A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messages`), copied to `inputs/<message_id>/`
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
+
+A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
+agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
+kinds. The question's row and the run's `pending` carry `wants`, and `exact` where the question needs the exact spot. A
+client that has the person's yes answers with `answers: [{"question": 0, "given": {"latitude": 52.52, "longitude": 13.4,
+"accuracy_m": 1000, "at": "2026-12-28T14:03:00Z"}}]` and `question_asked_at`. Without `exact` the server refuses more than
+two decimals, about a kilometre; it refuses `given` where the question did not ask for it, and a time to come. Words
+alone still answer such a question. The agent repeats a place in its searches and its answer, so a run that was given one
+is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
+that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
+the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

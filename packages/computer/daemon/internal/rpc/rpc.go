@@ -46,6 +46,7 @@ const (
 	KindExists      Kind = "exists"
 	KindNotDir      Kind = "not_dir"
 	KindIsDir       Kind = "is_dir"
+	KindRefused     Kind = "refused"
 )
 
 // Error is a protocol error.
@@ -119,7 +120,9 @@ type session struct {
 	mu       sync.Mutex
 	inFlight map[string]context.CancelFunc
 	locals   map[any]io.Closer
-	wg       sync.WaitGroup
+	// closing is held while closeLocals runs, so of two at once the second returns only once all is closed.
+	closing sync.Mutex
+	wg      sync.WaitGroup
 }
 
 // Serve reads requests from r and writes replies to w until r ends or ctx is done, then cancels what still runs and
@@ -396,9 +399,25 @@ func Local(ctx context.Context, key any, create func() io.Closer) io.Closer {
 	return value
 }
 
+// CloseKept returns what closes all that the connection of ctx keeps by then (Local), as the connection's end does, and
+// returns once it is closed: for a caller that ends the connection's work, and lets it start no more, while it is open.
+func CloseKept(ctx context.Context) func() {
+	c, ok := ctx.Value(callKey{}).(*call)
+	if !ok {
+		return func() {}
+	}
+	return c.sess.closeLocals
+}
+
 // closeLocals closes what the connection kept, once every handler has returned.
 func (sess *session) closeLocals() {
-	for _, value := range sess.locals {
+	sess.closing.Lock()
+	defer sess.closing.Unlock()
+	sess.mu.Lock()
+	locals := sess.locals
+	sess.locals = nil
+	sess.mu.Unlock()
+	for _, value := range locals {
 		if err := value.Close(); err != nil {
 			sess.server.log.Printf("cannot close what the connection kept: %v", err)
 		}

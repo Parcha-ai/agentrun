@@ -5,7 +5,9 @@
 // driver is raw CDP. A refusal carries status 403 so custody ends the create at once; one session at a time saves to a
 // sign-in. Over a stand-in provider: no vendor, no network.
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { test } from "node:test";
+import { isPlaceholder } from "@parcha/pi-browser";
 
 const { claimBrowserProvider, openPlaneBrowser, planeBrowser, raceReleasedSessions, releaseOlderBrowsers, resetBrowserComputerHoldings } = await import("../dist/browser-computer.js");
 
@@ -19,8 +21,8 @@ const SPEC = { tag: "ar-run-1-1", maxLifetimeS: 1800, idleTimeoutS: 180, proxies
 const signal = () => new AbortController().signal;
 
 /** A browser computer provider stand-in: `features` its declared browser features (capabilities().browser); each call
- *  kept in `calls`. `made`: its list says each browser was made then. */
-function stand(features, { createFails, releaseRuns = false, downloads, made } = {}) {
+ *  kept in `calls`. `made`: its list says each browser was made then. `cdp`: the CDP target its connect gives. */
+function stand(features, { createFails, releaseRuns = false, downloads, made, cdp } = {}) {
   const calls = [];
   const browsers = new Map();
   return {
@@ -51,7 +53,7 @@ function stand(features, { createFails, releaseRuns = false, downloads, made } =
       async connect(ref) {
         if (!browsers.has(ref.id)) return { ok: false, error: { code: "not_found", message: "no such browser" } };
         if (!browsers.get(ref.id).running) return { ok: false, error: { code: "gone", message: "it ended" } };
-        return { ok: true, value: { client: {}, hello: {}, cdp: { url: `ws://127.0.0.1:9/devtools/${ref.id}` }, close: async () => {} } };
+        return { ok: true, value: { client: {}, hello: {}, cdp: cdp ?? { url: `ws://127.0.0.1:9/devtools/${ref.id}` }, close: async () => {} } };
       },
       async release(ref) {
         calls.push({ op: "release", id: ref.id });
@@ -154,6 +156,39 @@ test("a provider that keeps downloads lists and reads them through the protocol"
   const chunks = [];
   for await (const chunk of await provider.downloads.read(ref, "a.txt", 10)) chunks.push(Buffer.from(chunk));
   assert.equal(Buffer.concat(chunks).toString(), "hi");
+});
+
+test("a provider's CDP headers and message limit reach the driver as the target's dial, beside a driver URL no browser answers; with neither, the target is the URL alone", async (t) => {
+  t.after(resetBrowserComputerHoldings);
+  const url = "wss://browser.test/cdp";
+  const headers = { Authorization: "Bearer cdp-header-sentinel" };
+  for (const [cdp, dial] of [
+    [{ url, headers, maxMessageBytes: 4_096 }, { url, headers, maxMessageBytes: 4_096 }],
+    [{ url, headers }, { url, headers }],
+    [{ url, maxMessageBytes: 4_096 }, { url, maxMessageBytes: 4_096 }],
+    [{ url }, undefined],
+  ]) {
+    const provider = claimBrowserProvider(planeBrowser(stand(ALL, { cdp }).provider, RUN));
+    const target = await provider.attach(await provider.create(SPEC, signal()));
+    if (dial === undefined) { assert.deepEqual(target, { sdkCdpUrl: url }); continue; }
+    assert.deepEqual(Object.keys(target), ["sdkCdpUrl", "dial"]);
+    assert.deepEqual(target.dial, dial);
+    assert.equal(isPlaceholder(target.sdkCdpUrl), true, "what dials the driver URL past the dial finds no browser");
+  }
+});
+
+test("the socket that tells the browser where downloads go is opened with the provider's CDP headers", async (t) => {
+  t.after(resetBrowserComputerHoldings);
+  const seen = [];
+  const server = createServer();
+  server.on("upgrade", (req, socket) => { seen.push(req.headers.authorization); socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const cdp = { url: `ws://127.0.0.1:${server.address().port}/cdp`, headers: { Authorization: "Bearer cdp-header-sentinel" } };
+  const s = stand({ timeout: "wall-clock", downloads: { path: "downloads" } }, { cdp, downloads: { list: async () => ({ ok: true, value: [] }), read: async () => ({ ok: true, value: [] }) } });
+  const provider = claimBrowserProvider(planeBrowser(s.provider, RUN));
+  await provider.attach(await provider.create(SPEC, signal()));
+  assert.deepEqual([...new Set(seen)], ["Bearer cdp-header-sentinel"]);
 });
 
 test("a profile the run was not handed is refused before anything is made", async (t) => {

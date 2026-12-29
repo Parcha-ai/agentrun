@@ -128,7 +128,7 @@ test("wrong agent id in all five terminals has no server code (not_found:) behin
     assert.doesNotMatch(result.err, /not_found:/);
     assert.equal(
       result.err,
-      `agentrun ${terminal.name}: there is no agent wrong-id on this server, so no run was started. \`agentrun agents list --base-url ${base}\` shows the ids, or name another with --agent AGENT_ID.\n`,
+      `agentrun ${terminal.name}: creating a run\nagentrun ${terminal.name}: there is no agent wrong-id on this server, so no run was started. \`agentrun agents list --base-url ${base}\` shows the ids, or name another with --agent AGENT_ID.\n`,
     );
   }
 });

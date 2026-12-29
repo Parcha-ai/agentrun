@@ -29,6 +29,8 @@ function kindOf(error: unknown): string {
 }
 
 export class SyncTally {
+  /** `cut`: ends every store call of the sync, the one out and each try after it (HeldFolder.cut). */
+  constructor(readonly cut?: AbortSignal) {}
   readonly #begunAt = stepNow();
   /** When a store call was last answered; the sync's start before any was. */
   #answeredAt = this.#begunAt;

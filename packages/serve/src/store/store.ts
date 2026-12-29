@@ -1392,6 +1392,13 @@ export interface Triggers {
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */
   all(about?: string): Promise<TriggerRow[]>;
+  /** How many workers each of the runs `leads` started that have a run still there, by its id; none for a run that has
+   *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
+   *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
+  workersOf(leads: readonly string[]): Promise<Map<string, number>>;
+  /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
+   *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
+  leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;
   /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`, after `after`. */
   due(until: number, most: number, after?: Pick<TriggerRow, "id" | "nextAt">): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
@@ -2760,8 +2767,6 @@ export interface Store {
   /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
    *  them here on Postgres, in place of its data root's file. */
   readonly replays: import("./replay-records.js").ReplayRecords;
-  /** The computers that live as long as a coding task, one row each (task-computers.ts). */
-  readonly taskComputers: import("./task-computers.js").TaskComputers;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;

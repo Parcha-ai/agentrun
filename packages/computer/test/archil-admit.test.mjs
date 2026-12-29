@@ -42,7 +42,7 @@ async function forked({ box = {}, daemon, options = {}, host = {}, ...fields } =
 	// Nothing outside answers a program in it, unless the test says so.
 	Object.assign(source.box, { reached: [], accepted: [] }, box);
 	if (daemon !== undefined) source.daemon = { path: "/opt/agentrun/computerd", bytes: daemon, atomic: true, sha256: sha(daemon) };
-	const { id } = await provider.host.lasting.fork(template.id, { name: "task-1-1", labels: { "example.task": "yes" }, limitMs: 3_600_000 }, CTX);
+	const { id } = await provider.host.lasting.fork(template.id, { name: "kept-1-1", labels: { "example.kept": "yes" }, limitMs: 3_600_000 }, CTX);
 	const machine = vendor.machineOf(id);
 	/** The adapter's scripts run in the fork since the last ask, but for the bridges. */
 	let seen = 0;

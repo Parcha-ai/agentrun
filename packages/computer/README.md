@@ -545,7 +545,9 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
   own code; no message carries a key. A full live check (create, then the kind's conformance) is the QA board's.
   `TestConnection` is the serve side's signature, `(providerId, { keys, signal })`, keys by their serve-side names.
 - A browser computer's connection carries `cdp: { url }`, its CDP target: a secret, never logged and never in a
-  result, a report or an error.
+  result, a report or an error. A provider whose browser needs more adds it there: `headers`, sent with the socket's
+  upgrade and as secret as the URL, and `maxMessageBytes`, the longest message a driver takes from that browser. Neither
+  is set by a provider here, and a target with neither is dialled by its URL alone.
 - A provider passes a setting kind's conformance with `--kind` (see [Conformance](#conformance)).
 
 ### Paired embedded devices
@@ -4139,15 +4141,15 @@ status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invali
 
 #### Sandboxes that outlive a run
 
-`ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that lives as long as
-a coding task, over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
+`ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that
+is kept over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
 through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
 prefix: that is how the listing above, and the janitor behind it, never see one.
 
 | Call | What it does |
 | --- | --- |
 | `fork` | A sandbox from the disk of a stopped template, with a name that stands for one request, its own labels and its own time limit. A fork starts with its template's outbound rule, so a template is refused unless it is stopped, reads "deny everything", pauses at its limit, mounts no disk and publishes no port |
-| `start`, `stop`, `pause`, `resume` | Read the state first, send the change once, and wait for the state it leads to. A change that is done or under way is not sent |
+| `start`, `stop`, `pause`, `resume` | Read the state first, send the change once, and wait for the state it leads to. A change that is done or under way is not sent. `start` also takes a sandbox that reads `failed`, and boots it from its disk as Archil last saved it |
 | `deny`, `denied` | Set the outbound rule to deny everything and read it back; read it alone. A rule with anything allowed over it, or with a field this package does not know, is not "deny" |
 | `limit` | Has Archil pause the sandbox this long from now, at most 36 hours after its session began, and reads that back |
 | `openPort`, `closePorts` | A token for one port, sent as `X-Archil-Token`; and every token of the sandbox taken back. A request with a good token wakes a paused sandbox, so take them back before a pause |
@@ -4183,6 +4185,38 @@ To make a template:
    exits 0 and prints an empty JSON array. A program made with `archil services create` starts by itself at each boot of
    every fork, before the outbound rule can be read, and Archil's API lists none of them.
 4. Stop it. `fork` refuses a template that is not stopped, and `admit` asks for the list again in each fork.
+
+#### A sandbox somebody else made
+
+`HostedProvider.openExisting(id, { holder, folder })` opens a sandbox that its owner makes, starts, pauses and pays for,
+for one caller at a time. It makes, starts, wakes, pauses, stops, limits and deletes nothing.
+
+```ts
+const opened = await archil.openExisting(id, { holder: 7, folder: "/work/repo" });
+if (opened.ok) {
+	const { connection } = opened.value; // yours alone
+	await connection.client.call("exec.run", { argv: ["git", "status"], cwd: "/work/repo", timeoutMs: 10_000 });
+	await connection.close(); // lets go of the sandbox; what you started there runs on
+}
+```
+
+1. It reads the sandbox's state and its outbound rule. Neither read wakes a sandbox. One that does not run is `refused`
+   with its state as the error's `standing` (`paused`, `stopped`, `starting`, `failed`; none for a state not known here),
+   and one whose rule is not "deny everything" is `invalid`. Nothing is sent to either.
+2. It makes the checks of `admit`, above, which puts this release's computerd there if none runs.
+3. It takes the sandbox for `holder`, your number. A higher number takes it over: the programs an earlier caller left
+   running end first, and that caller's calls are `refused` from then on. A lower one is `refused` with the standing
+   `other`, which means this alone. The same number again is the same caller's, whose programs run on. A computerd of a release before holders is
+   `unsupported` until the owner stops the sandbox and starts it again.
+4. It checks that the folder is there and that the programs' user, 2510 unless the provider's options say another, may write in it. If not, it is `invalid`.
+
+A sandbox with a name or labels of this adapter's own making is `invalid`, and no error gives the sandbox's id. After its
+owner paused and woke it, open it again: the old connection is gone.
+
+A sandbox its owner pauses while a caller has it open stays paused. Archil ends the connection, the caller's calls answer
+`gone`, and its `close` reads the state first and sends nothing to a sandbox that does not run. Archil does wake a paused
+sandbox for any new command, so two moments are left in which a pause may be undone: while a caller is opening the sandbox,
+and the instant between that read of a `close` and what it then sends. Pause it between callers.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).

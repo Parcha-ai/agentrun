@@ -1491,12 +1491,14 @@ __all__ = [
     "RunSummarySdk2",
     "RunSummarySdk2Usage",
     "RunSummarySdkUsage",
+    "RunSummaryTeam",
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
     "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunTeam",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
@@ -4364,6 +4366,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     wake: RunSummaryWake
     goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
+    team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4487,6 +4490,12 @@ class RunSummaryWakePullRequestsItem(TypedDict):
 class RunSummaryWakeMissed(TypedDict):
     at: str
     reason: str
+
+
+class RunSummaryTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -8401,6 +8410,7 @@ class Run(_RunRequired, total=False):
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
+    team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8680,6 +8690,12 @@ class RunWakePullRequestsItem(TypedDict):
 class RunWakeMissed(TypedDict):
     at: str
     reason: str
+
+
+class RunTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
@@ -11896,7 +11912,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     interrupted: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger

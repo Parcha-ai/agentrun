@@ -482,10 +482,9 @@ function collapsed(text: string, from: number, size: number, marks: Marks): { st
   // A run written short that is longer than the room left (many backspaces after it) ends the stretch inside it.
   let cut = false;
   while (at < text.length && length < size) {
-    SPACES.lastIndex = at;
-    let next: number;
-    if (SPACES.test(text)) {
-      next = SPACES.lastIndex;
+    let next = at;
+    while ((SPACES.lastIndex = next, SPACES.test(text))) next = SPACES.lastIndex;
+    if (next > at) {
       const run = shortRun(text.slice(at, next), marks.backspacesFrom(next));
       cut = run.length > size - length;
       const part = cut ? run.slice(0, size - length) : run;
@@ -523,7 +522,8 @@ function referenceStart(text: string, start: number, at: number): number {
   scanned.chars += at - k + 1;
   return k > start && text[k - 1] === "&" && text[k] === "#" ? k - 1 : at;
 }
-const SPACES = /\s+/y;
+/** Whitespace, a bounded step of a run at a time: one match over millions of characters can run out of the engine's stack. */
+const SPACES = /\s{1,65536}/y;
 
 /** Where the piece of `text` read from `from` ends: at its last whitespace before ANSWER_PIECE characters; with none, at
  *  runCut's place, else at the next whitespace (a run read as one, or unread past ANSWER_PIECE). Never inside a private

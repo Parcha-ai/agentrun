@@ -14,7 +14,7 @@ import { test } from "node:test";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
-import { panePrintable, spoken } from "../lib/pane.mjs";
+import { panePrintable, spoken, waitProgress } from "../lib/pane.mjs";
 import { PI } from "../lib/pi.mjs";
 import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, parkOf, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
 import { runTui } from "../lib/run-tui.mjs";
@@ -164,6 +164,20 @@ test("the footer stays one line at any width: the folder goes first, the model a
   // eslint-disable-next-line no-control-regex
   assert.ok(narrow.replace(/\x1b\[[0-9;]*m/g, "").length <= 20, narrow);
   assert.ok(narrow.startsWith("claude-sonnet"), narrow);
+});
+
+test("a long wait in the Pi footer keeps the elapsed seconds on one row", (t) => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const progress = waitProgress((words, elapsed) => screen.setLink(words, { elapsed }));
+  t.after(() => progress.stop());
+  progress.show({ status: "queued", claim: null, waiting: { for: "runner", ahead: 2, message: "Waiting for a free runner. Runs ahead of it: 2." } });
+  t.mock.timers.tick(4000);
+  const rows = screen.footer.render(50);
+  assert.equal(rows.length, 1);
+  assert.ok(T.visibleWidth(rows[0]) <= 49);
+  assert.match(rows[0], /Waiting for a free runner/);
+  assert.match(rows[0], / \(4 s\)/);
 });
 
 test("a leave reads and drops the key events still on their way before it stops the screen, as pi's own quit does: Ctrl+D's release never reaches the shell", async () => {

@@ -313,7 +313,7 @@ function claimSide(disk, { groups } = {}) {
     keysOf: async () => ({ ORGO_API_KEY: "fake-test-key", PHONE_HARNESS_API_KEY: "fake-test-key", BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "not-a-secret" }),
     launch: async (_entry, spec) => {
       launched.push(spec);
-      if (spec.kind === "browser") return { id: "b1", groups: ["cdp"], browser: { provider: "browserbase", maxLifetimeS: 600, open: async () => "b1", find: async () => [], url: async () => "wss://connect.browserbase.test/b1", close: async () => {} }, release: async () => {} };
+      if (spec.kind === "browser") return { id: "b1", groups: ["cdp"], browser: { provider: "browserbase", maxLifetimeS: 600, open: async () => "b1", find: async () => [], cdp: async () => ({ url: "wss://connect.browserbase.test/b1" }), close: async () => {} }, release: async () => {} };
       const computer = desktop(disk);
       computers.push(computer);
       const kind = spec.kind === "phone" ? "android" : "desktop";

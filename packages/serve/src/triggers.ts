@@ -15,7 +15,7 @@
 // start), and so is one mid-hand on this server: its hook not answered yet, or its host's start being written.
 // One retry policy, kept in the store: a failed try (a full server, a thrown error, a store that could not read) keeps
 // the firing due with its next try in retry_at, after the wait BACKOFF_MS gives for its attempts; past the table it fails.
-// Each failed firing counts once toward the trigger's streak, however many tries it took, and FAILURES_TO_PAUSE in a row
+// A failed firing counts once unless the launch hook last answered 429. FAILURES_TO_PAUSE counted failures in a row
 // turn the trigger off. A firing past its trigger's max_active_runs is no failure: it waits (waits_on, no try counted) and
 // is driven again once a run of the trigger ends, read from the store by one query per tick for every waiting firing (the runner is another process: the
 // store is all the two share). One timer, at the soonest next time of an enabled trigger, next try of a due firing, or
@@ -117,7 +117,7 @@ export const RELEASE_WORDS_MAX = 500;
 /** The most of a webhook's payload a firing passes on: the rest is cut, at a character's start (trigger-adapter.ts). */
 /** How late a missed time may be and still fire once, by default: an hour. */
 export const CATCHUP_WINDOW_S = 3600;
-/** The failed tries in a row that turn a trigger off. */
+/** The counted failed firings in a row that turn a trigger off. */
 export const FAILURES_TO_PAUSE = 5;
 /** The one backoff table: the wait before a due firing's next try, by its failed tries so far. Past it, the firing fails. */
 export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
@@ -2180,8 +2180,8 @@ export class Triggers {
   }
 
   /** A failed try: kept due with its next try after the backoff table's wait (an answer's own Retry-After when longer), or,
-   *  past the table, failed. A try is no failure in the trigger's streak: its firing is one, once it fails, however many
-   *  tries it took. A throw that is not a target's answer (a store or a run's status that did not read, a programming
+   *  past the table, failed. Only the last answer decides whether the failure counts toward the streak.
+   *  A throw that is not a target's answer (a store or a run's status that did not read, a programming
    *  error) is a failed try like a busy server's. */
   private async failedTry(triggerId: string, key: string, error: unknown): Promise<void> {
     try {
@@ -2193,7 +2193,10 @@ export class Triggers {
         await this.store.triggers.settle(triggerId, key, { attempts, retryAt: this.clock.now() + wait, error: errorOf(error), reason: errorOf(error).message, waitsOn: null });
         return;
       }
-      await this.failed(triggerId, key, errorOf(error), undefined, failedReason(error));
+      await this.failed(triggerId, key, errorOf(error), {
+        reason: failedReason(error),
+        hostBusy: error instanceof HookFailed && error.failure === 429,
+      });
     } catch (failure) {
       // The store could not keep the failure: said, and the timer tries again after the table's first wait.
       this.deps.say({ condition: "trigger_firing_failed", trigger: triggerId, firing: key, error: String((failure as Error)?.message ?? failure), level: "error" });
@@ -2203,10 +2206,10 @@ export class Triggers {
 
   /** A target refused the firing: a busy server's answer, or a launch hook that did not answer (a retryable HookFailed),
    *  is a failed try under the table; any other (a refusal, a hook's other answer, a thrown error) fails the firing at
-   *  once. The firing counts toward the streak once it fails. */
+   *  once. */
   private async answered(triggerId: string, key: string, error: unknown, runId?: string): Promise<void> {
     if ((error instanceof ApiError && RETRYABLE.has(error.code)) || (error instanceof HookFailed && error.retryable)) return this.failedTry(triggerId, key, error);
-    await this.failed(triggerId, key, errorOf(error), runId, failedReason(error));
+    await this.failed(triggerId, key, errorOf(error), { runId, reason: failedReason(error) });
   }
 
   /** A start_run firing handed to the host by the launch hook, never started here. The run the host started for it
@@ -2236,7 +2239,7 @@ export class Triggers {
     if (this.closed) return;
     if (linked) return void (await this.handedRan(trigger.id, firing.key, linked.run_id));
     // A host's final no to a lead's start, in its own words: no try is left, and the lead reads them.
-    if (team && handed instanceof HookFailed && !handed.retryable) return void (await this.failed(trigger.id, firing.key, { code: handed.hostCode ?? handed.code, message: hostSaid(handed) }, undefined, hostSaid(handed)));
+    if (team && handed instanceof HookFailed && !handed.retryable) return void (await this.failed(trigger.id, firing.key, { code: handed.hostCode ?? handed.code, message: hostSaid(handed) }, { reason: hostSaid(handed) }));
     if (handed instanceof HookFailed) return void (await this.answered(trigger.id, firing.key, handed));
     // Sent only while it is due: a host start between the read above and this write left it started with its run.
     await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", reason: HANDED_NO_RUN, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS }, { reset: true });
@@ -2456,7 +2459,7 @@ export class Triggers {
       return this.restWakes(row.agentId, runId, detail);
     }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
-    else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, receipt);
+    else await this.failed(triggerId, firing.key, errorOf(why), { runId, receipt });
   }
 
   /** Firing `key`'s startBy, which a host start pushed out from `pushed.from` to `pushed.to` and then wrote no run, put
@@ -2623,7 +2626,7 @@ export class Triggers {
       const receipt = { kind: "awaiting_host_start", startBy: found.startBy } as const;
       const ended = why === "cancelled"
         ? (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: HOST_CANCELLED_REASON, error: { code: HOST_CANCELLED, message }, receipt }))?.firing
-        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, receipt);
+        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, { reason: HOST_RELEASED_REASON, receipt });
       if (!ended) continue;
       this.deps.say({ condition: "trigger_firing_released", trigger: triggerId, firing: key });
       // Its room is free now: a firing waiting on it is driven on the next tick, not at start_by.
@@ -2676,13 +2679,19 @@ export class Triggers {
     return true;
   }
 
-  /** A failed firing: one more in its trigger's streak, the trigger turned off at FAILURES_TO_PAUSE, and trigger.failed
+  /** A failed firing leaves the streak alone when its host was busy. Either way, trigger.failed is
    *  queued (after the firing is written: a start finds one not yet queued and queues it, under the same webhook-id).
    *  Failed only while it is due or still holds the host receipt that was read:
    *  one its host's run started meanwhile is left started, with no failure and no message. The firing as written, or
    *  undefined when nothing was. */
-  private async failed(triggerId: string, key: string, error: { code: string; message: string }, runId?: string, reason?: string, receipt?: Extract<FiringChange, { status: "failed" }>["receipt"]): Promise<FiringRow | undefined> {
-    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, { failure: true, pauseAt: FAILURES_TO_PAUSE });
+  private async failed(triggerId: string, key: string, error: { code: string; message: string }, options: {
+    runId?: string | undefined;
+    reason?: string | undefined;
+    receipt?: Extract<FiringChange, { status: "failed" }>["receipt"];
+    hostBusy?: boolean;
+  }): Promise<FiringRow | undefined> {
+    const { runId, reason, receipt, hostBusy } = options;
+    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, hostBusy ? undefined : { failure: true, pauseAt: FAILURES_TO_PAUSE });
     if (!settled) return undefined;
     await this.notifyFailed(triggerId, key);
     const of = await this.store.triggers.get(triggerId);

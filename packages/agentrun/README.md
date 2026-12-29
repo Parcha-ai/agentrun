@@ -213,8 +213,10 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 as one list.
 
 `agentrun codex` starts a new run of the agent bound to the checkout's GitHub repo, on Codex's harness, and puts your
-own Codex TUI on its session; each start is a new run. The run holds while the TUI is attached and ends a short while
-after it leaves, its conversation kept. `--run RUN_ID` goes on with it at any time, and `--continue` with the run last
+own Codex TUI on its session. Each start names the new run and its spend cap when the server returns one.
+Use `--max-cost-usd` to set a different cap on a new run. While the session starts, the terminal shows what it
+waits for and the elapsed seconds. Redirected stderr records each change once.
+The run keeps its conversation when you leave. `--run RUN_ID` goes on with it at any time, and `--continue` with the run last
 open in this folder: one still going opens as it is; for one that ended the command prints its last answer and asks for
 your next message, then opens the TUI on the whole conversation. `--task TEXT` with either sends that message for you.
 `agentrun claude`, `pi`, `grok` and `muse` take the same flags. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex

@@ -220,7 +220,7 @@ test("a browser claim accepts only its active assignments, including recovery fr
   const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels }, SERVER);
   const { browser } = target;
   const mine = await browser.open("current", 30);
-  assert.equal(await browser.url(mine), "wss://browser.test/local");
+  assert.deepEqual(await browser.cdp(mine), { url: "wss://browser.test/local" });
   const saved = (id, scope) => ({ id, labels: { ...scope, "agentrun.session": "saved" } });
   record.created.push(saved("recover", labels), saved("other", sessionLabels("other", 2)), saved("prior", sessionLabels("own", 1)));
   const list = provider.list;
@@ -229,17 +229,29 @@ test("a browser claim accepts only its active assignments, including recovery fr
   assert.equal(await browser.running("recover"), true);
   for (const id of ["other", "prior", "absent"]) {
     assert.equal(await browser.running(id), false);
-    await assert.rejects(browser.url(id), { code: "not_found" });
+    await assert.rejects(browser.cdp(id), { code: "not_found" });
     await browser.close(id);
   }
   assert.equal(record.connects, 1);
   assert.deepEqual(record.released, []);
   await browser.close(mine);
-  await assert.rejects(browser.url(mine), { code: "not_found" });
+  await assert.rejects(browser.cdp(mine), { code: "not_found" });
   await target.release();
   await assert.rejects(browser.open("late", 30), { code: "not_found" });
-  await assert.rejects(browser.url("recover"), { code: "not_found" });
+  await assert.rejects(browser.cdp("recover"), { code: "not_found" });
   assert.equal(record.connects, 1);
+});
+
+test("a browser claim hands over its provider's whole CDP target: the headers and the message limit beside the address", async () => {
+  const { claimBrowser } = await import("../dist/workspace/computer-for-claim.js");
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("kernel", "wss://browser.test/local", record);
+  const cdp = { url: "wss://browser.test/local", headers: { Authorization: "Bearer cdp-header-sentinel" }, maxMessageBytes: 4_096 };
+  const connect = provider.connect;
+  provider.connect = async (ref) => { const got = await connect(ref); return { ...got, value: { ...got.value, cdp } }; };
+  const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels: sessionLabels("own", 2) }, SERVER);
+  assert.deepEqual(await target.browser.cdp(await target.browser.open("current", 30)), cdp);
+  await target.release();
 });
 
 test("a release during connect discards the pending browser address", async () => {
@@ -252,7 +264,7 @@ test("a release during connect discards the pending browser address", async () =
   const finish = Promise.withResolvers();
   const connect = provider.connect;
   provider.connect = async ref => { const result = await connect(ref); start.resolve(); await finish.promise; return result; };
-  const pending = target.browser.url(id);
+  const pending = target.browser.cdp(id);
   await start.promise;
   await target.release();
   finish.resolve();
@@ -306,7 +318,7 @@ test("a saved release records final usage after the provider drops the session f
   const { browser } = answer.computer;
   assert.equal(browser.sweptOlder, undefined);
   assert.equal(await browser.running("ended"), false);
-  await assert.rejects(browser.url("ended"), { code: "not_found" });
+  await assert.rejects(browser.cdp("ended"), { code: "not_found" });
   await browser.close("ended");
   assert.equal(await browser.usage("different"), undefined);
   assert.equal(await browser.usage("unknown"), undefined);
@@ -329,7 +341,7 @@ test("a saved release records final usage after the provider drops the session f
   assert.deepEqual(reads, ["ended"]);
   assert.equal((await handle.usage("ended")).proxyBytes, 1234);
   assert.equal(await handle.usage("different"), undefined);
-  await assert.rejects(handle.url("ended"), /no session of this run/);
+  await assert.rejects(handle.cdp("ended"), /no session of this run/);
   assert.deepEqual(reads, ["ended", "ended"]);
   assert.deepEqual(record.released, []);
   assert.equal(record.connects, 0);
