@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { turns } from "./in-turn.js";
 import { SETTINGS_UNREAD } from "./tool-gate.js";
 import { loadToolSettings, saveToolSettings, type ToolSettingsMap } from "./tool-plane.js";
+import type { SavedBy } from "./tool-settings-saved-by.js";
 import type { Settings } from "./store/index.js";
 
 /** The store slice this layer needs: the settings row, and a flush so a put is durable before it resolves. */
@@ -52,10 +53,11 @@ class ToolSettingsOverStore {
   }
 
   /** Replaces the settings in the store and the snapshot: a tool `map` leaves out takes its defaults; a fail-closed
-   *  stand-in sent back unchanged stays a stand-in. Durable before it resolves. Answers the settings as served. */
-  async put(map: ToolSettingsMap): Promise<ToolSettingsMap> {
+   *  stand-in sent back unchanged stays a stand-in. Durable before it resolves. Answers the settings as served. `by`: whose
+   *  save it is (saveToolSettings). */
+  async put(map: ToolSettingsMap, by: SavedBy): Promise<ToolSettingsMap> {
     return this.inTurn(async () => {
-      const served = await saveToolSettings(this.store, map);
+      const served = await saveToolSettings(this.store, map, by);
       await this.store.flush();
       this.current = served;
       // The row is the one just written: it reads.

@@ -13,6 +13,7 @@ import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
@@ -44,7 +45,7 @@ async function open(t, harness, { placed, rest }) {
   if (harness !== "pi") await linkHarnesses(dir);
   const setting = { allow: "allow", deny: "deny", quota: "allow" }[rest];
   if (rest) await server.settings.put("approvers", { approvers: true });
-  if (setting) await server.settings.put("tool-settings", { read: { permission: rest === "quota" ? "allow" : "ask" } });
+  if (setting) await saveToolSettings(server, { read: { permission: rest === "quota" ? "allow" : "ask" } }, "owner");
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"], ...(rest && !setting ? { toolSettings: { read: { permission: rest === "approval" ? "ask" : "allow" } } } : {}) } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", ...(rest === "quota" ? { tool_quotas: [{ tools: ["read"], ask: true }] } : {}), place: { mode: "runner" }, harness, model: program.model, ...(rest || harness === "pi" ? { max_cost_usd: 5 } : {}) } });
   await server.flush?.();
@@ -102,7 +103,7 @@ async function open(t, harness, { placed, rest }) {
   }
   const answer = async () => {
     shut = false;
-    if (setting) await server.settings.put("tool-settings", { read: { permission: setting } });
+    if (setting) await saveToolSettings(server, { read: { permission: setting } }, "owner");
     if (setting) return void (await sendCommand(server, RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1", reopens: false } }));
     if (rest === "ended") return void (await server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }));
     const ask = (await journalRecords(server.readJournal(RUN), ctx)).entries.find((one) => one.kind === "agentrun.ask");

@@ -15,7 +15,7 @@ import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { CHATGPT_LOGIN_FLOOR, MODEL_LOGIN_FLOOR } from "../dist/runner/presence.js";
 import { loginTurnReadable } from "../dist/settings-wake.js";
-import { call, clientOwnerSession, serve } from "./support.mjs";
+import { asOwner, call, clientOwnerSession, serve } from "./support.mjs";
 import { evidence } from "./turn-evidence.mjs";
 
 const ROOT = 1;
@@ -155,7 +155,7 @@ test("an attach that would wake a run paused with nothing to do is 503 while a r
 
 test("a tool setting that answers a waiting call wakes no run on a ChatGPT login while a runner that can't read its launch is there: its call still waits for its person", { timeout: 60_000 }, async (t) => {
   const at = await server(t);
-  const set = async (permission) => assert.equal((await at.api("PUT", "/settings/tools", { web_fetch: { permission } })).status, 200);
+  const set = async (permission) => assert.equal((await asOwner(at)("PUT", "/settings/tools", { web_fetch: { permission } })).status, 200);
   await set("ask");
   await at.run("run-1", { entries: [ASKS], end: WAITS });
   await at.run("run-claude", { provider: "claude", entries: [ASKS], end: WAITS });

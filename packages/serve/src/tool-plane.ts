@@ -41,6 +41,7 @@ import { routedId } from "./wires.js";
 import { savedIn } from "./secrets.js";
 import { hostModel } from "./model.js";
 import { NEEDS_A_COMPUTER, NO_SHELL, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
+import { loadSavedBy, type SavedBy, savedByAfter, TOOL_SETTINGS_SAVED_BY_KEY } from "./tool-settings-saved-by.js";
 import { canonicalPin, defaultPermission, isPinKeys, MAX_PIN_ARGS, MAX_PIN_CHOICES, type Permission, PERMISSIONS, permissionFrom, permissionOf, type Pin, SETTINGS_UNREAD, SHELL_FAMILY, type ToolEffect } from "./tool-gate.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
 import { EMAIL_SCOPES, SCOPED_TOOLS, SCOPED_WORDS } from "./email/names.js";
@@ -886,10 +887,13 @@ export function keptSettings(map: ToolSettingsMap, current: ToolSettingsMap): { 
 
 /** Replaces the server's tool settings in the one store, by keptSettings's rule: a tool `map` leaves out takes its
  *  defaults, a pin is kept, a broken pin is kept until a valid one or the key left out clears it, and a stand-in sent
- *  back unchanged stays a stand-in. Answers the settings as served (the marks within). */
-export async function saveToolSettings(store: { settings: Pick<Settings, "get" | "put"> }, map: ToolSettingsMap): Promise<ToolSettingsMap> {
+ *  back unchanged stays a stand-in. Answers the settings as served (the marks within). `by`: whose save it is, kept with
+ *  each value it changes (tool-settings-saved-by.ts), a program's where the caller names no one. */
+export async function saveToolSettings(store: { settings: Pick<Settings, "get" | "put"> }, map: ToolSettingsMap, by: SavedBy = "program"): Promise<ToolSettingsMap> {
   const { settings: current } = await loadToolSettings(store);
   const { kept, written } = keptSettings(map, current);
+  // Before the settings: cut between the two, a mark names a value no setting has, and counts for nothing.
+  await store.settings.put(TOOL_SETTINGS_SAVED_BY_KEY, savedByAfter(await loadSavedBy(store), current, kept, by));
   await store.settings.put(TOOL_SETTINGS_KEY, written);
   return structuredClone(kept);
 }

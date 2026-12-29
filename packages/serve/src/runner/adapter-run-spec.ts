@@ -39,12 +39,14 @@ import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
-import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type PermissionSettings, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { mcpNameOf } from "../tool-names.js";
 import type { ResultGuardDeps } from "../result-guard.js";
 import type { WebResult } from "../web-result.js";
 import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
+import { approvalsOf } from "../approvals.js";
+import { loadSavedBy, ownerAnswers } from "../tool-settings-saved-by.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPersonExtension, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
@@ -60,7 +62,7 @@ import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
-import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
+import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool, namedOnCard } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { refuseLinkedFolders } from "../workspace/folder-links.js";
@@ -575,7 +577,7 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   if (options.turnedOff) gate.turnOff();
   // Whether the run's journal has the computer off already (an earlier claim's, or this claim's first deny's): written once.
   let offSaid = options.turnedOff === true;
-  const { onComputerOff } = options;
+  const { onComputerOff, effectOf } = options;
   // The run's learned workflows, once its spec has read them (learn): a learned_workflow call is asked about its MCP nodes.
   let learned: readonly LearnedWorkflow[] = [];
   // The host the run's tools bind through, once the spec has made it (askedOn): a tool's own ask reads it.
@@ -738,9 +740,18 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     const keepAsk = covering.some((i) => quotas[i]!.ask === true);
     const decision = await gate.decide(call.tool, call.args, keepAsk ? { ...options, keepAsk } : options);
     await sayOff();
-    if (!covering.length) return afterSettings(call, options, decision);
+    if (!covering.length) return answered(call, options, decision);
     if (typeof decision === "object") return decision;
-    return quotaDecide(call, options, covering, () => afterSettings(call, options, decision));
+    return quotaDecide(call, options, covering, () => answered(call, options, decision));
+  };
+  /** afterSettings, but for a call a person was asked about and has not answered: an allow lets it run only where the
+   *  owner's own saves answer the question (ownerAnswers); any other leaves it the question it was. */
+  const answered = async (call: Parameters<typeof afterSettings>[0], options: GateOptions, decision: Parameters<typeof afterSettings>[2]) => {
+    const answer = await afterSettings(call, options, decision);
+    const ask = answer === "allow" && call.callId ? await options.standing?.(call.callId) : undefined;
+    if (!ask) return answer;
+    const settings = { server: current.settings, savedBy: await loadSavedBy(store), agent: (revision.body.toolSettings ?? {}) as PermissionSettings, approvals: approvalsOf(revision.body.approvals), ...(effectOf ? { effectOf } : {}) };
+    return !current.unreadable && ownerAnswers({ tool: ask.tool, named: namedOnCard({ tool: ask.tool, args: ask.args }) }, settings) ? answer : "ask";
   };
   /** A call's answer once its settings have decided (`decision`): the tool's own ask, then a learned workflow's actions. */
   const afterSettings = async (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, decision: Awaited<ReturnType<typeof gate.decide>>) => {

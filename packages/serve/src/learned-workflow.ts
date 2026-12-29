@@ -101,6 +101,10 @@ const cardActions = (card: unknown): LearnedAction[] => {
  *  (learnedCardCovers). */
 export const learnedCardTools = (card: unknown): ReadonlySet<string> => new Set(cardActions(card).map((one) => one.tool));
 
+/** The MCP tools an ask's card names, for an ask of a learned_workflow call; none for any other call's, whose arguments the
+ *  model wrote. */
+export const namedOnCard = (ask: { readonly tool: string; readonly args: unknown }): readonly string[] => (ask.tool === LEARNED_WORKFLOW_TOOL ? [...learnedCardTools(ask.args)] : []);
+
 /** Whether `text` is `template` with each of its `{name}`s filled in: the words around them as written, in order. */
 const filledFrom = (template: string, text: string): boolean => {
   const fixed: string[] = [];

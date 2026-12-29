@@ -156,6 +156,7 @@ import { searchArgs, TEXT_CAP } from "@parcha/agentrun-web/server";
 import { fetchAskOf } from "../web-fetch.js";
 import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf, withWebApproval } from "../web-run.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { TOOL_SETTINGS_SAVED_BY_KEY } from "../tool-settings-saved-by.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -730,10 +731,11 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
   return { kind: "learning_served", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, items: items as ServedItem[] };
 }
 
-/** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
+/** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings and
+ *  who saved them,
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode, its approvers, and
  *  whether a person can answer the agent's browser hand-over here (browser-no-person.ts). */
-const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers", BROWSER_NO_PERSON_KEY]);
+const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", TOOL_SETTINGS_SAVED_BY_KEY, "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers", BROWSER_NO_PERSON_KEY]);
 
 /** The settings of the claim's own run and agent a run's process may read: its run's Archil disk, SDK record, kept
  *  computer, browser wait and browser take, and its agent's Archil disk. Every other row (another run's or agent's)
