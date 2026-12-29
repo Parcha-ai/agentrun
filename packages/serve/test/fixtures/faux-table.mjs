@@ -42,6 +42,22 @@ function answersKept(spec) {
   };
 }
 
+/** A denied call ends at the gate, before the tool can write an answer. */
+function refusalsKept(io) {
+  const file = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
+  if (!file || !io.gate) return io;
+  return {
+    ...io,
+    async gate(call) {
+      const answer = await io.gate(call);
+      if (answer !== "allow" && "deny" in answer) {
+        appendFileSync(file, JSON.stringify({ refused: { tool: call.tool, text: answer.deny } }) + "\n");
+      }
+      return answer;
+    },
+  };
+}
+
 /** The entries over `builtins` that run each adapter harness on the faux harness `script` scripts. */
 export function fauxEntries(script) {
   const file = pathOf(script);
@@ -81,7 +97,7 @@ export function fauxEntries(script) {
                 const closeError = module.closeError?.();
                 const faux = fauxAdapter({ script: module.script, ...(proxy ? { proxy } : {}), ...(module.closed ? { onClose: module.closed } : {}), ...(openDelayMs > 0 ? { openDelayMs } : {}), ...(closeDelayMs > 0 ? { closeDelayMs } : {}), ...(closeError ? { closeError } : {}) });
                 const open = faux.open.bind(faux);
-                faux.open = (spec, io) => open(answersKept(spec), io);
+                faux.open = (spec, io) => open(answersKept(spec), refusalsKept(io));
                 return faux;
               },
             },

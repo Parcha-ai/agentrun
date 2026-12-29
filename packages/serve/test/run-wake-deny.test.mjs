@@ -56,7 +56,9 @@ for (const harness of [undefined, "codex", "claude-agent"]) {
       }
       const result = await turn(api, run, n);
       assert.deepEqual([result.tool_status, result.tool_result_preview], ["failed", refusal], JSON.stringify(result));
-      const answers = (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line).answer);
+      const records = (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      if (harness) assert.deepEqual(records.filter((row) => row.answer?.tool === "wake"), [], "the gate stopped wake before it ran");
+      const answers = records.map((row) => harness ? row.refused : row.answer);
       assert.deepEqual(answers.filter((a) => a?.tool === "wake").map((a) => a.text), Array(n).fill(refusal), `turn ${n}`);
       assert.deepEqual(await stored(), []);
       const now = await read(api, run);
