@@ -3293,6 +3293,67 @@ AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chrom
   pnpm --filter @parcha/agentrun-computer run conformance --provider local-chrome --kind browser
 ```
 
+## A browser in a sandbox of its own: only the hosts you list
+
+`browser/Dockerfile` builds an image that runs one Chromium in a sandbox and lets it reach only the hosts it is given. Its
+programs are this package's own (`src/listed-browser`). No provider here starts it yet: you make the sandbox, start the
+browser in it and delete the sandbox.
+
+Build it from this repository's root, after `pnpm run build`. The tag is the recipe's hash, so a changed recipe is a new image:
+
+```sh
+docker build -t "agentrun-browser:$(node packages/computer/browser/recipe.mjs)" -f packages/computer/browser/Dockerfile packages/computer
+```
+
+A plain Debian 13 sandbox takes the same build: unpack the files `node packages/computer/browser/recipe.mjs files` lists,
+then run `sh browser/install.sh` as root.
+
+Start the browser once, as root, with its settings on stdin:
+
+```sh
+agentrun-browser start < settings.json
+```
+
+```json
+{
+  "only": [{ "host": "example.com", "addresses": ["93.184.215.14"] }],
+  "secret": "<43 to 128 base64url characters, new for each browser>",
+  "deadline": "2030-01-01T00:30:00Z",
+  "window": { "width": 1280, "height": 800 }
+}
+```
+
+- `only`: 1 to 64 exact host names, each with the public addresses you looked up for it. The browser reaches them over
+  HTTPS on port 443 only. The sandbox resolves no name itself.
+- `deadline`: when the browser ends, at most a day from now.
+- `window`: optional.
+
+It prints one line. `{"ready":true,"port":8722}` means the browser runs until its deadline. `{"failed":"..."}` says why it
+does not, with exit code 1. Settings with a wrong value or an unknown field are refused before anything starts.
+
+To drive it, open a WebSocket to `/devtools/browser` on that port and send the secret in the header
+`x-agentrun-browser-secret`. A client without the secret gets 401 and learns nothing else. The port speaks plain HTTP, so
+publish it only through your vendor's TLS address, with the vendor's own token too.
+
+What holds inside the sandbox:
+
+- The gate runs as a user of its own. It holds the only way out (the egress proxy of
+  [the local browser](#a-local-browser-this-machines-chrome-no-keys), with your list) and the only way in (the relay with the secret).
+- Chromium runs as another user, with its own sandbox on. Neither user has a capability or can gain one. Chromium's user
+  can't read the secret, the gate's files or its memory.
+- The supervisor ends the gate first, then every process of Chromium's user, at the deadline, on SIGTERM, or when either
+  ends.
+- A sandbox takes one browser in its life. A second start is refused, so nothing a page left behind reaches another browser.
+
+What it needs from you:
+
+- **Set the same list in the sandbox's own network rule**, before you start the browser. A page that breaks out of
+  Chromium can reach Chromium's DevTools inside the sandbox, and can open a connection that does not go through the proxy.
+  Only a rule outside the sandbox stops that connection.
+- **A kernel that lets a user make a user namespace**, which Chromium's own sandbox is built on. A start without it is
+  refused, never made with the sandbox off. Docker's default seccomp profile does not let one.
+- **A new image for each Chromium security release.** Move the snapshot instant in `browser/install.sh`.
+
 ## Phone harness (the phone kind)
 
 ```ts
