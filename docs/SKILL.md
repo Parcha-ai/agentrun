@@ -579,12 +579,19 @@ a minute), and on **Yes, only me** both switches `on: true` under `switches`.
 Claude Code through a gateway they already run (LiteLLM, say): the server reads `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_API_KEY` (the gateway's key, or any placeholder when it adds its own) where it starts. A service takes
 neither (`service install --env` refuses them), so this runs AgentRun in the background, until the machine stops. Where
-it is a service, run `~/.agentrun/bin/agentrun service uninstall` first (the data stays). Then they run this in their
-own terminal (bash or zsh), so the key stays out of this chat and off the command line:
+it is a service, uninstalling drops what it was given, so before that they note it from its unit file
+(`~/.config/systemd/user/agentrun.service`; on macOS `~/Library/LaunchAgents/ai.agentrun.server.plist`). Below, add
+`--tailscale` after `--no-service` where `~/.agentrun/tailscale.json` exists, and put its `--env` variables and the
+switches of step 3 in front of `sh`. The installer takes no `--data`, `--port` or `--public-url`: with their own, in
+place of the `curl` command they run `~/.agentrun/bin/agentrun --no-open` with those flags, the same variables in front,
+in a terminal they keep open. On a tailnet with their own `--data`, or a port other than 7340, leave the service as it
+is. Otherwise run `~/.agentrun/bin/agentrun service uninstall` (the data stays). Then they run this in their own
+terminal (bash or zsh), with their gateway's address for the example one, so the key stays out of this chat and off the
+command line:
 
 ```sh
-read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
-curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL=<gateway> sh -s -- --no-service
+read -rs ANTHROPIC_API_KEY && [ -n "$ANTHROPIC_API_KEY" ] && export ANTHROPIC_API_KEY &&
+curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL='https://your-gateway.example' sh -s -- --no-service
 ```
 
 The first line waits for the key or the placeholder, typed or pasted, then Enter. The gateway must take Anthropic
