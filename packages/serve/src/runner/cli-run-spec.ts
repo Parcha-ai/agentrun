@@ -95,6 +95,7 @@ import { resultGuardFrom } from "../env-switch.js";
 import { claimMetering, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
+import { saysWorker, teamGrant } from "../team.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
 import { loginEgressOf, missetEgress } from "./login-egress.js";
@@ -674,7 +675,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   // Its tools are the run's: its definition's and those its start gave it by default (default-tools.ts runTools).
-  const body = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
+  const asked = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
+  const body = { ...asked, tools: teamGrant(asked.tools ?? [], deps.env, saysWorker(deps.env, runRow.labels)) };
   // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
   // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
@@ -1532,6 +1534,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(launch.replay || launch.audit ? { learningChild: true as const } : {}),
     // A plan-billed recipe's session its claim laid no key on: a trigger's message is refused in it (adapter-loop.ts).
     ...(personOnly ? { personOnly } : {}),
+    ...(askTool ? { asksPerson: true as const } : {}),
     // The run's computer and the person's hold on a desktop or phone, as the claim made them (as the pi spec gives them).
     messageFiles: (command, stopped) => placeMessageFiles(messageFilesWhereHeld(deps, claim.runId, log), tools.filed, command, readable, log, stopped),
     ...(loopComputer ? { computer: loopComputer } : {}),

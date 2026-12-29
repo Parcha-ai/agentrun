@@ -37,8 +37,8 @@ function routes({ opened = [], then, env = { AGENTRUN_RUN_WAKES: "1" } } = {}) {
       seen.written.push([id, kind]);
       return { id: 1, kind, body: {}, createdAt: 0 };
     },
-    runs: { launch: async () => ({ body: {} }), cancelStopped: async () => false },
-    triggers: { get: async (id) => TRIGGERS[id] },
+    runs: { launch: async () => ({ body: {} }), cancelStopped: async () => false, list: async () => [] },
+    triggers: { get: async (id) => TRIGGERS[id], all: async () => [] },
   };
   const made = runCommandRoutes({
     store,

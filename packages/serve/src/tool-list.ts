@@ -32,6 +32,7 @@ export const TOOL_LIST: Readonly<Record<string, ToolRow>> = Object.freeze({
   email_file: { table: true, askable: true, replay: "never", host: true, blurb: "File an email under a folder or label" },
   calendar_events: { table: true, askable: true, replay: "safe", host: true, blurb: "Read the calendar's events" },
   wake: { table: true, askable: true, replay: "safe", host: true, blurb: "Wake itself later, once its turn is over" },
+  team: { table: true, askable: true, replay: "safe", host: true, blurb: "Start other agents and read what they did" },
   browser: { table: true, blurb: "Browse websites in a hosted browser" },
   subagent: { table: true, blurb: "Run a task in a fresh helper conversation" },
   pdf_pages: { table: true, blurb: "Turn a PDF's pages into images" },

@@ -14,7 +14,7 @@ import { PG_URL, postgresOnly, raw, schemaOf } from "./store-target.mjs";
 
 const runId = "run-1";
 const batchLock = " FOR UPDATE SKIP LOCKED";
-const selection = "SELECT id, state, runner, started_at FROM runs";
+const selection = "SELECT id, state, runner, started_at, labels FROM runs";
 // The daemon version a claim binds (new-runner-wait.ts) rises on its own: it is no part of the digest.
 const digest = (calls) => createHash("sha256").update(JSON.stringify(calls).replaceAll(JSON.stringify(DAEMON_VERSION), '"daemon"')).digest("hex");
 
@@ -23,8 +23,8 @@ const digest = (calls) => createHash("sha256").update(JSON.stringify(calls).repl
 async function record(dialect) {
   const calls = [];
   const picked = [
-    { id: runId, state: "queued", runner: null, started_at: T0 },
-    { id: "run-2", state: "running", runner: "previous", started_at: T0 + 1 },
+    { id: runId, state: "queued", runner: null, started_at: T0, labels: null },
+    { id: "run-2", state: "running", runner: "previous", started_at: T0 + 1, labels: '{"a":"b"}' },
   ];
   const updated = [
     { id: runId, epoch: 1, claimed_until: T0 + 50 },
@@ -66,8 +66,8 @@ async function record(dialect) {
   const one = await store.claim(runId, "owner", { leaseMs: 50 });
   await store.release(one, { cut: "retry", died: "signal", fault: "store", backoffUntil: T0 + 5 });
   const many = await store.runs.claimMany("owner", 2, { except: ["skip-1", "skip-2"], leaseMs: 51 });
-  assert.deepEqual(many.map(({ runId, epoch, until }) => [runId, epoch, until]), [
-    ["run-1", 1, T0 + 50], ["run-2", 7, T0 + 51],
+  assert.deepEqual(many.map(({ runId, epoch, until, labels }) => [runId, epoch, until, labels]), [
+    ["run-1", 1, T0 + 50, undefined], ["run-2", 7, T0 + 51, { a: "b" }],
   ]);
   await store.release(many[1], { state: "parked", wakeAt: T0 + 42 });
   return calls;
@@ -77,10 +77,11 @@ async function record(dialect) {
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
 // a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
-// Include SQL whitespace, locks, parameters in bind order, fence expectations and transaction options.
+// It reads the run's labels in the same SELECT. Include SQL whitespace, locks, parameters in bind order, fence
+// expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "5a011f034fbb8e41bca6037e551ddd9e25c1c05078cc23e01cbfca91377ba5c9"],
-  [postgresDialect("ownership"), "5a16ce7b0b1655c30a52deaaf57c23af9f5b123c257fb5e7ac99f6ab16aed287"],
+  [SQLITE, "b3ad22b0f02afb401f9d10696c481368fc7f47bd6f52ed44ea08f7716cb8fcc2"],
+  [postgresDialect("ownership"), "030094d9b87417bf157fca786121ad1f6daccb7ad019f3fe10ea3633c95a4c90"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);

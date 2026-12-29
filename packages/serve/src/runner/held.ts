@@ -243,6 +243,8 @@ export interface Held {
   calendarEvents(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** One call of the wake tool, for the claim's own run (wake-rows.ts). */
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
+  /** One call of the team tool, for the claim's own run (team-rows.ts). */
+  teamCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
   wakeStands(): Promise<boolean>;
   /** What the claim's own run's journal does not say of its goal (wake-rows.ts goalAside). */

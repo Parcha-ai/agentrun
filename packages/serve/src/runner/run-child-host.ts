@@ -37,6 +37,9 @@ import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
 import { goalWakeOf, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
+import { guardResult } from "../result-guard.js";
+import { TEAM_TOOL } from "../team.js";
+import { grantedWithTeam } from "../team-stop.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
@@ -1435,6 +1438,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     store, sealKey, hold, where: { ref: { id: claim.runId } }, emailFake: fakes?.email, now: fakes?.now, toolSettings: revision.body.toolSettings,
     ...(launch.trigger && launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: launch.trigger, source: launch.inputOrigin.source } } : {}),
   };
+  // What a worker wrote passes this server's result check before the run reads it, as a connector's answer does.
+  const teamChecked = async (text: string, args: Record<string, unknown>, callId: string | undefined): Promise<{ text: string; withheld?: true }> => {
+    const guard = await resultGuardForClaim({ claim, store, sealKey, data: deps.data, media: { env: bindJev(copyEnv(deps.env), jev.host) } });
+    if (!guard) return { text };
+    const out = await guardResult({ surface: "mcp", server: TEAM_TOOL, tool: TEAM_TOOL, arguments: args, text, runId: guard.runId, agentId: guard.agentId, labels: guard.labels, ...(callId ? { callId } : {}) }, guard);
+    return out.action === "deliver" ? { text: out.text } : { text: out.text, withheld: true };
+  };
   const mayUse = (name: string) => !modelRefused && granted.includes(name) && !launch.toolsLeftOut?.some((t) => t.tool === name);
   const emailMode = async () => mail.emailFake ? "account" as const : emailModeOf(store.settings);
   const mailStop = reads.mailStop ?? new AbortController();
@@ -1442,6 +1452,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
   let wakeLine: Promise<void> = Promise.resolve();
+  let teamLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
     if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
@@ -1833,6 +1844,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
         (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ask: wakeAskOf(store.settings, deps.data) }, args, typeof callId === "string" ? callId : undefined, Date.now())));
       wakeLine = call.then(() => undefined, () => undefined);
+      return call;
+    },
+    teamCall: async (input, callId) => {
+      // A worker's half is no grant of its agent's: the row that started it gives it (team-stop.ts).
+      const tools = await grantedWithTeam(store, deps.env, { id: claim.runId, agentId: run.agentId, labels: run.labels }, granted);
+      if (modelRefused || !tools.includes(TEAM_TOOL) || launch.toolsLeftOut?.some((t) => t.tool === TEAM_TOOL)) throw new ClaimRefused("This run has no team.");
+      // One at a time for the claim: the most workers is counted and a start written with no other call in between.
+      const call = teamLine.then(() => accountCall(TEAM_TOOL, input, callId, async (args) => {
+        const id = typeof callId === "string" ? callId : undefined;
+        return (await import("./team-rows.js")).teamCall({ store, env: deps.env, data: deps.data, sealKey, moderate: (text, asked) => teamChecked(text, asked, id) },
+          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ...(launch.maxCostUsd === undefined ? {} : { maxCostUsd: launch.maxCostUsd }) }, args, id, Date.now());
+      }));
+      teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
