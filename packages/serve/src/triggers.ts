@@ -2054,7 +2054,11 @@ export class Triggers {
     }
     if (this.closed) return;
     if (answer?.working) return behind();
-    if (answer) return skip(due, answer.skipped);
+    if (answer) {
+      await skip(due, answer.skipped);
+      // Its last wake may be over with that: the run that waits for it is told.
+      await this.sleptOut(trigger.agentId, runId);
+    }
   }
 
   /** An event of conversation `key`, its message to `runId`, the run the conversation reaches (send, `conversation`). The
