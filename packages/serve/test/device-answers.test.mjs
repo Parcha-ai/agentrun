@@ -68,7 +68,7 @@ test("a place finer than the question asked for is refused, and what is no place
   for (const [given, field, reason] of [
     [{ ...place, latitude: 52.5201 }, ".latitude", "not_allowed"], [{ ...place, longitude: 13.401 }, ".longitude", "not_allowed"],
     [{ ...place, latitude: 91 }, ".latitude", "wrong_type"], [{ ...place, longitude: "13" }, ".longitude", "wrong_type"], [{ ...place, accuracy_m: -1 }, ".accuracy_m", "wrong_type"],
-    [{ ...place, at: "now" }, ".at", "wrong_type"], [{ ...place, at: new Date(Date.now() + 3_600_000).toISOString() }, ".at", "not_allowed"], [{ ...place, at: undefined }, ".at", "missing"], [{ ...place, name: "x" }, "", "not_allowed"],
+    [{ ...place, at: "now" }, ".at", "wrong_type"], [{ ...place, at: "2026-02-31T10:00:00Z" }, ".at", "wrong_type"], [{ ...place, at: new Date(Date.now() + 3_600_000).toISOString() }, ".at", "not_allowed"], [{ ...place, at: undefined }, ".at", "missing"], [{ ...place, name: "x" }, "", "not_allowed"],
     [{ place: "here" }, "", "not_allowed"], [{}, ".latitude", "missing"], [{ ...place, at: "x".repeat(5000) }, "", "too_long"],
   ]) refused(await run.post([{ question: 0, given }]), `answers[0].given${field}`, reason);
   assert.equal((await store.commands(run.id, 0)).length, 0);

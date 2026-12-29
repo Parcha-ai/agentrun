@@ -27,4 +27,10 @@ export interface DeviceKindSpec<Asks extends object = object> {
 export const unknownField = (given: Json, known: readonly string[]): GivenIssue | undefined =>
   Object.keys(given).some((key) => !known.includes(key)) ? { field: "", reason: "not_allowed" } : undefined;
 
-export const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+/** A time with its zone, of a day the calendar has (Date.parse takes 31 February as a day in March). */
+export const isTime = (value: unknown): value is string => {
+  if (typeof value !== "string" || !TIME.test(value) || !Number.isFinite(Date.parse(value))) return false;
+  const day = value.slice(0, 10);
+  return new Date(`${day}T00:00:00Z`).toISOString().startsWith(day);
+};

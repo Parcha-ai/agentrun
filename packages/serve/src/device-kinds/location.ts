@@ -1,5 +1,5 @@
 // Where the person is, once. Rounded to two decimals, about a kilometre, unless the question asked for the exact place.
-import { type DeviceKindSpec, TIME, unknownField } from "./kind.js";
+import { type DeviceKindSpec, isTime, unknownField } from "./kind.js";
 
 const ACCURACY_MAX = 10_000_000;
 const ROUNDED_M = 1000;
@@ -34,7 +34,7 @@ export const location: DeviceKindSpec<{ exact?: true }> = {
     if (!inside(given.latitude, -90, 90)) return { field: "latitude", reason: "wrong_type" };
     if (!inside(given.longitude, -180, 180)) return { field: "longitude", reason: "wrong_type" };
     if (!inside(given.accuracy_m, 0, ACCURACY_MAX)) return { field: "accuracy_m", reason: "wrong_type" };
-    if (typeof given.at !== "string" || !TIME.test(given.at) || !Number.isFinite(Date.parse(given.at))) return { field: "at", reason: "wrong_type" };
+    if (!isTime(given.at)) return { field: "at", reason: "wrong_type" };
     // Its own clock may be a little ahead of this one's, never a time to come. An old one is the agent's to weigh: it is told.
     if (Date.parse(given.at) > Date.now() + AHEAD_MS) return { field: "at", reason: "not_allowed" };
     const finer = exact ? undefined : (["latitude", "longitude"] as const).find((field) => Number((given[field] as number).toFixed(2)) !== given[field]);
