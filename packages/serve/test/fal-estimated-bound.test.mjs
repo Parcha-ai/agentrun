@@ -46,7 +46,7 @@ const micro = (n) => Math.round(n * 1e6) / 1e6;
 const RELIGHT = "minimax/h3-max/relight";
 const LTX = "lightricks/ltx-2.5/text-to-video/fast";
 const SEEDANCE_20 = "bytedance/seedance-2.0/fast/text-to-video";
-const SEEDANCE_25 = "bytedance/seedance-2.5/flash/text-to-video";
+const SEEDANCE_25 = "bytedance/seedance-2.5/us/text-to-video";
 
 // [what, endpoint, fal's unit, its unit price, the estimated input, the exact input at the same hold (none for a video's
 // length, which no input names), the hold].
@@ -56,9 +56,9 @@ const CASES = [
   ["LTX 2.5 fast, duration null", LTX, "units", 0.01, { prompt: "a fox", duration: null }, { prompt: "a fox", duration: 20 }, 20 * 0.13],
   ["Seedance 2.0 fast, duration left out", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox" }],
   ["Seedance 2.0 fast, duration \"auto\"", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox", duration: "auto" }],
-  ["Seedance 2.5 flash, duration left out", SEEDANCE_25, "1000 tokens", 0.014, { prompt: "a fox" }],
+  ["Seedance 2.5 /us/, duration left out", SEEDANCE_25, "1000 tokens", 0.0214, { prompt: "a fox" }],
   ["Seedance 2.0 fast, fixed length", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox", duration: "15" }],
-  ["Seedance 2.5 flash, square", SEEDANCE_25, "1000 tokens", 0.014, { prompt: "a fox", duration: 10, aspect_ratio: "1:1" }],
+  ["Seedance 2.5 /us/, square", SEEDANCE_25, "1000 tokens", 0.0214, { prompt: "a fox", duration: 10, aspect_ratio: "1:1" }],
 ];
 
 const askOf = (unit, unitPrice) => async (tool, args) => {
@@ -69,10 +69,16 @@ const meterQuote = (tool, endpoint, input, unit, unitPrice, verifiedUnits) => fa
 const entry = (body) => ({ request_id: REQ, ...body });
 const completed = (result, extra = {}) => text(entry({ status: "completed", result, ...extra }));
 
-test("only the two base Seedance 2.5 video endpoints have verified token units", () => {
+test("only the base and flash Seedance 2.5 and the Seedance 2.6 video endpoints have verified token units", () => {
   assert.deepEqual(FAL_VERIFIED_UNITS, new Set([
     "bytedance/seedance-2.5/image-to-video",
     "bytedance/seedance-2.5/reference-to-video",
+    "bytedance/seedance-2.5/flash/text-to-video",
+    "bytedance/seedance-2.5/flash/image-to-video",
+    "bytedance/seedance-2.5/flash/reference-to-video",
+    "bytedance/seedance-2.6/text-to-video",
+    "bytedance/seedance-2.6/image-to-video",
+    "bytedance/seedance-2.6/reference-to-video",
   ]));
 });
 
@@ -454,17 +460,17 @@ test("built-in fal tool on fal's own queue, an endpoint whose units are verified
   assert.equal((await later.reports()).length, 1, "replayed on another claim: one correction");
 });
 
-// ---- Every Seedance endpoint: the duration left to the model against the longest one named.
+// ---- Every Seedance endpoint whose units are not verified (fal-seedance-tokens.test.mjs has 2.6 and 2.5 flash): the duration left to the model against the longest one named.
 
 const SEEDANCE = [
   ...["fast", "mini"].flatMap((tier) => ["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/${tier}/${path}`, "15"])),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, "15"]),
-  ...["flash", "us"].flatMap((tier) => ["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/${tier}/${path}`, "30"])),
+  ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, "30"]),
 ];
 const seedanceInput = (endpoint) => (endpoint.endsWith("image-to-video") ? { prompt: "a fox", image_url: IMAGE } : endpoint.endsWith("reference-to-video") ? { prompt: "a fox", image_urls: [IMAGE] } : { prompt: "a fox" });
 
-test("all 15 Seedance endpoints: left out, \"auto\" or the longest named is estimated and charged that estimate, its units alone unverified, lowered to a stated cost", async () => {
-  assert.equal(SEEDANCE.length, 15);
+test("all 12 Seedance endpoints with unverified units: left out, \"auto\" or the longest named is estimated and charged that estimate, its units alone unverified, lowered to a stated cost", async () => {
+  assert.equal(SEEDANCE.length, 12);
   for (const [endpoint, longest] of SEEDANCE) {
     assert.equal(FAL_VERIFIED_UNITS.has(endpoint), false, endpoint);
     const input = seedanceInput(endpoint);
