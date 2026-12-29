@@ -379,6 +379,9 @@ export async function triggerStore(of, { now } = {}) {
  *  `modelRetry` for its own. */
 const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1, maxAgentDelayMs: 1 }, stream: { maxRetries: 0 } };
 
+/** How long a crashed runner's close waits for its runs to end: past it the close fails and names them. */
+const CRASHED_RUNS_END_MS = 60_000;
+
 /** Starts an in-process runner beside a test's server on the same data directory, with its own store handle (role runner),
  *  so a run the server starts is claimed and run as the CLI start's server-and-runner runs it. Its loop is the runner's
  *  dispatch (dispatch.ts): each claim's launch picks its harness loop — pi on the kernel's adapter loop with the run's pi
@@ -408,6 +411,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // The runner's store, as a crash would leave its writes: once kill() has run, a journal commit of its loops never
   // lands while the test runs (a dead process writes nothing more), and fails when the runner's handle is closed.
   let dead = false;
+  let closed = false;
   const frozen = [];
   // A journal-commit fault (`failJournalCommit(n, batches)`, a test's): the n-th commit of any journal of this runner's, counting
   // from 1, rejects with the error it returns, writing nothing; undefined lets the commit through.
@@ -417,7 +421,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       const value = Reflect.get(target, prop, target);
       if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
       return (...args) => {
-        if (dead) return new Promise((_, reject) => frozen.push(reject));
+        if (dead) return closed ? Promise.reject(new Error("the runner died")) : new Promise((_, reject) => frozen.push(reject));
         const fault = failJournalCommit?.(++commits, args[0]);
         return fault === undefined ? value.apply(target, args) : Promise.reject(fault);
       };
@@ -463,8 +467,10 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     },
   });
   // Each loop the runner makes, so a killed runner's loops are stopped at its handle's close, as its process's death
-  // would have ended them.
+  // would have ended them: what is left of their processes is killed and each start waited for (`started`), since a loop's
+  // stop returns while its run's process may still write in the data directory.
   const loops = [];
+  const started = [];
   // The runner's env mirrors the server's faux (model.ts FAUX_ENV): its model route reads the faux model from it, so a run
   // never reaches the network. The seal key is the server's (seal-key.ts), booted as the CLI's runner boots it: the one
   // handed over, else the one in the data directory, checked against what the store records. It seals the live-viewer
@@ -538,6 +544,14 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
         const loop = createLoop(deps);
         switches.watchRunnerLoop?.(loop);
         loops.push(loop);
+        const start = loop.start.bind(loop);
+        loop.start = (claim, ...given) => {
+          const run = { id: claim.runId, over: false, ended: start(claim, ...given) };
+          const over = () => void (run.over = true);
+          run.ended.then(over, over);
+          started.push(run);
+          return run.ended;
+        };
         return loop;
       },
     });
@@ -549,16 +563,24 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   }
   return Object.assign(
     async () => {
+      let going = [];
       if (dead) {
         // A crashed runner: its frozen writes fail now, as a dead process's never land, and its loops are stopped.
+        closed = true;
         for (const fail of frozen.splice(0)) fail(new Error("the runner died"));
         await Promise.all(loops.map((loop) => loop.stop({ kind: "shutdown" }).catch(() => {})));
+        for (const loop of loops) loop.killNow?.();
+        let limit;
+        await Promise.race([Promise.allSettled(started.map(({ ended }) => ended)), new Promise((resolve) => (limit = setTimeout(resolve, CRASHED_RUNS_END_MS)))]);
+        clearTimeout(limit);
+        going = started.filter(({ over }) => !over).map(({ id }) => id);
       } else await runner.close().catch(() => {});
       // As the CLI's runner closes: a first-use install its claims let go of has stopped (its npm ended) first.
       await claimInstallsStopped();
       await opened.close().catch(() => {});
       release();
       seal.release();
+      if (going.length > 0) throw new Error(`a crashed runner's close: ${going.length} of its runs had not ended after ${CRASHED_RUNS_END_MS / 1000} s: ${going.join(", ")}`);
     },
     {
       beats: () => beats,
@@ -621,9 +643,11 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
   let stopping;
   const stop = () => (stopping ??= (async () => {
     if (closeRunner) await closeRunner();
-    for (const dead of crashed.splice(0)) await dead();
+    const failed = [];
+    for (const dead of crashed.splice(0)) await dead().catch((error) => failed.push(error.message));
     await store.close().catch(() => {});
     await server.close();
+    if (failed.length > 0) throw new Error(failed.join("; "));
   })());
   // A fixture on another's data shares its lifetime with the owner, which stops it before removing the directory.
   if (dir) sharing.set(data, new Set());
