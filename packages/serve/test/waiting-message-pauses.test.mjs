@@ -50,8 +50,9 @@ async function endedRun(t, [name, specOf, close], held) {
   t.after(async () => { await runner.close(); await close(); });
   const run = () => server.runs.get("run");
   const final = () => until(async () => { const now = await run(); return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null ? now : undefined; }, "the run to end", 20_000);
-  /** The run opened again and let go by its `count`th claim, waiting. */
-  const waiting = (count) => until(async () => { const now = await run(); return seen.claims === count && now.state === "running" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
+  /** The run opened again and let go by its `count`th claim, waiting. The claims are read before the run: read after it, a
+   *  claim that began in between passes for one let go, and the test goes on before the pause is written. */
+  const waiting = (count) => until(async () => { const claims = seen.claims; const now = await run(); return claims === count && now.state === "running" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
   const answers = async () => messagesOf(await journalEntries(server.readJournal("run"), BACKGROUND_CONTEXT)).filter((message) => message.role === "model").map((message) => message.text);
   await final();
   return { server, store, clock, seen, final, waiting, answers, pause: () => runner.close(), start };
