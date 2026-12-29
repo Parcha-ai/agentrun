@@ -108,7 +108,7 @@ const SUBJECTS = {
       await copyStandIn(standIn);
       return {
         AGENTRUN_CODEX_STANDIN: "1",
-        AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } }),
+        AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_CUT: "drop" } }),
         AGENT_MODEL_BASE_URL: url, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5",
       };
     },
