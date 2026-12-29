@@ -1,4 +1,5 @@
 import { invalid } from "./errors.js";
+import { hostCapIssues, hostCapOf } from "./host-cap.js";
 import { ceilingIssues, limitsAfterRaisesOf, limitsBody, raisedLimits, type KnownProviders, type RunLimits } from "./run-limits.js";
 import type { RunMoment, State, Status } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
@@ -50,14 +51,15 @@ export async function raiseTurn(store: Store, runId: string, body: Json, key: Mu
   }
   const previous = (last?.body as { capUsd?: number } | undefined)?.capUsd ?? moment.maxCostUsd;
   if (capUsd === undefined || !(capUsd > previous)) throw issue("max_cost_micros", "Name a higher explicit cap.");
-  const errors = ceilingIssues(body, capUsd);
+  const errors = [...ceilingIssues(body, capUsd), ...hostCapIssues(body.host_cap, capUsd, moment.limits)];
   if (errors.length) throw invalid(errors);
   const ceilingUsd = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
   checkTurnAmount(ceilingUsd, "ceiling_usd", maximum);
+  const hostCap = hostCapOf(body.host_cap);
   await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   const view = moment.paused ? { status: "queued", state: "working" } : await status(runId);
   try {
-    const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd } }, {
+    const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd, ...(hostCap && { host_cap: hostCap }) } }, {
       after: { kind: "raise", id: last?.id ?? 0 },
       turnRaise: {
         key, expectedTurnId: turn, epoch: row.epoch, state: row.state,

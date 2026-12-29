@@ -23,6 +23,8 @@ import { runEntries, teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { moneyOf } from "../dist/host-cap.js";
+import { readLaunchBody } from "../dist/run-launch.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -76,9 +78,9 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
     store: () => server.store,
     workers,
     /** The tool, called for run `run` as its runner calls it. */
-    call: async (args, { run = lead, cap, callId = randomBytes(8).toString("hex"), deps = {} } = {}) => {
+    call: async (args, { run = lead, cap, money = { ...(cap ? { most: cap } : {}), rate: 1 }, callId = randomBytes(8).toString("hex"), deps = {} } = {}) => {
       const row = await server.store.runs.get(run);
-      const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey, ...deps }, { runId: run, agentId: row.agentId, labels: row.labels, ...(cap ? { maxCostUsd: cap } : {}) }, args, callId, Math.max(clock.now(), Date.now()));
+      const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey, ...deps }, { runId: run, agentId: row.agentId, labels: row.labels, money }, args, callId, Math.max(clock.now(), Date.now()));
       const text = answer.output.map((part) => part.text).join("");
       return answer.isError ? text : JSON.parse(text);
     },
@@ -407,6 +409,83 @@ test("five open at once, twenty starts in all, and no worker past what the lead'
   await one.is(third);
   assert.equal((await one.call({ action: "start", agent_id: "w5", name: "own", content: "c" }, { run: third, cap: 1 })).name, "own");
   assert.equal((await one.store().triggers.get(startRowId(third, "own"))).target.max_cost_usd, 0.4);
+});
+
+test("a lead's cap is told and counted in the dollars its person reads, a raise included", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t);
+  const store = one.store();
+  // As its runner reads it (run-child-host.ts).
+  const money = async (run) => moneyOf(readLaunchBody((await store.runs.launch(run)).body), await store.commands(run, 0));
+  const spend = async (run, usd) => {
+    const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+    try { await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", usd, run); } finally { await db.close(); }
+  };
+  const leads = async (extra, usd) => {
+    const run = await one.start("lead", "Hello.", extra);
+    await one.is(run);
+    await spend(run, usd);
+    const start = async (name, max) => one.call({ action: "start", agent_id: "w1", name, content: "c", ...(max ? { max_cost_usd: max } : {}) }, { run, money: await money(run) });
+    const raise = async (body) => {
+      // A raise lands on a run that has not ended: its command is written as the server writes it.
+      const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+      try { await db.run("INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, 'raise', ?, ?)", run, JSON.stringify(body), Date.now()); } finally { await db.close(); }
+    };
+    return { run, start, raise, list: async () => one.call({ action: "list" }, { run, money: await money(run) }) };
+  };
+  // The cap named is 12, the server's own 6; one dollar here is two of the host's.
+  const lead = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  assert.equal(await lead.start("a", 10.01), "team: not started: your cap is $12, you are counted as at most $2 spent, open workers may spend $0 and ended ones are counted as at most $0: $10 is left, and this start asks $10.01.");
+  assert.equal((await lead.start("a", 10)).name, "a");
+  assert.match(await lead.start("b", 0.01), /open workers may spend \$10 .*\$0 is left/);
+  // Raised to 20 in the host's dollars. The server's own cap is 11 by then, which is not 20 / 2.
+  await lead.raise({ capUsd: 11, host_cap: { usd: 20, rate: 1.5 } });
+  assert.match(await lead.start("b", 8.01), /your cap is \$20, you are counted as at most \$2 spent.*\$8 is left/);
+  assert.equal((await lead.start("b", 8)).name, "b");
+
+  // A sum of cents that no binary fraction holds: the words' own sum starts, one cent more does not.
+  const odd = await leads({ max_cost_usd: 11.428571, host_cap: { usd: 12, rate: 1.05 } }, 1.904761);
+  assert.match(await odd.start("a", 10.01), /at most \$2 spent.*\$10 is left/);
+  assert.equal((await odd.start("a", 10)).name, "a");
+  const three = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 0.9);
+  for (const name of ["a", "b"]) assert.equal((await three.start(name, 5)).name, name);
+  assert.match(await three.start("c", 5), /\$0\.2 is left/);
+
+  // No cap was named: the server's own is no bound of the lead's, and is not told as one.
+  const free = await leads({ max_cost_usd: 1, host_cap: { usd: "none", rate: 2 } }, 0.5);
+  assert.equal((await free.start("a", 50)).name, "a");
+  assert.equal((await free.start("b")).name, "b");
+  assert.match((await free.list()).your_cap, /^none: /);
+  await free.raise({ capUsd: 3 });
+  assert.equal((await free.start("c", 50)).name, "c");
+
+  // A run whose host says nothing of its dollars: the server's own, its raise counted.
+  const plain = await leads({ max_cost_usd: 1 }, 0.25);
+  assert.match(await plain.start("a", 2), /your cap is \$1, you have spent \$0\.25,.*\$0\.75 is left/);
+  assert.equal((await plain.list()).your_cap, undefined);
+  await plain.raise({ capUsd: 3 });
+  assert.match(await plain.start("a", 2.8), /your cap is \$3,/);
+  assert.equal((await plain.start("a", 2.75)).name, "a");
+
+  // An ended worker counts, and is listed, in the host's dollars; it is opened again under its own named cap.
+  const last = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  assert.equal((await last.start("a", 5)).name, "a");
+  const worker = await one.started("a", last.run);
+  await one.is(worker);
+  await spend(worker, 0.501);
+  assert.equal((await last.list()).workers[0].cost_usd, 1.01);
+  assert.match(await last.start("b", 9), /ended ones are counted as at most \$1\.01: \$8\.99 is left/);
+  // An open worker whose last request passed its limit counts what it spent.
+  const hold = join(one.dir, "never");
+  const past = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: calls([team({ action: "list" })], `Hold until ${hold}.`), max_cost_usd: 5 }, { run: past.run, money: await money(past.run) })).name, "a");
+  const open = await one.started("a", past.run);
+  await follow(one.api, open, ["working"], { deadlineMs: 60_000 });
+  assert.match(await past.start("b", 5.01), /open workers may spend \$5 .*\$5 is left/);
+  await spend(open, 2.6);
+  assert.match(await past.start("b", 5), /open workers may spend \$5\.2 .*\$4\.8 is left/);
+  await one.stop(open);
+  // The team's words tell no rate.
+  assert.doesNotMatch(JSON.stringify([await last.list(), await last.start("b", 9)]), /rate|host_cap/);
 });
 
 test("a lead's message reaches a sleeping and a working worker, and waits while the worker asks its person", { timeout: 300_000 }, async (t) => {

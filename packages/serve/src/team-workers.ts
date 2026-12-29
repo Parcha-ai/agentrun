@@ -18,6 +18,9 @@ export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "command
 /** `incoming`: the messages written to it. */
 export type Worker = { readonly name: string; row?: TriggerRow; run?: RunRow; incoming?: TriggerRow[] };
 
+/** How the state of a worker whose start came to nothing begins; why follows. */
+export const NO_START = "ended: did not start: ";
+
 /** The workers of run `lead`, by name: those asked for and those that run. */
 export async function workersOf(store: Workers, lead: string): Promise<Map<string, Worker>> {
   const workers = new Map<string, Worker>();
@@ -57,9 +60,9 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     if (row && yetToFire(row)) return { state: "starting", open: true };
     const [firing] = row ? await store.triggers.firings(row.id) : [];
     if (!firing && row?.disabled) return { state: "ended: removed before it started", open: false };
-    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `ended: did not start: ${firing.error?.message ?? firing.reason ?? ""}`, open: false };
+    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `${NO_START}${firing.error?.message ?? firing.reason ?? ""}`, open: false };
     // Its host took it and may no longer start it.
-    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: "ended: did not start: its host took it and started no run in time", open: false };
+    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: `${NO_START}its host took it and started no run in time`, open: false };
     return { state: "starting", open: true };
   }
   if (isFinalRunState(run.state)) {

@@ -52,7 +52,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const store = server.store;
   const call = async (args, of = lead, cap = undefined) => {
     const row = await store.runs.get(of);
-    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, ...(cap ? { maxCostUsd: cap } : {}) }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
+    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, money: { ...(cap ? { most: cap } : {}), rate: 1 } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
     const text = answer.output.map((part) => part.text).join("");
     return answer.isError ? text : JSON.parse(text);
   };
@@ -99,12 +99,15 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
   await until(async () => (await at.tick(), (await at.listed("a")).state.startsWith("ended")), 60_000, "refused");
   assert.equal((await at.listed("a")).state, "ended: did not start: team_cap_over: The team's cost cap does not fit $5 more.");
+  const offered = async () => (await at.call({ action: "list" })).you_may_start;
+  assert.deepEqual((await offered()).map((one) => [one.agent_id, one.last_start_refused]), [["w1", "team_cap_over: The team's cost cap does not fit $5 more."]], "the agent is named with why");
   await until(async () => (await at.tick(), at.news().includes("A worker you started did not start")), 60_000, "the lead is told");
   assert.doesNotMatch(at.news(), /cost cap/, "in fixed words");
   assert.equal(at.sent(undefined).length, 1);
 
   at.host.no = { start: answers(503, { code: "team_check_unread", message: "Later." }) };
-  await at.call({ action: "start", agent_id: "w1", name: "b", content: "x" });
+  assert.match((await at.call({ action: "start", agent_id: "w1", name: "b", content: "x" })).note, /^it is not up yet, and may still be refused\. .*only once list says it is working\.$/);
+  assert.equal((await offered())[0].last_start_refused, undefined, "a newer start stands");
   await until(async () => (await at.tick(), at.sent(undefined).length > 1), 60_000, "handed");
   at.host.no = undefined;
   const b = await until(async () => (await at.tick(120_000), (await at.store.runs.list({ labels: { started_by: at.lead } }))[0]?.id), 60_000, "started later");
