@@ -2,6 +2,8 @@
 // limit: host-model-login.test.mjs): it opens the run, on servers that keep no run going, with the scripted command line harnesses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { goalOf } from "../dist/going-on.js";
 import { goalAside } from "../dist/runner/wake-rows.js";
 import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
@@ -54,14 +56,28 @@ for (const [harness, what, more, summary] of [
   });
 }
 
-test("a run its own wake opened goes on from that message on: it reads as working before a runner has it, never as waiting for its person", { timeout: 150_000 }, async (t) => {
+test("a run its own wake opened goes on from that message on: it reads as working before a runner has it, and as waiting once it parked for what no message answers", { timeout: 150_000 }, async (t) => {
   const { store, run, wake, view, crashRunner } = await broken(t, "claude-agent", "End interrupted.");
   assert.deepEqual([(await view()).status, (await view()).pending?.kind], ["input_required", "stopped"]);
   await crashRunner();
   assert.deepEqual(await wake(), ["sent", null]);
   assert.equal((await store.runs.get(run)).runner, null, "nobody has it yet");
   const { status, state, pending } = await view();
-  assert.deepEqual([status, state, pending], ["working", "working", undefined]);
+  assert.deepEqual([status, state, pending], ["working", "working", null]);
+  // A subagent's entries stand after the root's own, its end among them: they begin no turn of the run.
+  const reads = async () => { const now = await view(); return [now.status, now.state]; };
+  const claim = await store.claim(run, "another", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const subagent = await journal.mintId();
+  await commitWrites(journal, [{ type: "conversation", value: { id: subagent } }, { type: "entry", value: { id: await journal.mintId(), conversationId: subagent, kind: "pi.user", model: [{ role: "user", content: "Look it up." }] } }], BACKGROUND_CONTEXT);
+  await store.release(claim);
+  assert.deepEqual([(await store.runs.get(run)).state, ...(await reads())], ["running", "working", "working"]);
+  // A runner takes it and parks it before any turn begins: the wake's message waits there untaken, so the run is not going on.
+  await store.release(await store.claim(run, "a third", { leaseMs: 60_000 }), { state: "parked", messagesWait: true });
+  assert.deepEqual(await reads(), ["input_required", "idle"]);
+  // Nor is it by a trigger's message that comes after that park.
+  await store.command(run, { kind: "steer", body: { message_id: "later", text: "Look again.", answers: false } });
+  assert.deepEqual([(await store.runs.get(run)).state, ...(await reads())], ["parked", "input_required", "idle"]);
 });
 
 for (const [what, more, act] of [
