@@ -101,9 +101,10 @@ export function redactedRead(text: string, secrets: readonly string[], shown = S
   // key that starts ends inside the window and was found whole; past that, a copy the window cut could come into view.
   const shift = window - out.length + 2 * out.split("[redacted]").length - 2;
   // The window's end is counted as the matcher reads it, whitespace as nothing (tailStart): a costly count, so it is made
-  // only where the first look finds something to count for.
-  const sure = beginsHeld(head, secrets, MIN_SECRET) ? Math.min(shown, tailStart(head, window - shown, foldsHeld(secrets))) : shown;
-  const begun = sure < shown && beginsHeld(head.slice(sure), secrets, MIN_SECRET);
+  // only where the preview, already cut, still holds something to count for, and holds there only from that end on.
+  const preview = out.slice(0, Math.max(0, shown - shift));
+  const sure = beginsHeld(preview, secrets, MIN_SECRET) ? Math.min(shown, tailStart(head, window - shown, foldsHeld(secrets))) : shown;
+  const begun = sure < shown && beginsHeld(preview.slice(Math.max(0, sure - shift)), secrets, MIN_SECRET);
   const keep = (begun ? sure : shown) - shift;
   return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: !begun && uncut(head, out) };
 }

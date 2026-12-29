@@ -307,6 +307,10 @@ test("a long text's preview counts its end as the matcher reads it, whitespace a
     const shown = refusal.redacted(text, [key]);
     assert.ok(!shown.includes(key.slice(0, 8)), `${lead}, ${blanks}: ${shown.slice(-40)}`);
   }
+  // A value cut whole, or one past the preview, takes nothing else of it, however little beside whitespace the text holds.
+  const rows = `row${" ".repeat(400)}`.repeat(50);
+  assert.equal(refusal.redacted(`${key} ${rows}`, [key]), `[redacted] ${rows}`.slice(0, 2000 - (key.length - 10) - 2) + "...");
+  assert.equal(refusal.redacted(`${rows.slice(0, 2100)}${key}${rows}`, [key]), `${rows.slice(0, 2000 - (key.length - 10) - 2)}...`);
   // With no value there, the preview is as long as before.
   const plain = `${"y ".repeat(500)}${" ".repeat(5000)}end`;
   assert.equal(refusal.redacted(plain, [key]), `${plain.slice(0, 2000)}...`);
