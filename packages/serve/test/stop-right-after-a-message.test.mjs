@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
+import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
@@ -25,7 +27,7 @@ import { RUNNER_STALE_MS } from "../dist/store/store.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const KEY = `not-a-secret-${"gateway"}`;
-const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
+const NAMES = ["AGENTRUN_SUBAGENTS_HARNESSES", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (check, what, ms = 30_000) => {
   for (const end = Date.now() + ms; Date.now() < end; await pause(25)) if (await check()) return;
@@ -44,8 +46,9 @@ const NOTE = "stopped before any work on it began";
 
 /** The model of a test, a gateway: it answers "On say N: done." to a request whose newest words are "say N", and holds one whose
  *  newest words are "drop N" open for good, so a turn that was not stopped shows. */
-async function modelFor(t) {
+async function modelFor(t, usage) {
   const gateway = await startFauxGateway({
+    usage,
     text: ({ body }) => `On ${wordsIn(body).at(-1)}: done.`,
     hang: ({ body }) => wordsIn(body).at(-1)?.startsWith("drop") === true,
   });
@@ -178,7 +181,7 @@ const SUBJECTS = {
 };
 
 /** A run of `subject` started blank with its terminal joined, its first message answered. */
-async function talking(t, subject, more = {}) {
+async function talking(t, subject, { run: asks = {}, ...more } = {}) {
   const model = await (subject.model ?? modelFor)(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
   const { at, ...options } = subject.options?.(model) ?? {};
@@ -190,7 +193,7 @@ async function talking(t, subject, more = {}) {
     for (const row of await server.store.runners.live(RUNNER_STALE_MS)) await server.store.runners.put({ ...row, version: MESSAGE_CHECK_FLOOR });
   }
   assert.equal((await server.api("POST", "/agents", agent("one", subject.agent))).status, 201);
-  const run = await server.api("POST", "/agents/one/runs", { input: { content: "" } });
+  const run = await server.api("POST", "/agents/one/runs", { input: { content: "" }, ...asks });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const id = run.body.run_id;
   const client = await dial(t, server, id, subject.cli);
@@ -199,6 +202,7 @@ async function talking(t, subject, more = {}) {
   const bodies = async () => (await model.bodies()).filter((body) => wordsIn(body).length > 0);
   const talk = {
     ...(await subject.join(client)), texts,
+    api: (method, path, body) => server.api(method, `/runs/${id}${path}`, body),
     /** How many turns' ends its terminal was sent. */
     ends: () => client.got.filter(subject.ends).length,
     /** What the model was asked, a request each: its newest words. And its newest request whole. */
@@ -369,5 +373,91 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
       assert.deepEqual((await talk.asked()).slice(before), [`say ${n + 2}`], "the next message is one request, and the stopped one none after its stop");
       assert.equal((await talk.texts("user_message")).filter((text) => text.includes(`drop ${n + 1}`)).length, 1, "on the timeline once");
     }
+  });
+}
+
+/** The sessions with sub-agents of their own, on their real programs: how the model starts one, given `task`. Codex's
+ *  terminal stops its main thread alone while they work, as Codex's own does (docs/codex-attach.md): there the stop is the
+ *  run's own, `byRun`, which ends them all. */
+const pinned = verifyCodexBinary(findCodex());
+const HELPED = {
+  "Claude Code": {
+    ...SUBJECTS["Claude Code"], id: "claude-agent",
+    spawn: (task) => ({ name: "Agent", input: { description: "helper", prompt: task, subagent_type: "general-purpose" } }),
+  },
+  Codex: {
+    ...SUBJECTS.Codex, id: "codex", byRun: true, skip: pinned instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" && pinned.message,
+    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
+    spawn: (task) => ({ namespace: "collaboration", name: "spawn_agent", input: { task_name: "helper", message: task, fork_turns: "none" } }),
+  },
+};
+for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a message", "a stop", "a message, then a stop"]) {
+  test(`${name}: ${act} while the main conversation rests and its sub-agent works is that turn's`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const TASK = "look after the garden";
+    let finish, spawned = false, working = 0;
+    const work = new Promise((resolve) => (finish = resolve));
+    t.after(() => finish());
+    const helpers = ({ body }) => wordsIn(body).length === 0 && JSON.stringify(body).includes(TASK);
+    const model = async () => {
+      const gateway = await startFauxGateway({
+        text: (request) => (helpers(request) ? "the garden is done" : `On ${wordsIn(request.body).at(-1)}: done.`),
+        call: ({ body }) => (wordsIn(body).at(-1) === "say 2" && !spawned ? ((spawned = true), subject.spawn(TASK)) : undefined),
+        wait: async (request) => void (helpers(request) && ((working += 1), await work)),
+      });
+      t.after(() => gateway.close());
+      return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
+    };
+    const talk = await talking(t, { ...subject, model, env: async (at) => ({ ...(await subject.env(at, t)), AGENTRUN_SUBAGENTS_HARNESSES: subject.id }) });
+    const ends = talk.ends();
+    assert.equal(await talk.say("say 2"), undefined);
+    await until(() => talk.ends() > ends && working === 1, "the main conversation at rest, its sub-agent at work", 60_000);
+    if (act === "a message") {
+      assert.equal(await talk.say("say 3"), undefined);
+      await until(async () => (await talk.asked()).includes("say 3"), "the model asked for say 3 while the sub-agent works");
+      await until(() => talk.ends() > ends + 1, "say 3 answered in the terminal");
+      finish();
+      await talk.rested("say 3");
+      assert.ok((await talk.last()).includes("the garden is done"), "the sub-agent's answer is read");
+    } else {
+      const said = act === "a stop" ? undefined : talk.say("say 3");
+      if (subject.byRun) assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+      else assert.equal(await talk.stop(), subject.stopped);
+      await said;
+      // Its sub-agent never answers: a run between turns is one whose sub-agent was stopped.
+      await until(async () => (await talk.api("GET", "")).body.state === (subject.byRun ? "stopped" : "idle"), "the run between turns");
+      const asked = await talk.asked();
+      finish();
+      await pause(1_000);
+      assert.deepEqual(await talk.asked(), asked, "nothing is asked after the stop");
+    }
+    // The run's stop let its terminals go: the next message is the run's.
+    if (subject.byRun && act !== "a message") assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    else assert.equal(await talk.say("say 4"), undefined);
+    await talk.answered("say 4");
+    await talk.rested("say 4");
+    t.diagnostic(JSON.stringify({ asked: await talk.asked(), said: await talk.texts("user_message") }));
+    assert.equal(working, 1);
+  });
+}
+
+// The end of a turn is on the terminal before the run has counted what the turn cost.
+for (const [name, output] of [["Claude Code", 59_500], ["Codex", 299_900]]) {
+  test(`${name}: a message sent as the end of the turn that took the run to its cap reaches its terminal waits for the raise, and is asked for once`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+    const usage = { input: 10, output: 2 };
+    const talk = await talking(t, { ...SUBJECTS[name], model: (test) => modelFor(test, usage) }, { run: { max_cost_usd: 0.6, raises: "never" } });
+    usage.output = output;
+    const ends = talk.ends();
+    assert.equal(await talk.say("say 2"), undefined);
+    for (const end = Date.now() + 30_000; talk.ends() === ends; await pause(1)) assert.ok(Date.now() < end, "the end of say 2 is sent");
+    const refused = await talk.say("say 3");
+    usage.output = 2;
+    assert.equal(refused, undefined);
+    await until(async () => (await talk.api("GET", "")).body.pending?.kind === "budget", "parked for a raise", 60_000);
+    assert.deepEqual(await talk.asked(), ["say 1", "say 2"], "the model is not asked past the cap");
+    assert.equal((await talk.api("PATCH", "", { max_cost_usd: 5 })).status, 200);
+    await talk.answered("say 3");
+    await pause(1_000);
+    t.diagnostic(JSON.stringify({ asked: await talk.asked(), said: await talk.texts("user_message"), answers: await talk.texts("final_answer") }));
+    assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "on the timeline once");
   });
 }

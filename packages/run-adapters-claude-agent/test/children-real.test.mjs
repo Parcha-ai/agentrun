@@ -528,6 +528,53 @@ test('a message that comes while the main conversation rests reaches it, and the
   await a.close();
 });
 
+// The terminals have the main conversation's end before this side knows whether the turn goes on: `held` keeps that open.
+for (const helper of ['works', 'is done, its answer not yet read']) for (const act of ['a stop', 'a message']) {
+  test(`${act} as the main conversation comes to rest while its sub-agent ${helper} is still that turn's`, { skip, timeout: 60_000 }, async (t) => {
+    let finish, release;
+    const work = new Promise((resolve) => (finish = resolve));
+    const held = new Promise((resolve) => (release = resolve));
+    const goesOn = Children.prototype.goesOn;
+    let asked = 0;
+    t.mock.method(Children.prototype, 'goesOn', async function () { asked += 1; await held; return goesOn.call(this); });
+    const w = await world(t, async (who, k, { body }) => {
+      if (who !== MAIN) return await work, { text: 'child done' };
+      if (k === 0) return { tools: [spawn('a')] };
+      const now = JSON.stringify(body.messages.at(-1));
+      if (k === 1 && helper !== 'works') finish(), await until(() => w.children().get('a').state === 'idle');
+      return { text: now.includes('hurry') ? 'told it' : now.includes('child done') ? 'all in' : 'waiting' };
+    });
+    const a = await w.open();
+    const ends = [];
+    a.attach({ send: (frame) => void (frame.message?.type === 'result' && setImmediate(() => ends.push([a.turning, a.ending]))) }, { submit: async () => {}, interrupt: async () => {} });
+    await a.send('go');
+    await until(() => asked === 1);
+    assert.deepEqual([a.turning, a.ending], [true, false]);
+    if (act === 'a stop') {
+      const spent = w.bodies.length;
+      const stopped = a.interrupt();
+      release();
+      await stopped;
+      assert.notEqual((await a.turnEnd().catch((error) => ({ status: String(error) }))).status, 'completed');
+      finish();
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert.equal(w.bodies.length, spent, 'nothing is asked after the stop');
+    } else {
+      const sent = a.steer('hurry');
+      release();
+      await sent;
+      if (helper === 'works') await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it')), finish();
+      await completed(a);
+      assert.equal(w.bodies.at(-1).text.split('hurry').length, 2, 'the model has it once');
+      assert.equal(w.events.filter((e) => e.type === 'text' && e.delta === 'told it').length, 1);
+      assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1, 'in the turn it was sent in');
+      assert.deepEqual([a.turning, a.ending], [false, true]);
+    }
+    assert.deepEqual(ends[0], [true, false], 'as soon as a terminal can act on that end');
+    await a.close();
+  });
+}
+
 test('a main turn that fails while a sub-agent works fails the turn, and ends the sub-agent', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {
     if (who === MAIN && k === 0) return { tools: [spawn('a', { run_in_background: true })] };

@@ -513,6 +513,23 @@ test("a turn is over for the clients from the end they are sent until the next b
   assert.equal(hub.ended, false, "an end said late is not the running one's");
 });
 
+test("a main thread's end is not the turn's while the session's turn goes on past it: its sub-agents work, or the app-server died and a next drive takes it up", () => {
+  const { hub } = bareHub();
+  const turn = (state, id, goesOn) => hub.notify({ method: `turn/${state}`, params: { turn: { id } } }, false, goesOn);
+  turn("started", "t-1");
+  turn("completed", "t-1", true);
+  assert.equal(hub.ended, false, "its sub-agents work");
+  hub.turnOver();
+  assert.equal(hub.ended, true, "the last of them is done");
+  for (const [n, drive, over] of [[2, new AbortController().signal, false], [3, AbortSignal.abort(), true]]) {
+    const link = { init: {}, threadId: "run-thread", request: async () => ({}) };
+    hub.link(link);
+    turn("started", `t-${n}`);
+    hub.unlink(link, drive);
+    assert.equal(hub.ended, over, over ? "stopped with its drive" : "cut by its app-server's death alone");
+  }
+});
+
 test("a client that starts a turn before its resume is answered hears that turn once", async () => {
   const h = bareHub();
   h.attached.receive({ id: 1, method: 'thread/resume', params: {} });
