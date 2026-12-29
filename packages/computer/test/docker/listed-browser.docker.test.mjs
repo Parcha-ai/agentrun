@@ -27,7 +27,7 @@ describe("the listed browser's image", { skip: IMAGE ? false : "set AGENTRUN_LIS
 	const [site, elsewhere, browser] = ["site", "elsewhere", "browser"].map((name) => `${run}-${name}`);
 	const inBrowser = (...args) => docker(["exec", browser, ...args]);
 	const start = (settings) => {
-		const { status, stdout } = spawnSync("docker", ["exec", "-i", "-e", "VENDOR_VALUE=vendor", browser, "agentrun-browser", "start"], { input: JSON.stringify(settings), encoding: "utf8", timeout: 90_000 });
+		const { status, stdout } = spawnSync("docker", ["exec", "-i", "-e", "VENDOR_VALUE=vendor", browser, "/usr/local/sbin/agentrun-browser", "start"], { input: JSON.stringify(settings), encoding: "utf8", timeout: 90_000 });
 		return { status, line: JSON.parse(stdout) };
 	};
 	const settings = () => ({ only: [{ host: LISTED, addresses: [SITE] }], secret, deadline: new Date(Date.now() + 200_000).toISOString() });
@@ -68,6 +68,13 @@ describe("the listed browser's image", { skip: IMAGE ? false : "set AGENTRUN_LIS
 		const renderer = inBrowser("cat", `/proc/${page.find(([, args]) => args.includes("--type=renderer"))[0]}/status`);
 		assert.match(renderer, /^NSpid:\t\d+\t\d+/m);
 		assert.match(renderer, /^Seccomp:\t2$/m);
+		// A capability Chromium's sandbox holds counts only in a user namespace of its own, whose one user is Chromium's.
+		const map = (pid) => inBrowser("cat", `/proc/${pid}/uid_map`).trim().split(/\s+/).join(" ");
+		const whole = map(1);
+		for (const [pid] of page) {
+			const held = inBrowser("cat", `/proc/${pid}/status`).match(/^CapEff:\t(\w+)$/m)[1];
+			if (/[^0]/.test(held)) assert.ok(map(pid) !== whole && / 2521 1$/.test(map(pid)), `${pid} holds ${held} over ${map(pid)}`);
+		}
 		assert.equal(inBrowser("find", "/", "-xdev", "-type", "f", "-perm", "/6000"), "");
 	});
 

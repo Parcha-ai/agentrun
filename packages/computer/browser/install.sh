@@ -18,7 +18,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # they fetch and unpack Node, and nothing in the sandbox uses them.
 packages() {
 	sed -i -E 's#^URIs: http://deb\.debian\.org/(debian|debian-security)$#URIs: https://snapshot.debian.org/archive/\1/20261229T144018Z#' /etc/apt/sources.list.d/debian.sources
-	! grep -q 'deb\.debian\.org' /etc/apt/sources.list.d/debian.sources
+	! grep -q 'deb\.debian\.org' /etc/apt/sources.list.d/debian.sources || { echo "an apt source still names the live mirror" >&2; exit 1; }
 	apt-get -o Acquire::Check-Valid-Until=false update
 	export DEBIAN_FRONTEND=noninteractive
 	apt-get upgrade -y
@@ -62,7 +62,7 @@ programs() {
 checked() {
 	find / -xdev -type f -perm /6000 -exec chmod a-s {} +
 	[ -z "$(find / -xdev -type f -perm /6000)" ]
-	! command -v sudo
+	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
 	[ -z "$(find /usr/local ! -type l \( -perm /022 -o ! -user root \))" ]
 	[ "$(/usr/local/bin/node --version)" = "v$NODE_VERSION" ]
 	/usr/lib/chromium/chromium --version

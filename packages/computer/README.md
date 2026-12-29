@@ -3308,10 +3308,11 @@ docker build -t "agentrun-browser:$(node packages/computer/browser/recipe.mjs)" 
 A plain Debian 13 sandbox takes the same build: unpack the files `node packages/computer/browser/recipe.mjs files` lists,
 then run `sh browser/install.sh` as root.
 
-Start the browser once, as root, with its settings on stdin:
+Start the browser once, as root, with its settings on stdin. Give the command's full path: a sandbox may run commands with a
+`PATH` that leaves out `/usr/local`.
 
 ```sh
-agentrun-browser start < settings.json
+/usr/local/sbin/agentrun-browser start < settings.json
 ```
 
 ```json
@@ -3339,9 +3340,11 @@ What holds inside the sandbox:
 
 - The gate runs as a user of its own. It holds the only way out (the egress proxy of
   [the local browser](#a-local-browser-this-machines-chrome-no-keys), with your list) and the only way in (the relay with the secret).
-- Chromium runs as another user, with its own sandbox on. Neither user has a capability in your sandbox or can gain one;
-  Chromium's sandbox has them only inside the user namespaces it makes. Chromium's user can't read the secret, the gate's
-  files or its memory.
+- Chromium runs as another user, with its own sandbox on. Chromium's user can't read the secret, the gate's files or its
+  memory.
+- Neither user has a capability in your sandbox or can gain one. `/proc` shows `CAP_SYS_ADMIN` on one process, a Chromium
+  zygote. That is Chromium's own sandbox at work: the capability counts only inside a user namespace which that sandbox
+  made, and which holds no user but Chromium's.
 - The supervisor ends the gate first, then every process of Chromium's user, at the deadline, on SIGTERM, or when either
   ends.
 - A sandbox takes one browser in its life. A second start is refused, so nothing a page left behind reaches another browser.

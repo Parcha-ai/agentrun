@@ -1,7 +1,7 @@
 // The listed browser's image (browser/Dockerfile, which runs browser/install.sh), read as text: no network, no docker.
 // What it does once built is docker/listed-browser.docker.test.mjs's.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,6 +32,25 @@ test("its Debian packages, Chromium among them, come from snapshot.debian.org ov
   snapshotApt(STEPS);
   assert.match(STEPS, /apt-get install -y --no-install-recommends [^\n]*\bchromium\b/);
   assert.ok(STEPS.indexOf("apt-get upgrade -y") > STEPS.indexOf("update"), "the base's own packages move to that instant too");
+});
+
+// Under `set -e` a command after `!` never ends the script, whatever it answers: each guard has to say so and exit itself.
+test("a guard that finds what it refuses ends the build, in words: the live mirror still in apt's sources, and sudo", (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "browser-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const guards = lines(INSTALL).map((line) => line.trim()).filter((line) => line.startsWith("!"));
+  assert.equal(guards.length, 2);
+  const sources = join(dir, "debian.sources");
+  const run = (guard) => spawnSync("sh", ["-c", `set -eu\n${guard.replace("/etc/apt/sources.list.d/debian.sources", sources)}\necho went on`], { encoding: "utf8", env: { PATH: `${dir}:/usr/bin:/bin` } });
+  const [mirror, sudo] = guards;
+  writeFileSync(sources, "URIs: https://snapshot.debian.org/archive/debian/20261229T144018Z\n");
+  assert.equal(run(mirror).stdout, "went on\n");
+  writeFileSync(sources, "URIs: http://deb.debian.org/debian-other\n");
+  const refused = run(mirror);
+  assert.deepEqual([refused.status, refused.stdout, refused.stderr], [1, "", "an apt source still names the live mirror\n"]);
+  writeFileSync(join(dir, "sudo"), "#!/bin/sh\n", { mode: 0o755 });
+  const found = run(sudo);
+  assert.deepEqual([found.status, found.stdout, found.stderr], [1, "", "the image has sudo\n"]);
 });
 
 test("its Node is the box image's release, checked by the same sha256s", () => {
@@ -96,4 +115,5 @@ test("the package ships it, and the README's port is the relay's", () => {
   assert.ok(JSON.parse(read("package.json")).files.includes("browser"));
   for (const name of RECIPE) assert.ok(statSync(join(PACKAGE, name)).isFile(), name);
   assert.match(read("README.md"), new RegExp(`\\{"ready":true,"port":${RELAY_PORT}\\}`));
+  assert.ok(read("README.md").includes(`\n${INSTALL.match(/^COMMAND=(.+)$/m)[1]} start < settings.json\n`), "the README gives the command's whole path");
 });

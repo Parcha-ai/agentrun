@@ -1,7 +1,7 @@
 // A browser that reaches only the hosts it is given, in a sandbox of its own (the image of browser/Dockerfile): the
 // command its maker runs there, as root, once.
 //
-//	agentrun-browser start < settings.json        (config.ts: the hosts, the relay's secret, the deadline, the window)
+//	/usr/local/sbin/agentrun-browser start < settings.json        (config.ts: the hosts, the relay's secret, the deadline, the window)
 //
 // It says one line, `{"ready": true, "port": <the relay's>}` once Chrome's DevTools answer, exit 0, or `{"failed"}` with
 // why, exit 1. What it started runs on: a supervisor, which is root and opens no socket, and two children, each a user of
