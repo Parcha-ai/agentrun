@@ -11,8 +11,8 @@
 //     asked for is within the provider's longest;
 //   - read-request, read (full), adb-on, adb-off: the claim holds the run, and the key or session is the run's;
 //   - end: the session is one this server bound to a run, and no claim other than the asker's holds that run now, read in
-//     the store at the moment of the end, which is logged (run, session, the run's claim holder from the store, whether a
-//     claim held it);
+//     the store at the moment of the end, which is logged before the call (run, session, the runner that asks by the name
+//     it gives, the run's claim holder from the store, whether a claim held it), and its status or its loss after it;
 //   - read with no claim: the session's state alone (no address), for a session bound or in the provider's ledger;
 //   - list: the account's sessions that the provider's ledger names, bound by the server to a run that no live claim holds
 //     but the asker's own, each as its id, state, expiry and request key (a ledger or claim that cannot be read is no
@@ -23,6 +23,9 @@
 // meanwhile, is bound all the same, so the janitor ends that phone. An ask with no answer is a lost request to the
 // provider (its fetch rejects), never a clean refusal. The answer holds the vendor's status and body as they came,
 // sealed under the server's seal key (the body may hold the way to a phone), and the row is removed once read.
+//
+// A phone made before the switch is bound to no run, so it is neither listed nor ended here: the switch is turned on, or
+// off, while no phone is up.
 //
 // The records these checks read are the store's, which every runner shares: they say what the server has seen.
 import { randomUUID } from "node:crypto";
@@ -55,7 +58,7 @@ const KEY = /^[A-Za-z0-9_-]{16,128}$/;
 const STATES = new Set(["provisioning", "ready", "error", "closing"]);
 
 /** One call a runner asks the server for: the provider's id, an operation of its `calls`, and what the operation takes. */
-export type PhoneCallQuestion = { readonly kind: "phone_call"; readonly provider: string; readonly op: string; readonly run_id?: string; readonly epoch?: number; readonly session?: string; readonly key?: string; readonly body?: unknown };
+export type PhoneCallQuestion = { readonly kind: "phone_call"; readonly provider: string; readonly op: string; readonly run_id?: string; readonly epoch?: number; /** The asking runner's name, as it gives it: said in an end's line, and checked for nothing. */ readonly runner?: string; readonly session?: string; readonly key?: string; readonly body?: unknown };
 
 /** Whether the server makes the calls, by its row now: unreadable is a failure the caller says in words. */
 export async function readPhoneCalls(settings: Pick<Settings, "get">): Promise<"on" | "off" | "unreadable"> {
@@ -109,7 +112,7 @@ function operationOf(calls: ProviderCalls, method: string, url: URL): { op: Call
  *  its answer the vendor's status and body as the server sealed them. A request that is no listed operation is a 403 and
  *  asks nothing; a refusal is a 403 in the server's words; an ask with no answer rejects, as a request the vendor never
  *  answered does. `claim`: the run and epoch of the claim that makes the provider, absent outside a claim. */
-export function phoneFetchOf(deps: { readonly settings: AskStore; readonly sealKey: Buffer; readonly provider: string; readonly calls: ProviderCalls; readonly claim?: { readonly runId: string; readonly epoch: number }; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void>; /** One call's bound; default PHONE_CALL_MS. */ readonly callMs?: number }): typeof fetch {
+export function phoneFetchOf(deps: { readonly settings: AskStore; readonly sealKey: Buffer; readonly provider: string; readonly calls: ProviderCalls; readonly claim?: { readonly runId: string; readonly epoch: number }; /** The runner's name. */ readonly runner?: string; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void>; /** One call's bound; default PHONE_CALL_MS. */ readonly callMs?: number }): typeof fetch {
   const now = deps.now ?? Date.now;
   return async (input, init) => {
     const method = init?.method ?? "GET";
@@ -125,7 +128,7 @@ export function phoneFetchOf(deps: { readonly settings: AskStore; readonly sealK
     const key = headers.get("idempotency-key") ?? undefined;
     const ask: HostAsk = {
       kind: "phone_call", event_id: `phn_${randomUUID().replaceAll("-", "")}`, provider: deps.provider, op: found.op,
-      ...(deps.claim ? { run_id: deps.claim.runId, epoch: deps.claim.epoch } : {}),
+      ...(deps.claim ? { run_id: deps.claim.runId, epoch: deps.claim.epoch } : {}), ...(deps.runner ? { runner: deps.runner } : {}),
       ...(found.id === undefined ? {} : found.op === "read-request" ? { key: found.id } : { session: found.id }),
       ...(key === undefined || found.op !== "create" ? {} : { key }), ...(body === undefined ? {} : { body }),
     };
@@ -261,6 +264,7 @@ export function phoneCallsOf(deps: PhoneCallsDeps): PhoneCalls {
         const cents = (parsed as { balance_cents?: unknown } | null)?.balance_cents;
         return sealed(ask, got.status, JSON.stringify(typeof cents === "number" && Number.isFinite(cents) ? { balance_cents: cents } : {}));
       }
+      if (!Array.isArray(parsed)) return { unjudged: "the vendor's list was not a list" };
       const rows = await store.computerLedger.list(entry.id);
       const ids = new Set(rows.map((row) => row.sessionId));
       const requests = new Set(rows.flatMap((row) => (typeof row.detail.request === "string" ? [row.detail.request] : [])));
@@ -275,7 +279,7 @@ export function phoneCallsOf(deps: PhoneCallsDeps): PhoneCalls {
         return holder === undefined || (claimed && bound.run === run && holder === epoch);
       };
       const mine: Record<string, unknown>[] = [];
-      for (const one of Array.isArray(parsed) ? parsed : []) {
+      for (const one of parsed as unknown[]) {
         const s = trimmed(one);
         if (s && (ids.has(s.id as string) || requests.has(s.request_key as string)) && (await visible(s))) mine.push(s);
       }
@@ -324,9 +328,11 @@ export function phoneCallsOf(deps: PhoneCallsDeps): PhoneCalls {
     if (op === "end") {
       const holder = await live(own);
       if (holder !== undefined && !(run === own && holder === epoch)) return refuse("another claim holds the run that phone belongs to");
-      // The holder named is the store's claim on the run, never the runner's word.
-      deps.log?.(logLine("phone_call_end", { run: own, session: id, holder: (await store.runs.get(own))?.runner ?? "none", claim_held: String(holder !== undefined) }));
-      const got = await call({ id });
+      // The holder is the store's claim on the run; the asker is the runner's own word, which nothing is decided by.
+      const said = { run: own, session: id, asker: typeof ask.runner === "string" && ask.runner !== "" ? ask.runner.slice(0, 128) : "unnamed" };
+      deps.log?.(logLine("phone_call_end", { ...said, holder: (await store.runs.get(own))?.runner ?? "none", claim_held: String(holder !== undefined) }));
+      const got = await call({ id }).catch((error: unknown) => { deps.log?.(logLine("phone_call_ended", { ...said, status: "lost" })); throw error; });
+      deps.log?.(logLine("phone_call_ended", { ...said, status: got.status }));
       if (got.status === 404) await settings.remove(sessionSlot(id));
       return sealed(ask, got.status, got.status >= 200 && got.status <= 299 ? trimmedBody(got.text) : trimmedErrorOf(got.text));
     }

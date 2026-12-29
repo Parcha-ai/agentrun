@@ -67,7 +67,8 @@ test("a phone's whole life goes through the server, and the runner's side holds 
   assert.equal((await provider.list({})).value.length, 1);
   assert.equal((await provider.release(made.value, "delete")).ok, true);
   assert.equal(w.fake.sessions.size, 0, "the phone is ended");
-  assert.match(w.lines.at(-1), /holder=runner-run-a claim_held=true/, "the end is said with the store's holder of the run");
+  assert.match(w.lines.at(-2), /event=phone_call_end .*asker=unnamed holder=runner-run-a claim_held=true/, "the end is said with the store's holder of the run");
+  assert.match(w.lines.at(-1), /event=phone_call_ended .*status=200/, "and what the vendor answered");
   const seen = w.fake.requests();
   assert.ok(seen.length > 4 && seen.every((one) => one.headers.authorization === `Bearer ${KEY}`), "every call the vendor heard held the server's key");
   const rows = JSON.stringify([await w.server.settings.all(), await w.server.computerLedger.list("phone-harness")]);
@@ -257,8 +258,8 @@ test("the server's start: with the switch and no key it stops in words; with the
 });
 
 /** run-a's phone made under its claim, then a second runner's claim on run-b, and a runner's janitor (no claim). */
-async function twoRunners(t) {
-  const w = await world(t);
+async function twoRunners(t, over) {
+  const w = await world(t, {}, over);
   const a = await w.claim("run-a");
   const made = await (await w.providerFor(a)).create(SPEC, req());
   assert.equal(made.ok, true);
@@ -289,11 +290,23 @@ test("a lost runner's phone is both listed and ended, the end said in a line tha
   const { w, a, id } = await twoRunners(t);
   await w.runner.release(a, { state: "queued" });
   assert.deepEqual(await listedBy(w, w.fetchFor(undefined)), [id]);
-  assert.equal((await w.say(w.fetchFor(undefined), "DELETE", `/sessions/${id}`)).status, 200);
+  assert.equal((await w.say(w.fetchFor(undefined, { runner: "runner-two" }), "DELETE", `/sessions/${id}`)).status, 200);
   assert.equal(w.fake.sessions.size, 0);
-  assert.equal(w.lines.length, 1);
-  assert.match(w.lines[0], new RegExp(`run=.*run-a.*session=.*${id}.*holder=none claim_held=false`));
-  assert.ok(!w.lines[0].includes(KEY) && !w.lines[0].includes(ADB_CODE));
+  assert.equal(w.lines.length, 2);
+  assert.match(w.lines[0], new RegExp(`run=.*run-a.*session=.*${id}.*asker=runner-two holder=none claim_held=false`));
+  assert.match(w.lines[1], new RegExp(`event=phone_call_ended .*session=.*${id}.*asker=runner-two status=200`));
+  assert.ok(w.lines.every((line) => !line.includes(KEY) && !line.includes(ADB_CODE)));
+});
+
+test("a vendor's answer that is no list is no answer, never an empty list, and an end the vendor never answered is said as lost", async (t) => {
+  let how = "none";
+  const { w, a, id } = await twoRunners(t, { around: (method, path, send) => (how === "odd" && path.endsWith("/sessions") ? new Response("{}", { status: 200 }) : how === "cut" && method === "DELETE" ? Promise.reject(new TypeError("fetch failed")) : send()) });
+  how = "odd";
+  await assert.rejects(w.say(w.fetchFor(a), "GET", "/sessions"), /gave no answer/);
+  how = "cut";
+  await assert.rejects(w.say(w.fetchFor(a, { runner: "runner-one" }), "DELETE", `/sessions/${id}`), /gave no answer/);
+  assert.match(w.lines.at(-1), /event=phone_call_ended .*asker=runner-one status=lost/);
+  assert.equal(w.fake.sessions.size, 1);
 });
 
 test("a ledger the server cannot read gives no list and ends nothing", async (t) => {

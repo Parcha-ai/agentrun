@@ -189,6 +189,8 @@ export interface ComputerDepsOptions {
    *  takes it, and one whose host dials the server (facts.connect "dial") mints its machine's token there. Absent: a
    *  runner of its own process, where such a provider's create refuses in words. */
   readonly dial?: RunnerDial;
+  /** This runner's name, given with each phone call it asks the server for (phone-calls.ts). */
+  readonly runner?: string;
   /** The server's seal key: absent, no saved key is opened (a key from the environment still is). */
   readonly sealKey: Buffer | undefined;
   /** The kind registry: the computer package's unless given (a test's fixture). */
@@ -512,7 +514,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   const through = async (id: string, claim?: { readonly runId: string; readonly epoch: number }): Promise<typeof fetch | undefined> => {
     if (!(await serverMakes())) return undefined;
     if (!sealKey) throw refused("this runner has no seal key to open the server's answers to a phone's calls with");
-    return phoneFetchOf({ settings: store.settings!, sealKey, provider: id, calls: calling.find((one) => one.id === id)!.calls!, ...(claim ? { claim } : {}) });
+    return phoneFetchOf({ settings: store.settings!, sealKey, provider: id, calls: calling.find((one) => one.id === id)!.calls!, ...(claim ? { claim } : {}), ...(options.runner ? { runner: options.runner } : {}) });
   };
   const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, through, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
