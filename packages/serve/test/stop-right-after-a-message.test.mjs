@@ -420,8 +420,13 @@ for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a mess
       assert.ok((await talk.last()).includes("the garden is done"), "the sub-agent's answer is read");
     } else {
       const said = act === "a stop" ? undefined : talk.say("say 3");
-      // The run's stop lets its terminals go: the message is answered before it.
-      if (subject.byRun) assert.deepEqual([await said, (await talk.api("POST", "/stop", {})).status], [undefined, 200]);
+      // The run's stop lets its terminals go: the message is answered before it. And it is on the run's record before it: one
+      // that still waits for its runner at a stop is the run's next turn (run-patch.ts refuseLeftovers).
+      if (subject.byRun) {
+        assert.equal(await said, undefined);
+        if (said) await until(async () => (await talk.texts("user_message")).some((text) => text.includes("say 3")), "say 3 on the run's record");
+        assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+      }
       else assert.equal(await talk.stop(), subject.stopped);
       await said;
       // Its sub-agent never answers: a run between turns is one whose sub-agent was stopped.
