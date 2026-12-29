@@ -150,7 +150,8 @@ function deferred() {
  * servicesSaid: { exitCode, stdout, stderr }, what Archil's tool answers of them instead), settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
  * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
  * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
- * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start.
+ * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start; and
+ * onCreate with a new sandbox's, before its create answers. A pending sandbox's rule can't be read, as Archil's reference has it.
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -471,6 +472,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			},
 			async getNetwork() {
 				calls.push(["getNetwork", rec.id]);
+				if (record(rec.id).status === "pending") throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is pending`);
 				return structuredClone(record(rec.id).network ?? { egress: { default: "allow" } });
 			},
 			async updateNetwork(network) {
@@ -528,6 +530,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
 			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
 			records.set(id, rec);
+			held.created?.(rec);
 			return sandboxOf(rec);
 		},
 		get: (id) =>
@@ -573,6 +576,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		},
 		set onStart(hook) {
 			held.started = hook;
+		},
+		set onCreate(hook) {
+			held.created = hook;
 		},
 		/** Called as a resume takes, before it answers. */
 		set onResume(hook) {

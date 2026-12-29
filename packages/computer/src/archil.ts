@@ -15,7 +15,8 @@
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
 import { ArchilLasting } from "./archil-lasting.js";
-import { codeOf, type SdkClient, type SdkSandbox, statusOf } from "./archil-sdk.js";
+import { onlyHosts, readsAs } from "./archil-rule.js";
+import { codeOf, type SdkClient, type SdkRule, type SdkSandbox, statusOf } from "./archil-sdk.js";
 import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
@@ -27,6 +28,7 @@ import { PassThrough } from "node:stream";
 import type { ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
+import { waitUntil } from "./wait.js";
 
 /** The SDK's Archil class, the host's own `disk` package's. Held as the SDK's slice inside; the published type is `object`. */
 export type ArchilClass = object;
@@ -198,6 +200,14 @@ function listOf(text: string): unknown[] | undefined {
 
 const push = (stream: PassThrough, data: Uint8Array) => void (stream.writableEnded || stream.write(data));
 
+/** What this host's create takes: a machine's request, which here may also name the only hosts the machine reaches. */
+export interface ArchilRequest extends Omit<MachineRequest, "egress"> {
+	/** `only`: exact host names, held by Archil's own rule from the first boot. No other host of this package takes a list. */
+	egress: boolean | { only: readonly string[] };
+}
+/** The pauses between two reads of a sandbox that starts, ms: one runs about 2 s after its create. */
+const START_POLL_MS = { minMs: 100, maxMs: 500 };
+
 /** Archil's persistent sandboxes as a MachineHost (./host.ts). */
 export class ArchilHost implements MachineHost {
 	readonly descriptor = ARCHIL;
@@ -250,8 +260,13 @@ export class ArchilHost implements MachineHost {
 	 * The idle timer is off, since a computer with no process attached is still in use. A request
 	 * with no egress (network none and no Archil mount, whose helper needs Archil's endpoints) adds Archil's egress deny
 	 * under init's own. No native mount: the run's folder is the helper's (mount kind archil).
+	 *
+	 * With a list of hosts the rule goes out with the create too, and the id is answered only once the sandbox runs and
+	 * Archil reads that rule back. No sandbox is left otherwise.
 	 */
-	async create(req: MachineRequest, _ctx: HostCall): Promise<{ id: string }> {
+	async create(req: ArchilRequest, ctx: HostCall): Promise<{ id: string }> {
+		const listed = typeof req.egress === "object" ? onlyHosts(req.egress.only) : undefined;
+		const rule = listed ?? (req.egress ? undefined : { default: "deny" as const });
 		const sandbox = await this.#client.sandboxes.create(
 			{
 				name: req.name,
@@ -262,12 +277,35 @@ export class ArchilHost implements MachineHost {
 				idleTtlSeconds: 0,
 				...(req.cpus === undefined ? {} : { vcpuCount: req.cpus }),
 				...(req.memoryMb === undefined ? {} : { memSizeMiB: req.memoryMb }),
-				...(req.egress ? {} : { network: { egress: { default: "deny" as const } } }),
+				...(rule === undefined ? {} : { network: { egress: rule } }),
 			},
 			{ wait: false },
 		);
 		this.#sandboxes.set(sandbox.id, sandbox);
+		if (listed !== undefined) await this.#heldTo(sandbox.id, listed, ctx);
 		return { id: sandbox.id };
+	}
+
+	/**
+	 * Reads the rule of a sandbox just made, once it runs: Archil answers none before. One that reads otherwise, or that no
+	 * read settles within the bound, is deleted, and the create fails.
+	 */
+	async #heldTo(id: string, rule: Required<SdkRule>, { timeoutMs, signal }: HostCall): Promise<void> {
+		const read = await waitUntil(
+			async () => {
+				const sandbox = await this.#client.sandboxes.get(id);
+				return { status: sandbox.status, network: sandbox.status === "running" ? await sandbox.getNetwork() : undefined };
+			},
+			({ status }) => status !== "pending",
+			{ boundMs: timeoutMs, ...START_POLL_MS, what: "a sandbox that runs, and its rule", ...(signal === undefined ? {} : { signal }) },
+		);
+		if (read.ok && readsAs(read.value.network, rule)) return;
+		const why = !read.ok ? read.error.message : read.value.status === "running" ? `it reads ${JSON.stringify(read.value.network)}` : `the sandbox is ${read.value.status}`;
+		const left = await this.delete(id, { timeoutMs }).then(
+			() => "the sandbox was deleted",
+			(error: unknown) => `its delete failed too (${error instanceof Error ? error.message : String(error)}), so Archil ends it at its time limit`,
+		);
+		throw new HostError(read.ok ? "refused" : read.error.code, `Archil did not read the outbound rule of ${id} back as it was sent: ${why}; ${left}`);
 	}
 
 	/** sandboxes.get: Archil's state, labels and size; a 404 or a deleted sandbox is none. */

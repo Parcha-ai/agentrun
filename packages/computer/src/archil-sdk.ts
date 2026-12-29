@@ -25,6 +25,13 @@ export interface SdkNetwork {
 	egress?: { default?: string; allow?: unknown[]; deny?: unknown[]; drain_on_pause?: unknown[] };
 }
 
+/** A rule this package gives a sandbox: nothing gets out but what it allows, and what it denies stays shut even so. */
+export interface SdkRule {
+	default: "deny";
+	allow?: string[];
+	deny?: string[];
+}
+
 /** One port token's metadata (T SandboxPortToken); create alone gives its secret and address (T CreatedSandboxPortToken). */
 export interface SdkPortToken {
 	id: string;
@@ -84,7 +91,7 @@ export interface SdkCreate {
 	idleTtlSeconds: number;
 	vcpuCount?: number;
 	memSizeMiB?: number;
-	network?: { egress: { default: "deny" } };
+	network?: { egress: SdkRule };
 }
 
 /** The client's sandboxes (T Sandboxes). */
