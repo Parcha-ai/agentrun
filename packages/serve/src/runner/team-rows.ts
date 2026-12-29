@@ -4,8 +4,9 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ToolExecutionResult, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { fileUnderCut } from "../file-under-cut.js";
 import { cutFileText } from "../run-file-cut.js";
-import { runCutValues } from "../run-cut.js";
+import { type RunCut, runCutValues } from "../run-cut.js";
 import { cutsAsText, fileEntry, FILE_LIST_CAP, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
 import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
@@ -44,6 +45,9 @@ const NOT_YOURS = "that is not one of your workers.";
 const NOT_STARTABLE = "that is not an agent you may start: list shows those you may.";
 const NO_LIST = "your agent lists no agent you may start (its definition's tool_settings.team.agents), so you start none.";
 const UNREAD = "not started: your own rights can't be read just now.";
+/** Said of a file the run's cut withholds (file-under-cut.ts). It promises nothing: a later end of the worker
+ *  counts no file written or changed since an earlier one (run-census.ts censusAfter). */
+const FILE_WITHHELD = "that file can't be shown or saved: this server can't tell what has to be cut from it. Reading it again won't change that.";
 /** The most of a worker's extra rights a refusal names. */
 const MORE_SHOWN = 10;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };
@@ -97,10 +101,15 @@ export function saidIn(record: readonly EntryLike[]): Said {
   return { words, ...(asked === undefined ? {} : { question: asked }), letters: [...letters].flatMap(([id, text]) => (results.get(id) ? [text] : [])) };
 }
 
-/** `said` under the cut of the run's own secrets and this server's, as every read of that run is. */
-async function cutOf(deps: TeamDeps, runId: string): Promise<(text: string) => string> {
+/** Run `runId`'s cut: its own secrets and this server's, as every read of that run is cut of. */
+async function heldOf(deps: TeamDeps, runId: string): Promise<RunCut> {
   const secrets = await storeSecrets(deps.store, deps.sealKey, deps.data);
-  const held = await runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+}
+
+/** What cuts words and names of run `runId`; a file's text is cut by fileUnderCut. */
+async function cutOf(deps: TeamDeps, runId: string): Promise<(text: string) => string> {
+  const held = await heldOf(deps, runId);
   if (held === "unreadable") return () => "[withheld: this server can't read what has to be cut from it]";
   return (text) => cutFileText(text, held.values);
 }
@@ -325,11 +334,11 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
   const { store, data, sealKey, env } = deps;
   const run = worker.run;
   if (!run) return refuse("it has not started yet.");
-  const cut = await cutOf(deps, run.id);
   const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env });
   const { path, from = 0, save } = args;
   if (save != null && (typeof save !== "boolean" || path == null)) return refuse("save is true, with path: the file is copied into your own folder.");
   if (path == null) {
+    const cut = await cutOf(deps, run.id);
     const { words, question: asked, letters } = await saidBy(store, run.id);
     // The question it waits on now, never one its person has answered.
     const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
@@ -351,14 +360,10 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
   if (!workspace || !entry) return refuse("it has no such file.");
   if (entry.unreadable || !cutsAsText(typeOf(rel)) || entry.size > RUN_FILE_CUT_MAX) return refuse(`only a text file of at most ${RUN_FILE_CUT_MAX} bytes can be read here.`);
   const bytes = entry.size === 0 ? new Uint8Array(0) : await workspace.read(rel, { offset: 0, length: entry.size });
-  let whole: string;
-  let text: string;
-  try {
-    whole = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    text = cut(whole);
-  } catch {
-    return refuse("that file is not text.");
-  }
+  const shown = await fileUnderCut(store, run.id, { rel, bytes }, sealKey, () => heldOf(deps, run.id), cutFileText);
+  if ("notText" in shown) return refuse("that file is not text.");
+  if ("withheld" in shown) return refuse(FILE_WITHHELD);
+  const { text } = shown;
   if (save) {
     // The whole of it passes the check before any of it lies in the lead's folder, where no read of it is checked again.
     for (let at = 0; at < text.length; at += FILE_PART) {
@@ -368,7 +373,7 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     }
     // The run's process writes it, as it writes any file of its folder (team-tool.ts). The text goes in a block of its
     // own: what is cut from it on the way there must not break the words around it.
-    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(text === whole ? {} : { cut: true }) }) }, { type: "text", text }]);
+    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
   }
   return checked(deps, filePartAnswer({ name: worker.name, path: rel, from, text }), args);
 }

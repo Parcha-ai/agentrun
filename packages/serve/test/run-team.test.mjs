@@ -2,18 +2,20 @@
 // message travels both ways, and that a person's stop of the lead ends every worker, a restart in between too.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
+import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { sealRunLaunch } from "../dist/store/seal.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -64,7 +66,7 @@ async function teamed(t, { env = {}, options: more = {} } = {}) {
   };
   const workers = async (of = lead) => (await server.store.runs.list({ labels: { started_by: of } }));
   const one = {
-    api, lead, start, is, tick, dir, clock,
+    api, lead, start, is, tick, dir, clock, sealKey,
     store: () => server.store,
     workers,
     /** The tool, called for run `run` as its runner calls it. */
@@ -520,6 +522,128 @@ test("read with save copies a worker's file into the lead's folder, under team/ 
   assert.ok(!read.error && read.said.includes("line 29"), read.said.slice(0, 200));
   assert.equal(JSON.parse(again.said).saved, "team/a/fix.patch", "the same bytes there are the answer");
   assert.match(await one.call({ action: "read", name: "a", path: "../x", save: true }, { run: boss }), /path is one of its files/);
+});
+
+const HANDED = `not-a-secret-${"team-worker-handed-value"}-7c41e9`;
+const FILE_REFUSED = /that file can't be shown or saved: this server can't tell what has to be cut from it\. Reading it again won't change that\./;
+
+/** A lead that writes no file of its own, and its worker `a`, held in its first turn until `end`. `put`: a file of the
+ *  worker's folder; `hand`: a key sealed with a message, as the worker's caller hands one; `read`, `saved`: what the
+ *  lead reads of a file, and what lies in its folder once it saved it, undefined when nothing does. */
+async function handedWorker(t) {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  const run = await one.worker("a", `Hold second until ${go}.\n${calls([["write", { path: "first.txt", content: "x" }], ["write", { path: "second.txt", content: "x" }]])}`, { agentId: "w3" });
+  const folder = (agentId) => `${agentId}-${createHash("sha256").update(agentId).digest("hex").slice(0, 16)}`;
+  const work = (of) => join(one.dir, "agents", "disk", "agents", folder(of === one.lead ? "lead" : "w3"), "runs", of, "work");
+  await until(() => existsSync(join(work(run), "first.txt")), 60_000, "it works");
+  const put = (path, content) => writeFile(join(work(run), path), content);
+  const hand = (key = HANDED) => sendCommand(one.store(), run, { kind: "steer", body: { text: "Go on." } }, { launchSealed: () => sealRunLaunch(one.sealKey, run, { keys: { TOOL_KEY: key } }) });
+  const ended = async () => {
+    await one.is(run);
+    await until(async () => (await one.store().runs.launch(run)).sealed === null, 60_000, "its end erased what it was handed");
+  };
+  const read = async (path, more = {}) => {
+    const said = await one.call({ action: "read", name: "a", path }, more);
+    return typeof said === "string" ? said : said.text;
+  };
+  let asked = 0;
+  const saved = async (path) => {
+    const tag = `s${++asked}`;
+    await one.is(one.lead);
+    await one.say(`Tag l.\nAsk ${tag}.\n${calls([team({ action: "read", name: "a", path, save: true })])}`);
+    await until(() => one.log().filter((line) => line.tag !== "w" && line.n === 1).length >= asked, 60_000, `${path} answered`);
+    await one.is(one.lead);
+    const to = join(work(one.lead), "team", "a", path);
+    return existsSync(to) ? readFileSync(to, "utf8") : undefined;
+  };
+  /** One raw write to the server's store. */
+  const row = async (sql, ...params) => {
+    const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+    try {
+      assert.equal((await db.run(sql, ...params)).changes, 1);
+    } finally {
+      await db.close();
+    }
+  };
+  return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
+}
+
+test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("notes.txt", `# ñandú\nseen ${HANDED} here\n`);
+  await one.put("mark.txt", `\uFEFF${HANDED}, then more\n`);
+  await one.put("clean.txt", "nothing held\n");
+  await one.hand();
+  assert.equal(await one.read("notes.txt"), "# ñandú\nseen [redacted] here\n", "at work");
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("notes.txt"), "# ñandú\nseen [redacted] here\n", "ended");
+  assert.equal(await one.saved("notes.txt"), "# ñandú\nseen [redacted] here\n");
+  assert.equal(await one.read("mark.txt"), "\uFEFF[redacted], then more\n", "a file that begins with a byte order mark, at the right place");
+  assert.equal(await one.saved("mark.txt"), "\uFEFF[redacted], then more\n");
+  assert.equal(await one.read("clean.txt"), "nothing held\n");
+});
+
+test("a worker's file its end did not count as it is now is neither read nor saved: changed since, written by a later turn, or counted by no end", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("notes.txt", `seen ${HANDED} here\n`);
+  await one.put("clean.txt", "nothing held\n");
+  await one.hand();
+  one.end();
+  await one.ended();
+  await one.put("notes.txt", `seen ${HANDED} here, and more\n`);
+  assert.match(await one.read("notes.txt"), FILE_REFUSED);
+  assert.equal(await one.saved("notes.txt"), undefined, "nothing lies in the lead's folder");
+  // Opened again, handed another key and ended again: that end counts no file written since the first.
+  const again = join(one.dir, "again");
+  await one.say(`Hold second until ${again}.\n${calls([["write", { path: "later.txt", content: `copied ${HANDED}` }], ["write", { path: "last.txt", content: "x" }]])}`, one.run);
+  await until(async () => (await one.call({ action: "read", name: "a" })).files.includes("later.txt"), 60_000, "written in its second turn");
+  await one.hand(`${HANDED}-2`);
+  writeFileSync(again, "");
+  await one.ended();
+  assert.match(await one.read("later.txt"), FILE_REFUSED);
+  assert.equal(await one.saved("later.txt"), undefined);
+  assert.equal(await one.read("clean.txt"), "nothing held\n", "one the first end counted, unchanged");
+  await one.row("UPDATE run_launch SET census = ? WHERE run_id = ?", JSON.stringify("unscanned"), one.run);
+  assert.match(await one.read("clean.txt"), FILE_REFUSED, "a run no end counted");
+  assert.equal(await one.saved("clean.txt"), undefined);
+});
+
+test("a worker whose handed key can't be read back here shows and saves no file, and one handed while a file is read is cut from it", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("notes.txt", `seen ${HANDED} here\n`);
+  // The key arrives after the read took the run's cut and before it answers.
+  const store = one.store();
+  let reads = 0;
+  const bound = (of, more = {}) => new Proxy(of, { get: (target, name) => more[name] ?? (typeof target[name] === "function" ? target[name].bind(target) : target[name]) });
+  const runs = bound(store.runs, {
+    launchWithCensusDigest: async (id) => {
+      const row = await store.runs.launchWithCensusDigest(id);
+      if (id === one.run && ++reads === 1) await one.hand();
+      return row;
+    },
+  });
+  assert.equal(await one.read("notes.txt", { deps: { store: bound(store, { runs }) } }), "seen [redacted] here\n");
+  assert.ok(reads >= 2, "the cut was read again");
+  await one.row("UPDATE run_launch SET sealed = ? WHERE run_id = ?", new Uint8Array(64).fill(9), one.run);
+  assert.match(await one.read("notes.txt"), FILE_REFUSED);
+  assert.equal(await one.saved("notes.txt"), undefined);
+  one.end();
+});
+
+test("a worker that was handed no key: its files are read and saved as written, one of a later turn too", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("notes.txt", "as written\n");
+  one.end();
+  await one.is(one.run);
+  assert.equal(await one.read("notes.txt"), "as written\n");
+  assert.equal(await one.saved("notes.txt"), "as written\n");
+  await one.say(calls([["write", { path: "later.txt", content: "written later" }]]), one.run);
+  await until(async () => (await one.call({ action: "read", name: "a" })).files.includes("later.txt"), 60_000, "its second turn");
+  await one.is(one.run);
+  assert.equal(await one.read("later.txt"), "written later");
+  assert.equal(await one.saved("later.txt"), "written later");
 });
 
 test("a message is read at the worker's next step; one that may ask its person reads it once its turn ends", { timeout: 240_000 }, async (t) => {
