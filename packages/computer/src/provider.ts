@@ -513,6 +513,25 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/** What openExisting is asked with (ComputerProvider.openExisting). */
+export interface ExistingContext extends CallContext {
+	/**
+	 * The caller's number, a whole one from 1, higher than every earlier caller's of the machine. A higher one than the
+	 * machine knows takes it over; the same one again is the same caller's, whose programs run on.
+	 */
+	holder: number;
+	/** The folder the caller works in, absolute. It is there already, and the user its programs run as may write in it. */
+	folder: string;
+}
+
+/** A machine openExisting opened. */
+export interface ExistingComputer {
+	/** The caller's alone. Its client's calls answer refused once a later caller has the machine. */
+	readonly connection: ComputerConnection;
+	/** What was read that does not refuse the machine, in words. */
+	readonly notes: string[];
+}
+
 /**
  * How the vendor guards a port's URL (ComputerProvider.port): "provider_token", the vendor's own token, sent with every
  * request as the header `header` whose value is `value`. A request without it is refused at the vendor's edge (401)
@@ -736,6 +755,23 @@ export interface ComputerProvider {
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
 	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
+	/**
+	 * Opens a machine that somebody else made, keeps and pays for, for one caller at a time (ExistingContext.holder). It
+	 * makes, starts, wakes, pauses, stops, limits and deletes nothing: the machine's owner does. Read first is what wakes no
+	 * machine: its state, and the outbound rule its vendor holds. Only one that runs and may reach nothing outside is sent
+	 * anything at all: this release's daemon where none runs, the checks of a computer with network none, then the
+	 * caller's number, which ends what every earlier caller left running. So an owner that pauses its machine between two of
+	 * its callers finds it paused still; one that pauses it in the middle of this call, or of a caller's use, may find it
+	 * woken, since a vendor wakes a machine for any command.
+	 *
+	 * Refused with a standing: it does not run (paused, stopped, starting, failed), or a later caller has it (other). Code
+	 * not_found or gone: there is no such machine now. Code invalid: it can't be opened as it is, whoever asks: it is a
+	 * computer made here for a run or an agent, its rule lets something out, it starts programs of its vendor's, or the
+	 * folder is not there to work in. Code unsupported: the vendor can't, or the machine's daemon knows no holders. No error
+	 * names the id. Asked again, it does what is left to do. A close of the connection is all that lets go of the machine,
+	 * and leaves what the caller started there running. Absent on a provider that cannot.
+	 */
+	openExisting?(id: string, context: ExistingContext): Promise<Result<ExistingComputer>>;
 	/**
 	 * Has the vendor close the way to a computer this provider connected to before and open it again, for one that runs
 	 * and whose way in takes no connection (ComputerError.refusal). The computer, its programs and its time stay as they

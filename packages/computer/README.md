@@ -4186,6 +4186,36 @@ To make a template:
    every fork, before the outbound rule can be read, and Archil's API lists none of them.
 4. Stop it. `fork` refuses a template that is not stopped, and `admit` asks for the list again in each fork.
 
+#### A sandbox somebody else made
+
+`HostedProvider.openExisting(id, { holder, folder })` opens a sandbox that its owner makes, starts, pauses and pays for,
+for one caller at a time. It makes, starts, wakes, pauses, stops, limits and deletes nothing.
+
+```ts
+const opened = await archil.openExisting(id, { holder: 7, folder: "/work/repo" });
+if (opened.ok) {
+	const { connection } = opened.value; // yours alone
+	await connection.client.call("exec.run", { argv: ["git", "status"], cwd: "/work/repo" });
+	await connection.close(); // lets go of the sandbox; what you started there runs on
+}
+```
+
+1. It reads the sandbox's state and its outbound rule. Neither read wakes a sandbox. One that does not run is `refused`
+   with its state as the error's `standing` (`paused`, `stopped`, `starting`, `failed`), and one whose rule is not "deny
+   everything" is `invalid`. Nothing is sent to either.
+2. It makes the checks of `admit`, above, which puts this release's computerd there if none runs.
+3. It takes the sandbox for `holder`, your number. A higher number takes it over: the programs an earlier caller left
+   running end first, and that caller's calls are `refused` from then on. A lower one is `refused` with the standing
+   `other`. The same number again is the same caller's, whose programs run on. A computerd of a release before holders is
+   `unsupported` until the owner stops the sandbox and starts it again.
+4. It checks that the folder is there and that the programs' user, 2510 unless the provider's options say another, may write in it. If not, it is `invalid`.
+
+A sandbox with a name or labels of this adapter's own making is `invalid`, and no error gives the sandbox's id. After its
+owner paused and woke it, open it again: the old connection is gone.
+
+Archil wakes a paused sandbox for any command. So an owner that pauses one while a caller has it open, or is opening it,
+may find it woken. Pause it between callers.
+
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).
 
