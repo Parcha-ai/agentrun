@@ -373,7 +373,7 @@ test("a worker its team stopped says so, from the stop's answer on; one its pers
 });
 
 test("a worker's turn that ended by itself is not its team's stop: with its lead's stop just behind it, or after one, once its person went on", { timeout: 300_000 }, async (t) => {
-  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { w2: { harness: "claude-agent", instructions: "End interrupted." } } });
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", instructions: "End interrupted." } } });
   const ended = await one.worker("ended", "Hello.", { agentId: "w2" });
   await stoppedOf(one, ended);
   assert.equal((await pendingOf(one, ended))?.by_team, undefined);

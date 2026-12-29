@@ -33,11 +33,12 @@ export const TEAM_STOPPED = "team_stopped";
 /** What a stop's command holds where the worker's team stopped it. Only the server writes it. */
 export const BY_TEAM = { by_team: true } as const;
 /** Whether what stopped a run, by its command rows, is its team alone: every stop since the last message or raise that
- *  went on with it is the team's, and none came after the turn had ended by itself (refused). */
+ *  went on with it is the team's, and one of them reached its turn. A stop that found the turn over is refused: it stopped
+ *  nothing, so it neither makes a turn that ended by itself the team's stop nor takes that from one the team stopped before. */
 export function stoppedByTeam(commands: readonly { readonly id: number; readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): boolean {
   const opened = commands.findLast(({ kind, refused }) => (kind === "steer" || kind === "raise") && !refused)?.id ?? 0;
   const stops = commands.filter(({ id, kind }) => kind === "stop" && id > opened);
-  return stops.length > 0 && stops.every(({ body, refused }) => !refused && isObject(body) && body.by_team === true);
+  return stops.every(({ body }) => isObject(body) && body.by_team === true) && stops.some(({ refused }) => !refused);
 }
 
 /** What the server keeps on a trigger of a team, beside its target: written by the lead's runner alone, and refused from
