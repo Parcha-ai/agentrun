@@ -490,11 +490,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // The answer this terminal was not there for, as the run's read has it (without the spaces around it). It names what
     // was typed here, so that a message sent before the cut is drawn above it.
     const text = now.ended && now.answer?.trim();
-    if (text && text !== said) {
+    // A later end than the one said: the run went on and ended again before this terminal joined it. Said as well.
+    const again = Boolean(now.endedAt && away?.endedAt && now.endedAt !== away.endedAt);
+    if (text && (again || text !== said)) {
+      const before = here.splice(0); // never taken for the copy of one drawn before
       serve({ type: "assistant", message: { id: randomUUID(), role: "assistant", content: [{ type: "text", text }] }, uuid: randomUUID(), user_message_uuids: [...typed.keys()] });
-      here.push({ type: "assistant", text });
+      here.push(...before, { type: "assistant", text });
     }
-    if (words && words !== away?.words) note(`agentrun: ${words}`), idle();
+    if (words && (again || words !== away?.words)) note(`agentrun: ${words}`), idle();
     away = { ...now, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
@@ -714,7 +717,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       keeping = new Promise((resolve) => (settle = resolve));
       doubted = again ? firstWords(payload.message?.content) : undefined;
       held.set(payload, again ? undefined : firstWords(payload.message?.content));
-      away = { ended: was.ended };
+      away = { ended: was.ended, endedAt: was.endedAt };
       note(`agentrun: ${sent.refused} ${sent.sentence}`);
       await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
       if (shut) return "agentrun: closed";
@@ -932,7 +935,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get endedAt() { return away?.endedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

@@ -1560,6 +1560,29 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
 });
 
+test("an ended run that went on and ended again before this terminal read it: each later end is shown once, with its answer, also one in the same words", async (t) => {
+  const end = (n, answer) => ({ ended: "completed", endedAt: `2026-01-01T00:0${n}:00.000Z`, answer });
+  const { run, shim, drawn, notices } = await sessionLost(t, end(1, "Nothing new."));
+  run.leave(1000, "the run ended");
+  const over = async (times) => {
+    for (const late = Date.now() + 3_000; (await notices()).length < times && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([await drawn(), await notices()], [Array(times).fill(["assistant", "Nothing new."]), Array(times).fill(ENDED)]);
+    assert.equal(shim.endedAt, run.now.endedAt);
+  };
+  await over(1);
+  for (const n of [2, 3]) {
+    run.now = end(n, "Nothing new.");
+    shim.woken();
+    await over(n);
+  }
+  // Woken for the end it has said: nothing more.
+  const { dials } = run;
+  shim.woken();
+  await until(() => run.dials > dials);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await over(3);
+});
+
 test("a line cut and back: each answer names the message it took, one the terminal had before the cut too, and the first history of all goes out unchanged", async (t) => {
   const first = [userSaid("u-1", "one"), modelSaid("a-1", "first"), userSaid("u-had", "typed before the cut")];
   const hub = standIn({ history: first, open: true });

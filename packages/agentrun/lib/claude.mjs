@@ -241,7 +241,7 @@ export const CLAUDE = {
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
         const status = endOf(run);
-        if (status) return GOES_ON.has(status) ? { ended: status, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined } : { over: true };
+        if (status) return GOES_ON.has(status) ? { ended: status, endedAt: run.ended_at, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined } : { over: true };
         if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
@@ -304,7 +304,7 @@ export const CLAUDE = {
       const answer = (await pace.read(() => readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]))))?.answer;
       const status = endOf(answer);
       // A paused or ended run a message woke: the shim dials it again, and the TUI shows it, its end too if it was short.
-      if (shim.paused && wokenOf(answer) && !(status && shim.ended)) shim.woken();
+      if (shim.paused && wokenOf(answer) && !(status && shim.ended && answer.ended_at === shim.endedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
       if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
