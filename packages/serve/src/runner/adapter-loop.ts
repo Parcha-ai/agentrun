@@ -1180,7 +1180,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  for it, so the run's next end comes after that turn's answer. Undefined once the claim has read its delivered rows.
    *  Also set while the run waits in its claim on the person's answer to its question (waitInClaim): their message is sent
    *  the same way, as the claim's next turn, and `placed` wakes the wait once it is sent. */
-  let reopen: { sent?: Promise<void>; placed?: () => void; feedback?: FeedbackData; by?: number } | undefined;
+  let reopen: (Placement & { feedback?: FeedbackData; by?: number }) | undefined;
   /** A grade's feedback round this claim closes (runner/feedback-round.ts): the run opened again on a grade's words (its
    *  steer, taken with a FEEDBACK entry and never sent as a turn), or a claim that finds such an entry with no end after it.
    *  The agent is asked no turn of the job's: the run goes to its end-of-run step, whose compile, when one is due, is told
@@ -1804,7 +1804,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       mine.sent = on.commit(async (tx) => {
         await tx.appendEntry(theRoot.id, { kind: KINDS.feedback, data: { ...round, requestId, at: now() } as unknown as JsonValue });
         await tx.appendEntry(theRoot.id, jobEndEntry(end, undefined, endedAt, deps));
-      }, context).then(() => undefined);
+      }, context).then(() => void (mine.begun = true));
       mine.placed?.();
       try {
         await mine.sent;
@@ -1842,7 +1842,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const placedBy = theRecord ? writesCliMessage(by, requestId) : writesSubmission(sendId);
       const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
-      reopen.sent = (async () => {
+      const mine = reopen;
+      mine.sent = (async () => {
         // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
         // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
         if (theRecord && command.id !== undefined) {
@@ -1850,6 +1851,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await deps.flush();
         }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
+        mine.begun = true;
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
         if (first?.input.trim()) {
           if (first.inputOrigin) await theRecord?.input(first.input, first.inputOrigin, false);
@@ -1857,10 +1859,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         await theRecord?.followUp(text, requestId, by);
       })();
-      reopen.placed?.();
+      mine.placed?.();
       try {
-        await reopen.sent;
+        await mine.sent;
       } catch (error) {
+        // Nothing began, so the message behind this one is the claim's turn. A wait's own answer is the wait's to clear.
+        if (!mine.begun && mine !== waitTurn) mine.sent = undefined;
         if (gate.sealed) return { later: "the run is parking: the follow-up waits for its resume" };
         return { refused: `the follow-up was not placed: ${(error as Error).message}` };
       }
@@ -3948,13 +3952,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return await writeEnd(harness, root, gate, before, []);
             }
           }
-          const sent = reopen.sent;
-          const fed = reopen.feedback;
+          const last = reopen;
           reopen = undefined;
-          if (sent) {
-            await sent.catch(() => undefined);
+          await last.sent?.catch(() => undefined);
+          // One that could not be sent began no turn: there is none to wait for, and the run ends on the end it had.
+          if (last.begun) {
             followedUp = true;
-            if (fed) feedbackNow = fed;
+            if (last.feedback) feedbackNow = last.feedback;
           }
         }
         // A claim that starts a turn (the input, a recovery, a follow-up) waits for that turn's end: state is the session as
