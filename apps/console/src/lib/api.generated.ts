@@ -2419,6 +2419,14 @@ export interface components {
       owner: boolean;
       name?: string;
     };
+    wake?: {
+      why: string;
+      at: string | null;
+      pull_request?: {
+        repository: string;
+        number: number;
+      };
+    };
     learned_nodes?: {
       label: string;
       kind: string;

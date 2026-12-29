@@ -63,3 +63,11 @@ test("shared wake details take the result's call context", () => {
   const row = { ...render(answer()), wake: { why: entry.reason, at } };
   assert.ok(rowOutput(row, new Map([["c", {}]])).fields.includes("wake"));
 });
+
+test("a result recorded before its call takes the call's name", () => {
+  const rows = timelineOf([
+    result("early", "tool", JSON.stringify(answer())),
+    assistant([call("early", "wake", { action: "set" })]),
+  ]);
+  assert.deepEqual(rows.find((row) => row.kind === "tool_result").wake, { why: entry.reason, at });
+});
