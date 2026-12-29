@@ -789,7 +789,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     return false;
   };
   let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
-  let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+  let running: Promise<{ status: TurnStatus; error?: string; reason?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
     try {
@@ -814,7 +814,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
           const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
-          return { status };
+          return { status, ...(status === "failed" && record.status === "unanswered" && record.reason !== undefined ? { reason: record.reason } : {}) };
         };
         // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
         // nothing and never fails the turn. Unset, the turn ends as it always did.

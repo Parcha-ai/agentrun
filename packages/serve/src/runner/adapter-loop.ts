@@ -829,7 +829,8 @@ const lastTurnRequestId = (records: readonly SessionRecord[]): string | undefine
 };
 
 /** Structured turn-failure detail for a pi model provider error, naming only allowlisted fields (HTTP status, plain
- *  token error type or code, model name, request id), each redacted and truncated. Never copies provider free text. */
+ *  token error type or code, model name, request id), each redacted and truncated. Never copies provider free text. The
+ *  model proxy's own answer is named by its code too, a spent key's or a content filter's. */
 const piProviderFailureLog = (
   entries: readonly unknown[],
   records: readonly SessionRecord[],
@@ -842,18 +843,17 @@ const piProviderFailureLog = (
   if (answer?.stopReason !== "error") return "";
 
   const rawMessage = typeof answer.errorMessage === "string" ? answer.errorMessage.trim() : "";
-  if (proxyAnswerOf(rawMessage)) return "";
+  // The model proxy's own answer: its code, a word of ours. Its words are the refused provider's at times, so they stay out.
+  const proxied = proxyAnswerOf(rawMessage);
 
   const body = rawMessage ? parseProviderErrorJson(rawMessage) : undefined;
   const error = body?.error && typeof body.error === "object" && !Array.isArray(body.error)
     ? body.error as Record<string, unknown>
     : body;
-  if (error?.type === "agentrun_proxy") return "";
-
   const parsedStatus = rawMessage ? providerStatus(rawMessage) : undefined;
   const status = parsedStatus !== undefined && parsedStatus >= 100 && parsedStatus <= 599 ? parsedStatus : undefined;
 
-  const code = [error?.code, error?.type !== "error" ? error?.type : undefined]
+  const code = [proxied ? proxied.code : error?.code, !proxied && error?.type !== "error" ? error?.type : undefined]
     .find((value): value is string => typeof value === "string" && PLAIN_ERROR_TOKEN.test(value));
 
   const rawModel = typeof answer.model === "string" && answer.model.trim() ? answer.model.trim() : undefined;
@@ -873,6 +873,10 @@ const piProviderFailureLog = (
   if (requestId !== undefined) parts.push(`request_id=${field(requestId)}`);
   return parts.join(" ");
 };
+
+/** pi's own word for a turn it ended with no answer (its input's settlement: `interrupted`, `restart_limit`, ...), where
+ *  no model error says why. */
+const piEndReason = (reason: string | undefined): string => (reason !== undefined && PLAIN_ERROR_TOKEN.test(reason) ? `pi ended it with no answer (reason=${reason})` : "");
 
 /** A CLI turn's error as pi's own error answer: the harness for provider and model, the error's words, $0, so the timeline
  *  shows its error row in those words, with the class of the run's end it is (`cause`), where the run ends on it. */
@@ -4538,9 +4542,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the loop's own words.
             const said = outcome.error?.trim();
             const logged = said
-              ?? (spec.record !== "loop" && options.log && !refusedForItsWindow(settledEntries as never)
-                ? piProviderFailureLog(settledEntries, await sessions.read(spec.session.key).catch(() => []), deps.redact)
-                : "");
+              ?? (spec.record === "loop" || !options.log ? ""
+                : refusedForItsWindow(settledEntries as never) ? "the request is over its model's window"
+                : piProviderFailureLog(settledEntries, await sessions.read(spec.session.key).catch(() => []), deps.redact) || piEndReason(outcome.reason));
             turnFailedLine(spec.adapter.id, logged, "the run ends failed");
             // Its class: a CLI's turn ended on a limit of its own where its harness reads those words as its refusal of an
             // input over its window (its facts' refusedForItsWindow); on a model service that did not answer where its harness
