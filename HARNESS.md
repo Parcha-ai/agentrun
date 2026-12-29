@@ -151,15 +151,9 @@ What the fake can't prove is your recipe and your proxy on a real agent. That is
 
 ### What passing looks like
 
-```
-ℹ tests 31
-ℹ pass 25
-ℹ fail 0
-ℹ skipped 6
-```
-
-Each skipped case names why your harness doesn't do it by design. For an ACP agent: no steer, no rerun of a started
-call, and no recovery of an answer cut at the output limit. Any other skip, or any failure, is yours to fix.
+The run ends with `fail 0`. Each skipped case names why your harness doesn't do it by design. For an ACP agent: no
+steer, no rerun of a started call, and no recovery of an answer cut at the output limit. Any other skip, or any failure,
+is yours to fix.
 
 ## Load it
 
