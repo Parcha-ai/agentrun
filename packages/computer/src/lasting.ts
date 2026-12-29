@@ -95,7 +95,8 @@ export interface LastingMachines {
 	 * Boots a stopped machine from its disk, or a failed one from what the vendor last saved of it. One that runs already is
 	 * left as it is. One that fails on its way up is an error. After the start of a failed one the vendor may still read the
 	 * failure from before: that is waited out, and where nothing tells it from a new failure within ctx.timeoutMs, the error
-	 * is an UnclearAnswer.
+	 * is an UnclearAnswer. Once a failed one runs again, its caller sets its outbound rule and reads it back (deny) before
+	 * it lets anybody in.
 	 */
 	start(id: string, ctx: HostCall): Promise<void>;
 	/** Ends every process and connection, and keeps the disk. One that is stopped or failed is left as it is. */
@@ -117,7 +118,10 @@ export interface LastingMachines {
 	 * ends one.
 	 */
 	deny(id: string, ctx: HostCall): Promise<void>;
-	/** Whether the outbound rule the vendor holds denies everything. Read in any state. */
+	/**
+	 * Whether the outbound rule the vendor holds denies everything. Read while the machine runs, is paused or is stopped, as
+	 * Archil's reference says. A live sandbox that read failed gave its rule too, the one time that was tried.
+	 */
 	denied(id: string, ctx: HostCall): Promise<boolean>;
 	/**
 	 * A way into one port of a running machine, for ttlMs at most: its address and the token the vendor checks on every new
