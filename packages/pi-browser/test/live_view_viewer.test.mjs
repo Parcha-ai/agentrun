@@ -35,6 +35,7 @@ async function viewerServer(token) {
   let pageStatus = 200;
   let reached = true;
   let turnedAway = 0;
+  let stalled = false;
   const policy = { "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'", "referrer-policy": "no-referrer" };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
@@ -48,6 +49,7 @@ async function viewerServer(token) {
   server.on("upgrade", (req, socket) => {
     const url = new URL(req.url, "http://x");
     if (url.pathname !== `/v/${id}/ws`) { socket.destroy(); return; }
+    if (stalled) { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); socket.on("error", () => {}); socket.on("end", () => socket.destroy()); socket.resume(); return; } // read, so the page letting go is seen
     if (!reached) { turnedAway += 1; socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash("sha1").update(`${req.headers["sec-websocket-key"]}${GUID}`).digest("base64")}\r\n\r\n`);
     sockets.add(socket);
@@ -81,6 +83,8 @@ async function viewerServer(token) {
     /** Whether the server reaches the run: while it does not, the page is served and its WebSocket is answered 502. */
     reachRun: (yes) => { reached = yes; },
     turnedAway: () => turnedAway,
+    /** The WebSocket's upgrade is never answered. */
+    stallRun: () => { stalled = true; },
     closeSockets: () => { for (const s of sockets) s.end(Buffer.from([0x88, 0x00])); },
     close: () => new Promise((resolve) => { for (const s of sockets) s.destroy(); server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
@@ -517,6 +521,30 @@ test("once the connection has closed for good, input leaves the disconnect notic
     assert.doesNotMatch(after.text, /still connecting/i, `${label}: input on a closed connection does not say the viewer is connecting`);
     assert.equal(after.hidden, false);
   }
+});
+
+test("a page that came back to a server that never answers its WebSocket says to open the live view again once its time is over, and does not load itself again", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const TOKEN = randomBytes(32).toString("base64url");
+  const web = await viewerServer(TOKEN);
+  const root = await mkdtemp(path.join(tmpdir(), "lv-viewer-"));
+  const provider = cdpProvider({ chrome: { executablePath: CHROME, profileRoot: root } });
+  let ref = null;
+  const tabs = [];
+  t.after(async () => { for (const tab of tabs) tab.close(); if (ref) await within(20_000, provider.release(ref)); await within(5_000, web.close()); await within(5_000, rm(root, { recursive: true, force: true })); }, { timeout: 40_000 });
+  ref = await within(60_000, provider.create({ tag: "lv-viewer", maxLifetimeS: 600, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1000, height: 700 }, metadata: {} }, new AbortController().signal));
+  assert.ok(ref, "the browser started");
+  const attached = await within(30_000, provider.attach(ref));
+  assert.ok(attached, "the browser answered attach");
+  web.stallRun();
+  const viewer = await openTab(attached.sdkCdpUrl, `${web.base}/v/${web.id}#t=${TOKEN}&until=1`);
+  tabs.push(viewer);
+  const notice = () => viewer.evaluate(`document.getElementById("notice").textContent`);
+  assert.ok(await until(() => web.sockets() === 1), "it asked for its WebSocket");
+  assert.match(await notice(), /connecting/i);
+  assert.ok(await until(async () => /Open the live view link again/.test(await notice()), 20_000), "it stops waiting");
+  assert.ok(await until(() => web.sockets() === 0), "and lets the socket go");
+  await settle(1_000);
+  assert.equal(web.requests.filter((r) => r === `/v/${web.id}`).length, 1);
 });
 
 test("a connection lost with the session still going comes back by itself: it waits out a server that is away and one that does not reach the run yet, connects again with the same link, takes input again, and input made meanwhile is never sent", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {

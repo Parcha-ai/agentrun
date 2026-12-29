@@ -43,6 +43,7 @@ function viewer(input, hash = "#t=token", globals = {}, ready = true) {
   class FakeWebSocket {
     constructor() { this.readyState = 1; socket = this; }
     send(data) { sent.push(JSON.parse(data)); }
+    close() { this.readyState = 2; }
   }
   const window = { addEventListener() {} };
   const context = vm.createContext({
@@ -285,7 +286,8 @@ test("a connection lost while the session goes on: the page asks for itself unti
 
 test("a page that came back goes on trying until the time it carries, whether the run is not reached yet or drops it at once; a connection that held starts that time over, and a link's first load that never got through is not tried again", async () => {
   /** A load of the page at `now`, its link carrying `until`: ready or not, then lost after `held` ms. */
-  const load = async ({ until, ready, held = 0 }) => {
+  const load = async ({ until, ready, held = 0, lost = true }) => {
+    let deadline;
     let now = 1_000_000;
     let reloads = 0;
     let url;
@@ -295,13 +297,14 @@ test("a page that came back goes on trying until the time it carries, whether th
       history: { replaceState: (_state, _title, to) => void (url = to) },
       AbortSignal,
       Date: { now: () => now },
-      setTimeout: (fn) => setImmediate(fn),
+      setTimeout: (fn, ms) => { if (ms >= 10_000) deadline = { fn, ms }; else setImmediate(fn); },
       fetch: async () => ({ status: 200, redirected: false }),
     }, ready);
     now += held;
-    page.socket.onclose();
+    if (lost) page.socket.onclose();
+    else deadline.fn();
     for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
-    return { reloads, until: Number(new URLSearchParams(url.split("#")[1]).get("until")), said: page.notice.textContent };
+    return { reloads, until: Number(new URLSearchParams(url.split("#")[1]).get("until")), said: page.notice.textContent, wait: deadline?.ms, open: page.socket.readyState === 1 };
   };
   const unreached = await load({ until: 1_050_000, ready: false });
   assert.deepEqual([unreached.reloads, unreached.until], [1, 1_050_000], "not reached yet: tried again, by the same time");
@@ -311,6 +314,12 @@ test("a page that came back goes on trying until the time it carries, whether th
   assert.deepEqual([steady.reloads, steady.until], [1, 1_160_000], "one that held gets two minutes of its own");
   const far = await load({ until: 9_000_000_000, ready: false });
   assert.equal(far.until, 1_120_000, "a link never carries more than two minutes");
+  const stalled = await load({ until: 1_050_000, ready: false, lost: false });
+  assert.deepEqual([stalled.wait, stalled.reloads, stalled.open], [50_000, 0, false], "a socket that says nothing is given up at that time");
+  assert.match(stalled.said, /Open the live view again/);
+  const connected = await load({ until: 1_050_000, ready: true, lost: false });
+  assert.deepEqual([connected.said, connected.open], ["", true], "one that is ready by then is left alone");
+  assert.equal((await load({ until: 999_999, ready: false })).wait, 10_000, "a page loaded as the time ran out still gets a last try");
   for (const over of [{ until: 999_999, ready: false }, { until: 999_999, ready: true, held: 1_000 }, { until: "x", ready: false }, { ready: false }]) {
     const page = await load(over);
     assert.equal(page.reloads, 0, JSON.stringify(over));

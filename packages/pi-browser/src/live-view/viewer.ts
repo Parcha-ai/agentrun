@@ -308,6 +308,15 @@ const js = `"use strict";
     // The first load of a link that never got through is not tried again.
     if (until !== null && Date.now() <= until) comeBack(until); else say(DISCONNECTED, true);
   };
+  // A page that came back and hears nothing, its socket neither ready nor closed, stops at the same time; one loaded as
+  // that time ran out still gets LAST_TRY_MS.
+  var LAST_TRY_MS = 10000;
+  if (carried !== null) setTimeout(function () {
+    if (ready || closed || fatal) return;
+    fatal = closed = true;
+    say(DISCONNECTED, true);
+    ws.close();
+  }, Math.max(carried - Date.now(), LAST_TRY_MS));
 
   // Input: the page's CSS pixels, from the canvas's own box and the latest frame's width and height.
   var lastPoint = null;
