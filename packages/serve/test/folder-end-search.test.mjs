@@ -214,7 +214,21 @@ test("a link alone doesn't keep the values: it is counted, and never handed on",
 });
 
 /** The run's computer let its folder go: `texts` of its links read, or not. */
-const letGo = (run, texts) => linksReadBy({ release: async (_ref, _how, { links }) => links(texts?.map((text) => Buffer.from(text))) }, () => run.values.linksOf(run.at, run.claim.epoch)).release({}, "delete");
+const letGo = async (run, texts) => {
+  const provider = vendorOf(run, run.claim.epoch, () => texts);
+  await provider.attach({ id: "box-1" });
+  await provider.release({ id: "box-1" }, "delete");
+};
+/** What a claim at `epoch` makes its computers with, each of whose deletes reads the links `texts` answers. */
+const vendorOf = (run, epoch, texts) => {
+  let n = 0;
+  const provider = {
+    create: async () => ({ ok: true, value: { id: `box-${epoch}-${++n}` } }),
+    attach: async ({ id }) => ({ ok: true, value: { id } }),
+    release: async (_ref, _how, context) => (context?.links?.(texts()?.map((text) => Buffer.from(text))), { ok: true }),
+  };
+  return linksReadBy(provider, { mounting: () => run.values.add(run.at, [], epoch), linksOf: () => run.values.linksOf(run.at, epoch) });
+};
 
 test("a key only in a link's text, copied into a file by a later turn, is not shown; a folder of clean links shows its new files", async (t) => {
   for (const [why, texts, shows] of [
@@ -259,6 +273,62 @@ test("links read before the folder was mounted once more say nothing of it", asy
   await run.gone();
   await run.pass();
   assert.equal((await run.db.settings.get(ROW)).found, true);
+});
+
+test("only the links of the computer that mounted the folder last count, as it was let go", async (t) => {
+  const NAME = `${ROOT}/l`;
+  const mount = { mount: { kind: "archil" } };
+  const later = async (run) => {
+    await run.end();
+    await run.gone();
+    await run.pass();
+    await run.values.add(run.at, ["another-fake-canary"]);
+    run.disk.files.set(`${ROOT}/b.md`, Buffer.from(`see ${CANARY}`));
+  };
+  const texts = (run) => () => [run.disk.links.get(NAME)];
+  const read = async (run) => (await run.values.read(run.at)).read;
+
+  for (const [why, before] of [
+    // The next claim writes its row, lets the old computer go, and mounts the folder in its own.
+    ["an earlier claim's computer", async (run, provider) => void (await provider.release({ id: "box-1" }, "delete"))],
+    // A claim's own first computer, let go for a second one made from the same spec.
+    ["the same claim's earlier one", async (run, provider) => {
+      const { value } = await provider.create(mount, {});
+      await provider.release(value, "delete");
+      assert.deepEqual(await read(run), { links: 1, found: false });
+    }],
+  ]) {
+    const run = await ended(t, { "a.md": "clean" });
+    run.disk.links.set(NAME, "a.md");
+    const epoch = run.claim.epoch + 1;
+    await run.values.add(run.at, [], epoch);
+    const provider = vendorOf(run, epoch, texts(run));
+    await before(run, provider);
+    if (why.startsWith("an earlier")) assert.equal(await read(run), undefined, why);
+    await provider.create(mount, {});
+    // Its program changes one link's text, and it is killed: nothing of it is read.
+    run.disk.links.set(NAME, `x/${CANARY}`);
+    assert.equal(await read(run), undefined, why);
+    await later(run);
+    await assert.rejects(run.shown("b.md"), /no such file|could not be checked/, why);
+  }
+
+  // One that is slow to go: the next one mounts the folder before its links are written down.
+  const run = await ended(t, { "a.md": "clean" });
+  run.disk.links.set(NAME, "a.md");
+  const epoch = run.claim.epoch;
+  let began;
+  let go;
+  const slow = { create: async () => ({ ok: true, value: { id: `n-${Math.random()}` } }), release: (_ref, _how, { links }) => (links([Buffer.from("a.md")]), new Promise((done) => { go = () => done({ ok: true }); began?.(); })) };
+  const provider = linksReadBy(slow, { mounting: () => run.values.add(run.at, [], epoch), linksOf: () => run.values.linksOf(run.at, epoch) });
+  const { value } = await provider.create(mount, {});
+  const begun = new Promise((done) => { began = done; });
+  const going = provider.release(value, "delete");
+  await begun;
+  await provider.create(mount, {});
+  go();
+  await going;
+  assert.equal(await read(run), undefined);
 });
 
 test("each pass that is not through makes the next one wait twice as long", async (t) => {

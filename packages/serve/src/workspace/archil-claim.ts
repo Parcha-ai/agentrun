@@ -20,7 +20,8 @@
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
 import { folderSearch } from "../env-switch.js";
-import { folderValues, markMounted, type LinksRead } from "./folder-values.js";
+import { folderValues, markMounted } from "./folder-values.js";
+import type { FolderLinks } from "./links-read.js";
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
@@ -106,9 +107,9 @@ export interface ArchilClaim {
   /** Every value that entered a computer of this folder and is kept still, this claim's mount credential among them: a
    *  copy made of the folder holds none of them. Throws where they can't be told. */
   entered?(): Promise<readonly string[]>;
-  /** What searches the texts of the folder's links, as its computer lets it go, for what entered (folder-values.ts
-   *  linksOf). Absent where nothing is kept of what enters. */
-  linksOf?(): Promise<LinksRead | undefined>;
+  /** What is kept of the folder's links, their texts searched for what entered (folder-values.ts linksOf). Absent where
+   *  nothing is kept of what enters. */
+  readonly links?: FolderLinks;
   /** EXPERIMENTAL. The workspace view's credential (a pane's /ws; its client mounts the disk read-only where root alone reaches): a read-only token user of
    *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
    *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
@@ -137,7 +138,7 @@ export interface ArchilClaim {
 /** What the computer composer needs for an Archil mount. The account key stays in the runner,
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
-  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}), ...(claim.linksOf ? { linksOf: claim.linksOf } : {}) };
+  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}), ...(claim.links ? { links: claim.links } : {}) };
 }
 
 /** The reason a runner's own close aborts a claim's signal with: the run goes on at a later claim, so a computer it keeps
@@ -386,7 +387,6 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount its folder.");
       // An earlier claim's credential (its runner died before removing it) goes first; then this claim's is minted.
       asked = true;
-      const again = minted !== undefined;
       minted ??= removeOlderMountTokens(credentialOptions, mount.runId, mount.epoch, { signal: options.signal })
         .then(() => mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch), ttlMs: mount.ttlMs, signal: options.signal }))
         .then(async (credential) => {
@@ -404,8 +404,6 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       // A refused mint is not kept: the next mount asks again.
       minted.catch(() => { minted = undefined; });
       const credential = await minted;
-      // One more computer mounts the folder: what the one before it was searched for says nothing of its links.
-      if (again) await written();
       if (released) throw new Error(RELEASED);
       return credential.token;
     },
@@ -438,7 +436,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
         return [...entered, ...(now.state === "holding" ? now.values : [])];
       },
     } : {}),
-    ...(record ? { linksOf: () => record.values.linksOf(record.at, record.epoch) } : {}),
+    ...(record ? { links: { mounting: written, linksOf: () => record.values.linksOf(record.at, record.epoch) } } : {}),
     revoke,
     inherit: async () => {
       inherited = true;

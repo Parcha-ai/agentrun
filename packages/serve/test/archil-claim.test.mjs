@@ -403,7 +403,7 @@ test("with folder search on, what goes into a run's computer is on its row befor
   const off = await made({ env: {} });
   await off.enters(["fake-value-off"]);
   await off.token();
-  assert.deepEqual([await held(), off.entered, off.linksOf], ["none", undefined, undefined]);
+  assert.deepEqual([await held(), off.entered, off.links], ["none", undefined, undefined]);
   assert.equal(await wasMounted(disk, at), false);
   const pane = await made({ sharedFolder: true });
   await pane.token();
@@ -418,10 +418,10 @@ test("with folder search on, what goes into a run's computer is on its row befor
   await claim.enters(["fake-value-2"]);
   assert.deepEqual(await held(), ["fake-value-1", "fake-value-2", token].sort());
   for (const one of [claim, await made()]) assert.deepEqual([...new Set(await one.entered())].sort(), await held(), "a copy of the folder is searched for these");
-  await (await claim.linksOf())([Buffer.from(`x/${token}`)]);
+  await (await claim.links.linksOf())([Buffer.from(`x/${token}`)]);
   assert.deepEqual((await values.read(at)).read, { links: 1, found: true });
-  await claim.enters(["fake-value-1b"]);
-  assert.equal((await values.read(at)).read, undefined);
+  await claim.links.mounting();
+  assert.equal((await values.read(at)).read, undefined, "one more computer mounts the folder");
 
   assert.ok(await values.through(at, (await values.read(at)).mac));
   // A kept computer attached again: this claim mints none, and what it hands in is written all the same.

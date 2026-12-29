@@ -1,26 +1,49 @@
 // The links of a run's mounted folder, read by the provider as its computer lets the folder go (the computer package's
 // ReleaseContext.links): no link is a file the end's search reads (folder-search.ts), so its text is searched from here.
-import type { ComputerProvider } from "@parcha/agentrun-computer";
+import type { ComputerProvider, ComputerRef, ReleaseContext } from "@parcha/agentrun-computer";
 import type { LinksRead } from "./folder-values.js";
 
-/** `provider` whose delete of the run's computer has the texts of its folder's links searched and written down, by what
- *  `linksOf` answers as the delete begins. */
-export function linksReadBy(provider: ComputerProvider, linksOf: () => Promise<LinksRead | undefined>): ComputerProvider {
-  const release: ComputerProvider["release"] = async (ref, how, context) => {
-    if (how !== "delete") return provider.release(ref, how, context);
-    // Not told, or not written: they count as not read.
-    const said = await linksOf().catch(() => undefined);
-    if (!said) return provider.release(ref, how, context);
-    let read: readonly Uint8Array[] | undefined;
-    const released = await provider.release(ref, how, { ...context, links: (texts) => void (read = texts) });
-    await said(read).catch(() => undefined);
-    return released;
+/** What a claim keeps of its folder's links (archil-claim.ts): `mounting` before a computer mounts the folder, which ends
+ *  what was read before it, and `linksOf` as one lets it go. */
+export type FolderLinks = { readonly mounting: () => Promise<void>; readonly linksOf: () => Promise<LinksRead | undefined> };
+
+/** `provider` whose delete of the computer that mounted the run's folder last has the texts of the folder's links searched
+ *  and written down, by what `linksOf` answers as the delete begins. Any other's, an earlier claim's among them, says
+ *  nothing of them: only one this provider made or attached is known to be the last. */
+export function linksReadBy(provider: ComputerProvider, { mounting, linksOf }: FolderLinks): ComputerProvider {
+  let last: string | undefined;
+  const create: ComputerProvider["create"] = async (spec, context) => {
+    if (spec.mount?.kind !== "archil") return provider.create(spec, context);
+    last = undefined;
+    await mounting();
+    const made = await provider.create(spec, context);
+    if (made.ok) last = made.value.id;
+    return made;
   };
+  const attach: ComputerProvider["attach"] = async (ref, context) => {
+    const found = await provider.attach(ref, context);
+    if (found.ok) last = found.value.id;
+    return found;
+  };
+  const release: ComputerProvider["release"] = async (ref, how, context) => {
+    if (how !== "delete" || ref.id !== last) return provider.release(ref, how, context);
+    return releaseReading(provider, ref, context, await linksOf().catch(() => undefined));
+  };
+  const own: Partial<ComputerProvider> = { create, attach, release };
   return new Proxy(provider, {
     get(target, name) {
-      if (name === "release") return release;
+      if (Object.hasOwn(own, name)) return own[name as keyof ComputerProvider];
       const value: unknown = Reflect.get(target, name, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+/** The delete of `ref`, `said` told its folder's links; not told or not written, they count as not read. */
+export async function releaseReading(provider: ComputerProvider, ref: ComputerRef, context: ReleaseContext | undefined, said: LinksRead | undefined): ReturnType<ComputerProvider["release"]> {
+  if (!said) return provider.release(ref, "delete", context);
+  let read: readonly Uint8Array[] | undefined;
+  const released = await provider.release(ref, "delete", { ...context, links: (texts) => void (read = texts) });
+  await said(read).catch(() => undefined);
+  return released;
 }

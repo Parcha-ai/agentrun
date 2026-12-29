@@ -92,8 +92,7 @@ import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked,
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
-import type { LinksRead } from "./folder-values.js";
-import { linksReadBy } from "./links-read.js";
+import { type FolderLinks, linksReadBy } from "./links-read.js";
 import { NetworkRefused } from "../computer-network.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
@@ -343,9 +342,8 @@ export interface ComputerForClaimDeps {
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
   readonly inheritMount?: () => void | Promise<void>;
-  /** What is told the texts of the links in the run's mounted folder as its computer lets it go (archil-claim.ts linksOf).
-   *  Absent: they are not read. */
-  readonly linksOf?: () => Promise<LinksRead | undefined>;
+  /** What is kept of the links in the run's mounted folder (archil-claim.ts links). Absent: they are not read. */
+  readonly links?: FolderLinks;
   /** The kind of the run's computer an earlier claim's deny turned off for the run (runner/computer-journal.ts
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
@@ -2461,7 +2459,7 @@ export async function computerForClaim(
     // The key table's own words (computer-keys.ts): serve's, naming the setting.
     if (!options.ok) throw ownWords(options.error.message);
     const made = passingOn(await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal);
-    return deps.linksOf ? linksReadBy(made, deps.linksOf) : made;
+    return deps.links ? linksReadBy(made, deps.links) : made;
   };
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */

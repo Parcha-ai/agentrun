@@ -56,7 +56,7 @@ import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type 
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/index.js";
 import type { DialHandover } from "../dial-handover.js";
 import type { LinksRead } from "./folder-values.js";
-import { linksReadBy } from "./links-read.js";
+import { releaseReading } from "./links-read.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** The daemon methods this server may call, as a kept row records them (Kept.methods). */
@@ -669,7 +669,7 @@ export async function sweepKept(deps: {
       const said = run && kept.folder === "archil" ? await deps.linksOf?.(run, kept) : undefined;
       const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
         () => bounded(deleteMs, (async () => {
-          if (await deleteKept(said ? linksReadBy(provider, async () => said) : provider, kept)) await deps.deleted?.(kept.provider, kept.id);
+          if (await deleteKept({ release: (ref, _how, context) => releaseReading(provider, ref, context, said) }, kept)) await deps.deleted?.(kept.provider, kept.id);
         })()),
         async () => {
           if (kept.folder !== "archil") return;
