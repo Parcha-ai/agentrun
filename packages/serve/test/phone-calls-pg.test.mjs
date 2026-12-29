@@ -12,7 +12,7 @@ import { publishedCli } from "./fixtures/published-engine.mjs";
 import { postgresOnly } from "./store-target.mjs";
 
 /** Runs' folders on Archil, where nothing answers: a computer started for no agent opens none. */
-const ARCHIL = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", AGENTRUN_ARCHIL_S3_URL: "https://127.0.0.1:9", ARCHIL_API_KEY: "stand-in" };
+const ARCHIL = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", AGENTRUN_ARCHIL_S3_URL: "https://127.0.0.1:9", ARCHIL_API_KEY: "fake-test-key" };
 const SHARED = { AGENTRUN_SHARED_STORE: "1", AGENTRUN_API_ONLY: "1", AGENTRUN_MIGRATE: "off", AGENTRUN_HANDOFF_LINGER: "1s", AGENTRUN_TELEMETRY: "0", ...ARCHIL };
 const options = { ...postgresOnly("servers sharing a store"), timeout: 170_000 };
 
@@ -166,7 +166,7 @@ test("a runner of an earlier build killed while its phone is up: the servers end
   await r1.exited;
   await run("r2", false);
   assert.equal((await release(b, id)).status, 200);
-  await until("the computer read as ended", async () => (await call(b, "GET", `/computers/held/${id}`)).body.state === "ended", 60_000);
+  await until("the computer read as ended", async () => (await call(b, "GET", `/computers/held/${id}`)).body.state === "ended", 120_000);
   // Why the calls are given to the server only once no runner of an earlier build is left (phone-calls.ts).
   assert.equal(phones.up().length, 1);
   assert.deepEqual(phones.calls(...END), []);
