@@ -563,24 +563,32 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   }
   return Object.assign(
     async () => {
-      let going = [];
+      let going;
       if (dead) {
         // A crashed runner: its frozen writes fail now, as a dead process's never land, and its loops are stopped.
         closed = true;
         for (const fail of frozen.splice(0)) fail(new Error("the runner died"));
-        await Promise.all(loops.map((loop) => loop.stop({ kind: "shutdown" }).catch(() => {})));
-        for (const loop of loops) loop.killNow?.();
+        const end = async (loop) => {
+          await loop.stop({ kind: "shutdown" }).catch(() => {});
+          loop.killNow?.();
+        };
         let limit;
-        await Promise.race([Promise.allSettled(started.map(({ ended }) => ended)), new Promise((resolve) => (limit = setTimeout(resolve, CRASHED_RUNS_END_MS)))]);
+        const late = await Promise.race([
+          Promise.all(loops.map(end)).then(() => Promise.allSettled(started.map(({ ended }) => ended))).then(() => false),
+          new Promise((resolve) => (limit = setTimeout(resolve, CRASHED_RUNS_END_MS, true))),
+        ]);
         clearTimeout(limit);
-        going = started.filter(({ over }) => !over).map(({ id }) => id);
+        if (late) {
+          going = started.filter(({ over }) => !over).map(({ id }) => id);
+          for (const loop of loops) loop.killNow?.();
+        }
       } else await runner.close().catch(() => {});
       // As the CLI's runner closes: a first-use install its claims let go of has stopped (its npm ended) first.
       await claimInstallsStopped();
       await opened.close().catch(() => {});
       release();
       seal.release();
-      if (going.length > 0) throw new Error(`a crashed runner's close: ${going.length} of its runs had not ended after ${CRASHED_RUNS_END_MS / 1000} s: ${going.join(", ")}`);
+      if (going) throw new Error(`a crashed runner's close: ${going.length} of its runs had not ended after ${CRASHED_RUNS_END_MS / 1000} s: ${going.join(", ") || "the stop of a loop hangs"}`);
     },
     {
       beats: () => beats,
