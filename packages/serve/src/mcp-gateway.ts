@@ -447,8 +447,9 @@ export interface McpGatewayOptions {
   /** The run's id: what a meter scopes a server's keys to (McpMeter.keys). None: no key is scoped. */
   run?: string;
   /** The file setting of a server's tool, read from the agent's own tool settings (filed-tool.ts filedBy): each answer
-   *  of it, an error answer too, is filed whole in its folder of the run's files, and the tool's result is only a
-   *  summary. UNREADABLE for a tool: a stored setting that does not read, and every call of the tool is refused unsent.
+   *  of it, an error answer too, is filed in its folder of the run's files (whole, or for one longer than result
+   *  moderation reads, the part it read), and the tool's result is only a summary. UNREADABLE for a tool: a stored setting
+   *  that does not read, and every call of the tool is refused unsent.
    *  None, or undefined for a tool: its answers are the model's, as always. */
   filed?: (server: string, tool: string) => FileSetting | typeof UNREADABLE | undefined;
   /** The run's redactor (the runner's one, holding every key the run opened: its own model and tool keys, the other
@@ -733,16 +734,17 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  alone (filed-tool.ts), never through the clip. An error answer is filed the same way and its summary answers an
    *  error, so the model can still react through a shown field. An answer with blocks that are not text is filed as the
    *  whole result's JSON. A write that fails (or a Workspace that cannot open) answers an error in the Workspace's words,
-   *  none of the answer shown. */
-  const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts): Promise<McpCallResult> => {
-    const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.json`;
+   *  none of the answer shown. `of`: `text` is only the first part of an answer of that many characters, the part result
+   *  moderation read, and the file and the summary say it is a part. `suffix` follows the summary. */
+  const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts, of?: number, suffix = ""): Promise<McpCallResult> => {
+    const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}${of === undefined ? ".json" : "-first-part.txt"}`;
     try {
       await workspaceAt(await options.work()).write(path, text);
     } catch (error) {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
-      return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed")), true);
+      return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed"), of) + suffix, true);
     }
-    return said(filedSummary(tool, text, path, setting.show, error), error !== undefined);
+    return said(filedSummary(tool, text, path, setting.show, error, of) + suffix, error !== undefined);
   };
 
   /** The results `result` carries that `server`'s meter keeps (McpMeter.results), each filed at its `<dir>/<name>.json`
@@ -806,7 +808,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
-    const replacement = async (text: string, isError: boolean, extra?: string, suffix = ""): Promise<McpCallResult | undefined> => {
+    // `facts`: what a filed tool's error line says, where the answer is an error and is cut. `json`: `extra` is the whole
+    // result's JSON (blocks that are not text), the form a filed tool's file holds such an answer in.
+    const replacement = async (text: string, isError: boolean, extra?: string, suffix = "", facts: ErrorFacts = {}, json = false): Promise<McpCallResult | undefined> => {
       if (!moderation || moderation.mode === "off") return;
       if (suffix && !text && !extra) return;
       const candidate = extra && text ? text + "\n" + extra : extra || text;
@@ -823,8 +827,19 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
         // A workflow step's value is whole or refused.
         if (outcome.whole && !isError) return said(`${mcpToolName(server, tool.name)} ran, and its answer is ${candidate.length} characters, more than the ${checked.sentChars} checked here before a run reads an answer: ask it for less, a smaller page or fewer fields.`, true);
+        const part = text.slice(0, checked.sentChars);
+        // A tool set to be filed is filed when its answer is long, too: the part that was read, never past it. Of a
+        // result with its JSON behind its text, that is the longer of the two parts read.
+        const filing = outcome.whole ? undefined : options.filed?.(server, tool.name);
+        if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
+        if (filing) {
+          const whole = json && extra ? extra : text;
+          const read = json && extra ? extra.slice(0, Math.max(0, checked.sentChars - (candidate.length - extra.length))) : part;
+          const kept = read.length > part.length ? read : part;
+          return filedOf(filing, tool.name, kept, isError ? facts : undefined, kept.length < whole.length ? whole.length : undefined, suffix);
+        }
         const note = checked.text.slice(checked.sentChars);
-        return said(text.slice(0, checked.sentChars) + note + suffix, isError);
+        return said(part + note + suffix, isError);
       }
     };
     hold(server, queryOf(server));
@@ -863,6 +878,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // Read of what the server sent, before a projection below puts its own bodies in place.
       const answerWithheld = withheldOf(answer.sent);
       const structuredWithheld = result.structuredContent === undefined ? undefined : withheldOf(JSON.stringify(result.structuredContent));
+      // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
+      // (answeredBy), when that names one, else one of its own fields (errorLine).
+      const errorFacts: ErrorFacts = answered.retryAfter !== undefined ? { retryAfterS: answered.retryAfter } : {};
       if (moderation && moderation.mode !== "off") {
         // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer, and a workflow's
         // step may be given it in the text's place (wholeAnswer).
@@ -875,7 +893,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         }, project?.indices, back) : undefined;
         const pending = [...new Set([parts?.primary.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
         const checked = await replacement(parts?.primary.text ?? answer.text, result.isError === true,
-          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "");
+          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "", errorFacts, answer.other > 0);
         if (checked) return checked;
         // Only delivery and filing use the projected bodies. Settlement keeps the upstream answer.
         const primary = parts?.primary.projected;
@@ -898,9 +916,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           structured === undefined ? undefined : () => ({ text: clean(structured), sent: structured, withheld: structuredWithheld ?? withheldOf(structured) }), result.isError === true);
       }
       if (filing) {
-        // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
-        // (answeredBy), when that names one, else one of its own fields (errorLine).
-        return await filedOf(filing, tool.name, answer.other === 0 ? answer.text : filedAs(result), result.isError === true ? (answered.retryAfter !== undefined ? { retryAfterS: answered.retryAfter } : {}) : undefined);
+        return await filedOf(filing, tool.name, answer.other === 0 ? answer.text : filedAs(result), result.isError === true ? errorFacts : undefined);
       }
       return said(await textOf(server, tool.name, result, filedAs, answer), result.isError === true);
     } catch (error) {
@@ -943,7 +959,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const body = { error: { ...(code !== undefined ? { code } : {}), message: String(thrown?.message ?? error), ...(thrown?.data !== undefined ? { data: thrown.data } : {}) } };
         const retryAfterS = seen.retryAfter;
         const text = filedAs(body);
-        const failure = (await replacement(text, true)) ?? (await filedOf(filing, tool.name, text, { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) }));
+        const facts: ErrorFacts = { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) };
+        const failure = (await replacement(text, true, undefined, "", facts)) ?? (await filedOf(filing, tool.name, text, facts));
         return lost ? unanswered(failure) : failure;
       }
       const why = clean(String((error as Error)?.message ?? error)).slice(0, 300);

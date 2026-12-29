@@ -13,7 +13,7 @@ import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { filedBy } from "../dist/filed-tool.js";
+import { filedBy, UNREADABLE } from "../dist/filed-tool.js";
 import { MCP_CLIP, mcpGateway } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
@@ -45,6 +45,11 @@ const BY_ID = { data: { cus_NffrFeUfNV2Hib: { total: 1 }, txn_1Q0001: { total: 2
 const BUSY = { error: { type: "rate_limit_error", message: `Too many requests for ${description(3)}`, retry_after: 3 } };
 const BY_EMAIL = { results: { "jane@acme.com": { orders: 2 }, "raj@acme.com": { orders: 1 }, total_orders: 3 }, owners: { "lee@acme.com": "admin" }, count: 2, "Jane Doe": "vip", a_key_name_that_runs_well_past_32_chars: 1 };
 
+/** An answer of exactly the characters result moderation reads of one (RESULT_CHARS). */
+const EXACT = JSON.stringify({ successful: true, pad: "x".repeat(64_000 - JSON.stringify({ successful: true, pad: "" }).length) });
+/** A structured body beside the text of a mixed answer. */
+const BESIDE = { note: "Invoice for Ines Aldana", ref: "ref_7788" };
+
 async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
@@ -58,6 +63,12 @@ async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } 
     by_email: () => ({ content: [{ type: "text", text: JSON.stringify(BY_EMAIL) }] }),
     by_id: () => ({ content: [{ type: "text", text: JSON.stringify(BY_ID) }] }),
     busy: () => ({ content: [{ type: "text", text: JSON.stringify(BUSY) }], isError: true }),
+    long: () => ({ content: [{ type: "text", text: BIG }] }),
+    long_error: () => ({ content: [{ type: "text", text: BIG }], isError: true }),
+    long_mixed: () => ({ content: [{ type: "text", text: BIG }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }], structuredContent: BESIDE }),
+    link: () => ({ content: [{ type: "resource_link", uri: "https://files.example/one", name: "one", description: "d".repeat(70_000) }] }),
+    short_mixed: () => ({ content: [{ type: "text", text: "Two files." }, { type: "resource_link", uri: "https://files.example/one", name: "one", description: "d".repeat(70_000) }] }),
+    exact: () => ({ content: [{ type: "text", text: EXACT }] }),
     echo: () => ({ content: [{ type: "text", text: JSON.stringify({ seen: `Bearer ${TOKEN}` }) }] }),
   };
   for (const [name, run] of Object.entries(answers)) fake.tools[name] = { description: name, input: { type: "object", properties: {} }, run };
@@ -397,4 +408,140 @@ test("MCP result moderation with neither judge leaves configured filing intact",
   const [name] = await filedIn(work, SETTING.folder);
   assert.ok(name);
   assert.equal(await readFile(join(work, SETTING.folder, name), "utf8"), BIG);
+});
+
+// Result moderation reads an answer's first 64,000 characters. A longer answer of a filed tool goes through its setting
+// with that part alone: the part is filed, and the summary says it is the first part and how long the answer was.
+const READ = 64_000;
+const count = (n) => n.toLocaleString("en-US");
+const moderated = (verdict = "allow") => ({ runId: "run-a", agentId: "agent-a", labels: {}, mode: "gate", check: async () => ({ verdict, ...(verdict === "refuse" ? { text: "Withheld." } : {}) }), decider: { guard: async () => ({ wall: null, injection: 0, disclosure: 0.01 }) } });
+const CUT_SHOW = ["successful", "data.has_more"];
+const filedSetting = () => ({ folder: "stripe", show: CUT_SHOW });
+/** No string of the page, of the structured body or of the image stands in `text`. */
+const showsNoValue = (text) => assert.deepEqual([...stringsOf(JSON.parse(BIG)), ...stringsOf(BESIDE), "aGVsbG8="].filter((value) => text.includes(value)), [], text.slice(0, 600));
+/** The first part alone, filed and summed up: the file's text is the answer's first READ characters. */
+async function firstPartFiled(work, tool, result) {
+  const [name, ...more] = await filedIn(work, "stripe");
+  assert.deepEqual(more, []);
+  assert.match(name ?? "", new RegExp(`^${tool}-.*-first-part\\.txt$`), textOf(result).slice(0, 300));
+  assert.equal(await readFile(join(work, "stripe", name), "utf8"), BIG.slice(0, READ), "the part that was read, and nothing past it");
+  return name;
+}
+/** The JSON the same answer is filed as where nothing cuts it. */
+async function wholeOf(t, tool) {
+  const { call, work } = await setup(t, { filed: filedSetting });
+  await call(tool);
+  const [name] = await filedIn(work, "stripe");
+  return readFile(join(work, "stripe", name), "utf8");
+}
+const summaryOf = (tool, name, whole) => [
+  `${tool} answered ${count(whole)} characters, and only its first part was read: ${count(READ)} characters are filed at stripe/${name} for the skill's code, the rest is not filed. Its values are not shown here (the agent's setting files this tool's answers); only these are:`,
+  '{"successful": null, "data.has_more": null}',
+  "Shape: text, not JSON (the filed part of a longer answer, so a JSON answer may not parse)",
+];
+
+test("a long answer of a filed tool: the part result moderation read is filed and summed up, the summary naming both lengths", async (t) => {
+  assert.ok(BIG.length > READ);
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated() });
+  const result = await call("long");
+  assert.equal(result.isError, undefined);
+  const name = await firstPartFiled(work, "long", result);
+  assert.equal(textOf(result), summaryOf("long", name, BIG.length).join("\n"));
+  showsNoValue(textOf(result));
+  assert.deepEqual(await readdir(work), ["stripe"]);
+});
+
+test("a long error answer of a filed tool is filed and summed up the same way, and answers an error", async (t) => {
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated() });
+  const result = await call("long_error");
+  assert.equal(result.isError, true);
+  const name = await firstPartFiled(work, "long_error", result);
+  assert.equal(textOf(result), [...summaryOf("long_error", name, BIG.length), "Error: no status or retry time given."].join("\n"));
+  showsNoValue(textOf(result));
+});
+
+test("a long protocol error of a filed tool: the part read is filed and summed up, with its JSON-RPC code", async (t) => {
+  const gate = (_url, message) => (message?.method === "tools/call" ? { status: 200, body: { jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `${description(9)} `.repeat(2_000) } } } : undefined);
+  const { call, work } = await setup(t, { gate, filed: filedSetting, resultGuard: moderated() });
+  const result = await call("page");
+  assert.equal(result.isError, true);
+  const [name] = await filedIn(work, "stripe");
+  assert.match(name ?? "", /^page-.*-first-part\.txt$/, textOf(result).slice(0, 300));
+  assert.equal((await readFile(join(work, "stripe", name), "utf8")).length, READ);
+  assert.match(textOf(result), new RegExp(`^page answered [0-9,]+ characters, and only its first part was read: ${count(READ)} characters are filed at `));
+  assert.match(textOf(result), /\nError: JSON-RPC error -32603\.$/);
+  assert.ok(!/Marisol|Track Day/.test(textOf(result)), textOf(result).slice(0, 600));
+});
+
+test("a long answer of mixed blocks with a structured body beside the text: the part read of its text is filed, nothing of the rest shown", async (t) => {
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated() });
+  const result = await call("long_mixed");
+  const name = await firstPartFiled(work, "long_mixed", result);
+  const [first, ...rest] = textOf(result).split("\n");
+  const whole = Number(/^long_mixed answered ([0-9,]+) characters/.exec(first)[1].replaceAll(",", ""));
+  assert.equal(whole, (await wholeOf(t, "long_mixed")).replace("aGVsbG8=", "").length, "the whole answer's JSON, its text counted once");
+  assert.deepEqual([first, ...rest], summaryOf("long_mixed", name, whole));
+  showsNoValue(textOf(result));
+});
+
+for (const [tool, before] of [["link", ""], ["short_mixed", "Two files.\n"]]) test(`a long answer whose length is not its text (${tool}): the part read of its JSON is filed, and its own length named`, async (t) => {
+  const asked = [];
+  const guard = moderated();
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: { ...guard, check: async (q) => { asked.push(q.result_text); return { verdict: "allow" }; } } });
+  const result = await call(tool);
+  const [name] = await filedIn(work, "stripe");
+  assert.match(name ?? "", new RegExp(`^${tool}-.*-first-part\\.txt$`));
+  const json = await wholeOf(t, tool);
+  const filed = await readFile(join(work, "stripe", name), "utf8");
+  assert.equal(filed, json.slice(0, READ - before.length));
+  assert.equal(before + filed, asked[0], "what was read, all of it, and nothing past it");
+  assert.match(textOf(result), new RegExp(`^${tool} answered ${count(json.length)} characters, and only its first part was read: ${count(filed.length)} characters are filed at `));
+  assert.ok(!textOf(result).includes("dddd"));
+});
+
+test("a withheld long answer of a filed tool stays withheld: nothing filed, nothing summed up", async (t) => {
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated("refuse") });
+  const result = await call("long");
+  assert.equal(result.isError, true);
+  assert.equal(textOf(result), "Withheld.");
+  assert.deepEqual(await readdir(work), []);
+});
+
+test("a long answer of a tool whose setting stops reading while the call is out shows none of the answer", async (t) => {
+  let sent = false;
+  const gate = (_url, message) => { if (message?.method === "tools/call") sent = true; };
+  const { call, work } = await setup(t, { gate, filed: () => (sent ? UNREADABLE : filedSetting()), resultGuard: moderated() });
+  const result = await call("long");
+  assert.equal(sent, true);
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /its file setting in the agent's tool settings does not read/);
+  showsNoValue(textOf(result));
+  assert.deepEqual(await readdir(work), []);
+});
+
+test("a long answer whose first part cannot be filed: plain words with both lengths, none of the answer", async (t) => {
+  const elsewhere = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "mcp-filed-elsewhere-"));
+  t.after(() => rm(elsewhere, { recursive: true, force: true }));
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated() });
+  await symlink(elsewhere, join(work, "stripe"));
+  const result = await call("long");
+  assert.equal(result.isError, true);
+  assert.equal(textOf(result), `long answered ${count(BIG.length)} characters, and only its first part was read: those ${count(READ)} characters could not be filed in stripe/ (ESCAPE: ${WORKSPACE_ERRORS.ESCAPE}). The agent's setting files this tool's answers, so none of it is shown here.`);
+  assert.deepEqual(await readdir(elsewhere), []);
+});
+
+test("an answer of exactly the characters result moderation reads is filed whole, as any other", async (t) => {
+  assert.equal(EXACT.length, READ);
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: moderated() });
+  const result = await call("exact");
+  const [name] = await filedIn(work, "stripe");
+  assert.match(name, /^exact-.*[0-9a-f]{8}\.json$/);
+  assert.equal(await readFile(join(work, "stripe", name), "utf8"), EXACT);
+  assert.match(textOf(result), /^exact answered 64,000 bytes, filed whole at /);
+});
+
+test("a long answer of a tool with no setting reads as before: its first part, then that the rest was not read", async (t) => {
+  const { call, work } = await setup(t, { resultGuard: moderated() });
+  assert.deepEqual(await call("long"), { content: [{ type: "text", text: `${BIG.slice(0, READ)}\nThe rest of this result was not read.` }] });
+  assert.deepEqual(await readdir(work), []);
 });

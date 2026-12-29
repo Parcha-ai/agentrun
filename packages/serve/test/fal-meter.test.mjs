@@ -3,7 +3,7 @@
 // sent, refused unsent when the cap can't take it, and settled at what its reply says of it. A fake MCP server stands in
 // for fal's, with fal's tool names, its get_pricing answers for these endpoints (read 2026-11-20) and its reply shapes.
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -1100,6 +1100,22 @@ test("a batch at exact exhaustion submits nothing, and a batch at exactly the fl
   assert.equal(run.received("submit_jobs"), 1);
   assert.equal(approvals, 1);
   near(run.spent(), 0.03);
+});
+
+test("a long answer of a filed paid tool: its first part filed, its summary, then the pending receipts whole", async (t) => {
+  const questions = [];
+  const resultGuard = { mode: "gate", runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q.result_text); return { verdict: "allow" }; } };
+  const run = await setup(t, { resultGuard, gatewayOptions: { filed: () => ({ folder: "made", show: [] }) }, run: () => asText({ results: [
+    { index: 0, status: "completed", request_id: receiptId(0), result: { text: "z".repeat(70_000) } },
+    { index: 1, status: "submitted", request_id: receiptId(1) },
+  ] }) });
+  const lines = textOf(await run.call("submit_jobs", { requests: [{ index: 0, ...smallJob }, { index: 1, ...smallJob }] })).split("\n");
+  assert.equal(lines.length, 4, "the summary's three lines, then the receipts");
+  const [, path] = /^submit_jobs answered [0-9,]+ characters, and only its first part was read: 64,000 characters are filed at (made\/submit_jobs-\S+-first-part\.txt) /.exec(lines[0]);
+  assert.equal(await readFile(join(run.work, path), "utf8"), questions[0]);
+  assert.deepEqual(JSON.parse(lines[3]).results.map((row) => row.request_id), [receiptId(1)]);
+  assert.ok(!lines.join("").includes("zzzz"));
+  await run.settleOpen();
 });
 
 test("a split batch keeps scoped keys and distinguishes compacted positions from explicit indices", async (t) => {
