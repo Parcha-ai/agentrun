@@ -391,7 +391,8 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
  * The directories under `dir` to pull as a tar each in place of its one tar, with the files of `wanted` each holds, or
  * undefined where the one tar is as good. A file in none of them is read on its own. A tar is asked for a piece at a
  * time, and each piece is a call, as its begin and end are: `dir` is cut where the calls of its parts come to at most
- * CUT_CALLS times its own, so many small directories, or many files in one, stay one tar.
+ * CUT_CALLS times its own and none of them to more than half of it, so many small directories, many files in one, or a
+ * file larger than all beside it stay one tar.
  */
 function treesOf(dir: string, wanted: ReadonlyMap<string, FileEntry>): Map<string, Map<string, FileEntry>> | undefined {
 	interface Node {
@@ -416,13 +417,15 @@ function treesOf(dir: string, wanted: ReadonlyMap<string, FileEntry>): Map<strin
 		at.files.push(path);
 	}
 	const callsOf = (one: Node) => 2 + Math.ceil(one.bytes / MAX_CHUNK_BYTES);
-	const plan = (path: string, one: Node): { readonly calls: number; readonly trees: readonly string[]; readonly cut: boolean } => {
-		const whole = { calls: callsOf(one), trees: [path], cut: false };
+	const plan = (path: string, one: Node): { readonly calls: number; readonly most: number; readonly trees: readonly string[]; readonly cut: boolean } => {
+		const whole = { calls: callsOf(one), most: callsOf(one), trees: [path], cut: false };
 		if (whole.calls <= TREE_CALLS) return whole;
 		const parts = [...one.dirs].map(([name, under]) => plan(`${path}/${name}`, under));
 		// A file on its own is a tar of its own.
-		const calls = parts.reduce((sum, part) => sum + part.calls, 0) + one.files.reduce((sum, file) => sum + 2 + Math.ceil(((wanted.get(file) as FileEntry).size + 1024) / MAX_CHUNK_BYTES), 0);
-		return calls <= whole.calls * CUT_CALLS ? { calls, trees: parts.flatMap((part) => part.trees), cut: true } : whole;
+		const alone = one.files.map((file) => 2 + Math.ceil(((wanted.get(file) as FileEntry).size + 1024) / MAX_CHUNK_BYTES));
+		const calls = [...parts.map((part) => part.calls), ...alone].reduce((sum, some) => sum + some, 0);
+		const most = [...parts.map((part) => part.most), ...alone].reduce((largest, some) => Math.max(largest, some), 0);
+		return calls <= whole.calls * CUT_CALLS && most * 2 <= whole.calls ? { calls, most, trees: parts.flatMap((part) => part.trees), cut: true } : whole;
 	};
 	const best = plan(dir, root);
 	if (!best.cut) return undefined;
