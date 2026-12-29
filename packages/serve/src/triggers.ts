@@ -968,6 +968,10 @@ export class Triggers {
   async ranNews(news: RunNotice, marker: string, waits?: string): Promise<void> {
     const wake = await this.starterWake(news.run_id);
     if (!wake) return;
+    // One whose last turn broke off is told as a wait (held-waits.ts), and waits for nobody while a wake of its own is to
+    // open it.
+    const run = await this.store.runs.get(news.run_id);
+    if (run?.state === "stopped" && (await sleeps(this.store, run, this.clock.now()))) return;
     if (waits === undefined) {
       // An end the run goes on from is none.
       if (news.goes_on) return;
@@ -975,9 +979,6 @@ export class Triggers {
       if (Date.parse(marker) < wake.createdAt) return;
       // A run that only sleeps on a wake of its own has not ended.
       if (news.status === "completed" && (await wakeStands(this.store, { runId: news.run_id, agentId: news.agent_id }, this.clock.now()))) return;
-      // Nor has one whose last turn broke off, while a wake of its own is to open it.
-      const run = await this.store.runs.get(news.run_id);
-      if (run?.state === "stopped" && (await sleeps(this.store, run, this.clock.now()))) return;
     }
     // An end or an unnamed wait of a run its cap stopped says so, so it is not read as a new failure or a question.
     const capped = !waits && overCapMessage((await this.store.runs.get(news.run_id))?.summary ?? null) !== undefined;
@@ -1249,7 +1250,7 @@ export class Triggers {
     const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
     if (!run || (run.state !== "ended" && !brokeOff)) return;
     // Now's time as the marker: this end is news however long ago the run's turn ended.
-    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, new Date().toISOString())
+    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, new Date().toISOString(), brokeOff ? "stopped" : undefined)
       .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 

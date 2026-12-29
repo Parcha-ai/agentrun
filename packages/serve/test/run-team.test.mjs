@@ -177,6 +177,7 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   await until(async () => (await one.tick(), (await told(run)) > 0), 60_000, "the lead hears of it");
   for (let n = 0; n < 2; n++) await one.tick();
   assert.equal(await told(run), 1);
+  assert.ok((await one.messages(one.lead)).some((text) => text.includes(`Run ${run} waits: stopped.`)), "in the words of any stopped worker");
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });
 
