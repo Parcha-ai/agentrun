@@ -81,25 +81,28 @@ export interface RunReadsDeps {
  *  (a cache keyed by a key) can be listed to a model by its names alone. Every file is named, whatever its type: a file a
  *  cut read doesn't answer (audio, an image) is one a grader is told of by its name. A run whose cut is its census's (its
  *  end erased what its caller handed it) names none. */
-export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: true; truncated: boolean }> {
+export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: true; truncated: boolean; unshown?: number }> {
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  const { files, deep } = await unlessPurged(store, runId, deps, async () => {
+  const { files, deep, unshown } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
-    return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+    if (!workspace) return { files: [] as FileView[], deep: false, unshown: 0 };
+    return { ...(await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })), unshown: workspace.unshown?.() ?? 0 };
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, complete, truncated } = fileListOf(files, deep);
-  if (cut === null) return { run_id: runId, files: listed, complete, truncated };
+  // How many the check of a run's files left out (checked-files.ts), never which.
+  const left = unshown > 0 ? { unshown } : {};
+  if (cut === null) return { run_id: runId, files: listed, complete, truncated, ...left };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
   // that doesn't know `cut`).
   const named = await underCut(() => deps.cutValues(store, runId), async (held) => (held === "unreadable" ? undefined : held.censusDigest !== undefined ? listed : listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) }))));
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return { run_id: runId, files: named, complete, truncated };
+  return { run_id: runId, files: named, complete, truncated, ...left };
 }
 
 

@@ -7,7 +7,10 @@
 //   search at the run's end. What was found counts for that list of values alone: one added since is a new search.
 // - `fileEntry` judges the file too, so a HEAD follows the same rule. A name that holds a value is not listed.
 // - A copy stays a while for the next parts of its file (COPY_KEPT_MS, ENDED_KEPT_MS once read to its end), one per size
-//   and time the folder gives; no judgement rests on either. Copies are bounded in number and in bytes.
+//   and time the folder gives; no judgement rests on either.
+// - Copies and searches are bounded, and shared out: one workspace's disk has half of each at the most, and one run a
+//   quarter of the copies, so a page of many files keeps no other's from being read. A copy nobody is reading goes as soon
+//   as its room is needed; an answer that comes back to its own reads the file again, and goes on where the sum is equal.
 // - Fail closed: values lost or unreadable, a check not made, or no room are each a refusal in words with no path or value.
 import { createHash, randomUUID } from "node:crypto";
 import { type FileHandle, open, unlink } from "node:fs/promises";
@@ -26,8 +29,11 @@ export const ON_THE_SPOT_MAX = 25 * 1024 * 1024;
 const WAIT_MS = 10_000;
 const COPY_KEPT_MS = 120_000;
 const ENDED_KEPT_MS = 30_000;
+/** One made and not read yet: its reader comes at once, or only asked whether it is there. */
+const ASKED_KEPT_MS = 1_000;
 const COPIES_MAX = 64;
-const COPIES_MAX_BYTES = 512 * 1024 * 1024;
+/** Below the least temp space a server of ours may have (1 GiB). */
+const COPIES_MAX_BYTES = 768 * 1024 * 1024;
 const COPY_CHUNK = 4 * 1024 * 1024;
 const SEARCHES_MAX = 2;
 const JUDGED_KEPT_MS = 60_000;
@@ -36,6 +42,8 @@ const retry = (words: string, reason: string) => new ApiError("unavailable", wor
 const checking = () => retry("This file is being checked.", "being_checked");
 const busy = () => retry("The server is reading too many files now; try again.", "busy");
 const holdsKey = () => new ApiError("system_file_forbidden", "This file holds a key, so it isn't shown.", { details: { reason: "holds_key" } });
+const tooLarge = () => new ApiError("system_file_forbidden", "This file is too large to be checked, so it isn't shown.", { details: { reason: "too_large" } });
+const changed = () => new WorkspaceError("UNAVAILABLE", "a file changed while it was read");
 const unchecked = () => new ApiError("system_file_forbidden", "This run's files could not be checked, so they aren't shown.", { details: { reason: "unchecked" } });
 
 /** What a folder is judged by now: the values while they are held, else the end's list alone; "shut" when neither can say.
@@ -44,15 +52,22 @@ export type JudgedBy = { readonly mac: string; readonly values?: readonly string
 
 type Finds = ReturnType<typeof heldFinds>;
 type Judged = { readonly finds?: Finds; readonly clean: Set<string>; readonly found: Set<string>; drop: NodeJS.Timeout };
-type Copy = { readonly key: string; readonly stamp: string; readonly sum: string; readonly size: number; readonly data: Buffer | FileHandle; reading: number; used: number; ended: boolean; gone: boolean; drop: NodeJS.Timeout };
+/** Whose share a copy or a search is counted on: the run's folder, and the disk it is on. */
+type Whose = { readonly folder: string; readonly disk: string };
+type Copy = { readonly key: string; readonly of: Whose; readonly stamp: string; readonly sum: string; readonly size: number; readonly data: Buffer | FileHandle; reading: number; used: number; begun: boolean; ended: boolean; gone: boolean; drop: NodeJS.Timeout };
 
 export type FileChecks = ReturnType<typeof fileChecks>;
 export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copiesMax = COPIES_MAX, bytesMax = COPIES_MAX_BYTES, keptMs = COPY_KEPT_MS }: { readonly spotMax?: number; readonly waitMs?: number; readonly copiesMax?: number; readonly bytesMax?: number; readonly keptMs?: number } = {}) {
   const newest = new Map<string, Copy>();
   const copies = new Set<Copy>();
   const making = new Map<string, Promise<Copy>>();
-  let count = 0;
-  let bytes = 0;
+  /** What the copies there, and those being made, take. */
+  const taken = new Set<{ readonly of: Whose; size: number }>();
+  /** Those waiting for room, told as any is made. */
+  const wakes = new Set<() => void>();
+  const wake = (): void => {
+    for (const one of [...wakes]) one();
+  };
 
   const drop = (copy: Copy): void => {
     if (copy.gone) return;
@@ -60,9 +75,9 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
     copies.delete(copy);
     if (newest.get(copy.key) === copy) newest.delete(copy.key);
     clearTimeout(copy.drop);
-    count -= 1;
-    bytes -= copy.size;
+    taken.delete(copy);
     if (!Buffer.isBuffer(copy.data)) void copy.data.close().catch(() => undefined);
+    wake();
   };
   const keep = (copy: Copy): void => {
     if (copy.gone) return;
@@ -70,28 +85,55 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
     copy.used = performance.now();
     copy.drop = setTimeout(() => (copy.reading > 0 ? keep(copy) : drop(copy)), copy.ended ? Math.min(keptMs, ENDED_KEPT_MS) : keptMs).unref();
   };
-  /** Room for `size` more bytes, made of the copies read to their end first, then of those unused for a while. */
-  const room = (size: number): void => {
-    const now = performance.now();
-    const idle = [...copies].filter((copy) => copy.reading === 0 && (copy.ended || now - copy.used > ENDED_KEPT_MS)).sort((a, b) => Number(b.ended) - Number(a.ended) || a.used - b.used);
-    while (count + 1 > copiesMax || bytes + size > bytesMax) {
-      const gone = idle.shift();
-      if (!gone) throw busy();
-      drop(gone);
+  /** Whether a copy may go for another: read by nobody now, and read to its end, only asked about, or left for a while. */
+  const spare = (copy: Copy): boolean => copy.reading === 0 && (copy.ended || performance.now() - copy.used > (copy.begun ? ENDED_KEPT_MS : ASKED_KEPT_MS));
+  /** Room for `size` more bytes of `of`, in its shares and in all, spare copies let go for it; undefined for none now. */
+  const roomNow = (of: Whose, size: number): { of: Whose; size: number } | undefined => {
+    const over = (mine: (one: { readonly of: Whose }) => boolean, most: number, mostBytes: number): boolean => {
+      for (;;) {
+        const there = [...taken].filter(mine);
+        if (there.length < most && there.reduce((sum, one) => sum + one.size, size) <= mostBytes) return false;
+        const gone = [...copies].filter((copy) => mine(copy) && spare(copy)).sort((a, b) => Number(b.ended) - Number(a.ended) || a.used - b.used)[0];
+        if (!gone) return true;
+        drop(gone);
+      }
+    };
+    if (over((one) => one.of.folder === of.folder, copiesMax / 4, bytesMax) || over((one) => one.of.disk === of.disk, copiesMax / 2, bytesMax / 2) || over(() => true, copiesMax, bytesMax)) return undefined;
+    const mine = { of, size };
+    taken.add(mine);
+    return mine;
+  };
+  /** roomNow, waited for half an ask's time at the most. */
+  const room = async (of: Whose, size: number): Promise<{ of: Whose; size: number }> => {
+    const until = performance.now() + waitMs / 2;
+    for (;;) {
+      const mine = roomNow(of, size);
+      if (mine) return mine;
+      const left = until - performance.now();
+      if (left <= 0) throw busy();
+      await new Promise<void>((resolve) => {
+        const on = (): void => {
+          clearTimeout(timer);
+          wakes.delete(on);
+          resolve();
+        };
+        // A copy left half read is spare after a while, which nothing tells.
+        const timer = setTimeout(on, Math.min(left, 1_000));
+        wakes.add(on);
+      });
     }
-    count += 1;
-    bytes += size;
   };
 
-  const copyOf = async (workspace: Workspace, key: string, path: string, entry: Entry): Promise<Copy> => {
+  const copyOf = async (workspace: Workspace, of: Whose, key: string, path: string, entry: Entry): Promise<Copy> => {
     const stamp = `${entry.size}:${entry.mtimeMs}`;
     const there = newest.get(key);
     if (there?.stamp === stamp) {
+      if (there.ended) there.begun = false;
       there.ended = false;
       keep(there);
       return there;
     }
-    room(entry.size);
+    const mine = await room(of, entry.size);
     let file: FileHandle | undefined;
     try {
       const hash = createHash("sha256");
@@ -112,15 +154,16 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
         size += chunk.length;
       }
       // Cut short while it was read: its size is what the copy has.
-      bytes += size - entry.size;
-      const copy: Copy = { key, stamp, sum: hash.digest("hex"), size, data: file ?? Buffer.concat(chunks), reading: 0, used: 0, ended: false, gone: false, drop: setTimeout(() => undefined, 0) };
+      const copy: Copy = { key, of, stamp, sum: hash.digest("hex"), size, data: file ?? Buffer.concat(chunks), reading: 0, used: 0, begun: false, ended: false, gone: false, drop: setTimeout(() => undefined, 0) };
       newest.set(key, copy);
       copies.add(copy);
+      taken.delete(mine);
+      taken.add(copy);
       keep(copy);
       return copy;
     } catch (error) {
-      count -= 1;
-      bytes -= entry.size;
+      taken.delete(mine);
+      wake();
       await file?.close().catch(() => undefined);
       if ((error as NodeJS.ErrnoException | null)?.code === "ENOSPC") throw busy();
       throw error;
@@ -153,9 +196,29 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
     return one;
   };
 
+  /** One reader of `copy` less: with none left it may be another's room. */
+  const letGo = (copy: Copy): void => {
+    copy.reading -= 1;
+    if (copy.reading === 0) wake();
+  };
   const searches = new Map<string, Promise<void>>();
-  let searching = 0;
-  const waiting: (() => void)[] = [];
+  /** The folders searched now, and the searches that wait: next is one of a disk with room, its folder's turn longest ago. */
+  const searching: Whose[] = [];
+  const waiting: { readonly of: Whose; readonly go: () => void }[] = [];
+  const turns = new Map<string, number>();
+  let turn = 0;
+  const nextSearch = (): void => {
+    while (searching.length < SEARCHES_MAX) {
+      const ready = waiting.filter(({ of }) => searching.filter((one) => one.disk === of.disk).length < SEARCHES_MAX / 2);
+      if (ready.length === 0) break;
+      const next = ready.reduce((least, one) => ((turns.get(one.of.folder) ?? 0) < (turns.get(least.of.folder) ?? 0) ? one : least));
+      waiting.splice(waiting.indexOf(next), 1);
+      turns.set(next.of.folder, ++turn);
+      searching.push(next.of);
+      next.go();
+    }
+    if (waiting.length === 0) turns.clear();
+  };
   /** `copy` searched for the values of `mac`, SEARCHES_MAX at once and the rest in turn; a check not made judges nothing. */
   const search = (copy: Copy, mac: string, judged: Judged, finds: Finds): Promise<void> => {
     const key = `${mac}:${copy.sum}`;
@@ -163,8 +226,10 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
     if (!run) {
       copy.reading += 1;
       run = (async () => {
-        if (searching >= SEARCHES_MAX) await new Promise<void>((resolve) => waiting.push(resolve));
-        else searching += 1;
+        await new Promise<void>((go) => {
+          waiting.push({ of: copy.of, go });
+          nextSearch();
+        });
         try {
           let holds: boolean | string;
           if (Buffer.isBuffer(copy.data)) holds = await finds.whole(copy.data);
@@ -175,12 +240,11 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
           }
           if (typeof holds === "boolean") (holds ? judged.found : judged.clean).add(copy.sum);
         } finally {
-          const next = waiting.shift();
-          if (next) next();
-          else searching -= 1;
+          searching.splice(searching.indexOf(copy.of), 1);
+          nextSearch();
         }
       })().finally(() => {
-        copy.reading -= 1;
+        letGo(copy);
         searches.delete(key);
       });
       searches.set(key, run);
@@ -199,9 +263,15 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
   };
 
   /** `workspace`, the folder `folder` names on this server's disks, with only judged bytes and names handed on. */
-  return (workspace: Workspace, folder: string, judgedNow: () => Promise<JudgedBy>, listOf: (mac: string) => Promise<CleanList>): Pick<Workspace, "read" | "list" | "listDeep" | "stat" | "fileEntry" | "grep"> => {
+  return (workspace: Workspace, whose: Whose, judgedNow: () => Promise<JudgedBy>, listOf: (mac: string) => Promise<CleanList>): Pick<Workspace, "read" | "list" | "listDeep" | "stat" | "fileEntry" | "grep" | "unshown"> => {
     /** The copy each file is read from until its end. */
     const pinned = new Map<string, Copy>();
+    /** The files a listing left out for their names, dot-names aside, which none lists. */
+    const unshown = new Set<string>();
+    const left = (path: string, entry: Entry): false => {
+      if (entry.kind === "file" && !path.split("/").some((part) => part.startsWith("."))) unshown.add(nameSum(path));
+      return false;
+    };
     const lists = new Map<string, { until: number; read: Promise<CleanList> }>();
     const listed = (mac: string): Promise<CleanList> => {
       let list = lists.get(mac);
@@ -229,16 +299,19 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
     };
 
     const copyFor = (path: string, entry: Entry): Promise<Copy> => {
-      const key = `${folder}\0${path}`;
+      const key = `${whose.folder}\0${path}`;
       let made = making.get(key);
       if (!made) {
-        made = copyOf(workspace, key, path, entry).finally(() => making.delete(key));
+        made = copyOf(workspace, whose, key, path, entry).finally(() => making.delete(key));
         making.set(key, made);
       }
       return made;
     };
-    /** The copy of file `path`, once its bytes are judged clean of the values held now: `from`, or one as `entry` is. */
+    /** The copy of file `path`, once its bytes are judged clean of the values held now: `from`, or one as `from` says the
+     *  file is. Counted as read: the caller lets it go. */
     const judgedCopy = async (path: string, from: Copy | Entry): Promise<Copy> => {
+      // No share has room for it, today or later.
+      if (from.size > bytesMax / 2) throw tooLarge();
       const { mac, judged, earlier } = await now();
       const clean = await listed(mac);
       // Nothing can judge it yet, so it is not read for nothing.
@@ -265,8 +338,9 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
         keep(copy);
         pinned.set(path, copy);
         return copy;
-      } finally {
-        copy.reading -= 1;
+      } catch (error) {
+        letGo(copy);
+        throw error;
       }
     };
     const shownEntry = async (path: string): Promise<Entry | undefined> => ((await nameShown())(path) ? entryOf(path) : undefined);
@@ -279,39 +353,54 @@ export function fileChecks({ spotMax = ON_THE_SPOT_MAX, waitMs = WAIT_MS, copies
           if (from === undefined) throw new WorkspaceError("NOT_FOUND", "no such file", { path });
           if (from.kind !== "file" || from.unreadable) throw new WorkspaceError("REFUSED", "not a file the server reads", { path });
         }
+        const was = "sum" in from && from.gone ? from : undefined;
+        if (was) {
+          // Its copy went for another's room: made again, and gone on with only as the same bytes.
+          from = await shownEntry(path);
+          if (from?.kind !== "file" || from.unreadable) throw changed();
+        }
         const copy = await judgedCopy(path, from);
+        if (was && copy.sum !== was.sum) {
+          letGo(copy);
+          pinned.set(path, was);
+          throw changed();
+        }
         const offset = range.offset ?? 0;
         const length = range.length ?? copy.size;
-        if (length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `one read answers at most ${READ_MAX} bytes`, { path });
-        copy.reading += 1;
+        copy.begun = true;
         try {
+          if (length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `one read answers at most ${READ_MAX} bytes`, { path });
           return await read(copy, offset, length);
         } finally {
-          copy.reading -= 1;
+          letGo(copy);
           if (offset + length >= copy.size) {
             copy.ended = true;
             pinned.delete(path);
             keep(copy);
+            wake();
           }
         }
       },
       fileEntry: async (path) => {
         const entry = await shownEntry(path);
         if (entry?.kind !== "file" || entry.unreadable) return entry;
-        return { ...entry, size: (await judgedCopy(path, entry)).size };
+        const copy = await judgedCopy(path, entry);
+        letGo(copy);
+        return { ...entry, size: copy.size };
       },
       list: async (dir) => {
         const shown = await nameShown();
         const base = dir === "" || dir === "." ? "" : `${dir}/`;
-        return (await workspace.list(dir)).filter(({ name }) => shown(base + name));
+        return (await workspace.list(dir)).filter((entry) => shown(base + entry.name) || left(base + entry.name, entry));
       },
       ...(listDeep === undefined ? {} : {
         listDeep: async function* (dir: string, options?: { readonly after?: string }) {
           const shown = await nameShown();
           const base = dir === "" ? "" : `${dir}/`;
-          for await (const page of listDeep.call(workspace, dir, options)) yield page.filter(({ name }) => shown(base + name));
+          for await (const page of listDeep.call(workspace, dir, options)) yield page.filter((entry) => shown(base + entry.name) || left(base + entry.name, entry));
         },
       }),
+      unshown: () => unshown.size,
       stat: async (path) => (path === "" || (await nameShown())(path) ? workspace.stat(path) : undefined),
       grep: async () => {
         throw new WorkspaceError("REFUSED", "a run's checked files are read, not searched, by the server");

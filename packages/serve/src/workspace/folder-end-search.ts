@@ -5,9 +5,11 @@
 // - every computer it made is proved gone: its kept one's row is gone or reads ended, and each of its intervals has its
 //   provider's proven delete. A run with no interval proves nothing, so it waits;
 // - each mount credential of it is removed at Archil, by name;
-// - the folder is searched, SEARCH_MS a pass; what was found clean is kept, so a later pass goes on from it;
-// - the values are erased, only where every file was searched. Links alone are left out: no read of the run's files hands
-//   one on, and the row counts them.
+// - the folder is searched, SEARCH_MS a pass; what was found clean is kept, so a later pass goes on from it. Each pass
+//   waits twice as long as the one before it did (folder-values.ts take), since each reads the whole folder again;
+// - the values are erased, only where every file was searched. A link is no file: no read of the run's files hands one on.
+//   Its text was searched as the last computer let the folder go (links-read.ts); one found there, or not read, counts as
+//   found, so a later turn's new files are not handed on.
 // What is not through by the last day stays shut (folder-values.ts expire). A line said here has the run and counts alone.
 import { heldRedactorOf } from "../runner/redact.js";
 import { FINAL_STATES, type Store } from "../store/index.js";
@@ -15,6 +17,7 @@ import { removeRunMountTokens } from "./archil-mount-credential.js";
 import { keptKeyOf, keptOf } from "./computer-kept.js";
 import { searchFolder } from "./folder-search.js";
 import { folderValues, nameSum, readClean, removeClean, removeFolderValues, writeClean } from "./folder-values.js";
+import { restSearches } from "./held-files.js";
 import { runKey } from "./paths.js";
 import { runFolderOnDisk, type ServerRunWorkspaceOptions } from "./server-run-workspace.js";
 
@@ -105,8 +108,9 @@ export async function searchEndedFolders(deps: EndSearchDeps, signal: AbortSigna
       await writeClean(disk, sealKey, at, held.mac, { sums, found, names: new Set(search.names.map(nameSum).filter((name) => earlier?.names.has(name) !== false)) });
       log(`run ${runId}'s folder: ${search.files} files, ${search.bytes} bytes read, ${search.searchedBytes} searched, ${search.found.length} found, ${search.unread.length} unread, ${Math.round(performance.now() - began)} ms`);
       if (whole) {
-        if ((await values.through(at, held.mac, until, links, search.found.length > 0)) && held.earlier !== undefined && held.earlier !== held.mac) await removeClean(disk, at, held.earlier).catch(() => undefined);
-      } else fail(runId, "not every file could be searched yet; the next pass goes on");
+        if ((await values.through(at, held.mac, until, links, search.found.length > 0 || (links > 0 && (held.read?.links !== links || held.read.found)))) && held.earlier !== undefined && held.earlier !== held.mac) await removeClean(disk, at, held.earlier).catch(() => undefined);
+      } else fail(runId, "not every file could be searched yet; a later pass goes on");
+      restSearches();
     } catch {
       fail(runId, `${step}; the next pass tries again`);
     }

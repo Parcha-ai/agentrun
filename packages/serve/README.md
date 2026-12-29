@@ -5549,7 +5549,9 @@ For whoever runs the server:
 
 Off by default. Set it on every server and runner once all of them run this version. A file not checked yet is a 503 with
 `reason: being_checked` and a `retry-after`. A file that holds a key is a 403, `reason: holds_key`, and one that could not
-be checked a 403, `reason: unchecked`. Search in a run's files (grep) is refused, and a run's files are read through the
+be checked a 403, `reason: unchecked`; one too large to be checked is a 403, `reason: too_large`. A file whose name holds
+a key is not listed, and once a key was found in a run's files, a file a later turn makes or changes isn't shown; the list
+says how many it left out (`unshown`). A share leaves out each file it can't have and says so. Search in a run's files (grep) is refused, and a run's files are read through the
 run alone, no longer by their path on the workspace's disk.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`

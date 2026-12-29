@@ -5,6 +5,7 @@
 
 import type { Context } from "@earendil-works/chord/context";
 import { getAgent } from "./agents-store.js";
+import { ApiError } from "./errors.js";
 import type { ExportReads } from "./run-export.js";
 import { runCutValues } from "./run-cut.js";
 import { listRunFiles, runGraphView, type RunReadsDeps, unlessPurged } from "./run-reads-over-store.js";
@@ -30,12 +31,16 @@ export function exportReadsOverStore(store: Store, runId: string, deps: ExportSt
     calls: () => servedTimelineRows(deps.timeline, store, runId, context, true),
     graph: () => runGraphView(store, runId, deps.runReads),
     files: async () => {
-      const listed = await listRunFiles(store, runId, deps.runReads);
+      // A folder whose files could not be checked is left out, and said as a list that is not whole.
+      const listed = await listRunFiles(store, runId, deps.runReads).catch((error: unknown) => {
+        if (error instanceof ApiError && error.extra.details?.reason === "unchecked") return { files: [], truncated: true };
+        throw error;
+      });
       // Opened again to read them, as a purge allows (unlessPurged): one begun since the listing is 410, as the listing's
       // own. A file's read that fails after is caught where it is read (run-export.ts), the file left out.
       const workspace = listed.files.length ? await unlessPurged(store, runId, deps.runReads, () => deps.runReads.runWorkspace(store, runId)) : null;
       const files = workspace ? listed.files.map((file) => ({ path: file.path, size: file.size_bytes, ...(file.unreadable ? { unreadable: true } : {}), read: (limit: number) => workspace.read(file.path, { offset: 0, length: limit }) })) : [];
-      return { files, truncated: listed.truncated };
+      return { files, truncated: listed.truncated || ("unshown" in listed && listed.unshown !== undefined) };
     },
     agentName: async (agentId) => (await getAgent(store, agentId))?.agent.name,
     // Read last, after everything above was served under it: the cut only grows.

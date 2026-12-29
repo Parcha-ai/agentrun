@@ -24,7 +24,7 @@ import { readBackOf } from '@parcha/agentrun-computer';
 import { storeOn } from './store-helpers.mjs';
 import { fakeComputer } from './workspace-fake-computer.mjs';
 
-async function fixture(t, { sync = async () => {}, release = async () => {}, missingPlacement = false, rawComputer, auxiliary = false } = {}) {
+async function fixture(t, { sync = async () => {}, release = async () => {}, missingPlacement = false, rawComputer, auxiliary = false, archil } = {}) {
   let side, workspace;
   t.after(() => side?.release());
   const { store, dir: data, clock } = await storeOn(t), sealKey = Buffer.alloc(32, 7);
@@ -56,7 +56,7 @@ async function fixture(t, { sync = async () => {}, release = async () => {}, mis
     return { syncProject: sync, release, ...(rawComputer ? { computer: typeof rawComputer === 'function' ? rawComputer(data) : rawComputer } : {}) };
   } },
     { claim, run: { agentId: 'agent', revisionId: 'base', signInHanded: null }, launch: missingPlacement ? { ...placed.launch, sourceProject: undefined } : placed.launch,
-      revision, claimed: { OPENAI_API_KEY: secret }, signal: new AbortController().signal },
+      revision, claimed: { OPENAI_API_KEY: secret }, signal: new AbortController().signal, ...(archil ? { archil } : {}) },
     text => text, () => {});
   assert.equal(typeof side.held.projectCheckpoint, 'function', 'isolated runs need a claim-bound host checkpoint capability');
   const computer = !missingPlacement ? await side.held.computer({ hadComputer: async () => false }) : undefined;
@@ -212,6 +212,35 @@ test('scratch cleanup losing its acknowledgment cannot release a known capture r
   assert.equal(receipt.status, 'uncertain'); assert.equal(receipt.stage, 'capture');
   await f.side.release();
   await assert.rejects(requireSourceIOIdle(f.store, 'agent'));
+});
+
+// What a run's computer was given while the run went on, in a file of its project: two are known by their shape, a disk's
+// token by nothing but that it entered.
+const MOUNT_VALUE = 'fixture-mount-value-made-during-the-run';
+for (const [what, value] of Object.entries({
+  'a repository token': `ghs_${'K'.repeat(36)}`,
+  'a password manager token': `ops_${'eyJ'}${'K'.repeat(80)}`,
+  'a mount token': MOUNT_VALUE,
+})) {
+  test(`a project that holds ${what} its computer was given is never a checkpoint`, { timeout: 30_000 }, async t => {
+    let asked = 0, entered;
+    const f = await fixture(t, { archil: { admit: () => {}, get claim() { return Promise.resolve(entered); } } });
+    entered = { entered: async () => { asked++; return [MOUNT_VALUE]; } };
+    await f.workspace.write('state.txt', `see ${value}\n`);
+    const { checkpoint: receipt } = await f.side.held.projectCheckpoint();
+    assert.deepEqual([receipt.status, receipt.stage, asked > 0], ['uncertain', 'capture', true]);
+    assert.equal(JSON.stringify(receipt).includes(value), false);
+  });
+}
+
+test('a project with none of what its computer was given is a checkpoint; where that can not be read it is none', { timeout: 30_000 }, async t => {
+  for (const [list, status] of [[async () => [MOUNT_VALUE], 'candidate'], [async () => { throw new Error('fixture away'); }, 'uncertain']]) {
+    let entered;
+    const f = await fixture(t, { archil: { admit: () => {}, get claim() { return Promise.resolve(entered); } } });
+    entered = { entered: list };
+    await f.workspace.write('state.txt', 'an edit\n');
+    assert.equal((await f.side.held.projectCheckpoint()).checkpoint.status, status);
+  }
 });
 
 test('a direct checkpoint releases its own settled refusal without clearing the held host receipt', { timeout: 30_000 }, async t => {

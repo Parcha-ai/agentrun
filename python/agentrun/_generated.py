@@ -11015,11 +11015,15 @@ class GetRunExportResponseRestoredItem(TypedDict):
 ListRunFilesResponse: TypeAlias = "RunFileList"
 
 
-class RunFileList(TypedDict):
+class _RunFileListRequired(TypedDict):
     run_id: Id
     files: list[RunFile]
     complete: bool
     truncated: bool
+
+
+class RunFileList(_RunFileListRequired, total=False):
+    unshown: int
 
 
 class _RunFileRequired(TypedDict):

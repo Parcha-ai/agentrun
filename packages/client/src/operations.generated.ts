@@ -1535,6 +1535,7 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  unshown?: number;
 };
 
 export type RunFile = {

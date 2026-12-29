@@ -1752,6 +1752,28 @@ test("a kept computer's delete that hangs is bounded: the pass goes on to the ne
   assert.equal(one.account.computers.has("c1"), false);
 });
 
+test("a kept computer's mounted folder has its links read at its delete, for a run whose folder is searched alone", async () => {
+  const one = await server();
+  const told = [];
+  const passed = [];
+  const provider = { ...one.account.provider, release: async (ref, how, context) => {
+    passed.push(context?.links !== undefined);
+    context?.links?.([Buffer.from("../up")]);
+    return one.account.provider.release(ref, how);
+  } };
+  const pass = async (folder, linksOf) => {
+    one.account.computers.set("c9", { id: "c9", labels: {} });
+    await one.store.settings.put(keptKeyOf("run-1"), { provider: "e2b", kind: "sandbox", id: "c9", name: "c9", epoch: 1, until: T0, folder });
+    assert.deepEqual((await sweepKept({ settings: one.store.settings, runs: one.store.runs, now: T0 + 1, providerOf: async () => provider, ...(linksOf ? { linksOf } : {}) })).ended, ["c9"]);
+  };
+  const searched = async (run) => async (texts) => void told.push([run.id, ...texts.map(String)]);
+  await pass("archil", searched);
+  await pass("bind", searched);
+  await pass("archil", async () => undefined);
+  await pass("archil");
+  assert.deepEqual([passed, told], [[true, false, false, false], [["run-1", "../up"]]]);
+});
+
 test("the janitor's wake at a kept computer's time, come while a provider sweep runs, ends it as soon as that sweep is done", async () => {
   const root = scratch();
   const store = memoryStore();

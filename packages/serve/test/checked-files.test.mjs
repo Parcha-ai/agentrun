@@ -50,7 +50,7 @@ function checked(files, options = {}) {
   const by = { mac: "m1", values: [KEY] };
   const state = { by, list: empty() };
   const checks = fileChecks(options);
-  const open = () => checks(folder.workspace, "dsk/run", async () => state.by, async () => state.list);
+  const open = (run = "run", disk = "dsk") => checks(folder.workspace, { folder: `${disk}/${run}`, disk }, async () => state.by, async () => state.list);
   return { folder, state, open, ws: open() };
 }
 async function sent(ws, path, { method = "GET", headers = {} } = {}) {
@@ -153,20 +153,70 @@ test("a name that holds a value is nowhere", async () => {
   assert.deepEqual(await names(), ["ok.txt"]);
 });
 
-test("copies are bounded in number and in bytes, and let go", async () => {
-  const files = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`f${i}`, `file ${i}`]));
-  const { open } = checked(files, { copiesMax: 2, keptMs: 60 });
-  for (const name of Object.keys(files)) assert.equal(Buffer.from(await open().read(name)).toString(), files[name]);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("copies are bounded in number and in bytes, and shared out by run and by disk", async () => {
+  const files = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`f${i}`, `file ${i}`]));
+  const { open } = checked(files, { copiesMax: 8, waitMs: 100 });
+  for (const name of Object.keys(files)) assert.equal(Buffer.from(await open().read(name)).toString(), files[name], "one read to its end makes room");
+  const half = (run, disk, name) => open(run, disk).read(name, { offset: 0, length: 1 });
+  await half("r1", "d1", "f0");
+  await half("r1", "d1", "f1");
+  await assert.rejects(half("r1", "d1", "f2"), reason("busy"), "a run has a quarter");
+  await half("r2", "d1", "f0");
+  await half("r2", "d1", "f1");
+  await assert.rejects(half("r3", "d1", "f0"), reason("busy"), "a disk has half");
+  await half("r3", "d2", "f0");
+  await half("r3", "d2", "f1");
+  const bytes = checked({ a: "x".repeat(60), b: "y".repeat(60), huge: "z".repeat(101) }, { bytesMax: 200, waitMs: 100 });
+  await bytes.open().read("a", { offset: 0, length: 1 });
+  await assert.rejects(bytes.open().read("b", { offset: 0, length: 1 }), reason("busy"), "a run has half of the bytes");
+  assert.equal(Buffer.from(await bytes.open("other", "disk").read("b")).length, 60);
+  const got = await sent(bytes.open(), "huge");
+  assert.deepEqual([got.status, got.body.toString()], [403, "This file is too large to be checked, so it isn't shown."]);
+  await assert.rejects(bytes.open().fileEntry("huge"), reason("too_large"));
+  assert.ok(!bytes.folder.reads.includes("huge"));
+});
+
+test("a copy only asked about goes at once when another needs its room, and its reader goes on only with the same bytes", async () => {
+  const { open, folder } = checked({ f0: "file 0", f1: "file 1", f2: "file 2" }, { copiesMax: 4, waitMs: 6_000 });
   const [one, two] = [open(), open()];
   await one.fileEntry("f0");
   await two.fileEntry("f1");
-  await assert.rejects(open().fileEntry("f2"), reason("busy"));
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  await open().fileEntry("f2");
-  await assert.rejects(one.read("f0", { offset: 0, length: 1 }), /let go/);
-  const bytes = checked({ a: "x".repeat(60), b: "y".repeat(60) }, { bytesMax: 100 });
-  await bytes.open().fileEntry("a");
-  await assert.rejects(bytes.open().fileEntry("b"), reason("busy"));
+  const began = performance.now();
+  await open().read("f2");
+  assert.ok(performance.now() - began < 2_500, "it waited for the time in which a reader comes, no longer");
+  assert.equal(folder.reads.filter((name) => name === "f0").length, 1);
+  assert.equal(Buffer.from(await one.read("f0", { offset: 5, length: 1 })).toString(), "0");
+  assert.equal(folder.reads.filter((name) => name === "f0").length, 2, "read again");
+  await open().read("f2");
+  folder.put("f1", "file x");
+  await assert.rejects(two.read("f1", { offset: 5, length: 1 }), /changed while it was read/);
+});
+
+test("a folder of many files to search keeps no other's file waiting", async () => {
+  const many = Object.fromEntries(Array.from({ length: 3 }, (_, i) => [`f${i}`, randomBytes(16_000_000)]));
+  const { open } = checked({ ...many, small: "a few words" }, { copiesMax: 64, waitMs: 60_000 });
+  const ended = [];
+  const all = Object.keys(many).map((name) => open("big", "d1").fileEntry(name).then(() => ended.push(name)));
+  // All are copied by then, and each takes a second or more to search.
+  await wait(500);
+  await open("little", "d2").fileEntry("small").then(() => ended.push("small"));
+  assert.equal(ended[0], "small", "one disk leaves a search free");
+  await Promise.all(all);
+});
+
+test("a list says how many files its names left out, dot-names aside, and which only to nobody", async () => {
+  const { open, state } = checked({ [`${KEY}.txt`]: "fine", [`.${KEY}`]: "fine", "ok.txt": "fine", "new.txt": "fine" });
+  const ws = open();
+  await listFiles(ws, 100);
+  await listFiles(ws, 100);
+  assert.equal(ws.unshown(), 1);
+  state.by = { mac: "m1", values: [KEY], earlier: "m0" };
+  state.list.names.add(nameSum("ok.txt"));
+  const later = open();
+  assert.deepEqual((await listFiles(later, 100)).files.map(({ path }) => path), ["ok.txt"]);
+  assert.equal(later.unshown(), 2);
 });
 
 test("an ask waits a while, and the check goes on without it", async () => {
@@ -176,7 +226,8 @@ test("an ask waits a while, and the check goes on without it", async () => {
   await assert.rejects(open().read("f"), reason("being_checked"));
   go();
   folder.onRead = undefined;
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(Buffer.from(await open().read("f")).toString(), "slow");
+  let text;
+  for (let i = 0; i < 100 && text === undefined; i += 1) text = await open().read("f").then((bytes) => Buffer.from(bytes).toString(), () => wait(20));
+  assert.equal(text, "slow");
   assert.equal(folder.reads.length, 1);
 });

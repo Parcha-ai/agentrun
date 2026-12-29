@@ -7,6 +7,7 @@ import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { startJanitor } from "../dist/workspace/computer-janitor.js";
 import { fileChecks } from "../dist/workspace/checked-files.js";
+import { linksReadBy } from "../dist/workspace/links-read.js";
 import { searchEndedFolders } from "../dist/workspace/folder-end-search.js";
 import { FOLDER_VALUES_MS, folderValues, readClean } from "../dist/workspace/folder-values.js";
 import { ARCHIL_API_KEY_ROW, runKey, serverRunWorkspace } from "../dist/workspace/index.js";
@@ -43,7 +44,7 @@ async function ended(t, files = { "notes.md": "clean", "bad.md": `see ${CANARY}`
   const claim = await db.claim("run-1", "runner-a");
   const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
   const values = folderValues(db.settings, sealKey, sealedKeys.clock);
-  await values.add(at, [CANARY]);
+  await values.add(at, [CANARY], claim.epoch);
   await intervals.opened({ provider: "e2b", providerId: "box-1", runId: "run-1", kind: "sandbox", startedAt: 1 });
   const control = archilControlFetch({ existing: [{ identifier: "u-1", type: "token", nickname: `agentrun:run-1:${claim.epoch}`, token: "fake-token", disk: DISK }, { identifier: "u-2", type: "token", nickname: "agentrun:run-2:1", token: "fake-token-2", disk: DISK }] });
   const log = [];
@@ -151,6 +152,9 @@ test("a search cut short keeps what it found clean, and a later pass goes on fro
   run.disk.getRangeStream = stream;
   run.clock.ahead = 20 * 60_000;
   await run.pass();
+  assert.equal(await run.state(), "holding", "the second pass is waited after twice as long");
+  run.clock.ahead = 30 * 60_000;
+  await run.pass();
   assert.equal(await run.state(), "through");
   assert.equal(await run.shown("b.md"), "clean b");
 });
@@ -207,6 +211,73 @@ test("a link alone doesn't keep the values: it is counted, and never handed on",
   await run.pass();
   assert.deepEqual([await run.state(), (await run.db.settings.get(ROW)).links], ["through", 1]);
   await assert.rejects(run.shown("out"));
+});
+
+/** The run's computer let its folder go: `texts` of its links read, or not. */
+const letGo = (run, texts) => linksReadBy({ release: async (_ref, _how, { links }) => links(texts?.map((text) => Buffer.from(text))) }, () => run.values.linksOf(run.at, run.claim.epoch)).release({}, "delete");
+
+test("a key only in a link's text, copied into a file by a later turn, is not shown; a folder of clean links shows its new files", async (t) => {
+  for (const [why, texts, shows] of [
+    ["clean", ["../lib/a.js", "../lib/b.js"], true],
+    ["a key", ["../lib/a.js", `x/${CANARY}`], false],
+    ["not read", undefined, false],
+    ["one link more than was read", ["../lib/a.js"], false],
+  ]) {
+    const run = await ended(t, { "a.md": "clean" });
+    run.disk.links.set(`${ROOT}/node_modules/.bin/a`, "../lib/a.js");
+    run.disk.links.set(`${ROOT}/node_modules/.bin/b`, "../lib/b.js");
+    await letGo(run, texts);
+    await run.end();
+    await run.gone();
+    await run.pass();
+    assert.equal(await run.state(), "through", why);
+    assert.ok(!JSON.stringify(await run.db.settings.get(ROW)).includes(CANARY));
+    // The later turn's computer has other values: only what this one left can say that the key is one.
+    await run.values.add(run.at, ["another-fake-canary"]);
+    run.disk.files.set(`${ROOT}/b.md`, Buffer.from(`see ${CANARY}`));
+    run.disk.files.set(`${ROOT}/c.md`, Buffer.from("new"));
+    assert.equal(await run.shown("a.md"), "clean", why);
+    if (shows) assert.equal(await run.shown("c.md"), "new", why);
+    else for (const name of ["b.md", "c.md"]) await assert.rejects(run.shown(name), /no such file|could not be checked/, why);
+  }
+});
+
+test("links read before the folder was mounted once more say nothing of it", async (t) => {
+  const run = await ended(t, { "a.md": "clean" });
+  run.disk.links.set(`${ROOT}/l`, "a.md");
+  await letGo(run, ["a.md"]);
+  assert.deepEqual((await run.values.read(run.at)).read, { links: 1, found: false });
+  await letGo(run, undefined);
+  assert.equal((await run.values.read(run.at)).read, undefined, "a later computer's were not read");
+  // A computer that is slow to go: the run's next claim has mounted the folder before its links are written down.
+  const late = await run.values.linksOf(run.at, run.claim.epoch);
+  await run.values.add(run.at, [], run.claim.epoch + 1);
+  await late([Buffer.from("a.md")]);
+  assert.equal((await run.values.read(run.at)).read, undefined);
+  assert.equal(await run.values.linksOf(run.at, run.claim.epoch), undefined, "nor does a delete begun after it count");
+  await run.end();
+  await run.gone();
+  await run.pass();
+  assert.equal((await run.db.settings.get(ROW)).found, true);
+});
+
+test("each pass that is not through makes the next one wait twice as long", async (t) => {
+  const run = await ended(t, { "a.md": "clean" });
+  await run.end();
+  await run.gone();
+  const stream = run.disk.getRangeStream;
+  run.disk.getRangeStream = (key, ...rest) => {
+    if (key.startsWith(`${ROOT}/`)) throw new Error("no answer");
+    return stream(key, ...rest);
+  };
+  let passes = 0;
+  const list = run.disk.listPage.bind(run.disk);
+  run.disk.listPage = (...a) => (passes++, list(...a));
+  for (let minutes = 0; minutes < 24 * 60 - 10; minutes += 10) {
+    run.clock.ahead = minutes * 60_000;
+    await run.pass();
+  }
+  assert.ok(passes >= 7 && passes <= 9, `${passes} passes in a day`);
 });
 
 test("values not searched by their last day are erased, the folder stays shut, and a purged run's row goes", async (t) => {

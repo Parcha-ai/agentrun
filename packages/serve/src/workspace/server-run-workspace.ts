@@ -57,14 +57,15 @@ const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse
 
 /** `workspace` with its reads only: read, list, listDeep (where it has one), stat and grep pass through; everything else
  *  is refused. */
-export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep" | "fileEntry">): Workspace {
-  const { listDeep, fileEntry } = workspace;
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep" | "fileEntry" | "unshown">): Workspace {
+  const { listDeep, fileEntry, unshown } = workspace;
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
     ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
     ...(fileEntry === undefined ? {} : { fileEntry: (path: string) => fileEntry.call(workspace, path) }),
+    ...(unshown === undefined ? {} : { unshown: () => unshown.call(workspace) }),
     grep: (pattern, options) => workspace.grep(pattern, options),
     write: refuse,
     append: refuse,
@@ -133,13 +134,14 @@ async function checkedWhereMounted(workspace: Workspace, checks: FileChecks, sto
     if (now.state === "holding") return now.lost ? "shut" : now;
     return now.state === "through" && now.mac !== undefined ? { mac: now.mac } : "shut";
   };
-  const checked = checks(workspace, `${at.disk}/${runKey(at.agentId, at.runId)}`, async () => (await judgedBy()) ?? "shut", (mac) => readClean(disk, sealKey!, at, mac));
+  const checked = checks(workspace, { folder: `${at.disk}/${runKey(at.agentId, at.runId)}`, disk: at.disk }, async () => (await judgedBy()) ?? "shut", (mac) => readClean(disk, sealKey!, at, mac));
   const from = async () => ((await judgedBy()) === undefined ? workspace : checked);
   return {
     read: async (path, range) => (await from()).read(path, range),
     list: async (dir) => (await from()).list(dir),
     stat: async (path) => (await from()).stat(path),
     grep: async (pattern, options) => (await from()).grep(pattern, options),
+    unshown: () => checked.unshown!(),
     ...(workspace.listDeep === undefined ? {} : { listDeep: async function* (dir: string, options?: { readonly after?: string }) { yield* (await from()).listDeep!(dir, options); } }),
     ...(workspace.fileEntry === undefined ? {} : { fileEntry: async (path: string) => (await from()).fileEntry!(path) }),
   };

@@ -32,6 +32,7 @@
 // serverless exec goes from there to the disk. A value split across two files, or across two puts of a sync, is found
 // in neither. Reads, stats, lists, greps, removes and exec go as they are: exec must, since a checkout hands a token's
 // header to its command on stdin (pr-checkout.ts).
+import { Worker } from "node:worker_threads";
 import { fail, type FolderMeta, type Result } from "@parcha/agentrun-computer";
 import { bytesHold, fileReadBudget, type HeldRedact, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
 import { serveFile } from "../serve-file.js";
@@ -112,9 +113,12 @@ export const heldCutsPooled = { data: 0, holds: 0 };
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
 type HeldCutAsk = WithoutId<HeldCutJob>;
 type HeldCutAnswer = WithoutId<HeldCutReply>;
-let pool: WorkerPool<HeldCutAsk, HeldCutAnswer> | undefined;
-const poolOf = () =>
-  (pool ??= new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
+type HeldCutPool = WorkerPool<HeldCutAsk, HeldCutAnswer>;
+let pool: HeldCutPool | undefined;
+let searchPool: HeldCutPool | undefined;
+const newPool = (make?: (url: URL) => Worker): HeldCutPool =>
+  new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
+    ...(make ? { make } : {}),
     noun: "secret check of a file",
     unserved: (why) => new HeldCutUnserved(why),
     late: (why, alone) => new HeldCutUnserved(why, alone),
@@ -122,7 +126,13 @@ const poolOf = () =>
       const { id: _id, ...answer } = reply as HeldCutReply;
       return "failed" in answer ? { failed: answer.failed } : { value: answer };
     },
-  }));
+  });
+const poolOf = (): HeldCutPool => (pool ??= newPool());
+/** The worker files read back are searched in (heldFinds): one of its own, last for the processor, so no write of a run
+ *  waits for a search, however large the folder searched. */
+const searchPoolOf = (): HeldCutPool => (searchPool ??= newPool((url) => new Worker(url, { execArgv: [], workerData: { last: true } })));
+/** A long search is through: its worker's memory goes, unless another's search is in it. */
+export const restSearches = (): void => searchPool?.rest();
 
 /** `reply` when it is a whole answer to an ask of `kind`, else undefined: anything less is never read as "none found". */
 function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | undefined {
@@ -136,8 +146,9 @@ function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | 
 }
 
 /** `ask` of `size` answered off the event loop: in the runner's worker, or past APART_BYTES in a process of its own, in
- *  `owner`'s turn. */
-async function askedOff(owner: object, ask: HeldCutAsk, size: number): Promise<HeldCutAnswer> {
+ *  `owner`'s turn; a "search" of files read back, in the searches' own worker. */
+async function askedOff(owner: object | "search", ask: HeldCutAsk, size: number): Promise<HeldCutAnswer> {
+  if (owner === "search") return searchPoolOf().run(ask, heldCutTime.ms(size));
   if (size <= APART_BYTES) return poolOf().run(ask, heldCutTime.ms(size));
   const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, size, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
   if (got === undefined) throw new HeldCutUnserved("the secret check of a file gave no whole answer");
@@ -198,8 +209,8 @@ export function heldCuts(redact: Redact) {
 /** heldCuts' `data` and `holds`, made in the worker past HELD_INLINE_BYTES when `redact`'s layers are known, else here.
  *  A check the worker does not make is refused in HELD_UNSERVED_WORDS (`data`), or answers "unserved" (`holds`): never
  *  said as a value found, since none was. One that had the worker to itself and ran out of its time says so (`late`). */
-function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: object, said?: (words: string) => void) {
-  const big = (size: number): HeldCutSpec | undefined => (size > HELD_INLINE_BYTES && redact.heldValues?.().length !== 0 ? specOf(redact) : undefined);
+function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: object | "search", said?: (words: string) => void) {
+  const big = (size: number): HeldCutSpec | undefined => (size > (owner === "search" ? 0 : HELD_INLINE_BYTES) && redact.heldValues?.().length !== 0 ? specOf(redact) : undefined);
   /** Said as the check starts, so a check that never ends is in the log too: its kind and size, never its path. */
   const starts = (kind: string, size: number): void => {
     try {
@@ -245,10 +256,10 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: ob
 
 /** The rule above asked of bytes read back (folder-search.ts), nothing cut or written: whether they hold a held value.
  *  `whole` checks a file held whole as a write of it is checked, `piece` a streamed piece joined to the `tail()` bytes
- *  before it as a sync's is. "unserved" and "late" are a check not made (pooledCuts). */
+ *  before it as a sync's is, each in the searches' own worker (searchPoolOf). "unserved" and "late" are a check not made (pooledCuts). */
 export function heldFinds(redact: Redact) {
   const cuts = heldCuts(redact);
-  const pooled = pooledCuts(redact, cuts, {});
+  const pooled = pooledCuts(redact, cuts, "search");
   return {
     path: cuts.path,
     tail: (): number => tailOf(redact),

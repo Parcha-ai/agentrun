@@ -1487,7 +1487,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
             // The settle's sweep asks projectOwns once the project's processes are ended, as the end's does (below).
             stillHolds: () => projectOwns(true).then(() => true, () => false),
             workspace: { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
-            secrets: async () => runnerSecrets(deps.env, [...runnerSecrets(claimed), ...await storeSecrets(store, sealKey, deps.data)]),
+            secrets: async () => runnerSecrets(deps.env, [...runnerSecrets(claimed), ...await storeSecrets(store, sealKey, deps.data), ...(await (await archilOf())?.entered?.() ?? [])]),
           });
           result = await checkpoint.capture(signal);
           signal.throwIfAborted(); await projectOwns(true);

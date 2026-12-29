@@ -204,6 +204,8 @@ export interface Workspace {
   /** One file's entry as returned by list, including any unreadable flag. Absent for a directory or missing file.
    *  Optional for backends that can look up a file without listing its siblings. */
   fileEntry?(path: string): Promise<Entry | undefined>;
+  /** How many files its listings so far left out as ones it may not name (checked-files.ts). Optional: none are. */
+  unshown?(): number;
   /** The files and directories in directory `dir` ("" or "." for the root), sorted by name. */
   list(dir: string): Promise<Entry[]>;
   /** Optional, on a backend that lists a whole folder in one call a page (a disk's file API): everything under directory

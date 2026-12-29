@@ -616,6 +616,12 @@ export interface ReleaseContext extends CallContext {
 	claim?: ComputerClaim;
 	/** Scoped recovery can make one release request under its current terminal-run check. */
 	oneAttempt?: boolean;
+	/**
+	 * With a delete of a computer that mounts a run's Archil folder: its programs are ended first, then the folder's links
+	 * are read before it is let go, and told here once: the text of each, never followed, or undefined where they were not
+	 * all read. Not told where no folder was let go from inside.
+	 */
+	links?: (texts: readonly Uint8Array[] | undefined) => void;
 }
 
 /** A live connection to a computer's daemon. */

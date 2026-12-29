@@ -3252,7 +3252,7 @@ export class HostedProvider implements ComputerProvider {
 	 * onNote, and the release succeeds once the machine is gone. Where the host parks by pause, stop parks a run's
 	 * computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim, links }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
@@ -3294,14 +3294,14 @@ export class HostedProvider implements ComputerProvider {
 				return this.#delete(ref, machine, signal);
 			});
 		}
-		const done = await this.#delete(ref, found.value, signal);
+		const done = await this.#delete(ref, found.value, signal, links);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal, links?: ReleaseContext["links"]): Promise<Result<void>> {
 		this.#end(ref.name);
-		const { letGo, gone: done } = await this.#remove(ref, machine, signal);
+		const { letGo, gone: done } = await this.#remove(ref, machine, signal, links);
 		if (letGo.ok) return done;
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
@@ -3384,8 +3384,8 @@ export class HostedProvider implements ComputerProvider {
 	 * The one delete: machine's folder let go first (where it is a running or parked Archil computer, as read; none for
 	 * undefined), then the host's delete, then the wait until get answers none for it. The callers word what failed.
 	 */
-	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<{ letGo: Result<void>; gone: Result<void> }> {
-		const letGo = await this.#letGoOf(ref, machine, signal);
+	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, links?: ReleaseContext["links"]): Promise<{ letGo: Result<void>; gone: Result<void> }> {
+		const letGo = await this.#letGoOf(ref, machine, signal, links);
 		await this.#revoke(ref.name);
 		const killed = await this.#kill(ref.id);
 		return { letGo, gone: killed.ok ? await this.#settle(ref, signal) : killed };
@@ -3396,11 +3396,11 @@ export class HostedProvider implements ComputerProvider {
 	 * mount still holds the folder. One stopped otherwise holds none, and a synced folder's final delta is its runner's,
 	 * before it releases.
 	 */
-	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
+	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, links?: ReleaseContext["links"]): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
 		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
-		if (machine.state === "running") return this.#letGo(ref, signal);
-		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
+		if (machine.state === "running") return this.#letGo(ref, signal, links);
+		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal, links) : Promise.resolve(ok(undefined));
 	}
 
 	/**
@@ -3410,7 +3410,7 @@ export class HostedProvider implements ComputerProvider {
 	 * every step runs as root. LET_GO_PARKED_MS bounds all of it together, whatever any step is waiting for, so the delete
 	 * after it never waits longer.
 	 */
-	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal, links?: ReleaseContext["links"]): Promise<Result<void>> {
 		const bound = new AbortController();
 		const until = signal ? AbortSignal.any([signal, bound.signal]) : bound.signal;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3426,7 +3426,7 @@ export class HostedProvider implements ComputerProvider {
 			const bounds = { timeoutMs: this.#timeouts.mountMs, signal: until };
 			const root = rootOf(this.host, ref.id, ref.name);
 			const ended = await endPrograms(root, bounds);
-			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...bounds }) : ended;
+			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, links, ...bounds }) : ended;
 		};
 		try {
 			return await Promise.race([letGo(), late]);
@@ -3435,8 +3435,15 @@ export class HostedProvider implements ComputerProvider {
 		}
 	}
 
-	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */
-	async #letGo(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
+	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root.
+	 * Where its `links` are asked for, its programs are ended first and every step runs as root, as a parked one's. */
+	async #letGo(ref: ComputerRef, signal?: AbortSignal, links?: ReleaseContext["links"]): Promise<Result<void>> {
+		if (links) {
+			const root = rootOf(this.host, ref.id, ref.name);
+			const bounds = { timeoutMs: this.#timeouts.mountMs, ...(signal ? { signal } : {}) };
+			if ((await endPrograms(root, bounds)).ok) return archilRelease({ root, client: undefined, programsEnded: true, links, ...bounds });
+			links(undefined);
+		}
 		const opened = await this.#open(ref, signal);
 		try {
 			return await archilRelease({ root: rootOf(this.host, ref.id, ref.name), client: opened.ok ? opened.value.client : undefined, timeoutMs: this.#timeouts.mountMs, ...(signal ? { signal } : {}) });
