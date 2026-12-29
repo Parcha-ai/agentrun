@@ -175,6 +175,25 @@ test("a browser dialled with headers: the suite dials it with them, and a refusa
 	}
 });
 
+test("a caller's own case dials by a CDP URL alone, or by the whole target", async () => {
+	const headers = { Authorization: "Bearer SECRET-cdp-header" };
+	const fake = fakeKernel();
+	const dialed = [];
+	const own = {
+		id: "own.dial",
+		level: "core",
+		group: "browser",
+		needs: [],
+		async run(t) {
+			const { cdp } = await t.connect();
+			for (const target of [cdp.url, cdp]) t.equal(typeof (await (await t.cdp(target)).send("Browser.getVersion")).product, "string", "the browser answers");
+		},
+	};
+	const report = await runConformance(await headed(fake, headers), { image: "chromium", cases: [own], cdp: (url, options) => (dialed.push(options.headers), fake.cdp(url, options)) });
+	assert.equal(report.results.find((r) => r.id === "own.dial").status, "pass", formatReport(report));
+	assert.deepEqual(dialed, [undefined, headers]);
+});
+
 test("dialCdp sends the target's headers with its upgrade, and none for a URL alone", async (t) => {
 	const seen = [];
 	const server = createServer();

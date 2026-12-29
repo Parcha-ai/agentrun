@@ -151,8 +151,8 @@ export interface CaseContext {
 	fixture(): Promise<StartedFixture>;
 	/** fetch, as the run was given it; the global one by default. */
 	fetch(url: string, init?: { signal?: AbortSignal; method?: string }): Promise<{ status: number }>;
-	/** A CDP socket to a browser's CDP target, through the run's dialer, closed when the case ends. */
-	cdp(target: CdpTarget): Promise<CdpSocket>;
+	/** A CDP socket to a browser's CDP target, or to a CDP URL alone, through the run's dialer, closed when the case ends. */
+	cdp(target: string | CdpTarget): Promise<CdpSocket>;
 	/** The run's clock: the wall clock by default. A case that waits on a vendor's timer reads time and waits through it. */
 	clock: Clock;
 	exec(argv: string[], extra?: Partial<ExecRunParams>, client?: ComputerClient): Promise<Ran>;

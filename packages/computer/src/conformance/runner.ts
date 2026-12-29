@@ -7,7 +7,7 @@ import { sweep } from "../janitor.js";
 import { PROVIDERS } from "../kinds.js";
 import type { MountKind } from "../mount.js";
 import { type ComputerClient, type ExecRunParams, type Group, GROUPS, type HelloResult } from "../protocol.js";
-import type { ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, CreatedComputer } from "../provider.js";
+import type { CdpTarget, ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, CreatedComputer } from "../provider.js";
 import { type ComputerErrorCode, fail, ok, type Result } from "../result.js";
 import { casesFor } from "./cases/index.js";
 import { type CdpSocket, dialCdp } from "./cdp.js";
@@ -574,7 +574,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 					return started;
 				},
 				fetch: (url, init) => fetcher(url, { ...init, signal: init?.signal ?? caseSignal }),
-				async cdp({ url, headers }) {
+				async cdp(target) {
+					const { url, headers }: CdpTarget = typeof target === "string" ? { url: target } : target;
 					const socket = await dialer(url, { signal: caseSignal, ...(headers ? { headers } : {}) });
 					if (ended) socket.close();
 					else sockets.push(socket);
