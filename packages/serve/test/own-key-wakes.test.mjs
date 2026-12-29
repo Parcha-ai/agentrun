@@ -149,19 +149,25 @@ test("a turn there that failed on an outage keeps its own error: no wake is set 
   }
 });
 
-test("a host that brings a key with the wake opens it on that key, and the server sets its wake there; without one it is refused", { timeout: 200_000 }, async (t) => {
-  let api;
-  const bring = { model_key: undefined };
-  const sent = [];
+/** A launch hook's host that delivers each wake with the key `bring.model_key` says, if any; `sent`: what it was answered, `hands`: what it was handed. */
+async function keyHost(t) {
+  const bring = { api: undefined, model_key: undefined };
+  const [sent, hands] = [[], []];
   const hook = await hookServer(t, async (res, hand) => {
     if (hand.run_id === undefined) return void res.writeHead(422, { "content-type": "application/json" }).end(JSON.stringify({ code: "unknown_kind" }));
-    const answer = await api("POST", `/runs/${hand.run_id}/messages`, { content: hand.input.content, trigger_firing: { trigger_id: hand.trigger_id, firing_id: hand.firing_id }, ...(bring.model_key ? { model_key: bring.model_key } : {}) });
+    hands.push(hand);
+    const answer = await bring.api("POST", `/runs/${hand.run_id}/messages`, { content: hand.input.content, trigger_firing: { trigger_id: hand.trigger_id, firing_id: hand.firing_id }, ...(bring.model_key ? { model_key: bring.model_key } : {}) });
     sent.push(answer);
     res.writeHead(answer.status === 202 ? 202 : 400, { "content-type": "application/json" }).end("{}");
   });
+  return { bring, sent, hands, hook, up: (server) => (bring.api = server) };
+}
+
+test("a host that brings a key with the wake opens it on that key, and the server sets its wake there; without one it is refused", { timeout: 200_000 }, async (t) => {
+  const { bring, sent, hook, up } = await keyHost(t);
   bring.model_key = KEYS.two;
   // The hook may be asked as the first turn ends, before ranOnce returns.
-  const at = await ranOnce(t, { goes: true, hook, up: (server) => (api = server) });
+  const at = await ranOnce(t, { goes: true, hook, up });
   assert.equal((await at.store.triggers.get(goalRowId(at.run))).enabled, true, "its host may bring a key, so the goal's wake is set");
   assert.equal((await at.view()).review ?? null, null);
   await until(() => sent.some(({ status }) => status === 202), 60_000, "the host's delivery");
@@ -173,6 +179,28 @@ test("a host that brings a key with the wake opens it on that key, and the serve
   await until(async () => sent.some(({ status }) => status === 422), 60_000, "a delivery with no key");
   assert.equal(sent.find(({ status }) => status === 422).body.error.code, "model_key_required");
   assert.ok(!at.paid().includes("server"));
+});
+
+test("a wake its host delivers with no key is skipped alone: the run's wakes stand, and its next time opens the run on the key that comes", { timeout: 200_000 }, async (t) => {
+  const { bring, sent, hands, hook, up } = await keyHost(t);
+  const at = await ranOnce(t, { hook, up });
+  await at.wake("w", 3_600);
+  const other = Date.now() + 7_200_000;
+  await at.store.triggers.create({ id: "other", agentId: "keeper", name: "other", enabled: true, source: { kind: "schedule", at: new Date(other).toISOString() }, target: wakeTarget(at.run, { by: "run", reason: "Look later." }), nextAt: other, catchupWindowS: 3_600 });
+  const [{ status, reason }] = await at.fired("w");
+  await until(() => sent.length === 1, 60_000, "the delivery's answer");
+  assert.deepEqual([status, reason, sent[0].status], ["skipped", ERASED, 422]);
+  for (const id of ["w", "other"]) {
+    const { enabled, disabled, nextAt } = await at.store.triggers.get(id);
+    assert.deepEqual([id, enabled, disabled ?? null, nextAt > Date.now()], [id, true, null, true]);
+  }
+  bring.model_key = KEYS.two;
+  await at.store.triggers.update("w", { nextAt: Date.now() });
+  await until(() => sent.length === 2, 60_000, "the next delivery's answer");
+  await at.turns(1);
+  assert.deepEqual([sent.map(({ status }) => status), [...new Set(at.paid())]], [[422, 202], ["one", "two"]]);
+  // Its host takes the next time as a new one: the refused firing isn't named as one it never delivered.
+  assert.deepEqual(hands.map(({ trigger_id, earlier_firing_ids }) => [trigger_id, earlier_firing_ids]), [["w", undefined], ["w", undefined]]);
 });
 
 test("what counts is a key the run had, by its launch or by a message; never on its host's model login, nor by a launch from before this", () => {
