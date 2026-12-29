@@ -1,6 +1,7 @@
 // Generates spec/computer's machine-readable files from packages/computer/src/protocol.ts, so the published wire is the
 // code's and cannot drift from it:
-//   spec/computer/schema/methods.schema.json  each method's params and result, as JSON Schema, from DaemonMethods;
+//   spec/computer/schema/methods.schema.json  each method's params and result, as JSON Schema, from DaemonMethods, and
+//                                               holder.take's, from HolderMethods;
 //   spec/computer/protocol.json                the protocol's version, its limits, the JSON-RPC codes and cancel method,
 //                                               the groups and the key table, read from the built protocol module.
 // node scripts/generate-computer-spec.mjs writes them; --check compares them with what is committed and fails on any
@@ -32,7 +33,7 @@ const generator = TJS.buildGenerator(program, {
 });
 if (!generator) throw new Error('packages/computer did not compile for the schema generator');
 // The wire's own names: the method table, and the types a reader looks up on their own.
-const symbols = ['DaemonMethods', 'DaemonErrorKind', 'Group', 'ComputerKind', 'ComputerOs', 'InputAction', 'UiStep', 'UiRole', 'UiRoute'];
+const symbols = ['DaemonMethods', 'HolderMethods', 'DaemonErrorKind', 'Group', 'ComputerKind', 'ComputerOs', 'InputAction', 'UiStep', 'UiRole', 'UiRoute'];
 const generated = generator.getSchemaForSymbols(symbols, true, true);
 
 // Imported type aliases may be named by an absolute compiler path: replace those names and their references, so the
@@ -79,6 +80,9 @@ for (const [name, value] of [...merged]) merged.set(name, renamed(value));
 
 const methodTable = merged.get('DaemonMethods');
 if (!methodTable?.properties?.hello || !methodTable.properties['exec.run']) throw new Error('DaemonMethods did not produce the method table');
+const holderTable = merged.get('HolderMethods');
+if (!holderTable?.properties?.['holder.take']) throw new Error('HolderMethods did not produce its method table');
+const everyMethod = { ...methodTable.properties, ...holderTable.properties };
 // The definitions a schema reaches through its references.
 const reach = (value, into = new Set()) => {
   if (Array.isArray(value)) value.forEach((item) => reach(item, into));
@@ -101,9 +105,9 @@ const reach = (value, into = new Set()) => {
 const LENIENT = new Set(['hello', 'ping']);
 const strictNames = new Set();
 const resultNames = new Set();
-const paramsOf = Object.entries(methodTable.properties).filter(([method]) => !LENIENT.has(method)).map(([, entry]) => entry.properties);
+const paramsOf = Object.entries(everyMethod).filter(([method]) => !LENIENT.has(method)).map(([, entry]) => entry.properties);
 for (const params of paramsOf) reach(params.params, strictNames);
-for (const entry of Object.values(methodTable.properties)) reach(entry.properties.result, resultNames);
+for (const entry of Object.values(everyMethod)) reach(entry.properties.result, resultNames);
 const holdsObject = (value) => Array.isArray(value) ? value.some(holdsObject) : !!value && typeof value === 'object' && (value.type === 'object' || Object.values(value).some(holdsObject));
 const shared = [...strictNames].filter((name) => resultNames.has(name) && holdsObject(merged.get(name)));
 for (const name of shared) {
@@ -155,7 +159,7 @@ const schema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
   $id: `https://agentrun.ai/spec/computer/${version}/methods.schema.json`,
   title: `AgentRun computer protocol ${version}: methods`,
-  $comment: 'Generated from packages/computer/src/protocol.ts (DaemonMethods) by node scripts/generate-computer-spec.mjs. Each property of DaemonMethods is a method: its params and its result.',
+  $comment: 'Generated from packages/computer/src/protocol.ts (DaemonMethods) by node scripts/generate-computer-spec.mjs. Each property of DaemonMethods is a method: its params and its result. HolderMethods is the same for holder.take, which only the caller that opens a connection sends.',
   $ref: '#/definitions/DaemonMethods',
   definitions,
 };
@@ -174,6 +178,7 @@ const constants = {
   protocolVersion: version,
   extensions: { wasm: protocol.EMBEDDED_PROTOCOL_VERSION },
   methods: Object.keys(methods.properties).sort(),
+  holderMethods: Object.keys(definitions.HolderMethods.properties).sort(),
   jsonrpc: { version: '2.0', cancelMethod: protocol.CANCEL_METHOD, codes: { ...protocol.JSONRPC_CODES } },
   limits: {
     maxLineBytes: number('MAX_LINE_BYTES'),
