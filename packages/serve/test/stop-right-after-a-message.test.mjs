@@ -424,7 +424,9 @@ for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a mess
       else assert.equal(await talk.stop(), subject.stopped);
       await said;
       // Its sub-agent never answers: a run between turns is one whose sub-agent was stopped.
-      await until(async () => (await talk.api("GET", "")).body.state === (subject.byRun ? "stopped" : "idle"), "the run between turns");
+      const now = async () => (await talk.api("GET", "")).body;
+      await until(async () => (subject.byRun ? (await now()).pending?.kind === "stopped" : (await now()).state === "idle"), "the run between turns")
+        .catch(async ({ message }) => { const { state, status, pending } = await now(); assert.fail(`${message}: ${JSON.stringify({ state, status, pending })}`); });
       const asked = await talk.asked();
       finish();
       await pause(1_000);
@@ -441,11 +443,12 @@ for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a mess
 }
 
 // The end of a turn is on the terminal before the run has counted what the turn cost.
-for (const [name, output] of [["Claude Code", 59_500], ["Codex", 299_900]]) {
-  test(`${name}: a message sent as the end of the turn that took the run to its cap reaches its terminal waits for the raise, and is asked for once`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+for (const [name, subject] of Object.entries(HELPED)) {
+  test(`${name}: a message sent as the end of the turn that took the run to its cap reaches its terminal waits for the raise, and is asked for once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const usage = { input: 10, output: 2 };
-    const talk = await talking(t, { ...SUBJECTS[name], model: (test) => modelFor(test, usage) }, { run: { max_cost_usd: 0.6, raises: "never" } });
-    usage.output = output;
+    const env = async (at) => ({ ...(await subject.env(at, t)), ...(name === "Codex" ? { AGENT_MODEL_PRICE: "1,10,0.5" } : {}) });
+    const talk = await talking(t, { ...subject, env, model: (test) => modelFor(test, usage) }, { run: { max_cost_usd: 0.6, raises: "never" } });
+    usage.output = 59_500; // all but half a cent, at $10 a million
     const ends = talk.ends();
     assert.equal(await talk.say("say 2"), undefined);
     for (const end = Date.now() + 30_000; talk.ends() === ends; await pause(1)) assert.ok(Date.now() < end, "the end of say 2 is sent");
