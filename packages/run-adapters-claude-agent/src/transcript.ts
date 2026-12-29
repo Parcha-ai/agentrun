@@ -132,8 +132,11 @@ export class TranscriptBuilder {
     if (m.type === 'stream_event') {
       const ev = m.event as { type?: string; message?: { id?: unknown }; delta?: { type?: string; text?: string; stop_reason?: string | null } } | undefined;
       if (ev?.type === 'message_start') {
-        // Text no whole message claimed, and a new message: the answer broke off and this is the next try.
+        // Text no whole message claimed, and a new message: the answer broke off and this is the next try, a message of
+        // its own.
         if (this.partial !== '' && !this.cutPending) {
+          this.sink.live({ type: 'text_end' });
+          this.saying = false;
           this.sayBrokeOff();
           this.partial = '';
           this.unclaimed = false;

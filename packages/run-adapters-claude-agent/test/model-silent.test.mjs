@@ -107,7 +107,14 @@ test('a streamed text, then a new message and a full answer: one notice between 
   const { b, live } = builder();
   for (const m of [start('a'), delta('Let me'), start('b'), delta('Let me see.'), assistant('b', text('Let me see.'))]) b.observe(m);
   b.endTurn(b.observe(result));
-  assert.deepEqual(live, [{ type: 'text', delta: 'Let me' }, notice, { type: 'text', delta: 'Let me see.' }]);
+  assert.deepEqual(live, [{ type: 'text', delta: 'Let me' }, { type: 'text_end' }, notice, { type: 'text', delta: 'Let me see.' }]);
+});
+
+test('a streamed text, then a new message that starts and comes whole: the first text ends once, one notice', () => {
+  const { b, live } = builder();
+  for (const m of [start('a'), delta('Let me'), start('b'), assistant('b', text('Let me see.'))]) b.observe(m);
+  b.endTurn(b.observe(result));
+  assert.deepEqual(live, [{ type: 'text', delta: 'Let me' }, { type: 'text_end' }, notice, { type: 'text', delta: 'Let me see.' }]);
 });
 
 test('a streamed text, then a whole message of another text: one notice', () => {
