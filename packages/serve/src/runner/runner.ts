@@ -49,6 +49,7 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { stoppedOnItsWay } from "../team-stop.js";
+import { BY_TEAM } from "../team.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { saidByHost } from "../goal-says.js";
@@ -2651,7 +2652,7 @@ export function startRunner(options: RunnerOptions): Runner {
         if (!stop && claim.labels && store.triggers && store.runs.workspace) {
           try {
             if ((await stoppedOnItsWay(store as unknown as Parameters<typeof stoppedOnItsWay>[0], claim.runId, claim.labels)) && (await noInputYet(claim)) && !(await store.commands(claim.runId, 0)).some((row) => row.kind === "stop" && row.takenAt !== null)) {
-              await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: {} });
+              await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: BY_TEAM });
               stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
             }
           } catch (error) {

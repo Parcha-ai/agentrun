@@ -81,6 +81,7 @@ import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { goalOnLaunch, type GoalRow } from "./goal-says.js";
+import { BY_TEAM } from "./team.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
@@ -161,6 +162,8 @@ export interface EndRequest {
   readonly key?: string;
   /** The run's host stops it, no person (goal-says.ts by_host). */
   readonly byHost?: true;
+  /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
+  readonly byTeam?: true;
   readonly lastMessageId?: string;
 }
 
@@ -169,7 +172,7 @@ export interface EndRequest {
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost, byTeam }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
@@ -186,7 +189,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}) } }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) } }, after.length ? { after } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
