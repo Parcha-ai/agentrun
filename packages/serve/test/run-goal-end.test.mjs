@@ -242,6 +242,31 @@ test("a marked end is opened by a wake of that run alone: by no other trigger, a
   assert.equal(await stopped.own(), false);
 });
 
+test("a stop that a waiting message went on after holds back no later turn of the run: its own wake opens that one, and its goal's wake is set; a stop after it holds again", async (t) => {
+  /** A turn under way, a message that waits at it and a stop behind that; the stop ends the turn, and the message is the next one. */
+  const wentOn = async () => {
+    const at = await turnOver(t);
+    const { journal } = new Gate(at.store.journal(at.claim));
+    await journal.commit([[{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: KINDS.turnStart, data: {} } }]], () => {}, BACKGROUND_CONTEXT);
+    const said = await at.store.command(RUN, message("And the second page?"));
+    const stop = await at.store.command(RUN, { kind: "stop" });
+    assert.ok(said.id < stop.id);
+    await at.end(BROKE_OFF, { carries: null, take: [stop.id] });
+    assert.notEqual(await at.state(), "stopped", "the message goes on");
+    assert.equal((await at.store.commands(RUN, 0)).find(({ id }) => id === stop.id).body.went_on, true);
+    return { ...at, said, by: await at.store.claim(RUN, "runner-a", LEASE) };
+  };
+  const one = await wentOn();
+  await one.end(MARKED, { by: one.by, take: [one.said.id] });
+  assert.equal((await one.row())?.enabled, true, "its goal's wake is set");
+  assert.equal(await one.own(), true);
+  const two = await wentOn();
+  const again = await two.store.command(RUN, { kind: "stop" });
+  await two.end(MARKED, { by: two.by, take: [two.said.id, again.id] });
+  assert.equal(await two.row(), undefined);
+  assert.equal(await two.own(), false);
+});
+
 test("the newest end decides: a mark on an earlier one opens nothing", async (t) => {
   const { store, end, own } = await turnOver(t);
   await end(MARKED, { carries: null });

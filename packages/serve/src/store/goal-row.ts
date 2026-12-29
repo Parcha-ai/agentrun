@@ -70,15 +70,16 @@ export async function writeGoalRow(tx: Tx, runId: string, wake: ServerWake, now:
   await endFirings(tx, id);
 }
 
-/** Whether run `runId` was last asked to stop, nothing having gone on with it since. */
-const askedToStop = async (tx: Pick<Tx, "get">, runId: string): Promise<boolean> =>
-  (await tx.get(`SELECT 1 AS asked FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
-    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0)) LIMIT 1`, runId, runId)) !== undefined;
+/** Whether run `runId` was last asked to stop, nothing having gone on with it since: no message or raise after it, nor one
+ *  that waited at it (`went_on`, run-patch.ts refuseLeftovers). */
+const askedToStop = async (tx: Pick<Tx, "all">, runId: string): Promise<boolean> =>
+  (await tx.all<{ body: string | null }>(`SELECT body FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
+    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0))`, runId, runId)).some(({ body }) => (JSON.parse(body ?? "null") as { went_on?: unknown } | null)?.went_on !== true);
 
 /** The epoch of run `runId`'s failed or broken-off turn, where trigger `id` is a wake of it that stands and may open that
  *  end: its goal's names that very turn, and one the run set itself opens a turn that its own claim saw break off
  *  (EndData.brokeOff), unless the run was asked to stop. */
-export async function opensAt(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, id: string, runId: string): Promise<number | undefined> {
+export async function opensAt(tx: Pick<Tx, "get" | "all"> & { readonly dialect: Dialect }, id: string, runId: string): Promise<number | undefined> {
   const row = await tx.get<{ target: string }>("SELECT target FROM triggers WHERE id = ? AND disabled IS NULL", id);
   const target = row && (JSON.parse(row.target) as { run_id?: unknown });
   const wake = target?.run_id === runId ? wakeOf(target) : undefined;
