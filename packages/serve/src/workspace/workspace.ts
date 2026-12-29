@@ -160,6 +160,9 @@ export type ExecResult = {
   readonly timedOut: boolean;
   /** stdout or stderr went past `maxOutput`, and was cut. */
   readonly truncated: boolean;
+  /** Bytes of output that never reached `onOutput`: a computer keeps the newest of each stream, and the program wrote
+   *  past that before they were read. Absent when none were lost. */
+  readonly lost?: number;
   /** What the computer's folder has to say after the command (a file not saved), shown after its output (noteLine). */
   readonly note?: string;
 };

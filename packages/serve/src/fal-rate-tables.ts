@@ -270,15 +270,27 @@ export const RATE_TABLES: readonly RateTable[] = [
     "values": [
      "480p",
      "720p",
-     "1080p"
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
     ],
     "default_unknown": false
    }
   ],
   "rates": {
-   "\"480p\"": 0.068,
-   "\"720p\"": 0.14,
-   "\"1080p\"": 0.28
+   "\"480p\"|false": 0.068,
+   "\"720p\"|false": 0.14,
+   "\"1080p\"|false": 0.28,
+   "\"4k\"|false": 0.51,
+   "\"4k\"|true": 0.59
   },
   "per": "second",
   "count": null,
@@ -300,7 +312,7 @@ export const RATE_TABLES: readonly RateTable[] = [
     "why": "null lets the model choose the length from the prompt and any reference media"
    }
   ],
-  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+  "quote": "Before discounts, each second of output costs $0.068 at 480p, $0.14 at 720p, $0.28 at 1080p, $0.51 at 4K, or $0.59 at 4K HDR. Input images are free. A 5-second video costs $2.55 at 4K or $2.95 at 4K HDR. [A limited-time 50% offer is not applied.]"
  },
  {
   "id": "alibaba/happy-wan/prime/reference-to-video",
@@ -313,15 +325,27 @@ export const RATE_TABLES: readonly RateTable[] = [
     "values": [
      "480p",
      "720p",
-     "1080p"
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
     ],
     "default_unknown": false
    }
   ],
   "rates": {
-   "\"480p\"": 0.068,
-   "\"720p\"": 0.14,
-   "\"1080p\"": 0.28
+   "\"480p\"|false": 0.068,
+   "\"720p\"|false": 0.14,
+   "\"1080p\"|false": 0.28,
+   "\"4k\"|false": 0.51,
+   "\"4k\"|true": 0.59
   },
   "per": "second",
   "count": null,
@@ -348,7 +372,7 @@ export const RATE_TABLES: readonly RateTable[] = [
     "why": "fal bills each reference video's seconds too, at the output resolution, and their length is not read here"
    }
   ],
-  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. Input video is billed at the output resolution at $0.0408/sec for 480p, $0.084/sec for 720p, and $0.168/sec for 1080p. A 5-second output with 5 seconds of reference video costs $1.12 at 720p. [A limited-time 50% offer is not applied.]"
+  "quote": "Before discounts, each second of output costs $0.068 at 480p, $0.14 at 720p, $0.28 at 1080p, $0.51 at 4K, or $0.59 at 4K HDR. Reference video costs $0.0408/sec at 480p, $0.084/sec at 720p, $0.168/sec at 1080p, or $0.31/sec at 4K and 4K HDR, based on the output resolution. Reference images and audio are free. With 5 seconds of re [A limited-time 50% offer is not applied.]"
  },
  {
   "id": "alibaba/happy-wan/prime/text-to-video",
@@ -361,15 +385,27 @@ export const RATE_TABLES: readonly RateTable[] = [
     "values": [
      "480p",
      "720p",
-     "1080p"
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
     ],
     "default_unknown": false
    }
   ],
   "rates": {
-   "\"480p\"": 0.068,
-   "\"720p\"": 0.14,
-   "\"1080p\"": 0.28
+   "\"480p\"|false": 0.068,
+   "\"720p\"|false": 0.14,
+   "\"1080p\"|false": 0.28,
+   "\"4k\"|false": 0.51,
+   "\"4k\"|true": 0.59
   },
   "per": "second",
   "count": null,
@@ -391,7 +427,7 @@ export const RATE_TABLES: readonly RateTable[] = [
     "why": "null lets the model choose the length from the prompt and any reference media"
    }
   ],
-  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+  "quote": "Before discounts, each second of output costs $0.068 at 480p, $0.14 at 720p, $0.28 at 1080p, $0.51 at 4K, or $0.59 at 4K HDR. A 5-second video costs $2.55 at 4K or $2.95 at 4K HDR. [A limited-time 50% offer is not applied.]"
  },
  {
   "id": "alibaba/happy-wan/reference-to-video",
@@ -2098,7 +2134,7 @@ export const RATE_TABLES: readonly RateTable[] = [
  {
   "id": "fal-ai/kandinsky6-pro/image-to-video",
   "unit": "units",
-  "base": 1,
+  "base": 1.4,
   "settings": [
    {
     "field": "num_inference_steps",
@@ -2148,7 +2184,7 @@ export const RATE_TABLES: readonly RateTable[] = [
  {
   "id": "fal-ai/kandinsky6-pro/text-to-video",
   "unit": "units",
-  "base": 1,
+  "base": 1.35,
   "settings": [
    {
     "field": "num_inference_steps",
@@ -3816,7 +3852,7 @@ export const RATE_TABLES: readonly RateTable[] = [
  {
   "id": "fal-ai/minimax/voice-clone",
   "unit": "units",
-  "base": 1,
+  "base": 1.5,
   "settings": [],
   "rates": {
    "": 1.8
@@ -5930,7 +5966,8 @@ export const RATE_TABLES: readonly RateTable[] = [
     "default": "720p",
     "values": [
      "720p",
-     "1080p"
+     "1080p",
+     "4k"
     ],
     "default_unknown": false
    },
@@ -5948,7 +5985,9 @@ export const RATE_TABLES: readonly RateTable[] = [
    "\"720p\"|false|\"8s\"": 0.8,
    "\"720p\"|true|\"8s\"": 1.2,
    "\"1080p\"|false|\"8s\"": 0.8,
-   "\"1080p\"|true|\"8s\"": 1.2
+   "\"1080p\"|true|\"8s\"": 1.2,
+   "\"4k\"|false|\"8s\"": 2.4,
+   "\"4k\"|true|\"8s\"": 2.8
   },
   "per": "job",
   "count": null,
@@ -5960,7 +5999,7 @@ export const RATE_TABLES: readonly RateTable[] = [
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "For every second of video you generated, you will be charged $0.10 (audio off) or $0.15 (audio on). For example, a 5s video with audio on will cost $0.75. [The page states no 4k rate for this endpoint; 4k is refused.]"
+  "quote": "For every second of video you generate, you will be charged $0.10 (audio off) or $0.15 (audio on) for 720p or 1080p. At 4K, you will be charged $0.30 per second without audio, or $0.35 with. For example, a 5-second 1080p video with audio on will cost $0.75."
  },
  {
   "id": "fal-ai/veo3.1/first-last-frame-to-video",
@@ -9942,14 +9981,19 @@ export const RATE_TABLES: readonly RateTable[] = [
   "rates": {
    "": 0.045
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.045 per track, and each request returns one track. For $1 you can generate about 22 instrumental tracks."
+  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.045 per track, and each request returns one track. For $1 you can generate about 22 instrumental tracks. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v8/generate/song",
@@ -9971,14 +10015,19 @@ export const RATE_TABLES: readonly RateTable[] = [
    "false": 0.3,
    "true": 0.045
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.045 per song; when you provide only a prompt without lyrics, it will cost $0.30 per song. Each request returns one song. For $1 you can generate about 22 songs from your own lyrics or 3 songs from a prompt alone."
+  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.045 per song; when you provide only a prompt without lyrics, it will cost $0.30 per song. Each request returns one song. For $1 you can generate about 22 songs from your own lyrics or 3 songs from a prompt alone. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v8/song/remix",
@@ -9988,14 +10037,19 @@ export const RATE_TABLES: readonly RateTable[] = [
   "rates": {
    "": 0.2
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per remixed song. Your request will cost $0.20 per song, and each request returns one song. For $1 you can remix about 5 songs."
+  "quote": "Billing is calculated per remixed song. Your request will cost $0.20 per song, and each request returns one song. For $1 you can remix about 5 songs. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v9.5/generate/instrumental",
@@ -10005,14 +10059,19 @@ export const RATE_TABLES: readonly RateTable[] = [
   "rates": {
    "": 0.15
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.15 per track, and each request returns one track. For $1 you can generate about 6 instrumental tracks."
+  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.15 per track, and each request returns one track. For $1 you can generate about 6 instrumental tracks. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v9.5/generate/song",
@@ -10034,14 +10093,19 @@ export const RATE_TABLES: readonly RateTable[] = [
    "false": 0.5,
    "true": 0.15
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.15 per song; when you provide only a prompt without lyrics, it will cost $0.50 per song. Each request returns one song. For $1 you can generate about 6 songs from your own lyrics or 2 songs from a prompt alone."
+  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.15 per song; when you provide only a prompt without lyrics, it will cost $0.50 per song. Each request returns one song. For $1 you can generate about 6 songs from your own lyrics or 2 songs from a prompt alone. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v9.5/song/remix",
@@ -10051,14 +10115,19 @@ export const RATE_TABLES: readonly RateTable[] = [
   "rates": {
    "": 0.5
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per remixed song. Your request will cost $0.50 per song, and each request returns one song. For $1 you can remix about 2 songs."
+  "quote": "Billing is calculated per remixed song. Your request will cost $0.50 per song, and each request returns one song. For $1 you can remix about 2 songs. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v9/generate/instrumental",
@@ -10068,14 +10137,19 @@ export const RATE_TABLES: readonly RateTable[] = [
   "rates": {
    "": 0.045
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.045 per track, and each request returns one track. For $1 you can generate about 22 instrumental tracks."
+  "quote": "Billing is calculated per generated instrumental track. Your request will cost $0.045 per track, and each request returns one track. For $1 you can generate about 22 instrumental tracks. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "mureka/v9/generate/song",
@@ -10097,19 +10171,24 @@ export const RATE_TABLES: readonly RateTable[] = [
    "false": 0.3,
    "true": 0.045
   },
-  "per": "job",
-  "count": null,
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
   "seconds": null,
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.045 per song; when you provide only a prompt without lyrics, it will cost $0.30 per song. Each request returns one song. For $1 you can generate about 22 songs from your own lyrics or 3 songs from a prompt alone."
+  "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.045 per song; when you provide only a prompt without lyrics, it will cost $0.30 per song. Each request returns one song. For $1 you can generate about 22 songs from your own lyrics or 3 songs from a prompt alone. [num_outputs, its OpenAPI: 1 to 3, each billed separately.]"
  },
  {
   "id": "pixelcut/looping-video",
   "unit": "seconds",
-  "base": 0.08,
+  "base": 0.04,
   "settings": [
    {
     "field": "resolution",
@@ -10123,9 +10202,9 @@ export const RATE_TABLES: readonly RateTable[] = [
    }
   ],
   "rates": {
-   "\"480p\"": 0.08,
-   "\"768p\"": 0.16,
-   "\"1080p\"": 0.32
+   "\"480p\"": 0.04,
+   "\"768p\"": 0.08,
+   "\"1080p\"": 0.16
   },
   "per": "second",
   "count": null,
@@ -10141,7 +10220,7 @@ export const RATE_TABLES: readonly RateTable[] = [
   "extras": [],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "$0.08 per second at 480p, $0.16 per second at 768p, and $0.32 per second at 1080p"
+  "quote": "Pricing per second of output video is $0.04 at 480p, $0.08 at 768p and $0.16 at 1080p. Motion style and audio don't change the price. For example, a 5-second loop at 1080p would cost $0.80."
  },
  {
   "id": "pixverse/v6/max/image-to-video",
@@ -10767,7 +10846,8 @@ export const RATE_TABLES: readonly RateTable[] = [
     "default": "medium",
     "values": [
      "low",
-     "medium"
+     "medium",
+     "auto"
     ],
     "default_unknown": false
    }
@@ -10776,7 +10856,9 @@ export const RATE_TABLES: readonly RateTable[] = [
    "\"1k\"|\"low\"": 0.04,
    "\"1k\"|\"medium\"": 0.06,
    "\"2k\"|\"low\"": 0.06,
-   "\"2k\"|\"medium\"": 0.08
+   "\"2k\"|\"medium\"": 0.08,
+   "\"1k\"|\"auto\"": 0.06,
+   "\"2k\"|\"auto\"": 0.08
   },
   "per": "output",
   "count": {
@@ -10801,7 +10883,7 @@ export const RATE_TABLES: readonly RateTable[] = [
   ],
   "fixed_usd": 0,
   "refuse_when": [],
-  "quote": "Your request will cost $0.04 (low) or $0.06 (medium) per image for 1K, and $0.06 (low) or $0.08 (medium) per image for 2K, plus $0.01 per input image."
+  "quote": "Your request will cost $0.04 (low) or $0.06 (medium) per image for 1K, and $0.06 (low) or $0.08 (medium) per image for 2K, plus $0.01 per input image. [quality \"auto\" uses medium for editing, its OpenAPI.]"
  },
  {
   "id": "xai/grok-imagine-image/v2.0/text-to-image",
@@ -11195,5 +11277,223 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "Priced per second of output video, by resolution: 480p at $0.08/sec, 720p at $0.14/sec, 1080p at $0.25/sec. A 5-second 480p clip costs $0.40; 720p costs $0.70. Cost scales linearly with duration. No input images or references, so no per-image charges apply."
+ },
+ {
+  "id": "krea/v2/large/image-to-image",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "image_style_references",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.06,
+   "true": 0.065
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every image you generate, you will be charged $0.060 (image-to-image) or $0.065 (using image_style_references)."
+ },
+ {
+  "id": "krea/v2/medium/image-to-image",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "image_style_references",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.03,
+   "true": 0.035
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every image you generate, you will be charged $0.030 (image-to-image) or $0.035 (using image_style_references)."
+ },
+ {
+  "id": "krea/v2/medium/turbo/image-to-image",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "image_style_references",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.015,
+   "true": 0.0175
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every image you generate, you will be charged $0.015 (image-to-image) or $0.0175 (using image_style_references)."
+ },
+ {
+  "id": "mureka/v9.6/generate/song",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "lyrics",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.5,
+   "true": 0.15
+  },
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per generated song. Each song costs $0.15 when you provide lyrics or $0.50 when you provide only a prompt. Generating 2 songs costs $0.30 with your own lyrics or $1.00 from a prompt alone."
+ },
+ {
+  "id": "mureka/v9.6/generate/instrumental",
+  "unit": "units",
+  "base": 1,
+  "settings": [],
+  "rates": {
+   "": 0.15
+  },
+  "per": "output",
+  "count": {
+   "field": "num_outputs",
+   "default": 1,
+   "min": 1,
+   "max": 3
+  },
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per generated instrumental track. Each track costs $0.15. Generating 2 tracks costs $0.30. For $1, you can generate 6 instrumental tracks."
+ },
+ {
+  "id": "mureka/v9.6/generate/song/stream",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "lyrics",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.5,
+   "true": 0.15
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per generated song. Each song costs $0.15 when you provide lyrics or $0.50 when you provide only a prompt. Each request streams 1 song. For $1, you can stream 6 songs with your own lyrics or 2 songs from prompts alone."
+ },
+ {
+  "id": "mureka/v9.6/stream",
+  "unit": "units",
+  "base": 1,
+  "settings": [
+   {
+    "field": "lyrics",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false": 0.5,
+   "true": 0.15
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per generated song. Each song costs $0.15 when you provide lyrics or $0.50 when you provide only a prompt. Each request streams 1 song. For $1, you can stream 6 songs with your own lyrics or 2 songs from prompts alone."
+ },
+ {
+  "id": "mureka/v9.6/generate/instrumental/stream",
+  "unit": "units",
+  "base": 1,
+  "settings": [],
+  "rates": {
+   "": 0.15
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per generated instrumental track. Each track costs $0.15. Each request streams 1 track. For $1, you can generate 6 instrumental tracks."
  }
 ];

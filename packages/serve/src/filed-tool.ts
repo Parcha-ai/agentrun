@@ -1,6 +1,7 @@
 // The per-tool file option: an MCP tool whose answers the agent's own tool setting files (`mcp:<server>/<tool>: {file:
 // {folder, show}}`, written by a package's `mcp[].file` at apply, or by the owner). The gateway writes each answer, an
-// error answer and a protocol error too, scrubbed and whole, at <folder>/<tool>-<time>-<id>.json in the run's files, and the tool's result is
+// error answer and a protocol error too, scrubbed and whole, at <folder>/<tool>-<time>-<id>.json in the run's files (of
+// one longer than result moderation reads, the part it read, at …-first-part.txt), and the tool's result is
 // only a summary: how many bytes, where it is filed (for the skill's code), the values of the paths `show` names, and
 // the answer's shape (keys that read as plain names and types to depth 2, array lengths), never another value; for an
 // error, a last line of what its structure gives (errorLine) (mcp-gateway.ts forward). The answer goes through neither the clip nor evidence/mcp/. So a template whose tool answers
@@ -189,8 +190,9 @@ function errorLine(value: unknown, json: boolean, facts: ErrorFacts): string {
 }
 
 /** The tool's result for an answer filed at `path` (in the run's files): its bytes, where it is, the values `show`
- *  names, and its shape; for an error (`error` given), a last line of what its structure says (errorLine). */
-export function filedSummary(tool: string, text: string, path: string, show: readonly string[], error?: ErrorFacts): string {
+ *  names, and its shape; for an error (`error` given), a last line of what its structure says (errorLine). `of`: `text`
+ *  is only the first part of an answer of that many characters, and both lengths are said. */
+export function filedSummary(tool: string, text: string, path: string, show: readonly string[], error?: ErrorFacts, of?: number): string {
   let value: unknown;
   let json = true;
   try {
@@ -199,15 +201,22 @@ export function filedSummary(tool: string, text: string, path: string, show: rea
     json = false;
   }
   const shown = `{${show.map((one) => `${JSON.stringify(one)}: ${JSON.stringify(json ? shownAt(value, one) : null)}`).join(", ")}}`;
-  const shape = json ? shapeOf(value) : "text, not JSON";
+  const shape = json ? shapeOf(value) : of === undefined ? "text, not JSON" : "text, not JSON (the filed part of a longer answer, so a JSON answer may not parse)";
+  const filed = of === undefined
+    ? `${tool} answered ${Buffer.byteLength(text, "utf8").toLocaleString("en-US")} bytes, filed whole at ${path} for the skill's code; its`
+    : `${tool} answered ${of.toLocaleString("en-US")} characters, and only its first part was read: ${text.length.toLocaleString("en-US")} characters are filed at ${path} for the skill's code, the rest is not filed. Its`;
   return [
-    `${tool} answered ${Buffer.byteLength(text, "utf8").toLocaleString("en-US")} bytes, filed whole at ${path} for the skill's code; its values are not shown here (the agent's setting files this tool's answers); only these are:`,
+    `${filed} values are not shown here (the agent's setting files this tool's answers); only these are:`,
     shown,
     `Shape: ${shape.length > SHAPE_CHARS ? `${shape.slice(0, SHAPE_CHARS)}…` : shape}`,
     ...(error ? [errorLine(value, json, error)] : []),
   ].join("\n");
 }
 
-/** The model's text when an answer could not be filed: none of it, the Workspace's words why. */
-export const unfiledSummary = (tool: string, text: string, folder: string, why: string): string =>
-  `${tool} answered ${Buffer.byteLength(text, "utf8").toLocaleString("en-US")} bytes, which could not be filed in ${folder}/ (${why}). The agent's setting files this tool's answers, so none of it is shown here.`;
+/** The model's text when an answer could not be filed: none of it, the Workspace's words why. `of` as filedSummary's. */
+export const unfiledSummary = (tool: string, text: string, folder: string, why: string, of?: number): string => {
+  const what = of === undefined
+    ? `${Buffer.byteLength(text, "utf8").toLocaleString("en-US")} bytes, which`
+    : `${of.toLocaleString("en-US")} characters, and only its first part was read: those ${text.length.toLocaleString("en-US")} characters`;
+  return `${tool} answered ${what} could not be filed in ${folder}/ (${why}). The agent's setting files this tool's answers, so none of it is shown here.`;
+};

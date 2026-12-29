@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { permissionFrom, SETTINGS_UNREAD, toolEffect } from "../dist/tool-gate.js";
 import { raw } from "./store-target.mjs";
-import { agent, call, clientOwnerSession, follow, serve as serveOf, whenFree, withEnv } from "./support.mjs";
+import { agent, asOwner, call, clientOwnerSession, follow, serve as serveOf, whenFree, withEnv } from "./support.mjs";
 
 const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 const TOKEN = `not-a-secret-${"mcp-allow-reads-0123"}`;
@@ -266,6 +266,7 @@ test("a save that only turns Allow reads on counts as a change and wakes a run w
     agents: { revision: async () => ({ body: {} }) },
     mcp: { pin: async () => ({ body: pin }) },
     readJournal: (id) => journals[id],
+    settings: { get: async () => ({ "mcp:fake/*": { allow_reads: { by: "owner", value: true } } }) },
   };
   assert.deepEqual(await wakeAnsweredBySetting(store, { settings: READS, problems: [] }, {}), ["r-read"]);
   assert.deepEqual(woken, ["r-read"]);
@@ -282,8 +283,8 @@ test("pi: a read parked under ask runs with no one's answer once Allow reads is 
   const write = await started(api, "parked-write", ["mcp:fake/note"], 'Call mcp__fake__note with {"text":"hi"}');
   const writeAsk = await parked(api, write);
   assert.equal(calls(fake).length, 0, "nothing sent while they wait");
-  // No one answers: the save alone wakes the read's run, whose claim finds its ask lifted by Allow reads.
-  assert.equal((await api("PUT", "/settings/tools", READS)).status, 200);
+  // No one answers: the owner's save alone wakes the read's run, whose claim finds its ask lifted by Allow reads.
+  assert.equal((await asOwner(server)("PUT", "/settings/tools", READS)).status, 200);
   const { last, rows } = await follow(api, read, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed");
   assert.match(await answerOf(api, read), /5/);

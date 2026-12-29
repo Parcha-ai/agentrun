@@ -221,28 +221,28 @@ async function agentMissing(t, { agent, message, name = "claude", harness = "cla
 }
 const WAY_OUT = "`agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID.";
 
-test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the server's words, then the way out", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   for (const [name, harness] of [["claude", "claude-agent"], ["codex", "codex"], ["grok", "grok"], ["muse", "muse"], ["pi", "pi"]]) {
     const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "Nothing is at this path.", name, harness });
     assert.equal(code, 1, err);
-    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. not_found: Nothing is at this path. ${WAY_OUT}\n`);
+    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
   }
 });
 
-test("an agent that isn't there, on a server whose 404 names it already: the id stands there twice at most", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names it already: the id stands there once, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "no agent wrong-id" });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. not_found: no agent wrong-id. ${WAY_OUT}\n`);
-  assert.ok(err.split("wrong-id").length - 1 <= 2, err);
+  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
+  assert.equal(err.split("wrong-id").length - 1, 1, err);
 });
 
-test("the default agent isn't there: its own next step is the one way out, after the server's words", { timeout: 30_000 }, async (t) => {
+test("the default agent isn't there: its own next step is the one way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { noAgentHint } = await import("../lib/pane.mjs");
   const missing = noAgentHint("claude", "AGENTRUN_CLAUDE_AGENT");
   const { code, err } = await agentMissing(t, { agent: "claude", message: "Nothing is at this path.", missing });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. not_found: Nothing is at this path. ${missing}\n`);
-  assert.doesNotMatch(err, /agents list/);
+  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. ${missing}\n`);
+  assert.doesNotMatch(err, /agents list|not_found:/);
 });
 
 test("the way out names the server the command named: --base-url and --data both, as a shell reads them", { timeout: 30_000 }, async (t) => {
@@ -662,4 +662,60 @@ test("--continue opens the run last open in this folder, on this server; with no
   mkdirSync(shut);
   chmodSync(shut, 0o500);
   assert.equal((await opened({ ...env, XDG_CACHE_HOME: shut }, one.base, [])).code, 0);
+});
+
+test("a run started with --task that failed before its terminal opened does not overwrite --continue; one that completed does", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-continue-ended");
+  const states = { "run-a": { status: "working", up: true }, "run-b": { status: "failed", up: false }, "run-c": { status: "completed", up: false } };
+  const attached = [];
+  const server = createServer((req, res) => {
+    const id = req.url?.match(/^\/v2\/runs\/([^/]+)$/)?.[1];
+    const one = id && states[id];
+    if (req.method === "GET" && one) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: id, status: one.status, ...(one.up ? {} : { ended_at: "2026-12-01T09:00:00.000Z" }) }));
+    res.writeHead(404).end();
+  });
+  server.on("upgrade", (req, socket) => {
+    const id = req.url?.match(/^\/v2\/runs\/([^/]+)\/attach\/claude$/)?.[1];
+    if (id) attached.push(id);
+    const up = id && states[id]?.up;
+    socket.end(up ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+
+  const run = async (args, startedId) => {
+    let over;
+    const command = {
+      command: ["open"], pathParams: [], help: [], summary: "", route: "",
+      options: { run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" } },
+      run: async ({ values, env, io, cli }) => {
+        const target = cli.targetOf(values, env);
+        const { sent } = await joinRun({ cli, target, io, env, name: "claude", values });
+        const runId = values.run ?? startedId;
+        await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path: `/v2/runs/${runId}/attach/claude`, name: "claude", label: "Claude Code session", flags: targetFlags(values), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
+        return 0;
+      },
+    };
+    const stderr = new PassThrough();
+    const code = await runLocal(command, ["open", "--base-url", base, ...args], { ...env, AGENTRUN_API_KEY: TOKEN }, { stdin: new PassThrough(), stdout: { write: () => true }, stderr });
+    return { code, over };
+  };
+
+  // Run A opened -> remembered for --continue.
+  assert.equal((await run(["--run", "run-a"])).code, 0);
+  // Run B started with --task failed before its terminal opened -> must NOT overwrite run-a.
+  const failed = await run(["--task", "Fix it"], "run-b");
+  assert.deepEqual([failed.code, failed.over], [0, "failed"]);
+  attached.length = 0;
+  assert.equal((await run(["--continue"])).code, 0);
+  assert.equal(attached[0], "run-a", "--continue still opens run A after run B failed");
+
+  // Run C started with --task completed before its terminal opened -> remembered for --continue.
+  const done = await run(["--task", "Fix it"], "run-c");
+  assert.deepEqual([done.code, done.over], [0, "completed"]);
+  states["run-c"].up = true;
+  attached.length = 0;
+  assert.equal((await run(["--continue"])).code, 0);
+  assert.equal(attached[0], "run-c", "--continue opens run C after run C completed");
 });

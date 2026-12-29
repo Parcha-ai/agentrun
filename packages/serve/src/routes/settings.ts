@@ -6,6 +6,7 @@ import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine,
 import type { McpServersOverStore } from "../mcp-servers-store.js";
 import { ollamaForget, ollamaModels } from "../ollama-provider.js";
 import type { secretGrantsRoute } from "../onepassword/grants.js";
+import { byOwnerSession } from "../page.js";
 import { logLine } from "../print.js";
 import { settingsIssues, type ToolSettingsMap, type ToolSettingsRead, withDefaults } from "../tool-plane.js";
 import type { ToolSettingsOverStore } from "../tool-settings-store.js";
@@ -135,7 +136,8 @@ export function savedSettingsRoutes({
     const issues = settingsIssues(body);
     if (issues.length) throw invalid(issues);
     const before = settings.get();
-    await settings.put(body as ToolSettingsMap);
+    // The owner's word only in their own signed-in session: a token, whoever holds it, is a program.
+    await settings.put(body as ToolSettingsMap, byOwnerSession(req) ? "owner" : "program");
     // A setting changes what the web tools resolve to, never env or what a harness offers: capabilities again.
     recompose();
     // A run parked on a call whose tool reads allow now, on its pinned revision: woken, so its next claim's gate answers

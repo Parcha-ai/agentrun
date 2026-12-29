@@ -64,7 +64,9 @@ body.over #stage { opacity: 0.35; }
 
 const js = `"use strict";
 (function () {
+  // Kept in memory alone, for the page to load itself anew after a lost connection (comeBack).
   var params = new URLSearchParams(location.hash.slice(1));
+  var link = new URLSearchParams(params);
   var token = params.get("t");
   // Framed by a page with its own Take over and Hand back (the console's Screen tab says hands=page): no second button
   // here, nor a second line of who drives; a phone's bar keeps its back, home and recents, a desktop's bar goes.
@@ -149,6 +151,7 @@ const js = `"use strict";
   var ws = new WebSocket(proto + location.host + location.pathname.replace(/\\/$/, "") + "/ws");
   ws.binaryType = "arraybuffer";
   var ready = false;
+  var readyAt = 0;
   var closed = false;
   say("Connecting to the computer.");
   ws.onopen = function () { ws.send(JSON.stringify({ type: "hello", token: token })); token = null; };
@@ -208,7 +211,7 @@ const js = `"use strict";
     var m;
     try { m = JSON.parse(event.data); } catch (e) { return; }
     if (m.type === "ready") {
-      ready = true; kind = m.kind; input = m.input; holding = m.held === true;
+      ready = true; readyAt = Date.now(); kind = m.kind; input = m.input; holding = m.held === true;
       $("phone").hidden = kind !== "phone";
       document.body.dataset.kind = kind;
       // Focus comes in only for a person who holds the computer: the page that frames the viewer keeps its own otherwise.
@@ -229,7 +232,47 @@ const js = `"use strict";
     else if (m.type === "ended" && m.reason === "parked") { fatal = true; ready = false; holding = false; handsEl.disabled = true; parked(m); }
     else if (m.type === "ended") { fatal = true; ready = false; holding = false; handsEl.disabled = true; say(ENDED[m.reason] || "This computer has ended.", true); }
   };
-  ws.onclose = function () { closed = true; ready = false; holding = false; handsEl.disabled = true; setDrive(""); if (!fatal) say("Disconnected. Open the live view again.", true); };
+  var DISCONNECTED = "Disconnected. Open the live view again.";
+  // The connection was lost with the session still going: the server behind this page was replaced, or the network dropped.
+  // Once this page is served again it loads itself anew with the same link, so nothing of the old connection is kept and
+  // no input is sent twice. A page that is gone (404) or no longer this person's (401, 403) is not waited for.
+  // The server can serve this page before it reaches the run again, so a page that came back and does not get through goes
+  // on trying. The time all of it ends is carried from load to load in the fragment (until), and only a connection that
+  // held for STEADY_MS starts it over: no page loads itself forever.
+  var RETURN_MS = 120000;
+  var STEADY_MS = 30000;
+  var carried = params.has("until") ? Math.min(Number(params.get("until")) || 0, Date.now() + RETURN_MS) : null;
+  function comeBack(until) {
+    var wait = carried === null ? 500 : 2000;
+    var here = location.pathname + location.search;
+    say("Connection lost. Reconnecting...", true);
+    function ask() {
+      fetch(here, { cache: "no-store", signal: AbortSignal.timeout(10000) }).then(function (r) { return r.redirected ? 401 : r.status; }, function () { return 0; }).then(function (status) {
+        if (status === 200) { link.set("until", String(until)); history.replaceState(null, "", here + "#" + link); location.reload(); return; }
+        if (status === 401 || status === 403 || status === 404 || Date.now() > until) { say(DISCONNECTED, true); return; }
+        wait = Math.min(wait * 2, 5000);
+        setTimeout(ask, wait);
+      });
+    }
+    setTimeout(ask, wait);
+  }
+  ws.onclose = function () {
+    var steady = ready && Date.now() - readyAt >= STEADY_MS;
+    var until = steady || (ready && carried === null) ? Date.now() + RETURN_MS : carried;
+    closed = true; ready = false; holding = false; handsEl.disabled = true; setDrive("");
+    if (fatal) return;
+    // The first load of a link that never got through is not tried again.
+    if (until !== null && Date.now() <= until) comeBack(until); else say(DISCONNECTED, true);
+  };
+  // A page that came back and hears nothing, its socket neither ready nor closed, stops at the same time; one loaded as
+  // that time ran out still gets LAST_TRY_MS.
+  var LAST_TRY_MS = 10000;
+  if (carried !== null) setTimeout(function () {
+    if (ready || closed || fatal) return;
+    fatal = closed = true;
+    say(DISCONNECTED, true);
+    ws.close();
+  }, Math.max(carried - Date.now(), LAST_TRY_MS));
 
   // Input, in the screen's real pixels: from the canvas's box and the latest frame's w and h.
   function point(e) {

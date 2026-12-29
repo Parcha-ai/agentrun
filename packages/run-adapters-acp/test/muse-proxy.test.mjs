@@ -344,7 +344,8 @@ test("only a step's own failures count: a summary's or a side call's neither sta
   for (const request of [summary(), writtenOut(), recorded('judge')]) await post(request);
   for (const answer of [refusedAs(400, ...SPENT), refusedAs(422, ...SPENT), refusedAs(429, ...SPENT), refusedAs(401, 'no such key', 'auth'), refusedAs(400, 'wrong', 'invalid_request_error'), refusedAs(422, 'wrong', 'invalid_request_error')]) {
     plan = answer;
-    assert.equal((await post(stepSaying('A'))).status, answer.refused.status);
+    // A spent budget at 429, which a client reads as a rate limit, is answered at the status Muse never asks again on.
+    assert.equal((await post(stepSaying('A'))).status, answer.refused.status === 429 ? 402 : answer.refused.status);
   }
   await later(350);
   plan = DOWN;

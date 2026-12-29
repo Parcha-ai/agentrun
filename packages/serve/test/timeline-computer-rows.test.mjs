@@ -29,5 +29,5 @@ test("a computer that was kept or replaced one before it is not merely ready", (
   assert.equal(computerReadyTells(said), "computer_ready");
   assert.equal(computerReadyTells({ ...said, kept: true }), "computer_kept");
   assert.equal(computerReadyTells({ ...said, replaced: { kind: "sandbox" } }), "computer_replaced");
-  assert.equal(computerReadyTells({ ...said, replaced: { kind: "sandbox", folderKept: true } }), "computer_replaced_folder_kept");
+  assert.equal(computerReadyTells({ ...said, replaced: { kind: "sandbox", folder: "archil" } }), "computer_replaced_folder_kept");
 });

@@ -34,7 +34,8 @@
 // engine (a local provider), or a machine that dials this server, whose socket is in that runner's attach hub. Its row
 // names the runner and its process (`runner`, `incarnation`: the presence incarnation, runner/presence.ts), and while
 // that runner is there under that incarnation and the keep lasts, the claim rule gives the run to that runner alone
-// (store KEPT_PREFIX: no other runner's poll picks it, nothing is claimed and given back). A stop or cancel is exempt:
+// (store KEPT_PREFIX: no other runner's poll picks it, nothing is claimed and given back), parked, or opened again by a
+// message until its first claim. A stop or cancel is exempt:
 // any runner claims the run at once and ends it with no loop, never taking the row (runner.ts claimMore). The run is
 // final then, so its machine has no user: the run's end (run-end-computers.ts) or any janitor's provider sweep deletes it
 // wherever its provider lists it, and the row's runner ends the row at its time or its janitor's pass, reading the
@@ -160,10 +161,11 @@ export async function parkedAtCap(settings: Pick<KeptSettings, "get">, runId: st
 }
 
 /** Whether `kept` stays for the run's follow-up although its turn is over: the run parked at its cap on this keep, and a
- *  person then stopped it (a stop is no cancel: a raise continues the run), or its follow-up is queued already. Such a
- *  keep ends at its own time, as any keep does. A read that fails answers false. */
+ *  person then stopped it (a stop is no cancel: a raise continues the run), or its follow-up opened it again already and
+ *  no claim holds it yet (the stop's end may read it so). Such a keep ends at its own time, as any keep does. A read
+ *  that fails answers false. */
 export async function keptForRaise(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
-  if (!run || run.purgedAt != null || run.startedAt !== kept.started || !(run.state === "queued" || (run.state === "stopped" && run.outcome === "stopped"))) return false;
+  if (!run || run.purgedAt != null || run.startedAt !== kept.started || !((run.state === "running" && run.runner === null) || (run.state === "stopped" && run.outcome === "stopped"))) return false;
   return parkedAtCap(settings, runId, kept);
 }
 

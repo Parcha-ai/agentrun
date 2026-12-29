@@ -34,6 +34,9 @@ export const museFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   // every 100 ms); the about 244 MB of its binary's pages it keeps resident are the page cache's, shared by every run
   // on a host. Twice its peak and more, as pi's.
   runMib: 128,
+  // The most UTF-8 bytes of a tool's result handed to Muse 1.5.1: past its own limit it gives its model a preview and the
+  // name of a file no tool here reads, so our own note of the cut would never arrive.
+  resultMaxBytes: 30_000,
   // Muse asks for high effort on every step of its turn, whatever the run's level: no level is passed to it.
   thinking: Object.freeze(["high"] as const),
   // Its model is one of MUSE_MODELS, never the host's default for the other harnesses.

@@ -157,7 +157,8 @@ const START = Date.now();
  *    no table back), and probe "no-gate" for a probe that
  *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "timed out" (the
  *    daemon answers that the probe ran out its timeoutMs), "exit 1", "garbage" (stdout not its report) or "error"
- *    (exec.run answers an error);
+ *    (exec.run answers an error); outside, what the diagnose script reads of the machine's own network: { answered,
+ *    accepted }, of 1.1.1.1:443, 1.1.1.1:80 and 1.1.1.1:53/udp (default neither), or the text it writes instead;
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
  *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
@@ -305,6 +306,8 @@ export function fakeHost({
 			image,
 			state,
 			startingReads,
+			/** Its kernel's boot id: another after each start from its disk. */
+			boot: `boot-${n}`,
 			endsAt: new Date(Date.now() + lifetimeMs),
 			files: new Map(),
 			processes: [],
@@ -835,6 +838,30 @@ export function fakeHost({
 			});
 			return proc;
 		}
+		if (kind === "diagnose") {
+			// computerd probe --diagnose as root, in the machine's own network: every target refused, but those box.outside
+			// names under answered or accepted; a string is what it writes in its report's place.
+			queueMicrotask(() => {
+				if (m.files.get(script.args[1])?.toString() === m.boot) return proc.out.push("read closed in this boot\n"), proc.exit(0);
+				if (m.daemon === undefined) return proc.exit(6, `the daemon at ${script.args[0]} is not root's alone: ${script.args[0]} is missing, owner none\n`);
+				const { outside = {} } = m.box;
+				if (typeof outside === "string") return proc.out.push(outside), proc.exit(0);
+				const { answered = [], accepted = [] } = outside;
+				const outcome = (at) => (answered.includes(at) ? "answered" : accepted.includes(at) ? "accepted" : "refused");
+				const results = [["1.1.1.1", 443, "tcp"], ["1.1.1.1", 80, "tcp"], ["1.1.1.1", 53, "udp"]].map(([target, port, proto]) => ({ target, port, proto, outcome: outcome(`${target}:${port}${proto === "udp" ? "/udp" : ""}`), bytes: 0, detail: "" }));
+				const verdict = answered.length > 0 ? "egress" : accepted.length > 0 ? "accepted-only" : "none";
+				proc.out.push(`${JSON.stringify({ uid: 0, gid: 0, kernel: m.box.kernel, verdict, results })}\n`);
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "closed") {
+			queueMicrotask(() => {
+				m.files.set(script.args[0], Buffer.from(m.boot));
+				proc.exit(0);
+			});
+			return proc;
+		}
 		if (kind === "log") {
 			queueMicrotask(() => {
 				proc.out.push(m.initLog ?? "");
@@ -856,7 +883,12 @@ export function fakeHost({
 			});
 			return proc;
 		}
-		if (kind === "stdio") {
+		// running-stdio: the bridge where a computerd runs; where none does, it ends and runs nothing of the disk's.
+		if (kind === "running-stdio" && m.init === undefined) {
+			queueMicrotask(() => proc.exit(7, "no computerd runs\n"));
+			return proc;
+		}
+		if (kind === "stdio" || kind === "running-stdio") {
 			bridgeOn(m, proc);
 			return proc;
 		}

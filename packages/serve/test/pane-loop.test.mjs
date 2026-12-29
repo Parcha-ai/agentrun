@@ -576,7 +576,7 @@ async function guardedRefusal(t, spentUsd, launched = {}) {
       return store;
     },
   });
-  const refusal = () => logged.find(line => line.includes("model proxy") && line.includes("refused"));
+  const refusal = () => logged.find(line => line.includes("model proxy") && line.includes("spend_cap_reached"));
   await until(refusal, "the pane's model request refused");
   return { line: refusal(), sent: requests.length };
 }

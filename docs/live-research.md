@@ -1,6 +1,6 @@
 # Use real decisions and agents
 
-Continue from the [research demo](examples.md#research-demo). This is the same research workflow, with a runner that can switch from scripted responses to your configured models.
+After [installing pnpm and building the checkout](examples.md#run-the-support-example), continue from the [research demo](examples.md#research-demo). This is the same research workflow, with a runner that can switch from scripted responses to your configured models.
 
 Should our team move its docs from a wiki into the code repository? Search reads a bundled fictional corpus about reviews, editing and search. Jev selects evidence for each subquestion; agent steps turn that evidence into findings and a report.
 
@@ -30,7 +30,7 @@ The evaluator uses the actual `screen-evidence` step, including its rubric and t
 Create a JSON array of cases from your own task. Each case has `id`, `question`, `text`, `keep` as a boolean, and `reason`. Choose the expected labels before running the evaluation, then pass the file with `--cases`:
 
 ```sh
-pnpm run eval:research --live --cases my-cases.json --out evidence-live.json
+pnpm run eval:research --live --cases my-cases.json --out my-evidence-live.json
 ```
 
 Labels and reasons stay out of model inputs. The report hashes the normalized case data so results can be traced to the evaluated dataset. Custom datasets require `--live`; scripted answers cover only the original six cases.
@@ -55,9 +55,9 @@ Both adapters must honor `signal`. Importing the module executes its code. Hosts
 
 These six fictional cases are a starting point, not a quality benchmark. Add independently labeled cases from your task before choosing a threshold. Citation checks verify that source IDs and text match the corpus; they do not establish that every generated claim is supported or evaluate the planner and writer. No live quality measurements are bundled.
 
-For an offline baseline, omit `--live`. The output is labeled `scripted`: it tests execution and evaluation wiring, not model quality. Scripted responses do not adapt to prompt edits.
+For an offline baseline, run `pnpm run eval:research` or `pnpm run demo:research` without `--live`, `--cases` or `--config`. The output is labeled `scripted`: it tests execution and evaluation wiring, not model quality. Scripted responses do not adapt to prompt edits.
 
-The npm commands print summaries. Run the underlying `.mjs` scripts directly for JSON; `--out` always saves full JSON with private file permissions. Reports appear only after a complete write. Raw SDK responses, provider errors and credentials are omitted; custom adapter logging remains the host's responsibility.
+The pnpm commands print summaries. Run the underlying `.mjs` scripts directly for JSON; `--out` always saves full JSON with private file permissions. Reports appear only after a complete write. Raw SDK responses, provider errors and credentials are omitted; custom adapter logging remains the host's responsibility.
 
 | Exit | Meaning |
 | --- | --- |

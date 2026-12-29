@@ -56,7 +56,7 @@ for (const [scenario, expected] of cases) {
       },
       async release(claim, options) {
         trace.push(`release:${options.cut ?? "none"}`);
-        await raw.release(claim, options);
+        return raw.release(claim, options);
       },
     };
     const row = (id, kind) => ({ id, kind, takenAt: null });

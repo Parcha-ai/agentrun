@@ -720,8 +720,10 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 /**
  * Every process of the tool user ended, as root through the provider's own exec: [uid]. computerd's init runs as that user
  * and goes with the rest, so nothing here tells one program from another, and the computer answers no connection after
- * it: only for a computer about to be deleted. A program can start another meanwhile, so it looks again until none is
- * left: exit 0. Some left after 50 looks (about 5 s) exits 4, and a look that does not even find root's own shell exits 3.
+ * it: only for a computer about to be deleted. One kill goes to all of them at once, sent as that user (kill -1), and
+ * the kernel gives it to one being started too. It is sent again until a look finds none left: exit 0. Some left after 50
+ * looks (about 5 s) exits 4, a look that does not even find root's own shell exits 3, and a kill that could not be sent as
+ * that user (setpriv, util-linux: the box image has it) exits 5.
  */
 export const END_PROGRAMS = [
 	"# agentrun-computer: end-programs",
@@ -732,11 +734,13 @@ export const END_PROGRAMS = [
 	'[ -n "$(left 0)" ] || { echo "cannot read the process list" >&2; exit 3; }',
 	"looks=0",
 	"while :; do",
+	// It goes out only from a process that reads itself as that user, never root. The shell that sends it is spared, so it
+	// can say that it was sent; with none left, kill itself fails.
+	`	[ "$(setpriv --reuid="$1" --regid="$1" --clear-groups -- sh -c '[ "$(id -u)" = "$0" ] && [ "$0" -gt 0 ] || exit; kill -KILL -1 2>/dev/null; echo sent' "$1" 2>/dev/null)" = sent ] || { echo "cannot end the programs of uid $1 as that user" >&2; exit 5; }`,
 	'	pids=$(left "$1")',
 	'	[ -n "$pids" ] || exit 0',
 	"	looks=$((looks + 1))",
 	'	[ "$looks" -le 50 ] || { echo "still running:" $pids >&2; exit 4; }',
-	"	kill -KILL $pids 2>/dev/null || :",
 	"	sleep 0.1",
 	"done",
 ].join("\n");

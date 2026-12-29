@@ -28,7 +28,7 @@ type Release = {
   backoffUntil: number | null;
 };
 
-type Reopen = { kind: "reopen"; runId: string; endedAt?: number; epoch?: number };
+type Reopen = { kind: "reopen"; runId: string; endedAt?: number; epoch?: number; failedAt?: number };
 
 type FailUnclaimed = { kind: "failUnclaimed"; id: string; summary: string; at: number };
 /** A pane never claimed, asked to stop or cancel, ended as a pane's stop ends it (pane-loop.ts paneEnd): for good. */
@@ -59,12 +59,12 @@ export function transitionRunIn(tx: Tx, change: Reopen): Promise<number>;
 export function transitionRunIn(tx: Tx, change: FailUnclaimed | StopUnclaimed): Promise<boolean>;
 export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Reopen | FailUnclaimed | StopUnclaimed): Promise<ClaimedRow[] | void | number | boolean> {
   if (change.kind === "reopen") {
-    const { runId, endedAt, epoch } = change;
+    const { runId, endedAt, epoch, failedAt } = change;
     // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
     // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
     const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
-    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
+    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, failedAt)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;

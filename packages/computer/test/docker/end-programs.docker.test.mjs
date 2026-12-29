@@ -1,7 +1,8 @@
 // END_PROGRAMS on real processes: a root container standing in for a sandbox, computerd's init started in it as a
 // provider starts it (childCommands, as 2510:2510 in a network of its own), and the script run as root through docker
 // exec, the stand-in's own exec. Every program is ended, one that left its session, its group and its parent too, and one
-// that starts others as fast as it can, and root's own go on. AGENTRUN_COMPUTER_LIVE_DOCKER=1 only;
+// that starts another and ends, again and again, and root's own go on. The process list is read late there, so no look
+// shows that one and only the kill reaches it; with BusyBox's setpriv, which cannot become a user, the script says so and is never "none left". AGENTRUN_COMPUTER_LIVE_DOCKER=1 only;
 // needs `npm run build` and `npm run build:daemon`, and debian:bookworm-slim (dash, mawk) and alpine:3.20 (BusyBox)
 // pulled. Each container is named computer-ends-<hex> and removed by that name.
 import assert from "node:assert/strict";
@@ -56,7 +57,8 @@ describe("the tool user's programs ended as root", { skip: LIVE ? false : "set A
 		docker("exec", name, "sh", "-c", `for d in /proc/[0-9]*; do awk '$1 == "State:" { s = $2 } $1 == "Uid:" { exit !($2 == 2510 && s != "Z") }' "$d/status" 2>/dev/null && echo "\${d#/proc/} $(tr '\\0' ' ' < "$d/cmdline" 2>/dev/null)"; done; :`).trim().split("\n").filter(Boolean);
 
 	for (const image of ["debian:bookworm-slim", "alpine:3.20"]) {
-		it(`${image}: a program that writes a line every 0.1 s writes none after it, nor does one that left its session or starts others`, async (t) => {
+		const becomes = image.startsWith("debian");
+		it(`${image}: ${becomes ? "a program that writes a line every 0.1 s writes none after it, nor does one that left its session or starts others" : "where no kill can be sent as the user, it says so"}`, async (t) => {
 			const name = `computer-ends-${randomBytes(6).toString("hex")}`;
 			names.push(name);
 			const { file } = await daemonUpload();
@@ -88,15 +90,30 @@ describe("the tool user's programs ended as root", { skip: LIVE ? false : "set A
 			assert.equal(blind.ok, false);
 			assert.match(blind.error.message, /exit 3.*cannot read the process list/s);
 
+			if (!becomes) {
+				const unsent = await endPrograms(rootOf(name), { timeoutMs: 20_000 });
+				assert.equal(unsent.ok, false);
+				assert.match(unsent.error.message, /exit 5.*cannot end the programs of uid 2510 as that user/s);
+				client.close();
+				return;
+			}
+			// The look's cat reads each entry 0.2 s after they were listed: the one that starts others is gone by then.
+			const cat = docker("exec", name, "sh", "-c", "command -v cat").trim();
+			docker("exec", name, "sh", "-c", `mv ${cat} /tmp/cat-aside && printf '#!/bin/sh\nsleep 0.2\nexec /tmp/cat-aside "$@"\n' > ${cat} && chmod 0755 ${cat}`);
+			// Root's and another user's, which the kill never reaches.
+			for (const [user, seconds] of [["0:0", "7001"], ["2511:2511", "7002"]]) docker("exec", "--detach", "--user", user, name, "sleep", seconds);
+			const others = () => docker("exec", name, "sh", "-c", "for c in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < $c 2>/dev/null; echo; done | grep -E '^sleep (600|7001|7002) $' | sort").trim().split("\n");
+			assert.deepEqual(others(), ["sleep 600 ", "sleep 7001 ", "sleep 7002"]);
 			const at = Date.now();
 			const ended = await endPrograms(rootOf(name), { timeoutMs: 20_000 });
 			assert.deepEqual(ended, { ok: true, value: undefined });
 			const took = Date.now() - at;
+			docker("exec", name, "mv", "/tmp/cat-aside", cat);
 			const once = lines();
 			await sleep(1_000);
 			assert.deepEqual(lines(), once, "not one line more");
 			assert.deepEqual(theirs(name), [], "no process of the user is left");
-			assert.equal(docker("inspect", "--format", "{{.State.Running}}", name).trim(), "true", "root's own goes on");
+			assert.deepEqual(others(), ["sleep 600 ", "sleep 7001 ", "sleep 7002"], "root's own and another user's go on");
 			t.diagnostic(`ended in ${took} ms`);
 			client.close();
 		});

@@ -16,6 +16,7 @@ const { KeptAnswers, keptBudget } = await import("../dist/kept-answers.js");
 const { ServerSecrets } = await import("../dist/server-secrets.js");
 const { forgetServed } = await import("../dist/store-view.js");
 const { CLOCK_SLACK_MS } = await import("../dist/token-made.js");
+const { DECISION_COUNT_DOC } = await import("../dist/workflow/decisions.js");
 
 const READS = ["", "/timeline", "/timeline?calls=whole", "/usage", "/trace"];
 // The trace shows no text of a call, so a value in one is looked for in the others.
@@ -210,22 +211,29 @@ test("a trace whose decision receipts could not be read is answered, and not kep
   const { api, store } = await served(t, { runner: false });
   const id = await seedRun(store, "run-kept");
   const path = `/runs/${id}/trace`;
-  const { journals } = await workOf(store, () => get(api, path));
-  forgetServed(handle, id);
   const proto = Object.getPrototypeOf(store);
   const { readJournal } = proto;
-  let reads = 0;
-  // The receipts are the last thing a trace reads.
+  let failed = 0;
+  // Known by what it asks for: a trace's reads overlap, so none of them has a number of its own.
   proto.readJournal = function (...args) {
-    if (args[0] === id && ++reads === journals) throw new Error("the store went away");
-    return readJournal.apply(this, args);
+    const reads = readJournal.apply(this, args);
+    if (args[0] !== id) return reads;
+    const { findDocument } = reads;
+    reads.findDocument = async function (address, ...rest) {
+      if (address.kind === DECISION_COUNT_DOC) {
+        failed++;
+        throw new Error("the store went away");
+      }
+      return findDocument.call(this, address, ...rest);
+    };
+    return reads;
   };
   try {
     await get(api, path);
   } finally {
     proto.readJournal = readJournal;
   }
-  assert.equal(reads, journals, `${reads} of ${journals} reads`);
+  assert.ok(failed > 0, "the receipts were asked for");
   assert.ok((await workOf(store, () => get(api, path))).journals > 0, "built again");
   assert.deepEqual(await workOf(store, () => get(api, path)), NOTHING, "and kept once whole");
 });

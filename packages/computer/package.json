@@ -156,6 +156,7 @@
   },
   "files": [
     "dist",
+    "!dist/conformance/archil-live",
     "box",
     "media",
     "documents",
@@ -197,7 +198,8 @@
     "test:e2b": "node --test --test-timeout=1800000 test/e2b/*.test.mjs",
     "test:boxd": "node --test --test-timeout=1800000 test/boxd/*.test.mjs",
     "test:groundbox": "node --test --test-timeout=1800000 test/groundbox/*.test.mjs",
-    "conformance": "node dist/conformance/cli.js"
+    "conformance": "node dist/conformance/cli.js",
+    "live:archil": "node dist/conformance/archil-live/cli.js"
   },
   "repository": {
     "type": "git",

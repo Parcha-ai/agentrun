@@ -504,7 +504,7 @@ function keyLineStart(text: string, from: number): number {
  *  escaped) and what stands before that run (`lead`). What ends a string literal's line (`\n" +`) is passed over. */
 function keyLineBack(text: string, end: number): { at: number; from: number; to: number; count: number; lead: string } {
   let to = end;
-  while (to > 0 && end - to < 16 && " \t\"'`,+".includes(text[to - 1]!) && !(text[to - 1] === "+" && KEY_BASE64(text.charCodeAt(to - 2)))) to--;
+  while (to > 0 && end - to < 16 && " \t\"'`,+".includes(text[to - 1]!) && !(text[to - 1] === "+" && (text[to - 2] === "/" || KEY_BASE64(text.charCodeAt(to - 2))))) to--;
   if (to < end) to = breakStart(text, to);
   let from = to;
   let count = 0;

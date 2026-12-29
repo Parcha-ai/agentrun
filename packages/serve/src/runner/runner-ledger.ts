@@ -26,7 +26,7 @@ import { turnRate, UsageCutUnavailable, type Meter, type Rate } from "../turn-ra
 import { batchMembers, isFalBooking, receiptBarrier, receiptsChanged, FalCostLost } from "./paid-receipts.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { evidenceOf, limitsOf, priceParts, type AmendCharge, type ReceiptLimits, type ReportedPrice } from "@parcha/agentrun-kernel";
 import { runnerLine } from "../line-out.js";
 import { logLine } from "../print.js";
 import { learningCeilingOf } from "../learning-work.js";
@@ -82,13 +82,16 @@ type Redirect = { intended: string; observed: string; usd: number };
 type Mismatch = Redirect & { report?: string; refused?: true };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
- *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
-type Pending = { fal?: true; fixedRating?: true; by?: string; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
+ *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`) and
+ *  its provider's own figure where that counts at less (`billedUsd`, ReportedPrice). */
+type Pending = { fal?: true; fixedRating?: true; by?: string; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number; billedUsd?: number } & ReceiptLimits;
 type Open = { readonly meteredMcp?: true; readonly fal?: true; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+/** A committed report as the run's own ledger is told it: its counted figure, with its provider's own where they differ. */
+const told = (usd: number, billedUsd: number | undefined): ReportedPrice => (billedUsd === undefined ? usd : { usd, billedUsd });
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { fal?: true; turnId: string; micros: number; by?: string; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
+type Charges = Record<string, { fal?: true; /** Finished with no price stated: its $0 is the whole reservation. */ unstated?: true; turnId: string; micros: number; by?: string; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
 type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
@@ -120,12 +123,13 @@ function hostBooked(at: Row): ReadonlySet<string> {
   return ids;
 }
 
-/** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
+/** Only durable charges from this turn can cover unknowns: a positive one, or one that finished with no price stated
+ *  ($0). Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const result = new Map<string, number>();
   for (const [id, charge] of Object.entries(row?.charges ?? {})) {
-    if (charge.turnId === turnId && Number.isSafeInteger(charge.micros) && charge.micros > 0) result.set(id, charge.micros);
+    if (charge.turnId === turnId && Number.isSafeInteger(charge.micros) && (charge.micros > 0 || charge.unstated)) result.set(id, charge.micros);
   }
   return result;
 }
@@ -761,7 +765,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (step.unpriced && (usd === null || !Number.isFinite(usd) || usd < 0)) return;
     // Provider actuals cannot reconstruct floors or sponsorship. Keep the
     // registered rating until the host supplies an exact correction.
-    const charge = options?.givenBack ? 0
+    const unstated = usd === null && options?.unstated === true;
+    const charge = options?.givenBack || unstated ? 0
       : step.admittedUsd !== undefined ? ratedMicros ?? step.usd
       : usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
       : ratedMicros ?? reservationMicros(usd, step.rate);
@@ -776,8 +781,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const next: Row = { ...at, settled: at.settled + charge, open, ...(booked && { booked }),
       ...(by && { by: { ...at.by, [by]: (at.by?.[by] ?? 0) + charge } }),
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
-      ...(step.ledgerId && at.turn && (charge > 0 || amendable) && {
-        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
+      ...(step.ledgerId && at.turn && (charge > 0 || amendable || unstated) && {
+        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge, ...(unstated && { unstated: true as const }),
           ...(amendable && step.meter && { amendRate: step.rate, ...(by && { by }) }) } },
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
@@ -935,7 +940,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 // One amount per source across its redirects, whatever receipt each names: the first one recorded, as
                 // its own later report commits and usage reads.
                 const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key));
-                const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
+                const amount = known?.usd ?? held.reported ?? priceParts(await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held))).usd;
                 const usable = live && amount !== undefined && Number.isFinite(amount) && amount >= 0 && (held.ceilingUsd === undefined || amount < held.ceilingUsd);
                 redirect = { amount: usable ? amount : undefined };
                 throw new Error("another receipt takes no report of this one");
@@ -956,17 +961,17 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                   writing = persist(next).then(() => { row = next; });
                   await writing;
                 }
-                if (live) return (usd = held.reported);
+                if (live) return told((usd = held.reported), held.billedUsd);
                 return;
               }
               // A source refused on a redirect keeps the amount its record holds, which usage reads: its own report later
               // commits that same figure, never a second price.
               const redirected = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key))?.usd;
-              const amount = redirected ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
+              const { usd: amount, billedUsd } = priceParts(redirected ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held)));
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
-              const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
+              const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount, ...(billedUsd === undefined ? {} : { billedUsd }) } };
               // A sponsored price or a floor cannot be reconstructed from a multiplier.
               const delta = held.fixedRating ? 0 : reservationMicros(amount, held.rate) - held.usd;
               const next = recordDelivery({ ...at, awaiting, settled: at.settled + delta,
@@ -978,7 +983,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (held.fixedRating) log(`event=kept_rating step=${held.step} receipt=${digest(key)}`);
-              if (live) return (usd = amount);
+              if (live) return told((usd = amount), billedUsd);
             }, delivery)).catch((error: unknown) => {
               if (!misdirected && !redirect) throw error;
               return undefined;

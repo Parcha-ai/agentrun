@@ -5,6 +5,8 @@
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
 /** Several servers on one Postgres store (shared-store.ts). */
 export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
+/** The phone calls (phone-calls.ts), read by the CLI's start alone: 1 on; unset, empty or 0 off. */
+export const PHONE_CALLS_ENV = "AGENTRUN_PHONE_CALLS";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
@@ -56,6 +58,33 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
  *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
 export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
 
+/** Which runs the server keeps going whose turn ended with no wake set (going-on.ts), where AGENTRUN_RUN_WAKES is on:
+ *  `wakes`, those that ever set a wake on themselves; `granted`, every run whose agent has the wake tool. Unset: none. */
+export const RUN_GOES_ON_ENV = "AGENTRUN_RUN_GOES_ON";
+/** The models that may read a turn's end, each `provider/model`, by comma: a run on one of them is read by its own, whoever
+ *  serves it, any other by the first. */
+export const GOAL_READERS_ENV = "AGENTRUN_GOAL_READERS";
+const GOAL_READERS = "anthropic/claude-opus-5-6,openai/gpt-6.3-astra";
+export function runGoesOn(env: NodeJS.ProcessEnv): "wakes" | "granted" | undefined {
+  try {
+    return runWakes(env) ? runGoesOnFrom(env) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** AGENTRUN_RUN_GOES_ON as given, refused in words when it is neither: what the CLI checks at start. */
+export function runGoesOnFrom(env: NodeJS.ProcessEnv = process.env): "wakes" | "granted" | undefined {
+  const given = env[RUN_GOES_ON_ENV]?.trim() ?? "";
+  if (given === "wakes" || given === "granted") return given;
+  if (given === "") return undefined;
+  throw new TypeError(`${RUN_GOES_ON_ENV} is wakes or granted, not ${JSON.stringify(env[RUN_GOES_ON_ENV])}`);
+}
+export const goalReaders = (env: NodeJS.ProcessEnv): readonly string[] => (env[GOAL_READERS_ENV]?.trim() || GOAL_READERS).split(",").map((name) => name.trim()).filter(Boolean);
+
+/** A run of an agent that lists agents starts and leads runs of them (team.ts). It needs AGENTRUN_RUN_WAKES, since a lead
+ *  hears of its workers by its wake. */
+export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
+
 /** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
  *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
  *  it does with this off. */
@@ -77,6 +106,7 @@ const SWITCHES = {
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
+  [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [FOLDER_SEARCH_ENV]: ["the files a run's computer wrote on a mounted folder are checked before the server hands them on", "no check"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
@@ -130,6 +160,15 @@ export function webJevOff(env: NodeJS.ProcessEnv): boolean {
 export function runWakes(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether agents lead teams here: AGENTRUN_RUN_TEAMS on, and runs woken (a lead would hear nothing otherwise). */
+export function runTeams(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(RUN_TEAMS_ENV, env) && runWakes(env);
   } catch {
     return false;
   }

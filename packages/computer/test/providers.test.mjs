@@ -466,3 +466,14 @@ test("the check allows a guard only by its name, in its file and its function", 
 	assert.equal(envReads("e2b.ts", 'function ambientProblem() {\n\treturn process.env.E2B_SANDBOX_URL;\n}\n').length, 0);
 	assert.equal(envReads("e2b.ts", 'function ambientProblem() {\n\treturn process.env["E2B_API_KEY"];\n}\n').length, 1);
 });
+
+test("a descriptor's calls, where the server makes a provider's calls, name an https base and each operation by method and path", () => {
+	const phone = index.PROVIDERS.find((one) => one.id === "phone-harness");
+	assert.deepEqual(index.CALL_OPERATIONS.filter((name) => phone.calls.operations[name] === undefined), []);
+	assert.equal(phone.calls.base, "https://api.phone-harness.com");
+	assert.deepEqual(index.PROVIDERS.filter((one) => one.calls !== undefined).map((one) => one.id), ["phone-harness"], "no other provider has them");
+	const bad = (calls) => index.descriptorProblems({ ...phone, load: () => import("../dist/phone-harness.js"), calls });
+	assert.deepEqual(bad(phone.calls), []);
+	assert.ok(bad({ ...phone.calls, base: "http://insecure.example" }).some((problem) => /^calls names/.test(problem)));
+	assert.ok(bad({ ...phone.calls, operations: { ...phone.calls.operations, end: undefined } }).some((problem) => /^calls names/.test(problem)));
+});

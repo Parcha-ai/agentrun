@@ -261,6 +261,14 @@ test("a completed call's result cut to a small model's window: the store keeps i
   assert.deepEqual(settle(nested('e1', 'charge', cutAt(whole, resultMaxChars({ contextWindow: 16_384 })).store, rolled(boundResult(other, { contextWindow: 16_384 }).text))), { kind: 'interrupted' }, 'a cut of another text still disagrees');
 });
 
+test("a command's result cut at its start agrees with the store on its end", () => {
+  const whole = `${'x'.repeat(50_000)} the last line`;
+  const { text, bound } = boundTo(whole, 12_288, { end: true });
+  assert.ok(text.endsWith('the last line') && bound.end);
+  assert.deepEqual(settle(nested('e1', 'bash', { ...done(whole), bound }, rolled(text))), { kind: 'completed', text: whole });
+  assert.deepEqual(settle(nested('e1', 'bash', { ...done(whole), bound }, rolled(`${text.slice(0, -4)}file`))), { kind: 'interrupted' }, 'another end disagrees');
+});
+
 test("a cut nested result agrees with the store on the cut's recorded lengths (the bridge's bound:<callId>), whatever its note's words", () => {
   // The bridge records each cut it hands Codex (its kept and whole lengths): settle compares on those, so the note's
   // wording is free to change, and a cut with no record of it is no proof the two records are one call's.

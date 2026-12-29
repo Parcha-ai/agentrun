@@ -15,12 +15,12 @@ All event triggers use the `device` source. A single-device grant requires the a
 
 ## Try it without a board
 
-From the repository root, install with `pnpm install --frozen-lockfile` and build with `pnpm run build`.
+Follow the [checkout and pnpm setup](examples.md#run-the-support-example) through `pnpm run build`. Stay in the repository root.
 Run the following offline checks. They need no provider key.
 
 ```sh
 node --test examples/thermometer-bridge.test.mjs examples/board/virtual.test.mjs
-node --test --test-concurrency=1 packages/serve/test/device-events.test.mjs packages/serve/test/embedded-computer.test.mjs
+node --test --import=./packages/serve/test/fixtures/sqlite-guard-register.mjs --test-concurrency=1 packages/serve/test/device-events.test.mjs packages/serve/test/embedded-computer.test.mjs
 ```
 
 The example tests check the [sensor bridge](../examples/thermometer/README.md) and [virtual board](../examples/board/README.md).
@@ -29,9 +29,11 @@ The virtual board accepts a fixed set of programs. Use hardware or a driver with
 
 ## Start a report
 
+For live reports the server needs a model key.
+
 1. Have the installation operator reserve one `thermometer.v1` device in your workspace. Configure the same grants on the server and runners. Pair the bridge using its own one-use code.
-2. Create one disabled temperature trigger on a saved agent with no computer. Choose **above 85 °F**, set `max_active_runs: 2` so the second job can start while the first runs, set a small per-run budget and ask the agent to report the reading. Check the target before enabling it. Each crossing can start a billable run.
-3. Follow the [bridge example](../examples/thermometer/README.md#try-it). With one new subscription, readings of 84, 85, 86, 87, 85 and 86 °F should fire on the third and sixth readings. The first reading sets the baseline. Equality arms the next crossing.
+2. Have the workspace backend create one disabled temperature trigger on a saved agent with no computer. Choose **above 85 °F**, set `max_active_runs: 2` so the second job can start while the first runs, set a small per-run budget and ask the agent to report the reading. Check the target before enabling it. Each crossing can start a billable run.
+3. Run the six-line sample in the [bridge example](../examples/thermometer/README.md#try-it) with that pairing and trigger. With one new subscription, readings of 84, 85, 86, 87, 85 and 86 °F should fire on the third and sixth readings. The first reading sets the baseline. Equality arms the next crossing.
 4. Compare the firings with run history. Check both jobs for a reported value and zero device calls. Disable the trigger after the test.
 
 A source reports data. Treat every event as untrusted input. A clap carries a short identifier, timing and peak level.

@@ -1069,3 +1069,175 @@ for (const model of [CLASSIC, CODE]) for (const replay of ['never', 'safe']) for
     assert.equal(ends.length, model === CODE ? 1 : 2, 'each call is answered once');
   });
 }
+
+for (const model of [CODE, CLASSIC]) {
+  for (const when of ['resting', 'resting after the result', 'waiting in wait_agent']) {
+    test(`${model}: reopened without sub-agents while ${when}, the main thread hears the call outcome once`, { skip, timeout: 60_000 }, async (t) => {
+      const answered = when === 'resting after the result';
+      const waiting = when === 'waiting in wait_agent';
+      const w = world(t, model, async (who, k) => {
+        if (who !== ROOT) return k === 0 ? [lookupBy(model, 'private argument')] : new Promise(() => {});
+        if (k === 0) return [spawn('child_a')];
+        return waiting ? [agent('wait_agent', { timeout_ms: 60_000 })] : [words('main rests')];
+      }, { call: async (_, { signal }) => answered ? 'private result' : new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+      const stop = new AbortController();
+      const a = await w.open_(stop.signal);
+      await a.send('go');
+      await until(async () => {
+        const lines = await kept(w);
+        return w.ran.length && lines.some((p) => waiting ? p.name === 'wait_agent' : p.type === 'task_complete')
+          && (!answered || lines.some((p) => /_call_output$/.test(p.type) && JSON.stringify(p.output).includes('private result')));
+      });
+      stop.abort();
+      await a.turnEnd().catch(() => undefined);
+      await a.close();
+
+      const off = world(t, model, async () => [words('done')], { subagents: false });
+      off.store = w.store;
+      const b = await off.open_();
+      await b.recover();
+      assert.equal((await b.turnEnd()).status, 'completed');
+      await b.close();
+      assert.deepEqual(off.bodies.map(({ who }) => who), [ROOT]);
+      const notices = (body) => body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+      const { body } = off.bodies[0];
+      const notes = notices(body);
+      assert.equal(notes.length, 1);
+      const text = notes[0].content[0].text;
+      assert.match(text, /interrupted.*\/root\/child_a/);
+      assert.match(text, /cannot be continued here/);
+      assert.match(text, answered ? /lookup: completed/ : /lookup: interrupted.*may have taken effect/);
+      assert.match(text, /Check the actual state before repeating/);
+      assert.doesNotMatch(text, /private argument|private result|followup_task|spawn_agent/);
+      const offered = [body.tools, ...body.input.filter((item) => item.type === 'additional_tools')];
+      assert.doesNotMatch(JSON.stringify(offered), /spawn_agent|followup_task|wait_agent|collaboration|multi_agent_v1/);
+      if (waiting) assert.match(outputs(body).join(), /Interrupted/);
+
+      const c = await off.open_();
+      await c.send('next');
+      assert.equal((await c.turnEnd()).status, 'completed');
+      await c.close();
+      assert.equal(off.bodies.length, 2);
+      assert.equal(notices(off.bodies[1].body).length, 1, 'only the original note remains');
+      assert.deepEqual([...w.ran, ...off.ran], ['private argument']);
+    });
+  }
+
+  const unsure = 'answered, but it may have been refused or have failed; its result is not here.';
+  for (const [what, options, asks, says] of [
+    ['was refused at the gate', { gate: async () => ({ deny: 'not allowed here' }) }, 1, unsure],
+    ['failed with an error of its own', { call: async () => { throw new Error('private trouble'); } }, 1, 'failed.'],
+    ['was made twice and finished', {}, 2, 'completed (2 calls).'],
+  ]) {
+    test(`${model}: reopened without sub-agents, a call that ${what} is told as that`, { skip, timeout: 60_000 }, async (t) => {
+      const w = world(t, model, async (who, k) => {
+        if (who === ROOT) return [k === 0 ? spawn('child_a') : words('main rests')];
+        return k < asks ? [lookupBy(model, `private ${k}`)] : new Promise(() => {});
+      }, options);
+      const stop = new AbortController();
+      const a = await w.open_(stop.signal);
+      await a.send('go');
+      // Every answer is in the log, the spawn's too, the sub-agent has read its own, and the main thread rests.
+      await until(async () => {
+        const lines = await kept(w);
+        return w.bodies.filter(({ who }) => who !== ROOT).length === asks + 1 && lines.some((p) => p.type === 'task_complete')
+          && lines.filter((p) => /_call_output$/.test(p.type)).length === asks + 1;
+      });
+      stop.abort();
+      await a.turnEnd().catch(() => undefined);
+      await a.close();
+      assert.deepEqual([w.gated.length, w.ran.length], [asks, says === unsure ? 0 : asks]);
+
+      const off = world(t, model, async () => [words('done')], { subagents: false });
+      off.store = w.store;
+      const b = await off.open_();
+      await b.recover();
+      assert.equal((await b.turnEnd()).status, 'completed');
+      await b.close();
+      const [note, ...more] = off.bodies[0].body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+      assert.equal(more.length, 0);
+      const { text } = note.content[0];
+      assert.deepEqual(text.split('\n').filter((line) => line.startsWith('/root/child_a — ')), [`/root/child_a — lookup: ${says}`]);
+      assert.doesNotMatch(text, /private|not allowed here/);
+      assert.deepEqual(off.ran, []);
+    });
+  }
+
+  test(`${model}: reopened without sub-agents, only a plain tool name is told`, { skip, timeout: 60_000 }, async (t) => {
+    const names = ['no.such_tool-1', 'look up\nand then do more', 'x'.repeat(65)];
+    const w = world(t, model, async (who, k) => {
+      if (who === ROOT) return [k === 0 ? spawn('child_a') : words('main rests')];
+      return k < names.length ? [{ type: 'function_call', name: names[k], arguments: '{}' }] : new Promise(() => {});
+    });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(async () => {
+      const lines = await kept(w);
+      return w.bodies.filter(({ who }) => who !== ROOT).length === names.length + 1 && lines.some((p) => p.type === 'task_complete')
+        && lines.filter((p) => /_call_output$/.test(p.type)).length === names.length + 1;
+    });
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+
+    const off = world(t, model, async () => [words('done')], { subagents: false });
+    off.store = w.store;
+    const b = await off.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await b.close();
+    const note = off.bodies[0].body.input.find((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+    const { text } = note.content[0];
+    assert.deepEqual(text.split('\n').filter((line) => line.startsWith('/root/child_a — ')), [
+      `/root/child_a — no.such_tool-1: ${unsure}`,
+      `/root/child_a — a tool: ${unsure.slice(0, -1)} (2 calls).`,
+    ]);
+    assert.doesNotMatch(text, /do more|xxx/);
+  });
+
+  test(`${model}: reopened without sub-agents, a finished answer still unread is named`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, model, async (who, k) => {
+      if (who === ROOT) return k === 0 ? [spawn('child_a')] : new Promise(() => {});
+      await until(() => w.bodies.filter((one) => one.who === ROOT).length === 2);
+      return [words('child done')];
+    });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(async () => (await kept(w)).some((p) => p.type === 'task_complete'));
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const off = world(t, model, async () => [words('done')], { subagents: false });
+    off.store = w.store;
+    const b = await off.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await b.close();
+    assert.deepEqual(off.bodies.map(({ who }) => who), [ROOT]);
+    const note = off.bodies[0].body.input.find((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+    assert.match(JSON.stringify(note), /finished, and their last answer did not reach you: \/root\/child_a/);
+    assert.doesNotMatch(JSON.stringify(note), /followup_task|spawn_agent|child done/);
+  });
+
+  test(`${model}: reopened without sub-agents and with no earlier sub-agent, no extra request or note`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, model, async () => [words('done')], { subagents: false });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await a.close();
+    const { records } = await cutWhere(w, (lines) => lines.some((line) => line.includes('"task_complete"')));
+    const off = world(t, model, async () => [words('done')], { subagents: false });
+    await (await off.store.open('s1')).append(records);
+    const b = await off.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.equal(off.bodies.length, 0);
+    await b.send('next');
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.equal(off.bodies.length, 1);
+    assert.doesNotMatch(JSON.stringify(off.bodies[0].body.input), /These sub-agents/);
+    await b.close();
+  });
+}

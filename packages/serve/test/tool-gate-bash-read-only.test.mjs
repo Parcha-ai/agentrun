@@ -93,7 +93,6 @@ const ALLOWED = [
   "grep -fREADME.md x .",
   "grep -n -e foo -e bar README.md",
   "wc -l README.md packages/serve/index.ts",
-  "grep -- '-x' README.md",
   "grep -rn -- 'a.*' packages",
   "cat -- README.md",
   "grep -e -x README.md",
@@ -378,6 +377,24 @@ test("a refused long option is refused with every prefix GNU getopt takes: sort 
   allows("tail --lines=5 README.md");
   allows("diff --unified README.md README.md");
   allows("git log --oneline -3");
+});
+
+test("past the first -- no word begins with -; git's own path words are refused before and after it", () => {
+  for (const command of ["sort -- -o out f", "cat -- -n", "grep -- '-x' README.md"]) refuses(command, /after -- is not allowed/);
+  refuses("find . -- -delete");
+  for (const command of [
+    "git diff -- ':/'", "git log -p -- ':(top)'", "git grep x -- ':(top)packages'", "git grep foo ':(top)../x'", "git grep x ':(top)'", "git grep x ':/'",
+    "git diff ':!packages'", "git diff -- packages ':!packages/a.ts'", "git diff ':^packages'", "git log -p -- . ':^packages'", "git diff -- ':packages'",
+  ]) refuses(command, /name the path itself/);
+  for (const command of ["git log -- a.txt", "grep -e -foo f", "git show HEAD:a.txt", "git show :a.txt", "git grep -e '--flag' -- packages", "sort -- README.md"]) allows(command);
+});
+
+test("git's <rev>:<path>: the path is held to the path rule, whatever the revision's name", () => {
+  for (const command of [
+    "git show origin/main:.env", "git show origin/main:../x", "git show ':0:.env'", "git show ':0:../x'", "git show 'HEAD^{/m}:../x'", "git show '::.env'",
+    "git show HEAD:.env", "git diff origin/main:a origin/main:.env", "git log -L1,5:.env", "git log -L 1,5:.env",
+  ]) refuses(command);
+  for (const command of ["git show origin/main:a.txt", "git show HEAD:a.txt", "git show :a.txt", "git show :0:a.txt", "git diff origin/main:a HEAD:a", "git log -L1,5:a.txt", "git log -L 1,5:a.txt", "git diff origin/main...HEAD"]) allows(command);
 });
 
 test("git -C: allowed to a directory inside the folder, its later paths read from there; refused anywhere else", () => {
