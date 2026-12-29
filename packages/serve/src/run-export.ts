@@ -557,9 +557,9 @@ export interface ExportReads {
   files(): Promise<{ files: readonly ExportFile[]; truncated: boolean }>;
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
-  /** The run's cut set (run-cut.ts runCutValues). */
   /** Whether a person gave the run what stays with it (device-kinds): where they are. */
   stays(): Promise<boolean>;
+  /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
 

@@ -1,16 +1,21 @@
 // Whether a run holds where a person is: it was given it (device-kinds `stays`), or a run of its team was. A lead hands
-// its workers what it knows and reads what they answer, so what one was given all of them hold.
+// its workers what it knows and reads what they answer, so what one was given all of them hold. Each of them is marked,
+// as the message that gave it goes when its run is deleted, and what the others read of it does not.
 import { holdsWhatStays } from "./device-kinds/index.js";
+import type { Store } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { type Workers, workersOf } from "./team-workers.js";
 
-/** Such a run is not exported, and nothing is learned from it. */
-export async function holdsPlace(store: Workers, runId: string): Promise<boolean> {
+type Places = Workers & Pick<Store, "settings">;
+const markOf = (runId: string) => `run_holds_place:${runId}`;
+
+/** Run `runId`, the leads over it, then every other run under the topmost one. */
+async function* teamOf(store: Workers, runId: string): AsyncGenerator<string> {
   let top = runId;
   const seen = new Set<string>();
   while (!seen.has(top)) {
     seen.add(top);
-    if (holdsWhatStays(await store.commands(top, 0))) return true;
+    yield top;
     top = (await workerOf(store, top, (await store.runs.get(top))?.labels ?? {}))?.lead ?? top;
   }
   const next = [top];
@@ -18,10 +23,30 @@ export async function holdsPlace(store: Workers, runId: string): Promise<boolean
   for (let lead = next.pop(); lead !== undefined; lead = next.pop()) {
     for (const { run } of (await workersOf(store, lead)).values()) {
       if (!run || down.has(run.id)) continue;
-      if (!seen.has(run.id) && holdsWhatStays(await store.commands(run.id, 0))) return true;
+      if (!seen.has(run.id)) yield run.id;
       down.add(run.id);
       next.push(run.id);
     }
   }
+}
+
+/** Such a run is not exported, and nothing is learned from it. */
+export async function holdsPlace(store: Places, runId: string): Promise<boolean> {
+  for await (const id of teamOf(store, runId)) {
+    if ((await store.settings.get(markOf(id))) !== undefined || holdsWhatStays(await store.commands(id, 0))) return true;
+  }
   return false;
 }
+
+/** Marks run `runId` and its whole team: before a place given to it is written. */
+export async function markPlace(store: Places, runId: string): Promise<void> {
+  for await (const id of teamOf(store, runId)) await store.settings.put(markOf(id), true);
+}
+
+/** Before run `runId` is deleted: a run its lead started since the place was given is marked too. */
+export async function keepPlace(store: Places, runId: string): Promise<void> {
+  if (await holdsPlace(store, runId)) await markPlace(store, runId);
+}
+
+/** Run `runId`'s own mark, once the run is deleted. */
+export const forgetPlace = (store: Pick<Store, "settings">, runId: string): Promise<void> => store.settings.remove(markOf(runId));

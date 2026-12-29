@@ -918,6 +918,10 @@ test("where a person is, given to one run of a team, keeps every run of it from 
   await one.is(asks);
   assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["location", "location", "location"]);
   assert.equal((await one.api("GET", `/runs/${beside}/export`)).body.error?.code, "not_exportable");
+  // The message that gave it goes with its run. What the others read of it does not.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["location", "location"]);
+  for (const run of [beside, one.lead]) assert.equal((await one.api("GET", `/runs/${run}/export`)).body.error?.code, "not_exportable");
   const other = await one.start("other");
   await one.is(other);
   assert.equal(await holds(other), undefined);

@@ -29,6 +29,7 @@ import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runGoesOn, runWakes } from "../env-switch.js";
+import { markPlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -432,6 +433,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
+        if (givesWhatStays(kept)) await markPlace(store, run.id);
         return message(store, now, content, {
           env,
           ...(lower ? { lower, beside } : {}),

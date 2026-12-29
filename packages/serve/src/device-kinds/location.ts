@@ -6,6 +6,7 @@ const ROUNDED_M = 1000;
 const AHEAD_MS = 120_000;
 type Place = { latitude: number; longitude: number; accuracy_m: number; at: string };
 const FIELDS = ["latitude", "longitude", "accuracy_m", "at"] as const;
+const rounded = (value: number) => Number(value.toFixed(2)) === value;
 const inside = (value: unknown, low: number, high: number) => typeof value === "number" && value >= low && value <= high;
 
 export const location: DeviceKindSpec<{ exact?: true }> = {
@@ -37,13 +38,13 @@ export const location: DeviceKindSpec<{ exact?: true }> = {
     if (!isTime(given.at)) return { field: "at", reason: "wrong_type" };
     // Its own clock may be a little ahead of this one's, never a time to come. An old one is the agent's to weigh: it is told.
     if (Date.parse(given.at) > Date.now() + AHEAD_MS) return { field: "at", reason: "not_allowed" };
-    const finer = exact ? undefined : (["latitude", "longitude"] as const).find((field) => Number((given[field] as number).toFixed(2)) !== given[field]);
+    const finer = exact ? undefined : (["latitude", "longitude"] as const).find((field) => !rounded(given[field] as number));
     return finer && { field: finer, reason: "not_allowed" };
   },
-  line: (given, { exact }) => {
+  line: (given) => {
     const { latitude, longitude, accuracy_m, at } = given as Place;
     // Rounded numbers are never better than their rounding, whatever the device said of its own.
-    const within = Math.round(exact ? accuracy_m : Math.max(accuracy_m, ROUNDED_M));
+    const within = Math.round(rounded(latitude) && rounded(longitude) ? Math.max(accuracy_m, ROUNDED_M) : accuracy_m);
     return `where they were at ${at}: latitude ${latitude}, longitude ${longitude}, within about ${within} m`;
   },
   stays: true,

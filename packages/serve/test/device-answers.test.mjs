@@ -76,6 +76,8 @@ test("a place finer than the question asked for is refused, and what is no place
   const sent = await run.post([{ question: 0, given: place }, { question: 1, given: { ...place, latitude: 52.520008 } }]);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.match((await store.commands(run.id, 0))[0].body.text, /latitude 52\.520008, longitude 13\.4, within about 40 m/);
+  // Given rounded, it is no better than its rounding, whatever the phone said.
+  assert.match((await store.commands(run.id, 0))[0].body.text, /latitude 52\.52, longitude 13\.4, within about 1000 m/);
 });
 
 test("given is refused where the question wants nothing, and beside a pick", { timeout: 120_000 }, async t => {

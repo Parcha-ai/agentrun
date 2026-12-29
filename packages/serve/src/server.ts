@@ -371,6 +371,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
+import { forgetPlace, keepPlace } from "./given-place.js";
 import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
@@ -3545,6 +3546,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await notYetWith(() => archil.removeAgentDisk({ id: agentId, archived: true, external: true, liveOn: (diskId: string) => liveRunsOnDisk(store.runs, agentId, diskId) }), ["upstream_failed", "precondition_failed", "unavailable"]);
     },
     forgetRun: async (agentId, runId, alone) => {
+      await keepPlace(store, runId);
       const again = alone ? RUN_AGAIN : AGAIN;
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
@@ -3576,7 +3578,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },
-    forgetLeftMark: (runId) => removeHeld(join(scratchLeftFolder(data), runId), RUN_AGAIN),
+    forgetLeftMark: async (runId) => {
+      await forgetPlace(store, runId);
+      await removeHeld(join(scratchLeftFolder(data), runId), RUN_AGAIN);
+    },
     forgetAgent: async (agentId) => {
       // A kept computer can still share work/ with the agent. Remove its folder through a held
       // handle before removing the legacy learning settings, as for an individual run above.

@@ -1095,8 +1095,6 @@ export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, 
  *  the folder can't be read, each said through `skipped` (learning.ts CompileSkip: not due and why, refused, errored). */
 export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; caller?: string; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string; skipped?: (why: CompileSkip) => void }): Promise<CompileAsk | undefined> {
   const { agentId, caller } = input;
-  // Its trace is in the ask: what a run with a person's place did is never compiled, nor read by another run's compile (traceOf).
-  if (await holdsPlace(deps.store, input.runId)) return undefined;
   const skip = (why: CompileSkip): undefined => void input.skipped?.(why);
   // Every run it reads is one started for the same caller as this one (run-caller.ts): its traces, the runs it counts
   // and the disagreements a revise is told. A run no caller started reads none, and compiles nothing.
@@ -1263,6 +1261,8 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   }
   // A revise the host did not keep asks nothing else: refused, said so.
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
+  // Its input and its trace are in the ask: a run that holds a person's place is never compiled, nor read by another's (traceOf).
+  if (await holdsPlace(deps.store, input.runId)) return sayLeftOut(), skip({ outcome: "not_due" });
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
   const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
