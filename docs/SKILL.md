@@ -385,10 +385,11 @@ It needs no Node.js and no sudo: it downloads its own Node.js into `~/.agentrun`
 machine. It starts AgentRun as a service of this user (launchd on macOS, systemd on Linux), which keeps running after
 the terminal closes and starts again at login. Where there is no service manager, such as a container, it starts
 AgentRun in the background and says so. Either way it returns once AgentRun answers and prints
-`AgentRun is running at <address>`. Its data is in `~/.agentrun`, and it takes the first free port from 7340 on
-loopback. If it fails, read the lines it printed and explain the error without quoting a token. A person running the
-manual installer on their own computer may get its setup page opened there. Your `CI=1` invocation prints the link
-without opening a browser; give it to the person as described below.
+`AgentRun is running at <address>`. In a person's own terminal the installer first offers the service, and the
+default, No, runs AgentRun in the background instead. Its data is in `~/.agentrun`, and it takes the first free port
+from 7340 on loopback. If it fails, read the lines it printed and explain the error without quoting a token. A person
+running the manual installer on their own computer may get its setup page opened there. Your `CI=1` invocation prints
+the link without opening a browser; give it to the person as described below.
 Wait until they say the password is set; a request from here does not show that.
 
 The command is now `~/.agentrun/bin/agentrun`. The installer adds `~/.agentrun/bin` to PATH in the shell's startup
@@ -557,7 +558,9 @@ On **Local model**, only on this computer, Ollama must be running (`ollama serve
 models itself, with no key, no gateway and no restart: with no model key saved, the first pulled model with tool calling
 is the default, and each pulled model is in the console's model list as local (Ollama). A model without tool calling
 takes its tools as text. Ollama models run on the pi harness alone, at $0, with no free-model request limit. The model
-to suggest pulling is `inkling-2-mini` (it needs Ollama 0.40.17 or later); they pull it themselves. AgentRun looks
+to suggest pulling on an Apple silicon Mac with 16 GB or more is
+`inkling-2-mini` (it needs Ollama 0.40.17 or later); otherwise suggest `qwen3:8b`, or `qwen3:4b` with about 12 GB.
+They pull it themselves. AgentRun looks
 at Ollama's default address (port 11434 on the same computer) by itself only on one person's own server on their own machine (the installer's local start). A server
 with a public address (`--tailscale`, `--public-url`), or more than one API token, lists Ollama only where `OLLAMA_HOST`
 names it, the default address too. There, or where Ollama listens off its default address, the service takes its address as the ollama CLI does, and
@@ -573,8 +576,19 @@ line sets, so on **Yes, only me** (step 3) put `AGENTRUN_MCP_ALLOW_LOOPBACK=1 AG
 front of `sh` too. Then confirm `models.ready` in the capabilities (an Ollama started after AgentRun shows within half
 a minute), and on **Yes, only me** both switches `on: true` under `switches`.
 
-Claude Code through a gateway they already run (LiteLLM, say): restart the server with `ANTHROPIC_BASE_URL=<gateway>
-ANTHROPIC_API_KEY=<its key, or any placeholder when it adds its own>`; the gateway must take Anthropic Messages at `/v1/messages`.
+Claude Code through a gateway they already run (LiteLLM, say): the server reads `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_API_KEY` (the gateway's key, or any placeholder when it adds its own) where it starts. A service takes
+neither (`service install --env` refuses them), so this runs AgentRun in the background, until the machine stops. Where
+it is a service, run `~/.agentrun/bin/agentrun service uninstall` first (the data stays). Then they run this in their
+own terminal (bash or zsh), so the key stays out of this chat and off the command line:
+
+```sh
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL=<gateway> sh -s -- --no-service
+```
+
+The first line waits for the key or the placeholder, typed or pasted, then Enter. The gateway must take Anthropic
+Messages at `/v1/messages`.
 
 ## 7. Create the first agent and run it
 
