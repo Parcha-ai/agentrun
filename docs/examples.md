@@ -20,6 +20,8 @@ pnpm run build
 pnpm run demo:support
 ```
 
+If the install of pnpm answers `EACCES`, npm may not write to your system's Node folder. Use the nvm line above, or install pnpm into a folder of your own: `npm install --global --prefix ~/.local pnpm@12.22.0 --ignore-scripts`, with `~/.local/bin` on your `PATH`.
+
 This runs the interpreter with scripted tools, Jev answers, and agent responses. It needs no API key and sends no customer replies. The command prints a report for each case:
 
 | Request | Agent calls | Decision calls | Result |
