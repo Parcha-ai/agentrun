@@ -113,31 +113,38 @@ function archivedDue(row: TriggerRow): number {
   return typeof once === "string" ? Date.parse(once) : wakeEndedAt(row);
 }
 
-/** Whether `row`, with these `firings`, waited for a pull request until its last time and heard nothing of it. */
-function unheard(row: TriggerRow, firings: readonly FiringRow[], now: number): boolean {
-  return row.enabled && row.disabled === null && watchedPull((row.source as { pull_request?: unknown }).pull_request) !== undefined && lastOf(wakeOf(row.target)!) <= now && firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
+/** Whether `row` waited for a pull request until its last time, on until then: no row says that it ended, and an archive
+ *  after it ended nothing. */
+function waitedOut(row: TriggerRow, now: number): boolean {
+  const onUntil = agentArchived(row) ? wakeEndedAt(row) : row.enabled && row.disabled === null ? now : -Infinity;
+  return watchedPull((row.source as { pull_request?: unknown }).pull_request) !== undefined && lastOf(wakeOf(row.target)!) <= onUntil;
 }
+/** Whether none of `firings` is news of the pull request. */
+const unheard = (firings: readonly FiringRow[]): boolean => firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
 
 /** Each run's newest wake, of `rows`, whose time came and that ended with no turn, while nothing has gone on since: no
  *  message, a person's or another wake's, is newer than its end. One that waited for a pull request and heard nothing has
- *  no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that archive. */
+ *  no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that
+ *  archive, unless its wait was over by then. */
 async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, MissedWake>> {
-  const newest = new Map<string, { row: TriggerRow; at: number; firing?: FiringRow }>();
+  const newest = new Map<string, { row: TriggerRow; at: number; firing?: FiringRow; endedAt?: number; reason?: string }>();
   const now = Date.now();
   await Promise.all(worthReading(rows.filter((row) => !endedByPerson(row)), waiting).map(async (row) => {
     const runId = (row.target as { run_id: string }).run_id;
     const firings = await store.triggers.firings(row.id);
-    const came = agentArchived(row) ? [{ row, at: archivedDue(row) }] : unheard(row, firings, now) ? [{ row, at: lastOf(wakeOf(row.target)!) }] : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
+    const out = waitedOut(row, now);
+    const came = out && unheard(firings) ? [{ row, at: lastOf(wakeOf(row.target)!), reason: WAKE_UNHEARD }]
+      : agentArchived(row) && !out ? [{ row, at: archivedDue(row), endedAt: wakeEndedAt(row), reason: WAKE_AGENT_ARCHIVED }]
+      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
     for (const one of came) if (one.at > (newest.get(runId)?.at ?? -Infinity)) newest.set(runId, one);
   }));
   const missed = new Map<string, MissedWake>();
-  await Promise.all([...newest].map(async ([runId, { row, at, firing }]) => {
-    let endedAt = agentArchived(row) ? wakeEndedAt(row) : at;
-    let reason = agentArchived(row) ? WAKE_AGENT_ARCHIVED : WAKE_UNHEARD;
+  await Promise.all([...newest].map(async ([runId, { row, at, firing, endedAt = at, reason = "" }]) => {
     if (firing) {
       if (firing.status !== "skipped" && firing.status !== "failed") return;
       // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
-      const restedAt = Date.parse(String((row.disabled as { at?: unknown } | null)?.at));
+      // An agent's archive put none of these to rest.
+      const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));
       const keptUntil = firing.reason === WAKE_KEPT_TOO_LONG ? Math.min(hostKeptUntil(wakeOf(row.target)!, firing.nominalAt), Date.now()) : NaN;
       endedAt = Math.max(firing.at, ...[restedAt, keptUntil].filter(Number.isFinite));
       reason = firing.reason ?? firing.error?.message ?? "";

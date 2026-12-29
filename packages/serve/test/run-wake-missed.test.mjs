@@ -163,6 +163,16 @@ test("a wake its agent's archive turned off is said from the archive on, whateve
   assert.deepEqual(await missed([wake("w", [], { ...off, source: at(time) })]), { at: iso(time), reason: GONE }, "its agent brought back, the wake still off");
 });
 
+test("a wake for a pull request whose last time came before the archive ends as it had: unheard, or silent once it brought news", async () => {
+  const over = (firings, until) => pull(firings, { ...off, until });
+  assert.deepEqual(await missed([over([], DUE)], [], shelved), unheard, "nothing was heard");
+  assert.equal(await missed([over([["sent", DUE - HOUR]], DUE)], [], shelved), undefined, "it brought news");
+  const refused = over([["skipped", DUE - HOUR, NO]], DUE);
+  assert.deepEqual(await missed([refused], [], shelved), { at: iso(DUE - HOUR), reason: NO }, "its news was refused");
+  assert.equal(await missed([refused], [DUE + 1], shelved), undefined, "and the run went on before the archive");
+  assert.deepEqual(await missed([over([["sent", DUE - HOUR]], now + HOUR)], [], shelved), { at: iso(ARCHIVED), reason: GONE }, "still waiting for more");
+});
+
 test("a run whose agent was archived says one wake, however many stood", async () => {
   const two = [wake("w", [], { ...off, source: at(now + HOUR) }), wake("x", [], { ...off, source: PULL })];
   assert.deepEqual(await missed(two, [], shelved), { at: iso(now + HOUR), reason: GONE });
