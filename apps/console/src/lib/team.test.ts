@@ -17,6 +17,7 @@ describe("a run's team", () => {
     expect(keepPlace(["c", "a", "b"], ["a", "b", "c"], ["b"])).toEqual(["c", "b", "a"]);
     expect(keepPlace(["new", "a", "b"], ["a", "b"], ["a"])).toEqual(["a", "new", "b"]);
     expect(keepPlace(["b", "a"], ["a", "b"], ["gone"])).toEqual(["b", "a"]);
+    expect(keepPlace(["b", "a"], ["a", "b"], ["a", "a"]), "open and written to at once").toEqual(["a", "b"]);
   });
   it("changes the tiles' size at 5 and at 13 workers", () => {
     expect([1, 4, 5, 12, 13].map(tileSize)).toEqual(["large", "large", "middle", "middle", "small"]);

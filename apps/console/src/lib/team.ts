@@ -65,7 +65,7 @@ export const inOrder = (workers: readonly Run[]): Run[] =>
 
 /** `next`, with each of `pinned` left where `before` had it: the worker somebody has open or is writing to never moves. */
 export function keepPlace(next: readonly string[], before: readonly string[], pinned: readonly string[]): string[] {
-  const held = pinned.filter((id) => next.includes(id) && before.includes(id)).sort((a, b) => before.indexOf(a) - before.indexOf(b));
+  const held = [...new Set(pinned)].filter((id) => next.includes(id) && before.includes(id)).sort((a, b) => before.indexOf(a) - before.indexOf(b));
   const out = next.filter((id) => !held.includes(id));
   for (const id of held) out.splice(Math.min(before.indexOf(id), out.length), 0, id);
   return out;

@@ -119,6 +119,51 @@ describe("the page of a run that leads a team", () => {
     await until(() => seen.size === 5);
     expect(most).toBe(2);
   });
+  /** The page with its clocks in the test's hand: `pass` lets that many seconds go by. */
+  const clocked = async (over: Parameters<typeof madeClient>[3], act1: (pass: (seconds: number) => Promise<void>) => Promise<void>) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await page(t.lead, [t.done], over);
+      const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); }); };
+      await pass(1);
+      await act1(pass);
+    } finally { vi.useRealTimers(); }
+  };
+  it("says that a worker did not start once its start is refused, while the lead sleeps on", async () => {
+    let refused = false;
+    const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", refused ? "No computer was free." : null)] }));
+    await clocked({ listTriggers }, async (pass) => {
+      const state = () => document.querySelector<HTMLElement>('[data-start="start-stock"]')?.dataset.state;
+      expect(state()).toBe("starting");
+      refused = true;
+      await pass(6);
+      expect(state()).toBe("not_started");
+      const read = listTriggers.mock.calls.length;
+      await pass(20);
+      expect(listTriggers.mock.calls.length - read, "not on the clock once nothing starts").toBeLessThanOrEqual(1);
+    });
+  });
+  it("keeps a worker archived while the page is open, and its cost", async () => {
+    let archived = false;
+    const listRuns = async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: !!f.archived === archived ? [t.done] : [], next_cursor: null });
+    await clocked({ listRuns }, async (pass) => {
+      expect(document.body.textContent).toContain("$3.04 for the team");
+      archived = true;
+      await pass(20);
+      expect(document.querySelectorAll('[data-worker="run-address-form"]')).toHaveLength(1);
+      expect(document.body.textContent).toContain("$3.04 for the team");
+    });
+  });
+  it("shows an open worker once while its answer is typed on its tile, and gives its page's tabs ids of their own", async () => {
+    await page(t.lead, [t.asks, t.working]);
+    const asks = await tile("refund-copy");
+    await press(asks.querySelector("[data-open-worker]")!);
+    await until(() => document.querySelector('aside[aria-label="Worker"] [role="tab"]'));
+    await act(async () => (asks.querySelector("input") as HTMLElement).focus());
+    expect(document.querySelectorAll('[data-worker="run-refund-copy"]')).toHaveLength(1);
+    const ids = [...document.querySelectorAll('[role="tab"], [role="tabpanel"]')].map((el) => el.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
   it("reads again what a busy server refused, so a tile read once never stays empty", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {

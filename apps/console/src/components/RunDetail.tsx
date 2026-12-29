@@ -1,7 +1,7 @@
 import { type DecisionAt, InFlight, type InFlightItem } from "@/components/InFlight";
 import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { Composer } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
@@ -209,6 +209,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const chosen = useRef(initial !== undefined);
   const setTab = (next: Tab) => { chosen.current = true; setPicked(next); };
   const leads = !!team;
+  // Its tabs' ids are its own: a worker's page stands beside its lead's.
+  const views = useId();
   useEffect(() => { if (leads && !chosen.current) setPicked("team"); }, [leads]);
   // A Graph tab that went away (the graph's read was refused) leaves the run's default tab open, never a blank view.
   const tab = (picked === "graph" && !graphView) || (picked === "team" && !team) ? defaultTab : picked;
@@ -383,12 +385,12 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       <RunHeader team={team && { open: team.open, ...(tab === "team" ? { said: team.said } : {}) }} ledBy={ledBy} run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
       {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
       <InFlight items={inFlight} decisionAt={decisionAt} />
-      <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
-      {tab === "team" && team ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{team.view}</div>
-        : tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
+      <Tabs id={views} label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
+      {tab === "team" && team ? <div {...tabPanelProps(views, tab)} className="min-h-0 flex-1 short:min-h-96">{team.view}</div>
+        : tab === "graph" ? <div {...tabPanelProps(views, tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
         // The Dev tools tab is a page of data: it fills the width and scrolls in its own panes.
-        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps("run-views", tab)} openCall={openCall} recorded={recorded} {...traceAt} />
-        : <div {...tabPanelProps("run-views", tab)} data-scroll-pane className="min-h-0 flex-1 overflow-auto short:flex-none short:overflow-visible">
+        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps(views, tab)} openCall={openCall} recorded={recorded} {...traceAt} />
+        : <div {...tabPanelProps(views, tab)} data-scroll-pane className="min-h-0 flex-1 overflow-auto short:flex-none short:overflow-visible">
         {/* The reading column, then the Screen tab's panel in a box of its own: it is wider than the column when the
             run's steps sit beside its screen. A column with nothing in it takes no room above the panel. */}
         <div className="flex flex-col gap-6 py-8">

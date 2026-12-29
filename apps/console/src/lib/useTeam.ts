@@ -36,7 +36,8 @@ export type Team = { workers: Run[]; /** Those that have no run (startsOf). */ s
 /** The workers of run `lead`, read again on a clock: often while the lead or one of them is at work, else now and then (a
  *  sleeping one wakes by itself). The archived ones, whose cost is the team's too, and the rows of its starts (each worker's
  *  task, and the starts that have no run) are read when the page opens and each time the lead starts or ends a turn
- *  (`live` changes), those rows for a new worker too, never on the clock. A read that failed keeps the last answer, and says so (`failed`). None is read while
+ *  (`live` changes), those rows for a new worker too, and on the clock only while a start
+ *  is under way. A read that failed keeps the last answer, and says so (`failed`). None is read while
  *  `on` is false: a run that leads nobody costs nothing. */
 export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): Team {
   const [listed, setListed] = useState<Run[]>([]);
@@ -44,6 +45,7 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
   const workers = appendRuns(listed, archived);
   const [failed, setFailed] = useState(false);
   const [again, setAgain] = useState(0);
+  const shown = useRef<string[]>([]);
   const soon = live || teamMoves(workers);
   useEffect(() => {
     if (!on) return;
@@ -52,7 +54,14 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
       if (document.hidden) return;
       try {
         const read = await readTeam(v2, lead, false);
-        if (mine) { setListed(read); setFailed(false); }
+        // One that left the list was archived: it stays the team's, so the two lists change together.
+        const left = shown.current.some((id) => !read.some((run) => run.run_id === id));
+        const put = left ? await readTeam(v2, lead, true) : null;
+        if (!mine) return;
+        shown.current = read.map((run) => run.run_id);
+        setListed(read);
+        if (put) setArchived(put);
+        setFailed(false);
       } catch { if (mine) setFailed(true); }
     }, soon ? SOON_MS : LATER_MS);
     return () => { mine = false; stop(); };
@@ -73,15 +82,18 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
     const stop = readOnce(async () => { const read = await readTeam(v2, lead, true); if (mine) setArchived(read); });
     return () => { mine = false; stop(); };
   }, [lead, on, live]); // eslint-disable-line react-hooks/exhaustive-deps
+  const named = new Set(workers.map(workerName));
+  const starts = startsOf(rows ?? [], lead).filter((start) => !named.has(start.name));
+  // A start ends in a run, which the list shows, or in a refusal, which only its row says.
+  const starting = starts.some((start) => start.state === "starting");
   useEffect(() => {
     if (!on) return;
     let mine = true;
-    const stop = readOnce(async () => { const { triggers } = await v2.listTriggers(); if (mine) setRows(triggers); });
+    const read = async () => { const { triggers } = await v2.listTriggers(); if (mine) setRows(triggers); };
+    const stop = starting ? pollSettled(read, SOON_MS) : readOnce(read);
     return () => { mine = false; stop(); };
-  }, [lead, on, live, more]); // eslint-disable-line react-hooks/exhaustive-deps
-  const starts = startsOf(rows ?? [], lead);
-  const named = new Set(workers.map(workerName));
-  return { workers, starts: starts.filter((start) => !named.has(start.name)), tasks: tasksOf(rows ?? [], lead), failed, reload: useCallback(() => setAgain((n) => n + 1), []) };
+  }, [lead, on, live, more, starting, again]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { workers, starts, tasks: tasksOf(rows ?? [], lead), failed, reload: useCallback(() => setAgain((n) => n + 1), []) };
 }
 
 /** A worker's timeline for its tile: followed by its cursor while it works, read once where it stands, and read on when it
