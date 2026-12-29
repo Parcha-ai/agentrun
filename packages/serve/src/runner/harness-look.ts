@@ -14,7 +14,7 @@
 import type { Claim } from "../store/store.js";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { rootNamedIn } from "@parcha/agentrun-kernel/host";
-import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins, heldWithoutOwners, slotWithoutOwners } from "../harness-install.js";
+import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, IMAGE_INSTALLS, type HarnessInstallEntry, type HarnessPins, heldWithoutOwners, slotWithoutOwners } from "../harness-install.js";
 import { type HarnessEntry, harnessOf } from "../harness-table.js";
 
 /** What a runner hands a claim's process of the claim's harness install (held.ts harnessLook): the claim it was taken
@@ -24,6 +24,10 @@ export type HarnessLook = {
   readonly claim: { readonly runId: string; readonly epoch: number };
   readonly baked?: BakedSeen | { readonly why: string };
   readonly vouch?: string;
+  /** The run's server is API-only, as the store holds it for its runners (onepassword/lease.ts hostsWorkspaces), whatever
+   *  this runner's environment says: such a run takes OpenCode from the image alone. Said of a harness an image alone
+   *  installs (HarnessEntry.bakes); its process may not read the row. */
+  readonly apiOnly?: true;
   /** The uid the runner started the claim's process as, through its run-as helper (a slot's: run-child-host.ts): the
    *  walled flag a process holds itself to its runner's look without owners by, with its own uid map. Never read from the
    *  environment; none where the runner started it as its own user. */
@@ -33,10 +37,11 @@ export type HarnessLook = {
 /** The runner's look for `claim`, of `entry`'s install (the harness its run's launch or revision names): the image's
  *  install checked against its seal now (bakedCheck, the image's root as `env` and the image name it), and its binary's
  *  pass where the entry vouches for one, by a check that goes as `how` says. */
-export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch" | "ownedLook"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number, how?: { readonly start: boolean }): Promise<HarnessLook> {
+export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "bakes" | "pins" | "vouch" | "ownedLook"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number, how?: { readonly start: boolean }): Promise<HarnessLook> {
   const look = { claim: { runId: claim.runId, epoch: claim.epoch }, ...(slotUid !== undefined ? { slotUid } : {}) };
   // An npm install's look (bakedCheck), else an owner-installed harness's (agy's: archiveBakeLook), else none.
-  const found = entry?.installs && entry.pins ? await bakedCheck(entry.installs, await entry.pins(), env) : entry?.ownedLook ? await entry.ownedLook(env) : undefined;
+  const laid = entry?.installs ?? entry?.bakes;
+  const found = laid && entry?.pins ? await bakedCheck(laid, await entry.pins(), env) : entry?.ownedLook ? await entry.ownedLook(env) : undefined;
   if (!found) return look;
   if ("why" in found) return { ...look, baked: { why: found.why } };
   const vouch = await entry?.vouch?.(found.at, how).catch(() => undefined);
@@ -44,13 +49,13 @@ export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "
   return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId, ...rootAlone }, ...(vouch ? { vouch } : {}) };
 }
 
-/** A runner's start: the image's installs of the harnesses that install on first use checked against their seals, and
+/** A runner's start: the image's installs of the harnesses that npm lays checked against their seals, and
  *  their binaries' passes taken, in the background, so a first claim reads nothing it has not changed (bakedCheck waits
  *  for this one). A failure here is the claim's to say, in its words: nothing is said now. */
 export function warmHarnessLooks(env: NodeJS.ProcessEnv): void {
-  for (const id of Object.keys(HARNESS_INSTALLS)) {
+  for (const id of [...Object.keys(HARNESS_INSTALLS), ...Object.keys(IMAGE_INSTALLS)]) {
     const entry = harnessOf(env, id);
-    if (!entry?.installs || !entry.pins) continue;
+    if (!(entry?.installs ?? entry?.bakes) || !entry?.pins) continue;
     void runnerHarnessLook(entry, { runId: "", epoch: 0 }).catch(() => undefined);
   }
 }

@@ -14,7 +14,7 @@ If AgentRun is not checked out, clone `https://github.com/Parcha-ai/agentrun.git
 
 ## Establish a working baseline
 
-Use Node 24.22.3 or newer (the checkout includes `.nvmrc`). In the checkout, run:
+Use Node 24.22.3 or newer (the checkout includes `.nvmrc`) and [pnpm 12.22.0](examples.md#run-the-support-example). In the checkout, run:
 
 ```sh
 pnpm install --frozen-lockfile

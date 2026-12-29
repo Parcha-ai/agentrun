@@ -958,7 +958,7 @@ test("a computer whose frames nobody asked for end its connection is closed with
 	await flood(second.computer);
 	assert.equal(second.serve.closed.code, 1008);
 	assert.equal(hub.refused(paired.id), true);
-	const words = "Test Mac sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again";
+	const words = "Test Mac kept sending lines nobody asked for, so no more connections are taken from it: update its driver, then pair it again";
 	const over = { code: "gone", goneReason: "not_connected", standing: "failed", message: words, unasked: true };
 	assert.deepEqual((await given.client.call("ping", {})).error, over);
 	// A claim that connects again reads that nothing is left to wait for.
@@ -969,5 +969,48 @@ test("a computer whose frames nobody asked for end its connection is closed with
 	assert.equal(redials(third.serve.closed.code), false);
 	// Another computer is not touched by it.
 	assert.equal((await dial(hub, pairedFor(driver, "c-2"), driver)).accepted.ok, true);
+	driver.close();
+});
+
+test("the frames nobody asked for add up over a computer's connections, though each hangs up in time; a driver that only drops its line, or whose frames were over the limit, dials on", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const round = async (id, end) => {
+		const { accepted, computer } = await dial(hub, pairedFor(driver, id), driver);
+		if (!accepted.ok) return false;
+		await end(computer);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		return true;
+	};
+	const hangsUp = (frames) => (computer) => {
+		for (let n = 0; n < frames; n++) computer.send("{}");
+		computer.close(1000, "");
+	};
+	const tooBig = (computer) => computer.close(ATTACH_CLOSE.tooBig, "");
+	const rounds = async (id, end) => {
+		let taken = 0;
+		while (taken < 6 && (await round(id, end))) taken += 1;
+		return taken;
+	};
+	assert.equal(await rounds("c-1", hangsUp(900)), 3);
+	assert.equal(await rounds("c-2", tooBig), 6);
+	assert.equal(await rounds("c-3", hangsUp(0)), 6);
+	driver.close();
+});
+
+test("a removed computer leaves no count of its frames behind, not even by a socket that ends after the removal", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const paired = pairedFor(driver, "c-1");
+	for (let n = 0; n < 4; n++) {
+		const { accepted, computer } = await dial(hub, paired, driver);
+		assert.equal(accepted.ok, true, `dial ${n}`);
+		for (let sent = 0; sent < 900; sent++) computer.send("{}");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		if (n === 1) hub.revoke(paired.id, "the owner removed this computer");
+		else computer.close(1000, "");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(hub.refused(paired.id), false, "1,800 since it was removed, not the 2,700 with the socket that was up then");
 	driver.close();
 });

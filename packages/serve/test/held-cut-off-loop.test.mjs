@@ -13,6 +13,7 @@ import { test } from "node:test";
 
 const { heldRedactorOf } = await import("../dist/runner/redact.js");
 const { heldCuts, heldCutsPooled, heldCutTime, heldCutMs, heldCutStartWords, heldFilesWorkspace, heldFolderStore, HELD_BINARY_WORDS, HELD_INLINE_BYTES, HELD_LATE_WORDS, HELD_STREAM_WORDS, HELD_UNSERVED_WORDS, REFUSED_FILE } = await import("../dist/workspace/held-files.js");
+const { apartWith } = await import("../dist/workspace/checks-apart.js");
 const { heldCutAnswer } = await import("../dist/workspace/held-cut-worker.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { falJob } = await import("../dist/fal-gateway.js");
@@ -219,7 +220,10 @@ test("a sync's file whose check had the worker to itself is refused until it cha
   // The process of the check before is gone by then: the next starts as it is asked.
   const processGone = () => new Promise((resolve) => setTimeout(resolve, 1_000));
   await processGone();
-  heldCutTime.ms = () => 1;
+  // Less than a process takes to start, and a wait that is over while it is still there.
+  const { waitMs } = apartWith;
+  heldCutTime.ms = () => 20;
+  apartWith.waitMs = 1;
   try {
     assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.put("b.bin", binary(2 * MIB))]), [late, again]);
     await processGone();
@@ -229,6 +233,7 @@ test("a sync's file whose check had the worker to itself is refused until it cha
     assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.putStream("c.bin", 2 * MIB, pieces())]), [late, again]);
   } finally {
     heldCutTime.ms = heldCutMs;
+    apartWith.waitMs = waitMs;
   }
   assert.deepEqual(landed, []);
   assert.deepEqual(await two.put("b.bin", binary(2 * MIB)), { ok: true, value: undefined });

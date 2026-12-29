@@ -162,6 +162,28 @@ test("a placed prompt and a pending one, both stopped: carried in the order they
   assert.deepEqual(sent.pending().map((s) => s.text), ['Next.'], 'a sent prompt and a steer carry nothing');
 });
 
+test("a turn stopped before its harness had the message, in a session that goes on: settleUnread carries it into the next prompt and leaves a waiting steer as it is; with nothing unread it writes nothing", async () => {
+  const store = memorySessionStore();
+  const drive = await openOn(store);
+  await drive.submit({ id: 'a', kind: 'prompt', text: 'First.' });
+  await drive.submit({ id: 'b', kind: 'steer', text: 'Faster.' });
+  assert.equal(await processKit.settleUnread(drive, []), true);
+  assert.deepEqual(drive.pending().map((s) => s.text), ['Faster.'], 'the steer still waits, for the next turn');
+  await processKit.placeSubmissions(drive, drive.pending());
+  await drive.submit({ id: 'c', kind: 'prompt', text: 'Second.' });
+  assert.deepEqual(drive.pending().map((s) => s.text), [`First.\n\n${STOPPED_ONE}\n\nSecond.`]);
+  // Placed, and its CLI never had it: carried too.
+  await processKit.placeSubmissions(drive, drive.pending());
+  assert.equal(await processKit.settleUnread(drive, ['c']), true);
+  await drive.submit({ id: 'd', kind: 'prompt', text: 'Third.' });
+  assert.deepEqual(drive.pending().map((s) => s.text), [`First.\n\nSecond.\n\n${STOPPED_MANY}\n\nThird.`]);
+  // The harness had this one, or lost a steer it was handed: the turn stays open, and nothing is written.
+  await processKit.placeSubmissions(drive, drive.pending());
+  const before = (await store.read('run-carry')).length;
+  assert.deepEqual([await processKit.settleUnread(drive, []), await processKit.settleUnread(drive, ['b', 'd'])], [false, false]);
+  assert.equal((await store.read('run-carry')).length, before);
+});
+
 test("a host's follow-up prompt named to the settle (`host`) is withdrawn and never carried, pending or placed and unsent; a person's message pending beside it is left as it is", async () => {
   const store = memorySessionStore();
   const drive = await openOn(store);

@@ -63,7 +63,7 @@ const OWNER = [
 const MACHINE = [
   "attachComputer", "attachEmbeddedDevice", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
   "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
-  "handPullRequestEvent", "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
+  "handPullRequestEvent", "handWakeEvent", "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];

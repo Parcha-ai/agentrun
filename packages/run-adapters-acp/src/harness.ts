@@ -34,7 +34,7 @@ import type { ConfineChild } from "./host/child.js";
 import { STEP_AGAIN, type StepTold, type StepTries } from "./host/failing-step.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
 import { agentWay, argvOf, childrenTold, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, pacedLook, strayOf, watchedLook } from "./host/own-processes.js";
-import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
+import { helpersAmong, resolveHelpers, type ResolvedHelper, strayWords } from "./host/own-helpers.js";
 
 /** Notes a call's kind (`kind`, when an update names one). A kind with effects (NATIVE_EFFECT_KINDS, OWN_EFFECTS) stays:
  *  an update to "execute" and then one to "read" leaves the call read as "execute", for the tripwire on a completed call
@@ -1206,7 +1206,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         else {
           const pid = agent.pid;
           // Kept apart from `proxy`, which its close clears while the last looks are still taken.
-          const given = proxy?.env ?? {};
+          const given = { ...proxy?.env, work: root };
           const node = realpathSync(process.execPath);
           // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
           const stdio = recipe.declares.mcp === "stdio";
@@ -1234,7 +1234,16 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home, undefined, seen.origins, given);
             const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
-            if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid, parent: stray.parent, called: stray.called, started: stray.start, age_ms: stray.ageMs === undefined ? undefined : Math.round(stray.ageMs), leaving: stray.leaving });
+            if (!stray || tripped) return;
+            // What of it was not a helper's, for the log alone: read before the trip ends them both, and never in its way.
+            let against: Record<string, unknown> | undefined;
+            try {
+              if (helpers.length) against = strayWords(stray, seen.origins?.get(stray.pid)?.parents ?? [], [...way].at(-1)!, helpers, home, given);
+            } catch {
+              against = { miss: "unread" };
+            }
+            trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid, parent: stray.parent, called: stray.called, started: stray.start, age_ms: stray.ageMs === undefined ? undefined : Math.round(stray.ageMs), leaving: stray.leaving });
+            if (against) log("acp: the process that ended the run, against the nearest program its agent may start", { pid: stray.pid, ...against });
           }, recipe.label ?? recipe.id, (words, fields) => trip(rt, words, fields), said);
           rt.ownLook = look;
           rt.ownFind = () => {

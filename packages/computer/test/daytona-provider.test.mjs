@@ -330,6 +330,8 @@ test("create() asks Daytona for the request's name and labels, a TTL in whole mi
 	assert.equal(body.networkBlockAll, true);
 	assert.equal(body.public, false);
 	assert.deepEqual(body.env, {});
+	// All it holds: nothing of the run's but its labels, so a machine that never started holds nothing to take back.
+	assert.deepEqual(Object.keys(body).sort(), ["autoDeleteInterval", "autoStopInterval", "env", "labels", "name", "networkBlockAll", "public", "snapshot", "target", "ttlMinutes"]);
 	for (const field of ["cpu", "gpu", "gpuType", "memory", "disk"]) assert.equal(Object.hasOwn(body, field), false, `${field}: a snapshot carries its own resources`);
 	// The same request again is the same name: Daytona never holds two sandboxes of one request.
 	await provider.create(spec, { requestId: "r-body" });

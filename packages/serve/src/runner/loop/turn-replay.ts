@@ -55,6 +55,11 @@ export const continueRan = (entries: readonly Row[]): boolean => {
   return continued(entries) || (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd));
 };
 
+/** Whether the continue's turn was cut before the model answered any of it: written, with no answer, turn's end or
+ *  pause (`paused`) after it. */
+export const continueCut = (entries: readonly Row[], paused: (entry: Row) => boolean): boolean =>
+  continueWritten(entries) && !continueRan(entries) && !entries.slice(continueAt(entries) + 1).some(paused);
+
 /** How the newest turn on a CLI run's record ended, for a claim that finds the run with no end of its own: as the claim
  *  that ran it had it. Undefined where the record does not say: no turn ended since the newest one opened, the run's end
  *  or a pause (`paused`) came after it, or the host stopped it (`stop`: the refusal's words are not on the record). */

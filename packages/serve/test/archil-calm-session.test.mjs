@@ -45,9 +45,9 @@ async function certificate(t) {
 
 /** A loopback control plane (HTTP/1, disk DISK) and S3 gateway (HTTP/2 over TLS), in memory. `calm(call, n)`: whether
  *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM (true, or the code to reset it with)
- *  before any answer. Each call is kept
+ *  before any answer, and `bye(stream)` whether it ended the stream's session itself. Each call is kept
  *  with the session it came on (1 for the first the gateway saw), and how many part uploads were in flight at most. */
-async function gateway(t, calm = () => false) {
+async function gateway(t, calm = () => false, bye = () => false) {
   const pem = await certificate(t);
   if (pem === undefined) return undefined;
   const control = createServer((request, response) => {
@@ -84,6 +84,7 @@ async function gateway(t, calm = () => false) {
     counts.set(`${method} ${key}`, n);
     const call = { method, key, query: url.search, session: sessions.get(stream.session), auth: headers.authorization, disk: url.pathname.split("/")[1] };
     calls.push(call);
+    if (call.method === "PUT" && bye(stream)) return;
     const reset = calm(call, n);
     if (reset !== false) return stream.close(reset === true ? http2.constants.NGHTTP2_ENHANCE_YOUR_CALM : reset);
     const isPart = method === "PUT" && url.searchParams.has("partNumber");
@@ -148,6 +149,43 @@ test("a write the S3 gateway reset twice with ENHANCE_YOUR_CALM lands on the thi
   assert.notEqual(puts[1].session, puts[0].session, `the try after the first reset is on a new session (sessions ${puts.map((call) => call.session)})`);
   assert.notEqual(puts[2].session, puts[1].session, `the try after the second reset is on a new session (sessions ${puts.map((call) => call.session)})`);
   assert.ok(gw.objects.get(at)?.equals(bytes), "the bytes landed whole");
+});
+
+for (const [how, code] of [["closed with no error", http2.constants.NGHTTP2_NO_ERROR], ["cancelled", http2.constants.NGHTTP2_CANCEL]]) {
+  test(`a write whose stream was ${how} before any answer is not told as landed: its next try goes on a new session, and the writes beside it land`, async (t) => {
+    const at = "runs/r1/work/inputs/closed.bin";
+    const gw = await gateway(t, (call, n) => call.method === "PUT" && call.key === at && n <= 2 && code);
+    if (gw === undefined) return t.skip("no openssl");
+    t.mock.method(console, "error", () => {});
+    const ws = archilWorkspace(gw.disk, "runs/r1/work");
+    const names = ["closed.bin", ...Array.from({ length: 8 }, (_, i) => `beside${i}.bin`)];
+    const outcomes = await Promise.all(names.map((name) => ws.write(`inputs/${name}`, Buffer.from(name)).then(() => "written", (error) => String(error))));
+    assert.deepEqual(outcomes, names.map(() => "written"));
+    const puts = gw.calls.filter((call) => call.method === "PUT" && call.key === at);
+    assert.equal(puts.length, 3, "2 closed, then the one that landed");
+    assert.equal(new Set(puts.map((call) => call.session)).size, 3, `each try on a session of its own (sessions ${puts.map((call) => call.session)})`);
+    for (const name of names) assert.equal(gw.objects.get(`runs/r1/work/inputs/${name}`)?.toString(), name);
+  });
+}
+
+test("writes under way when the gateway says goodbye with no error all land, the unanswered ones sent again", async (t) => {
+  let said = false;
+  const gw = await gateway(t, () => false, (stream) => {
+    if (said) return false;
+    said = true;
+    // No stream was taken: each one under way is the client's to send again.
+    stream.session.goaway(http2.constants.NGHTTP2_NO_ERROR, 0);
+    setTimeout(() => stream.session.destroy(), 20);
+    return true;
+  });
+  if (gw === undefined) return t.skip("no openssl");
+  t.mock.method(console, "error", () => {});
+  const ws = archilWorkspace(gw.disk, "runs/r1/work");
+  const names = Array.from({ length: 8 }, (_, i) => `bye${i}.bin`);
+  const outcomes = await Promise.all(names.map((name) => ws.write(`inputs/${name}`, Buffer.from(name)).then(() => "written", (error) => String(error))));
+  assert.deepEqual(outcomes, names.map(() => "written"));
+  for (const name of names) assert.equal(gw.objects.get(`runs/r1/work/inputs/${name}`)?.toString(), name);
+  assert.ok(gw.sessionCount() >= 2, `the rest went on a new session (${gw.sessionCount()})`);
 });
 
 test("a write over 16 MiB is a multipart upload whose parts go one at a time, never one PUT of it all", async (t) => {

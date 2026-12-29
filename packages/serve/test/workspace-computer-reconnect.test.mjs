@@ -116,7 +116,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       let using = live;
       const pending = new Set();
       let why = {};
-      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
+      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : machine.sent ? { unaskedSent: { lines: machine.sent, bytes: 0 } } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
       const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected", ...why }));
       machine.live.add(end);
       const client = {
@@ -124,6 +124,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           if (dead || !machine.up) return refuse();
           if (machine.socket !== (stays ? live : using)) { using = machine.socket; return refuse(); }
           seen.sent.push([id, method, params]);
+          // `mumbles`: a machine that answers whether it started again with nothing to read.
+          if (machine.mumbles && method === "exec.run") return ok({ exitCode: 0, stdout: "", stderr: "" });
           return new Promise((resolve) => {
             pending.add(resolve);
             options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
@@ -131,6 +133,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           });
         },
         close() {},
+        // As a package client counts them: lines sent on this connection, before its end too.
+        brought: () => (machine.sent ? { lines: machine.sent, bytes: 0 } : undefined),
       };
       return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true), ...(kind === "phone" ? { endedBy: () => (dead ? machine.endedBy : undefined) } : {}) });
     },
@@ -180,7 +184,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((row) => row.data.ref).map((row) => [row.data.charged_by, row.data.ref.replace(`compute:${vendor}:`, "").replaceAll(String(T0).slice(0, -6), "")]);
   const asked = () => seen.lines.filter((line) => line.includes("computer_reconnect"));
   const tick = async (n = 0) => { seen.ticks[n](); await pause(80); };
-  return { seen, answer, call, as, again, root: dir, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, epoch: held.epoch, claimAt };
+  return { seen, answer, call, as, again, root: dir, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, held, epoch: held.epoch, claimAt };
 }
 
 test("a connection that dies while a command runs: the command says it was cut and is never sent again, the next waits for the same computer, nothing is deleted, and the wait is charged once", async (t) => {
@@ -665,6 +669,49 @@ test("the first connection that ends so while an ordinary cut is waited out is t
   assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
   await until(() => seen.released.length === 1);
   assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+for (const sent of [900, 0]) test(sent ? "a computer whose connections each hang up after 900 lines nobody asked for is given up at the third" : "a computer that only drops its line, three times, is connected to again each time", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.sent = sent;
+  for (let n = 1; n <= 2; n++) {
+    machine.cut(true);
+    assert.equal((await call(...STAT)).ok, true, `connection ${n}`);
+  }
+  machine.cut(true);
+  const third = await call(...STAT);
+  if (sent) {
+    assert.match(third.error.message, KEPT_SENDING);
+    await until(() => seen.released.length === 1);
+    assert.deepEqual([seen.connects, seen.created], [connects + 2, ["c1"]]);
+  } else {
+    assert.equal(third.ok, true);
+    assert.deepEqual([seen.connects, seen.created, seen.released], [connects + 3, ["c1"], []]);
+  }
+  await answer.release();
+});
+
+test("a connection left while it is still up counts what it brought: a computer that says at none whether it started again, 900 lines on each, is given up at the third", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.cut(true);
+  machine.sent = 900;
+  machine.mumbles = true;
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
+  await answer.release();
+});
+
+test("connections that never come up add their lines to the others'", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unaskedSent: { lines: 900, bytes: 0 } });
+  machine.cut();
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
   await answer.release();
 });
 
@@ -2131,6 +2178,95 @@ test("two calls that come after a loss, at once: one is told that it did not run
   assert.match(both.find((one) => !one.ok).error.message, NOT_RUN);
   assert.equal(startsOn(seen, "c2"), 1);
   await answer.release();
+});
+
+for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]]) {
+  /** One call of the main conversation's (`whose` undefined) or of a sub-agent's. */
+  const callsOf = (client) => {
+    let calls = 0;
+    return (whose, method = STAT) => bookedIn({ call: `call-${++calls}`, ...(whose === undefined ? {} : { conversation: whose }), pause: async () => {} }, () => inside(() => client.call(...method)));
+  };
+  const sentTo = (seen, id) => seen.sent.filter(([on]) => on === id).length;
+
+  test(`a computer lost and replaced, ${where}: each conversation that worked on it is told before anything of its own runs on the new one, once; one that never did is not`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    for (const whose of [undefined, "a", "b"]) assert.equal((await call(whose)).ok, true);
+    const before = seen.sent.length;
+    machine.hold = () => new Promise(() => {});
+    const cut = call("a", RUN);
+    await until(() => seen.sent.length === before + 1);
+    machine.cut();
+    await tells(cut, WAS_CUT);
+    await until(() => seen.released.length === 1);
+    const told = await call(undefined);
+    await tells(told, NOT_RUN);
+    assert.equal((await call(undefined)).ok, true, "the main conversation goes on");
+    for (const whose of ["a", "b"]) {
+      const sent = sentTo(seen, "c2");
+      const said = await call(whose, START);
+      assert.deepEqual([said, sentTo(seen, "c2") - sent], [told, 0], `${whose}: told as the first was, and nothing sent`);
+      assert.equal((await call(whose, START)).ok, true, `${whose}: once`);
+    }
+    assert.equal((await call("c", START)).ok, true, "one that starts on the new computer");
+    for (const whose of [undefined, "a", "b", "c"]) assert.equal((await call(whose)).ok, true);
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+
+  test(`two conversations' calls at work on a computer as it is lost, ${where}: each is told by its own call, and goes on with its next`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    machine.hold = () => new Promise(() => {});
+    const both = [call(undefined, RUN), call("a", RUN)];
+    await until(() => seen.sent.length === 2);
+    machine.connect = err("gone", { goneReason: "provider_deleted" });
+    machine.cut();
+    for (const one of both) await tells(one, RAN);
+    for (const whose of ["a", undefined]) assert.equal((await call(whose)).ok, true, "told already");
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+}
+
+for (const how of ["park", "leave"]) test(`a computer lost and replaced, then kept for the next claim (${how}): there too each conversation that was not told yet is told first, once, however many claims later`, async (t) => {
+  const one = await claim(t);
+  const { seen, store, claimAt, machine } = one;
+  let calls = 0;
+  let { held } = one;
+  const callOn = ({ computer: { computer: { client } } }) => (whose, method = STAT) => bookedIn({ call: `call-${++calls}`, ...(whose === undefined ? {} : { conversation: whose }), pause: async () => {} }, () => client.call(...method));
+  const nextAfter = async (answer) => {
+    await answer.settle();
+    assert.equal(await answer[how](how === "park" ? "person" : undefined), true);
+    await store.release(held);
+    held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
+    return claimAt(held.epoch);
+  };
+  const first = callOn(one.answer);
+  for (const whose of [undefined, "a", "b", "c"]) assert.equal((await first(whose)).ok, true);
+  machine.connect = err("gone", { goneReason: "provider_deleted" });
+  machine.cut();
+  await tells(first("a"), NOT_RUN);
+  assert.equal((await first("a", START)).ok, true, "it goes on, on the new one");
+
+  const second = await nextAfter(one.answer);
+  const next = callOn(second);
+  assert.deepEqual(seen.created, ["c1", "c2"], "the new one, taken back");
+  for (const whose of [undefined, "b"]) {
+    const sent = seen.sent.length;
+    await tells(next(whose, START), NOT_RUN);
+    assert.equal(seen.sent.length, sent, "nothing sent");
+    assert.equal((await next(whose, START)).ok, true, "once");
+  }
+  for (const whose of ["a", "d"]) assert.equal((await next(whose)).ok, true, "told already, or never on the one before");
+
+  const third = await nextAfter(second);
+  const last = callOn(third);
+  for (const whose of [undefined, "a", "b", "d"]) assert.equal((await last(whose)).ok, true);
+  await tells(last("c"), NOT_RUN);
+  assert.equal((await last("c")).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1", "c2"], ["c1"]]);
+  await third.release();
 });
 
 for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])

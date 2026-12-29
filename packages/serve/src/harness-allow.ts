@@ -55,6 +55,15 @@ export function listedHarnesses(env: NodeJS.ProcessEnv): ReadonlySet<string> | u
   return new Set(ids);
 }
 
+/** Whether `env`'s AGENTRUN_SERVE_HARNESSES names `harness`: false when it is unset, or set to nothing. */
+export function namesHarness(env: NodeJS.ProcessEnv, harness: string): boolean {
+  try {
+    return listedHarnesses(env)?.has(fold(harness)) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Which harnesses a server with `env` offers, where `servesOthers` says whether it serves others: the list, when set;
  *  else every one, less OFF_WHEN_SERVING_OTHERS where it serves others. Throws HarnessListInvalid as listedHarnesses. */
 export function harnessAllow(env: NodeJS.ProcessEnv, servesOthers: boolean): HarnessAllow {

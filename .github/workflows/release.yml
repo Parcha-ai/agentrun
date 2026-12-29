@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# A download git makes over https that brings under 1,000 bytes a second for 60 seconds fails, and actions/checkout runs a failed
+# fetch again, up to three times. Git has no limit of its own: a fetch that hung ran into its job's timeout, and the release was lost.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+
 # No run-wide concurrency group: pypi and box each have their own, and publish keeps its order from the runs' steps instead (its
 # job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its uploads
 # (fresh-install, image-release, chart, github-release, website) hold nothing. The cut tags a release only once every release before

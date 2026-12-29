@@ -7,7 +7,8 @@
 import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { RUN_EGRESS_OPEN } from "./run-egress.js";
-import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import type { GoalRow } from "./goal-says.js";
+import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
@@ -19,7 +20,9 @@ import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
-import { RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
+import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
+import { startRowId, TEAM_STOPPED, teamOf, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
+import { STARTED_BY } from "./wake-run.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 
@@ -201,10 +204,10 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
 /** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
  *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
  *  text. */
-export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey };
+export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey; readonly says?: { readonly goal?: GoalRow } };
 
-/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
-export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
+/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. `opens`: a goal's wake that opens a turn which failed or broke off (run-wakes.ts opensEnd); the store reads that again in the write. */
+export type WakeSend = { readonly opens?: true; readonly told: NonNullable<MessageFiring["told"]> };
 
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
@@ -251,10 +254,16 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     return now;
   }
 
+  /** Whether the worker a team's message goes to was stopped (team-stop.ts endWorker marks its start row). */
+  const workerStopped = async (target: unknown): Promise<boolean> => {
+    const team = teamOf(target);
+    return team !== undefined && offReason((await store.triggers.get(startRowId(team.lead, team.name)))?.disabled) === TEAM_STOPPED;
+  };
+
   /** A message that opens a completed run again, its firing marked sent in that write: a conversation's event, and, with
    *  AGENTRUN_RUN_WAKES on, any message_run trigger's (no `conversation`), which answers no question and leaves a run a
    *  person stopped as it is. */
-  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend, move?: RevisionMove | null): Promise<void | { skipped: string; working?: true }> {
+  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend, move?: RevisionMove | null, midTurn?: true): Promise<void | { skipped: string; working?: true }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
@@ -275,7 +284,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    if (await stopped()) return { skipped: RUN_STOPPED };
+    if (!wake?.opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -289,20 +298,22 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
         seen = now;
-        if (wake && !now.terminal) throw new RunFinal(run.id);
+        if (wake && !wake.opens && !now.terminal) throw new RunFinal(run.id);
         if (move && !now.terminal) throw modeNotExpected(modeOf(now));
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
         answers: conversation === undefined ? false : "question",
+        ...(midTurn ? { midTurn } : {}),
         origin: from,
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
+        ...(handed?.says ? { says: handed.says } : {}),
         ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...(now.terminal && !steerOnly ? { firing } : {}),
+        queue, ...((now.terminal || wake?.opens) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
@@ -326,7 +337,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
       if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return openingMessage(again, input, key, from, bound, conversation, handed, expected, wake);
+        if (again?.terminal) return openingMessage(again, input, key, from, bound, conversation, handed, expected, wake, undefined, midTurn);
       }
       throw error;
     }
@@ -342,7 +353,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
         // is delivered as the trigger's own, which is none.
         if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
-        return run.maxCostUsd === undefined && !wakeOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
+        return run.maxCostUsd === undefined && !wakeOf(target) && !teamOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
       if (!entry) return [{ field: "target.agent_id", reason: "not_found", message: `no agent ${target.agent_id}` }];
@@ -380,7 +391,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // runs under that default too (`under_default`). The effort is the target's when it sets one, else the host's, else
       // the agent's.
       const { max_cost_usd: hostCap, ...overlay } = host?.body ?? {};
-      const body = { ...overlay, ...(input !== undefined ? { input } : {}) };
+      // A team's start runs the revision whose rights were compared with its lead's, whatever its agent is by now.
+      const team = teamOf(target);
+      if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
+      const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}) };
       const told = host?.told;
       const capped = told === undefined ? target.max_cost_usd : (toldCap(told.max_cost_usd, target.max_cost_usd) ?? undefined);
       const ofAgent = capped === undefined ? typeof hostCap === "number" : told !== undefined && (told.max_cost_usd === null || told.under_default === true);
@@ -397,7 +411,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host?.browserSends ? { browserSends: host.browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
+        // A worker carries who started it, written here alone (server.ts refuses the label from a caller).
+        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host?.browserSends ? { browserSends: host.browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
       );
       return { run_id: run.id };
     },
@@ -420,8 +435,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
-      // A run's own wake goes by the run's own rule: under its cap when a person set one, with none when none did.
-      if (run.maxCostUsd === undefined && options?.wake === undefined) throw new ApiError("not_continuable", NO_CAP);
+      // A run's own wake goes by the run's own rule: under its cap when a person set one, with none when none did. A
+      // team's message too: a lead with no cap starts workers with none.
+      if (run.maxCostUsd === undefined && options?.wake === undefined && !teamOf(target)) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
       if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
@@ -429,9 +445,17 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      // Behind a launch hook only a run's own wake (`wake`) opens a completed run: another trigger's message goes as it does
-      // with wakes off, since the host in front of this server decides on each turn.
-      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || !deps.hooked))) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake, options?.move);
+      // Behind a launch hook only a run's own wake (`wake`) and a team's message open a completed run: another trigger's
+      // message goes as it does with wakes off, since the host in front of this server decides on each turn.
+      const team = teamOf(target) !== undefined;
+      if (await workerStopped(target)) return { skipped: WORKER_STOPPED };
+      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || team || !deps.hooked))) {
+        const said = await openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake, options?.move, team ? true : undefined);
+        // A stop that came while it was written may have read the worker as ended: it is asked again, now that it is not.
+        const opened = !said && (await workerStopped(target)) ? await deps.momentOf(run.id) : undefined;
+        if (opened && !opened.terminal) await stop(store, opened);
+        return said;
+      }
       if (options?.move !== undefined) throw modeNotExpected(modeOf(run));
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
@@ -448,6 +472,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           origin: from,
           requestId: key,
           ...(options?.handed?.newKey ? { newKey: options.handed.newKey } : {}),
+          ...(options?.handed?.says ? { says: options.handed.says } : {}),
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           // A delivery sent as a steer never opens a run that ended before its write.
           ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}),

@@ -197,14 +197,17 @@ const OLD_END_MS = 10_000;
  *  that waits for an answer or an approval by then gets nothing, since the person has not seen what it asks. A refusal is
  *  the command's failure. Returns what paneUp asks each later read (`sent`): whether it still shows the end from before; a
  *  run that took the message and then refused it is the command's failure too. Undefined when nothing was sent. */
-async function sendNext({ cli, target, io, name, what, runId, flags, content }) {
+async function sendNext({ cli, target, io, name, what, runId, flags, content, known = false }) {
   const say = `agentrun ${name}`;
   const path = `/runs/${encodeURIComponent(runId)}`;
   const headers = { "idempotency-key": randomUUID() };
   let run;
   const post = async () => {
     const read = await call(cli, target, io, "GET", path);
-    if (read.refused) throw cli.fail(1, `${say}: ${what} was not sent: run ${runId} was not read: ${spoken(read.refused.message)}`);
+    if (read.refused) {
+      const none = !known && !run && noRunThere({ runId, base: target.base, flags, refused: read.refused });
+      throw cli.fail(1, none ? `${say}: ${what} was not sent: ${none}` : `${say}: ${what} was not sent: run ${runId} was not read: ${spoken(read.refused.message)}`);
+    }
     run = read.answer ?? {};
     if (run.pending && !endOf(run)) return;
     return call(cli, target, io, "POST", `${path}/messages`, { content }, { headers });
@@ -388,6 +391,15 @@ export function refusalOf(response, bytes) {
 export const noAgentThere = (agent, refused) =>
   refused.status === 404 && refused.code === "not_found" && !noRoute(refused) ? `there is no agent ${printable(agent)} on this server, so no run was started.` : undefined;
 
+/** The sentence for a run that is not on the server, by the refusal (refusalOf) of a read of that run: a `not_found`
+ *  that is not the router's "no route" (a wrong address). Undefined for any other refusal, a proxy's 404 too, so the
+ *  caller keeps its plain words and does not send the reader to a list on the wrong server. Callers put their own
+ *  beginning (`agentrun <name>: ...`) before it. */
+export const noRunThere = ({ runId, base, flags = "", refused }) =>
+  refused.status === 404 && refused.code === "not_found" && !noRoute(refused)
+    ? `there is no run ${printable(runId)} on ${printable(base)}, or it isn't yours to see. \`agentrun runs list${flags}\` shows your runs.`
+    : undefined;
+
 /** Every agent the server lists (not archived), page by page. */
 async function agentsOf(cli, target, io, { archived = false } = {}) {
   const all = [];
@@ -439,18 +451,16 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
 
 /** Agent `agent`, read before a run of it is started (`say`), and refused in words unless its definition passes
  *  paneAgentRefusal for `harness`. Fails closed: any read that is not a 2xx with a definition refuses, and no run is
- *  started. A `not_found` says first that no agent has this id there, since the server's words may name none (a front
- *  door's own), then those words, then the next step: `missing` when the agent was the default one, else how to find an
- *  id on the same server (`flags`, targetFlags). Any other 404, the router's "no route" too (a wrong address), says only
- *  that the agent was not read. Answers the agent as read. */
+ *  started. A `not_found` says that no agent has this id there, followed by the next step: `missing` when the agent was
+ *  the default one, else how to find an id on the same server (`flags`, targetFlags). Any other 404, the router's "no
+ *  route" too (a wrong address), says only that the agent was not read. Answers the agent as read. */
 export async function checkPaneAgent({ cli, target, io, say, agent, harness = "codex", missing, flags = "" }) {
   const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
   const what = PANE_HARNESSES[harness].sandbox ? "its harness and sandbox" : "its harness";
   if (read.refused) {
-    const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
-    const end = /[.!?]$/.test(words) ? "" : ".";
     const none = noAgentThere(agent, read.refused);
-    if (none) throw cli.fail(1, `${say}: ${none} ${words}${end} ${missing ?? `\`agentrun agents list${flags}\` shows the ids, or name another with --agent AGENT_ID.`}`);
+    if (none) throw cli.fail(1, `${say}: ${none} ${missing ?? `\`agentrun agents list${flags}\` shows the ids, or name another with --agent AGENT_ID.`}`);
+    const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
     if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so ${what} can't be checked, and no run was started. Use a key that may read the agent.`);
     throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so ${what} can't be checked, and no run was started.`);
   }
@@ -1045,7 +1055,7 @@ export const CANCEL_MS = 5_000;
 const COUNT_PAGES = 20;
 
 /** A person's message on a run's timeline: a `user_message` with words, never a grade's (an id ending `:feedback`). */
-const personMessage = (row) => row?.kind === "user_message" && typeof row.text === "string" && row.text.trim() !== "" && !String(row.id ?? "").endsWith(":feedback");
+export const personMessage = (row) => row?.kind === "user_message" && typeof row.text === "string" && row.text.trim() !== "" && !String(row.id ?? "").endsWith(":feedback");
 
 /** Cancels run `runId`, one this command started and never attached a terminal to (a refused attach), while it has no
  *  work but what this command gave it: read first (GET /runs/{run_id}), then its messages counted on its timeline (GET
@@ -1381,7 +1391,10 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
         continue;
       }
       // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
-      if (read.refused?.status === 404) throw cli.fail(1, `Run ${runId} was not found.`);
+      if (read.refused?.status === 404) {
+        const none = !patient && noRunThere({ runId, base: target.base, flags, refused: read.refused });
+        throw cli.fail(1, none ? `agentrun ${name}: ${none}` : `Run ${runId} was not found.`);
+      }
       // 503: a server still starting (its store opening), waited for like a session not yet up.
       if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
       const run = read.answer ?? {};
@@ -1399,7 +1412,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
-            sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content });
+            sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content, known: true });
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;

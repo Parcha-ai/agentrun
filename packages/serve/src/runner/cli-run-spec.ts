@@ -38,12 +38,13 @@ import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNo
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
+import { hostsWorkspaces } from "../onepassword/lease.js";
 import { claimSubagents, harnessSubagents } from "../subagents-setting.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
 import { wireName } from "../catalog.js";
-import { environmentLine, runZone } from "../environment.js";
+import { environmentLine, runZone, subagentFolderNote } from "../environment.js";
 import { factsOf, type HarnessEntry, harnessOf, planRecipeOf } from "../harness-table.js";
 import { layHarnessKeys, openHarnessKeys, RECIPE_SIGN_IN_PERSON_ONLY, RECIPE_TURN_PERSON_ONLY } from "../harness-keys.js";
 import { secretsShown } from "../learning.js";
@@ -77,7 +78,7 @@ import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyT
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
 import { keptBefore, lettingKeptGo, mayRefuseWrites } from "./kept-folder.js";
 import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
-import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
+import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, goesOnOf, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
 import { withDiskTokenNote, withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
@@ -94,6 +95,7 @@ import { resultGuardFrom } from "../env-switch.js";
 import { claimMetering, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
+import { saysWorker, teamGrant } from "../team.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
 import { loginEgressOf, missetEgress } from "./login-egress.js";
@@ -115,6 +117,7 @@ import { fastModelOf, type LearnedFirst, learnedFirstWhereHeld } from "./learned
 import { servedDigests, servedLearning } from "./learning-served.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
+import { GOAL_READER } from "./goal-reader.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { heldRedactor, holdClaimed, mustHold, runnerSecrets, secretRedactor } from "./redact.js";
@@ -672,7 +675,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   // Its tools are the run's: its definition's and those its start gave it by default (default-tools.ts runTools).
-  const body = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
+  const asked = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
+  const body = { ...asked, tools: teamGrant(asked.tools ?? [], deps.env, saysWorker(deps.env, runRow.labels)) };
   // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
   // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
@@ -746,6 +750,20 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
   }
+  // A harness only an image installs (OpenCode): in a run's own process, the runner's look alone, held to as above, with no
+  // wait and no install. None there is handed on as that (noImageInstall), and the adapter says what it runs. In a runner
+  // the adapter looks itself. Whether its server is API-only is the store's word, which its runner reads for it: a runner
+  // apart from its server may not have the server's environment.
+  let apiOnly = false;
+  if (entry.bakes && entry.pins && !ownProcess) apiOnly = await hostsWorkspaces(deps.store);
+  else if (entry.bakes && entry.pins) {
+    const look = await runnerSeam()!.harnessLook();
+    apiOnly = look?.apiOnly === true;
+    const pinned = await entry.pins();
+    looked = Promise.resolve(heldHarnessLook(look, claim, entry.bakes, pinned, process.env));
+    const { found } = await looked;
+    if (found && "why" in found) throw new HarnessUnavailable(bakeRefusal(entry.bakes, installDirOf(deps.data, name), pinned, found.why).message, "install");
+  }
   // An owner-installed harness (agy's) in a run's own process: the runner's look for this claim, from its channel alone,
   // taken before its adapter's own check (harness-owned.ts missing). Where this process can't see owners it holds the
   // image's install to that look, and a refusal of it (no look, another claim's, an install that changed since) fails the
@@ -758,7 +776,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // run's own process with none baked, the data's install.
   const installed = looked ? await looked : undefined;
   const installRoot = installed?.found && "at" in installed.found ? installed.found.at : undefined;
-  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : {};
+  const fromLook: Pick<AdapterNeeds, "installRoot" | "noImageInstall" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : entry.bakes && installed ? { noImageInstall: true } : {};
+  const serverOf: Pick<AdapterNeeds, "apiOnly"> = apiOnly ? { apiOnly } : {};
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in
@@ -810,7 +829,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // refusal lets the Workspace and the Archil claim go (holds above).
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => { for (const redact of [run.redact, cut]) redact.hold(values); };
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), ...claimMetering(deps, web, launch) });
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), resultMaxBytes: facts.resultMaxBytes, ...claimMetering(deps, web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
@@ -884,7 +903,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
       run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said));
       if (!said.kept && !said.replaced) return;
       computerLine.say(computerReadyWords(said));
@@ -1060,7 +1079,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // a login its host supplies (model-access.ts).
   const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
   const payer = codexPayerOf(launch);
-  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth, ...(tools.cwd === COMPUTER_ROOT ? { startNote: subagentFolderNote(tools.cwd, scratch) } : {}), ...(computer.replaced ? { resumeNote: computerReplacedNote(computer.replaced) } : {}) } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...serverOf, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -1075,16 +1094,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
   let frontSession: AttachableSession | undefined;
-  const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
+  const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
   const attached = attachCli
-    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pauses, busy: () => front?.busy() ?? false, stopped: (id: string) => front?.stopped(id) ?? false, begun: (id: string) => front?.begun(id) ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
     : undefined;
   const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
     const bounds = codexStandIn(env);
     frontSession = session;
     const redact = (text: string) => run.redact(cut(text));
     const opened = await openRunFront(session, interrupt, {
+      pressed: run.escape,
       cli: attachCli!,
       ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
       claim,
@@ -1327,6 +1347,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // None for a held run its model kept from running, whose model runs nowhere.
   const graderRoute = (launch.replay || launch.audit) && heldRefusal === undefined ? await graderRouteOf({ ...(body as object), learning: childLearningOf(launch, body) }, keyed, runKey, claimed, cut, log, { ...deps, handBack: run.handBack, signal: run.signal }, [held, cut], claim, modelAskOf(launch.model, body.model)) : undefined;
   if (graderRoute) tierRoutes.set(GRADER as Tier, graderRoute.route);
+  const goesOn = heldRefusal === undefined ? await goesOnOf({ launch, granted, kind: revision.kind, ownModel: chosen.model.modelId, claimed, runKey, ownLogin: hostLogin !== undefined || login !== undefined, claim, cut, log }, deps, run.ledger) : undefined;
+  if (goesOn?.route) tierRoutes.set(GOAL_READER as Tier, goesOn.route);
   // Each step writes the store or reads another run (runner/learned-first.ts): in a run's own process its runner takes
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them, as on pi: it settles no audit and starts no replay run, starts on no workflow, and its
@@ -1498,6 +1520,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
+    ...(goesOn ? { goesOn: goesOn.spec } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),
@@ -1511,6 +1534,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(launch.replay || launch.audit ? { learningChild: true as const } : {}),
     // A plan-billed recipe's session its claim laid no key on: a trigger's message is refused in it (adapter-loop.ts).
     ...(personOnly ? { personOnly } : {}),
+    ...(askTool ? { asksPerson: true as const } : {}),
     // The run's computer and the person's hold on a desktop or phone, as the claim made them (as the pi spec gives them).
     messageFiles: (command, stopped) => placeMessageFiles(messageFilesWhereHeld(deps, claim.runId, log), tools.filed, command, readable, log, stopped),
     ...(loopComputer ? { computer: loopComputer } : {}),

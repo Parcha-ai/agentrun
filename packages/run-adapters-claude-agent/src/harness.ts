@@ -731,7 +731,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const main = talkOf();
         const { bridge, gated } = main;
         options.childTurns?.clear();
-        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, ended: (id) => options.childTurns?.end(id) }) : undefined;
+        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id) }) : undefined;
         childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
@@ -796,7 +796,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             return why;
           }
         };
+        const startNote = options.subagents?.startNote;
         const hooks: QueryOptions['hooks'] = {
+          ...(startNote === undefined ? {} : { SubagentStart: [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'SubagentStart' as const, additionalContext: startNote } })] }] }),
           // Every built-in call commits its intent before it runs. Fails
           // closed: a hook that throws lets the tool run, so every error here
           // is a deny.
@@ -813,7 +815,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                       const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
                       const to = refused || hook.tool_name !== 'SendMessage' ? undefined : children.named(String((hook.tool_input as { to?: unknown }).to));
                       if (to !== undefined) machine.message?.(to);
-                      return refused ? deny(refused) : allow();
+                      return refused ? deny(refused) : allow(to === undefined ? undefined : children.message(to, hook.tool_input as Record<string, unknown>));
                     }
                     // A skill only loads text into the conversation: one of the session's own, by its plugin-qualified
                     // name or by its bare one, which is rewritten to the qualified one so the record names what loaded.

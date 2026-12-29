@@ -47,6 +47,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // The CLI's own words, all of its result's text, for an input over the window it allows the model, ending the turn
   // before any request is sent (measured on the pinned CLI): a limit of the run's, not a failure of the harness.
   refusedForItsWindow: (error: string) => error.trim().endsWith("Prompt is too long"),
+  // The CLI's own words for a connection to its model that broke off at every try, ending the turn (measured on the pinned
+  // CLI, lost-connection-real.test.mjs). A provider's own refusal has its status in the same place, and is not one.
+  modelNotAnswering: (error: string) => /^(?:claude-agent: )?API Error: Connection to the API was lost \(/.test(error.trim()),
   // Its first request's own input before the agent's prompt, measured on the pinned CLI (versions.ts).
   baseInputTokens: CLAUDE_AGENT_BASE_INPUT_TOKENS,
   schemaProblems: (tool: string, schema: Record<string, unknown>) => [...toolSchemaProblems(tool, schema), ...["anyOf", "allOf", "oneOf"].filter((key) => key in schema).map((key) => `/${key}: the Claude Agent CLI drops a tool whose root has ${key}`)],

@@ -9,7 +9,7 @@ import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
 import { allowanceRefusal, CAP_REFUSAL_CODE, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
-import type { OutputShare } from "../../types.js";
+import type { OutputShare, RequestAlone } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
@@ -138,7 +138,7 @@ const unpriced = (id: string): CapModel => ({ id, api: "unknown", price: null, o
 
 /** What prices a model request: its model and route, its input bound, the output it asks and needs at least, its fee,
  *  and whether it is a side call. */
-export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
+export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "alone" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
 
 /** `request` as the rule prices it: the one place a request's model is chosen for it (a CLI's request names its model as
  *  its provider does, openai/gpt-6.1-sol for gpt-6.1-sol), so its admission, the wrap-up's note and what the run keeps
@@ -153,6 +153,7 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
     id,
     model,
     inputTokens: request.inputTokensMax,
+    ...(request.alone === undefined ? {} : { alone: request.alone }),
     ...(options.rateOf ? { rate: options.rateOf(model.chargedBy, modelMeter(request.model, model.chargedBy)) } : {}),
     ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
@@ -302,6 +303,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // one that is in flight is held already, and judged below.
     const besideUsd = request.outputShare && flights.length === 0 ? shareBesideUsd(asked, request.outputShare) : 0;
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent - besideUsd) : undefined;
+    const alone = share && request.outputShare && asked.alone ? aloneShared(asked, asked.alone, request.outputShare) : undefined;
     // A share the cap's room sized below the request's own ask (not its model key's: a higher cap would not raise that)
     // is the cap's cut too. The cap it names is the one that sends the same step with twice the output it was cut at
     // (shareRaiseUsd), beside what the cap already leaves out: the run's spend and what its paid tools hold (on a run
@@ -312,7 +314,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const besideShare = room ? capUsd - capLeft : spentUsd !== null && isFigure(toolHeld) ? spentUsd + toolHeld : undefined;
     const judgeAt = (input: number | undefined, park = true) => {
       try {
-        const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
+        const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input, ...(alone === undefined ? {} : { alone }) };
         const keepUsd = options.keepBackUsd?.(request, sized);
         const keyRequest = keyRate ? { ...sized, rate: keyRate } : sized;
         const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
@@ -518,6 +520,14 @@ export function sharedOutput(asked: ModelCapRequest, share: OutputShare, leftUsd
   const least = Math.min(Math.max(share.least, p.least), p.asked);
   const fits = mostOutput(p.cost, 0, p.asked, Math.max(0, leftUsd) / share.inFlight) ?? 0;
   return { model, outputAsked: Math.max(least, Math.min(fits, p.asked)), outputTokensLeast: least };
+}
+
+/** `alone`, the bounds by itself of `asked`, at the least output its share asks for a run that has seen no answer: a
+ *  share sized by what this run has left never lowers it. */
+function aloneShared(asked: ModelCapRequest, alone: RequestAlone, share: OutputShare): RequestAlone {
+  const by = { ...asked, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }) };
+  const least = sharedOutput(by, { ...share, most: Math.max(share.most, alone.outputTokensLeast ?? 0) }, 0);
+  return least?.outputAsked === undefined ? alone : { ...alone, outputTokensLeast: least.outputAsked, outputTokensAsked: least.outputAsked };
 }
 
 /** What a request its share sized below its own ask (sharedOutput: `sized`) and that was sent with `cutAt` output tokens

@@ -200,8 +200,9 @@ RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/con
 # digest of its files and of its lock). Each claim verifies the install at the pin and loads it directly
 # from here (AGENTRUN_BAKED_HARNESSES, below), without a link from the data volume. A refused install cannot be
 # replaced from npm. An API-only server fetches no harness at run time. A missing harness fails on first use.
-# OpenCode is off there.
-# Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
+# OpenCode (opencode) is baked the same way and adds about 205 MiB (80 MB compressed). An API-only server runs it only from
+# here, and only where AGENTRUN_SERVE_HARNESSES names it.
+# Each harness's programs (Codex and the programs it starts, the Claude CLI, OpenCode) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
 # npm's cache is a cache mount: a rebuild on a builder that keeps it fetches no package again, and npm checks each one

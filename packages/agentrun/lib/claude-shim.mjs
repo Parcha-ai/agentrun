@@ -235,6 +235,8 @@ const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did
 const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
 /** What the run puts above a new day's first message. */
 const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
+/** Whether `shown`, a message's text as its timeline row has it (a long one cut, ending in "..."), is that of the message `whole`. */
+const isTextOf = (shown, whole) => shown === whole || (shown.length > 1_900 && shown.endsWith("...") && whole.startsWith(shown.slice(0, -3)));
 /** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
  *  `--cloud` always goes on to its agents screen, whose new sessions no run would have. A leave with no stream open this
  *  long after is final: `closed` says `left`, and the TUI is to be ended. */
@@ -260,7 +262,9 @@ const RENAME_MS = 50;
  * 404; any other refusal, as access taken away, is final), and at the close that says the run ended. It answers
  * `{ paused: true }` (nothing to do: a turn typed here wakes it), `{ cap }` (what is said of a run at its cap),
  * `{ asks, id, at }` (its question, what tells it from the next one, and when it was asked, which `post` sends along), `{ waits }` (what else it waits for a person for),
- * `{ ended, answer }` (an end a message goes on from, "completed" or "stopped", and the run's last answer), `{ over: true }`
+ * `{ ended, end, movedAt, answer, talk }` (an end a message goes on from, "completed" or "stopped", what tells it from the
+ * next one, when the run had last moved at that read (`movedAt` here, for whoever wakes it), the run's last answer, and
+ * where its timeline was read each message a person sent it and each answer, `{ type, text }`, oldest first), `{ over: true }`
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
@@ -310,6 +314,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // that names the day above it (DAY_LINE), and is not shown again.
   const here = [];
   let said; // the last answer drawn, its text
+  const known = []; // each text drawn or typed here, `{ type, text }`, in its order
   let started = false;
   let last;
   let model = MODEL_NAME.test(startedOn ?? "") ? startedOn : undefined;
@@ -403,7 +408,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       uuids.add(message.uuid);
     }
     const text = toolOutput(message) ? "" : textOf(message.message?.content).trim();
-    const drawn = text ? here.findIndex((one) => one.type === message.type && text.replace(DAY_LINE, "") === one.text) : -1;
+    const words = text.replace(DAY_LINE, "");
+    // One typed here is known since it was sent.
+    if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
+    const drawn = text ? here.findIndex((one) => one.type === message.type && isTextOf(one.text, words)) : -1;
     if (drawn >= 0) return void here.splice(drawn, 1);
     if (text && message.type === "assistant") said = text;
     const shown = shownAs(message, tools);
@@ -487,15 +495,36 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const asks = now.asks !== undefined && now.id !== answered;
     const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
     const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
-    // The answer this terminal was not there for, as the run's read has it (without the spaces around it). It names what
-    // was typed here, so that a message sent before the cut is drawn above it.
-    const text = now.ended && now.answer?.trim();
-    if (text && text !== said) {
-      serve({ type: "assistant", message: { id: randomUUID(), role: "assistant", content: [{ type: "text", text }] }, uuid: randomUUID(), user_message_uuids: [...typed.keys()] });
-      here.push({ type: "assistant", text });
+    // A later end than the one said: the run went on and ended again before this terminal joined it. Said as well.
+    const again = Boolean(now.end && away?.end && now.end !== away.end);
+    const isOne = (one, { type, text }) => one.type === type && isTextOf(one.text, text);
+    // The last answer as the run's read has it (without the spaces around it): whole, where the timeline has its start. One
+    // the talk goes on after (a message that has no answer) is an older one, in its place already.
+    const talk = [...((now.ended && now.talk) || [])];
+    const answer = now.ended && now.answer?.trim() && { type: "assistant", text: now.answer.trim() };
+    const inTalk = answer && talk.findLastIndex((one) => isOne(one, answer));
+    if (answer && talk.at(-1)?.type === "assistant" && (inTalk < 0 || inTalk === talk.length - 1)) talk.splice(-1, 1, answer);
+    // What was said in it meanwhile: all after the last message of a person known here and the answers drawn after that one.
+    // When this terminal knows messages and none of those, it can't tell what is new: of the talk none is drawn.
+    const at = talk.findLastIndex((one) => one.type === "user" && known.some((had) => isOne(one, had)));
+    const placed = talk.length > 0 && (at >= 0 || !known.some((had) => had.type === "user"));
+    const missed = placed ? talk.slice(at + 1) : [];
+    let had = at < 0 ? -1 : known.findLastIndex((had) => isOne(talk[at], had));
+    while (missed[0]?.type === "assistant" && (had = known.findIndex((one, n) => n > had && isOne(missed[0], one))) >= 0) missed.shift();
+    // An answer the talk does not hold comes after all of it.
+    if (answer && (placed ? inTalk < 0 && talk.at(-1).type === "user" && (missed.length > 0 || answer.text !== said) : again || answer.text !== said)) missed.push(answer);
+    // What is drawn now is never taken for the copy of something drawn before. An answer names what was typed here and
+    // what came before it, so that each of those is drawn above it.
+    const before = here.splice(0);
+    const above = [...typed.keys()];
+    for (const { type, text } of missed) {
+      const uuid = randomUUID();
+      if (type === "user") serve({ type, uuid, message: { role: type, content: text } }), above.push(uuid);
+      else serve({ type, message: { id: randomUUID(), role: type, content: [{ type: "text", text }] }, uuid, user_message_uuids: [...above] });
     }
-    if (words && words !== away?.words) note(`agentrun: ${words}`), idle();
-    away = { ...now, asks, words };
+    here.push(...before, ...missed);
+    if (words && (again || words !== away?.words)) note(`agentrun: ${words}`), idle();
+    away = { ...now, end: now.end ?? away?.end, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
     if (words) for (const resolve of live.splice(0)) resolve();
@@ -615,7 +644,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         return undefined;
       }
       if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
-      if (!sendFrame({ event: payload })) push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: "agentrun: not connected to the run" } });
+      if (!sendFrame({ event: payload })) {
+        const waits = away?.words ?? (paused ? `the run is ${PAUSED_WORDS}` : undefined);
+        push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: ${waits ? `this works once the run goes on: ${waits}` : "not connected to the run"}` } });
+      }
       return undefined;
     }
     if (payload.type === "control_response") return void sendFrame({ event: payload });
@@ -693,7 +725,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
     const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
-    away = {};
+    away = { end: was.end };
     answered = was.id;
     // One whose answer was lost goes again under its key, to the same question or end alone.
     const again = unsure?.text === text && unsure.to === was.id;
@@ -711,7 +743,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       keeping = new Promise((resolve) => (settle = resolve));
       doubted = again ? firstWords(payload.message?.content) : undefined;
       held.set(payload, again ? undefined : firstWords(payload.message?.content));
-      away = { ended: was.ended };
+      away = { ended: was.ended, end: was.end, movedAt: was.movedAt };
       note(`agentrun: ${sent.refused} ${sent.sentence}`);
       await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
       if (shut) return "agentrun: closed";
@@ -737,6 +769,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
+    known.push({ type: "user", text: text.trim() });
     here.push({ type: "user", text: text.trim() });
     wake?.(false);
     return undefined;
@@ -749,6 +782,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
     if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
+    known.push({ type: "user", text: textOf(payload.message?.content).trim() });
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
@@ -929,7 +963,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get movedAt() { return away?.movedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

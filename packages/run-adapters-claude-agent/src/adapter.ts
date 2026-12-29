@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
@@ -529,6 +529,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const budget = share < 1 ? windowBudget(contextWindow, spec.system, share) : eachResultBudget(contextWindow);
       // A sub-agent summarises and gives up as the main conversation does, on the same window (env.ts contextWindow).
       const childTurns = options.subagents && share < 1 ? new ChildTurns(share) : undefined;
+      let resumeNote = options.subagents?.resumeNote;
+      const takeResumeNote = () => {
+        const note = resumeNote;
+        resumeNote = undefined;
+        return note;
+      };
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
@@ -604,7 +610,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(spec.deferCatalog === undefined ? {} : { deferCatalog: spec.deferCatalog }),
         ...budget,
         ...(childTurns ? { childTurns } : {}),
-        ...(options.subagents ? { subagents: { ...options.subagents, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
+        ...(options.subagents ? { subagents: { ...options.subagents, takeResumeNote, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
         builtins: false,
         // Off by name too, besides tools: []: the pinned CLI's tools that neither the harness's allowlist nor its off list
         // decide (test/tool-off.test.mjs pins the CLI's whole tool set against these lists), but WebSearch when it is on.
@@ -827,6 +833,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       if (io.signal.aborted) await closeHost();
       return {
         get state() { return session.state; },
+        get turning() { return session.phase === 'turning'; },
         ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
@@ -907,7 +914,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
           await ready();
-          await answerStopped(new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() }));
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          await answerStopped(transcript);
+          const folded = drive.state();
+          if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
         },
         async turnEnd() {
           if (session.running) return session.running;

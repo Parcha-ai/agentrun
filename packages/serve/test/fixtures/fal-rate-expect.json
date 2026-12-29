@@ -122,10 +122,11 @@
   "worst": {
    "prompt": "example prompt",
    "start_image_url": "https://example.com/in.png",
-   "resolution": "1080p",
-   "duration": 45
+   "resolution": "4k",
+   "duration": 45,
+   "hdr": true
   },
-  "worst_usd": 12.6
+  "worst_usd": 26.55
  },
  {
   "id": "alibaba/happy-wan/prime/reference-to-video",
@@ -136,13 +137,14 @@
   "fal_list_usd": 1.4,
   "worst": {
    "prompt": "example prompt",
-   "resolution": "1080p",
+   "resolution": "4k",
    "duration": 45,
    "reference_image_urls": [
     "https://example.com/in.png"
-   ]
+   ],
+   "hdr": true
   },
-  "worst_usd": 12.6
+  "worst_usd": 26.55
  },
  {
   "id": "alibaba/happy-wan/prime/text-to-video",
@@ -153,10 +155,11 @@
   "fal_list_usd": 1.4,
   "worst": {
    "prompt": "example prompt",
-   "resolution": "1080p",
-   "duration": 45
+   "resolution": "4k",
+   "duration": 45,
+   "hdr": true
   },
-  "worst_usd": 12.6
+  "worst_usd": 26.55
  },
  {
   "id": "alibaba/happy-wan/reference-to-video",
@@ -882,7 +885,7 @@
    "num_inference_steps": 50,
    "upscale_factor": 4
   },
-  "worst_usd": 1.91
+  "worst_usd": 1.910001
  },
  {
   "id": "fal-ai/kling-video/o1/reference-to-video",
@@ -2491,11 +2494,11 @@
    "image_urls": [
     "https://example.com/in.png"
    ],
-   "resolution": "720p",
+   "resolution": "4k",
    "generate_audio": true,
    "duration": "8s"
   },
-  "worst_usd": 1.2
+  "worst_usd": 2.800001
  },
  {
   "id": "fal-ai/veo3.1/first-last-frame-to-video",
@@ -3966,16 +3969,20 @@
   "typical": {},
   "typical_usd": 0.045,
   "fal_list_usd": 0.045,
-  "worst": {},
-  "worst_usd": 0.045
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 0.135
  },
  {
   "id": "mureka/v8/generate/song",
   "typical": {},
   "typical_usd": 0.3,
   "fal_list_usd": 0.3,
-  "worst": {},
-  "worst_usd": 0.3
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 0.9
  },
  {
   "id": "mureka/v8/song/remix",
@@ -3987,25 +3994,30 @@
   "fal_list_usd": 0.2,
   "worst": {
    "lyrics": "example lyrics",
-   "prompt": "example prompt"
+   "prompt": "example prompt",
+   "num_outputs": 3
   },
-  "worst_usd": 0.2
+  "worst_usd": 0.6
  },
  {
   "id": "mureka/v9.5/generate/instrumental",
   "typical": {},
   "typical_usd": 0.15,
   "fal_list_usd": 0.15,
-  "worst": {},
-  "worst_usd": 0.15
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 0.45
  },
  {
   "id": "mureka/v9.5/generate/song",
   "typical": {},
   "typical_usd": 0.5,
   "fal_list_usd": 0.5,
-  "worst": {},
-  "worst_usd": 0.5
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 1.5
  },
  {
   "id": "mureka/v9.5/song/remix",
@@ -4017,39 +4029,44 @@
   "fal_list_usd": 0.5,
   "worst": {
    "lyrics": "example lyrics",
-   "prompt": "example prompt"
+   "prompt": "example prompt",
+   "num_outputs": 3
   },
-  "worst_usd": 0.5
+  "worst_usd": 1.5
  },
  {
   "id": "mureka/v9/generate/instrumental",
   "typical": {},
   "typical_usd": 0.045,
   "fal_list_usd": 0.045,
-  "worst": {},
-  "worst_usd": 0.045
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 0.135
  },
  {
   "id": "mureka/v9/generate/song",
   "typical": {},
   "typical_usd": 0.3,
   "fal_list_usd": 0.3,
-  "worst": {},
-  "worst_usd": 0.3
+  "worst": {
+   "num_outputs": 3
+  },
+  "worst_usd": 0.9
  },
  {
   "id": "pixelcut/looping-video",
   "typical": {
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": 1.6,
-  "fal_list_usd": 1.6,
+  "typical_usd": 0.8,
+  "fal_list_usd": 0.8,
   "worst": {
    "image_url": "https://example.com/in.png",
    "resolution": "1080p",
    "duration": 15
   },
-  "worst_usd": 4.8
+  "worst_usd": 2.4
  },
  {
   "id": "pixverse/v6/max/image-to-video",
@@ -4470,5 +4487,124 @@
    "duration": 15
   },
   "worst_usd": 3.75
+ },
+ {
+  "id": "krea/v2/large/image-to-image",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.06,
+  "fal_list_usd": 0.06,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "image_style_references": [
+    {
+     "image_url": "https://example.com/in.png"
+    }
+   ]
+  },
+  "worst_usd": 0.065
+ },
+ {
+  "id": "krea/v2/medium/image-to-image",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.03,
+  "fal_list_usd": 0.03,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "image_style_references": [
+    {
+     "image_url": "https://example.com/in.png"
+    }
+   ]
+  },
+  "worst_usd": 0.035
+ },
+ {
+  "id": "krea/v2/medium/turbo/image-to-image",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.015,
+  "fal_list_usd": 0.015,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "image_style_references": [
+    {
+     "image_url": "https://example.com/in.png"
+    }
+   ]
+  },
+  "worst_usd": 0.0175
+ },
+ {
+  "id": "mureka/v9.6/generate/song",
+  "typical": {
+   "lyrics": "example lyrics"
+  },
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {
+   "prompt": "example prompt",
+   "num_outputs": 3
+  },
+  "worst_usd": 1.5
+ },
+ {
+  "id": "mureka/v9.6/generate/instrumental",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {
+   "prompt": "example prompt",
+   "num_outputs": 3
+  },
+  "worst_usd": 0.45
+ },
+ {
+  "id": "mureka/v9.6/generate/song/stream",
+  "typical": {
+   "lyrics": "example lyrics"
+  },
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "mureka/v9.6/stream",
+  "typical": {
+   "lyrics": "example lyrics"
+  },
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "mureka/v9.6/generate/instrumental/stream",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.15
  }
 ]

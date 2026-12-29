@@ -26,7 +26,7 @@
 // Reads may resolve links to check their targets. Never chmod, write or recursively remove through a symbolic link.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { type BigIntStats, type Stats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { type BigIntStats, type Stats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -37,6 +37,8 @@ import { BAKED_ROOT_FILE, bakedRoot, heldWithoutOwnersAt, holdWithoutOwners, map
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { codeModeHostJailOf, hostWrapperOf, installHostWrapper, isHostWrapper } from "@parcha/agentrun-harness-codex/host-jail";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
+import { openCodeIn } from "./harness-opencode/binary.js";
+import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { pickEnv } from "./helper-env.js";
 import { withoutSecrets } from "./secrets.js";
 import { serveFile } from "./serve-file.js";
@@ -324,6 +326,44 @@ export function codexBinaryIn(dir: string, { version, platform, target }: Harnes
 
 /** The CLI harnesses that install on first use, by id. */
 export const HARNESS_INSTALLS: Readonly<Record<string, HarnessInstallEntry>> = Object.freeze({ [CLAUDE.id]: CLAUDE, [CODEX.id]: CODEX });
+
+// ---- OpenCode -----------------------------------------------------------------------------------------------------------
+
+/** OpenCode's package: a launcher, whose binary is in one optional package per platform (harness-opencode/binary.ts). */
+export const OPENCODE_PACKAGE = "opencode-ai";
+
+/** Every OpenCode program in an install at `dir`, by its path there: each platform package's npm laid. */
+const openCodePrograms = (dir: string): string[] =>
+  readdirSync(join(dir, "node_modules")).filter((name) => name.startsWith("opencode-")).sort()
+    .map((name) => `node_modules/${name}/bin/${process.platform === "win32" ? "opencode.exe" : "opencode"}`)
+    .filter((rel) => isFileAt(join(dir, ...rel.split("/"))));
+
+const OPENCODE: HarnessInstallEntry = {
+  id: openCodeFacts.id,
+  label: "OpenCode",
+  package: OPENCODE_PACKAGE,
+  lock: fileURLToPath(serveFile("harnesses/opencode/package-lock.json")),
+  lacking: (dir, { version, platform }) => {
+    if (versionIn(dir, OPENCODE_PACKAGE) !== version) return `${OPENCODE_PACKAGE}@${version}`;
+    return openCodeIn(dir)?.packageVersion === version ? undefined : `its binary for ${platform}`;
+  },
+  // npm lays both x64 packages, for CPUs with AVX2 and without, and at this pin they hold the same 214 MB file: a package
+  // whose binary is one an earlier package holds goes, so an image carries it once. Its lock lets an optional package be
+  // absent (treeAgainstLock). Two that differ both stay, and openCodeIn takes the one that fits the machine.
+  finish: (dir) => {
+    const kept: Buffer[] = [];
+    for (const rel of openCodePrograms(dir)) {
+      const bytes = readFileSync(join(dir, ...rel.split("/")));
+      if (kept.some((each) => each.equals(bytes))) rmSync(join(dir, ...rel.split("/").slice(0, 2)), { recursive: true });
+      else kept.push(bytes);
+    }
+  },
+  execOnly: openCodePrograms,
+};
+
+/** The CLI harnesses an image may hold that no server ever installs, by id: laid and sealed at the image's build alone
+ *  (scripts/bake-harnesses.mjs), and looked at by a claim as the others are (HarnessEntry.bakes). */
+export const IMAGE_INSTALLS: Readonly<Record<string, HarnessInstallEntry>> = Object.freeze({ [OPENCODE.id]: OPENCODE });
 
 // ---- installing -----------------------------------------------------------------------------------------------------------
 
@@ -1086,6 +1126,14 @@ export async function installRoot(entry: HarnessInstallEntry, dir: string, pins:
 export const bakeRefusal = (entry: HarnessInstallEntry, dir: string, pins: HarnessPins, why: string, lock: string = entry.lock): HarnessNotInstalled =>
   new HarnessNotInstalled(entry, dir, pins.version, `${entry.label} (${entry.package}@${pins.version}) can't run here: its image's install of it for ${pins.platform} can't be used (${why}), and a server whose image holds one installs no other`, lock, false);
 
+/** An API-only server's refusal of a harness its image holds no install of at the pin, or one that can't be used (`why`, a
+ *  look's words). Its words name no path of this server and no command to run by hand: its caller has no shell here, and
+ *  that command would fetch. */
+export function apiOnlyRefusal(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, why?: string, lock: string = entry.lock): HarnessNotInstalled {
+  const image = why !== undefined ? `its image's install of it for ${pins.platform} can't be used (${why})` : `its image holds no install of it for ${pins.platform}`;
+  return new HarnessNotInstalled(entry, dir, pins.version, `${entry.label} (${entry.package}@${pins.version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and ${image} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
+}
+
 /** Installs `entry`'s package at `pins.version` into `dir` by `lock` (default the one AgentRun ships) and the package.json
  *  beside it: `npm ci` in a fresh directory beside `dir`, with no key of this server's in its environment, no package's
  *  install script and the optional platform package included; checked whole there (its `lacking`), then renamed into
@@ -1099,10 +1147,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   // A verified image install is ready as-is. Never link it into the data or fetch a replacement.
   const baked = fromImage ? await bakedLook(entry, pins, env, lock) : undefined;
   if (baked && "at" in baked) return;
-  // Its words name no path of this server and no command to run by hand: its caller has no shell here, and that command
-  // would fetch.
-  const image = baked ? `its image's install of it for ${pins.platform} can't be used (${baked.why})` : `its image holds no install of it for ${pins.platform}`;
-  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and ${image} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw apiOnlyRefusal(entry, dir, pins, baked?.why, lock);
   // An image that holds an install at the pin is the only source of it: one that can't be used is refused, never replaced
   // by an install from npm into the data, which anyone who can write the data could change after.
   if (baked) throw bakeRefusal(entry, dir, pins, baked.why, lock);

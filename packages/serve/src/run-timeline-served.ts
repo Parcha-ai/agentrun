@@ -28,7 +28,7 @@ import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
 import { commandRequest } from "./runner/loop.js";
-import { type JournalRecords, journalRecords } from "./runner/journal-reader.js";
+import { type JournalRecords, journalRecords, requestsOf } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
 import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
@@ -96,17 +96,8 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     byRequest.set(commandRequest(command.id), { places, shown: Array.isArray(shown) ? shown : undefined });
   }
   if (!byRequest.size && !marked.size) return rows;
-  const requests = new Map<number, string>();
-  for (const item of records.submissions ?? []) {
-    if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
-  }
-  for (const entry of records.entries) {
-    if (entry.kind !== KINDS.message) continue;
-    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
-    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
-    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
-  }
-  const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]))?.replace(/(:again)+$/, "");
+  const requests = requestsOf(records);
+  const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]));
   const ofRequest = new Map<string, number>();
   for (const [row, of] of marked) {
     const request = requestOf(row);

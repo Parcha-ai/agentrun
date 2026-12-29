@@ -25,7 +25,8 @@ stand-in session with the CLI's own recorded output:
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
   (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
-  reaches the agent. Esc is an `interrupt`.
+  reaches the agent. Esc is an `interrupt`: it stops the turn running, or, with none running yet, the oldest message sent
+  whose turn has not begun.
 
 ## Step 1: the attach point (this package)
 
@@ -55,10 +56,12 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **Stopping a background command.** `x` on a command in the terminal's list (`/bashes`) is a `stop_task` with the run's
   own number for it, taken through the door's `stopTask`: whoever may stop the turn may, and a person who may not attach
   cannot. It ends that one command as the run's end ends each (TERM, then KILL 3 s later), and a turn in flight goes on.
-  The model is told once: `stopped by the person at the terminal`, or, when the command ended by itself first (or ended
-  with a code of its own after the signal), that end, and the terminal reads that it had ended already. A sub-agent in
-  the same list, and any id the run has no command under, is refused in one sentence. With a door that has no
-  `stopTask`, the terminal is told to ask the agent.
+  A stop asks the model for no turn: it is told once, beside the person's next message, that they stopped the command, or
+  reads it in the answer of its own background tools before that. The stop is on the run's record, so a later claim says
+  the same. When the command ended by itself first (or ended with a code of its own after the signal), the model is told
+  that end as any other, and the terminal reads that it had ended already. A sub-agent in the same list, and any id the
+  run has no command under, is refused in one sentence. With a door that has no `stopTask`, the terminal is told to ask
+  the agent.
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
@@ -125,12 +128,15 @@ as a first one is, and it does not open a run that has ended.
 ## An open terminal and a run with no session
 
 A run that waits for a person, was stopped or has ended has no session, so a dial finds none (404). `agentrun claude`
-then reads the run once for why, says it in the TUI and stays open. At a question, and after a run that completed or was
-stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the message's own id as its
-Idempotency-Key, and the terminal dials until the run's session is up. An answer names its question
-(`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has gone on
-meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
-that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+then reads the run once for why, says it in the TUI and stays open. After an end it draws what was said in the run since
+the last message the terminal has, read from the run's timeline: the messages sent from elsewhere and the answers, in
+order, the last answer whole and one before it up to 2,000 characters. When none of the terminal's messages is there, or
+the timeline can't be read, it draws the last answer alone. A later end is drawn the same way. At a question, and after
+a run that completed or was stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the
+message's own id as its Idempotency-Key, and the terminal dials until the run's session is up. An answer names its
+question (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has
+gone on meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run that
+failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
 bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,

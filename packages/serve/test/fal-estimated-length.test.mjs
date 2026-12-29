@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { FAL_BILLABLE_UNITS_HEADER, FAL_COST_HEADER, FAL_COUNT_LIMIT_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, submittedUnpriced } from "../dist/fal-gateway.js";
 
 const { falMeter } = await import("../dist/fal-price.js");
 const H3 = "minimax/h3-max/lip-sync/image-to-video";
@@ -165,6 +167,90 @@ for (const [what, audio, booked, onKey] of JOBS) {
       near(book.admits[0].holdUsd, HOLD, "the cap's hold is the same either way");
       assert.equal(book.settles.length, 1, "booked once");
       near(book.settles[0], expected, "booked");
+    });
+  }
+}
+
+// A gateway that charges nothing at submit and names an amount (FAL_COUNT_LIMIT_HEADER) knows the job's cost later: the
+// job counts at its result's cost up to that amount, whether its price was read here or estimated. "hold" and an amount
+// of 0 leave it at $0.
+const capOver = async (store) => (await runCap({ sessions: store, capUsd: () => 200, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION)));
+const limited = (said) => ({ [FAL_COST_HEADER]: "0", [FAL_COUNT_LIMIT_HEADER]: said });
+for (const [what, audio] of JOBS) {
+  for (const [said, cost, counted] of [["1.5", 12, 1.5], ["1.5", 0.4, 0.4], ["190", 180, 180], ["1.5", undefined, 1.5], ["0.000000", 12, 0], ["hold", 12, 0]]) {
+    test(`the gateway charges $0 and says ${said}, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
+      const store = memorySessionStore();
+      const paid = await capOver(store);
+      const base = baseOf();
+      const answers = onGateway(base, limited(said));
+      const result = `GET ${base}/fal-requests/${APP}/requests/${REQ}`;
+      answers[result] = json({ detail: "upstream down" }, 500);
+      const routes = fake(answers);
+      await falTool({ paid }, audio, { base, fetch: routes.fetch });
+      near(paid.spentUsd(), Number(said) > 0 ? HOLD : 0, "until its result is read");
+      answers[result] = json(cost === undefined ? { seed: 7 } : { usage: { cost } });
+      const next = await capOver(store);
+      const deps = { base, fetch: routes.fetch, key: () => "sk-run-key-estimated", wait: async () => {}, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-estimated-"))), models: [H3], lengths: NO_RULES, guard };
+      for (const call of ["collect-1", "collect-2"]) await bookedIn({ call, paid: next }, () => falJob({ model: H3, request_id: REQ }, deps));
+      near(next.spentUsd(), counted, "the next claim");
+      near((await capOver(store)).spentUsd(), counted, "a third one");
+    });
+  }
+}
+
+for (const [what, audio] of JOBS) {
+  for (const [cost, counted] of [[12, 1.5], [undefined, 1.5]]) {
+    test(`a durable media step the gateway says 1.5 for, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
+      const store = memorySessionStore();
+      const step = "a".repeat(64);
+      const base = baseOf();
+      const answers = onGateway(base, limited("1.5"));
+      answers[`POST ${base}/fal-submit/${H3}?media_step=${step}`] = answers[`POST ${base}/fal-submit/${H3}`];
+      answers[`GET ${base}/fal-requests/${APP}/requests/${REQ}`] = json(cost === undefined ? { seed: 7 } : { usage: { cost } });
+      const routes = fake(answers);
+      const paid = await capOver(store);
+      const sent = await falTool({ paid }, audio, { base, fetch: routes.fetch, submitOnly: { step } });
+      assert.equal(sent.usd, null, JSON.stringify(sent));
+      assert.equal(submittedUnpriced(sent), true, "its receipt may book a result that states no cost");
+      near(paid.spentUsd(), HOLD, "until its result is read");
+      const next = await capOver(store);
+      await bookedIn({ call: "media", paid: next }, () => falJob({ model: H3, request_id: REQ }, { base, fetch: routes.fetch, key: () => "sk-run-key-estimated", wait: async () => {}, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-estimated-"))), models: [H3], lengths: NO_RULES, guard, receiptStep: step, receiptUnpriced: true }));
+      near(next.spentUsd(), counted, "the claim that collects it");
+    });
+  }
+}
+
+// The result states fal's billed units and no cost: priced at the endpoint's rate where its units are verified, else the
+// job counts at the amount, never at the estimate it was held at.
+for (const [what, verified, units, counted] of [["verified, under the amount", [H3], 10, 0.5], ["verified, over it", [H3], 900, 1.5], ["with no rate", [], 10, 1.5], ["with no rate, a fraction", [], 0.034, 1.5], ["that can't be read", [], "+3", 1.5]]) {
+  test(`the gateway charges $0 and says 1.5, an audio unread, ${units} billed units ${what}: counts at ${as$(counted)}`, async () => {
+    const store = memorySessionStore();
+    const base = baseOf();
+    const answers = onGateway(base, limited("1.5"));
+    answers[`GET ${base}/fal-requests/${APP}/requests/${REQ}`] = json({ seed: 7 }, 200, { [FAL_BILLABLE_UNITS_HEADER]: String(units) });
+    const routes = fake(answers);
+    await falTool({ paid: await capOver(store) }, MP4, { base, fetch: routes.fetch, verifiedUnits: new Set(verified) });
+    near((await capOver(store)).spentUsd(), counted, "the next claim");
+  });
+}
+
+/** A submit's answer whose head arrived and whose body was cut. */
+const cutBody = (headers) => () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"requ')), pull: (c) => c.error(new Error("socket closed")) }), { status: 200, headers });
+for (const [what, audio] of JOBS) {
+  for (const [how, answered] of [["cut", cutBody], ["without a request id", (headers) => json({ ok: true }, 200, headers)], ["lost behind the gateway", (headers) => json({ error: { type: "fal_answer_lost" } }, 202, headers)]]) {
+    test(`a submit's answer ${how}, an audio ${what}: no result can be read, so it counts at the amount the gateway says`, async () => {
+      for (const [said, counted] of [["1.5", 1.5], ["0.000000", 0], ["hold", 0]]) {
+        const store = memorySessionStore();
+        const paid = await capOver(store);
+        const base = baseOf();
+        const routes = fake({ ...onGateway(base), [`POST ${base}/fal-submit/${H3}`]: answered(limited(said)) });
+        const answer = await falTool({ paid }, audio, { base, fetch: routes.fetch });
+        assert.equal(answer.ok, false);
+        if (how !== "without a request id") assert.match(answer.error, counted > 0 ? /\$1\.50?\b/ : /\$0/, said);
+        near(paid.spentUsd(), counted, said);
+        near((await capOver(store)).spentUsd(), counted, `${said}, the next claim`);
+        assert.equal(routes.calls.filter((call) => call.startsWith("POST")).length, 1, "sent once");
+      }
     });
   }
 }

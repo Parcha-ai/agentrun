@@ -13,6 +13,7 @@ import { scopedShown, triggerMade, triggerRotated } from "../trigger-secrets-sho
 import type { GivenSecret } from "../trigger-signatures.js";
 import type { Triggers } from "../triggers.js";
 import { type Json, unknownFields } from "../validate.js";
+import { connectionEvent } from "../wake-connection.js";
 import { handedEvent } from "../wake-pull-request.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -20,7 +21,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface TriggerRouteDeps {
   readonly triggers: Pick<Triggers,
-    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release" | "handedPull" |
+    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release" | "handedPull" | "handedConnection" |
     "pushedSource" | "ignored" | "listening" | "receive" | "scoped">;
   readonly agents: Pick<Agents, "list">;
   apiOnly(): boolean | undefined;
@@ -197,6 +198,15 @@ export function triggerRoutes({
       const event = handedEvent(await bodyOf(req));
       if ("issues" in event) throw invalid(event.issues);
       return send(res, 200, { taken: await triggers.handedPull(agentId, id, event) });
+    },
+
+    async handWakeEvent(req: IncomingMessage, res: ServerResponse, run: () => Promise<{ readonly id: string; readonly agentId: string }>) {
+      if (!hasLaunchHook()) throw new ApiError("not_found", "This server has no launch hook, so no run here waits on a connection.");
+      if (!byHost(req)) throw new ApiError("forbidden", "What happened at a connection is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller).");
+      const { id, agentId } = await run();
+      const event = connectionEvent(await bodyOf(req));
+      if ("issues" in event) throw invalid(event.issues);
+      return send(res, 200, { taken: await triggers.handedConnection(agentId, id, event) });
     },
 
     async releaseTriggerFiring(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {

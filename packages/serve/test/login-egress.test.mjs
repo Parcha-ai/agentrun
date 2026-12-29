@@ -5,7 +5,9 @@
 // run-adapters-claude-agent and run-adapters-codex, and a run of each host-model-login.test.mjs and
 // host-chatgpt-login.test.mjs.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -225,12 +227,16 @@ test("the real jail holds each login's network here", { skip: !real && "AGENTRUN
   for (const provider of ["claude", "chatgpt"]) assert.equal(await loginEgressProblem({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: real }, undefined, provider), undefined, provider);
 });
 
+/** The jail's own start: setpriv, a moment before it becomes the jail, already holds Codex's whole command line. Only that
+ *  exact form: a Codex that setpriv starts without the jail counts as one outside it. */
+const startsJail = (argv, jail) => argv[0].endsWith("/setpriv") && ["--no-new-privs", "--", jail, "pane", "--network-only"].every((word, i) => argv[i + 1] === word);
+
 /** Codex's app-servers on this machine whose config is under `folder`, each as the command lines from it up to the first
  *  that is no copy of it. A child Codex has just forked is one until it starts its own program. */
 function appServers(folder) {
   const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
   const line = (pid) => read(pid, "cmdline");
-  const isServer = (pid, argv) => argv[0] !== real && argv.includes("app-server") && read(pid, "environ").includes(folder);
+  const isServer = (pid, argv) => argv[0] !== real && !startsJail(argv, real) && argv.includes("app-server") && read(pid, "environ").includes(folder);
   const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
   return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
     const own = line(pid); // Read once: a forked child may start its own program at any moment.
@@ -243,6 +249,24 @@ function appServers(folder) {
     return []; // It ended while it was read.
   });
 }
+
+test("only setpriv's start of the jail is left out of the look for Codex: one that setpriv starts without the jail is seen", { skip: !real && !existsSync("/usr/bin/setpriv") && "no setpriv here", timeout: 30_000 }, async (t) => {
+  const jail = "/opt/jail";
+  const line = (...words) => ["/usr/bin/setpriv", "--no-new-privs", "--", ...words, "/opt/codex", "app-server", "--stdio", ""];
+  assert.equal(startsJail(line(jail, "pane", "--network-only", "--connect", "1", "--"), jail), true);
+  for (const words of [[], ["/usr/bin/env"], ["/usr/bin/env", jail, "pane", "--network-only"], ["/tmp/jail", "pane", "--network-only"], [jail, "pane"], [jail, "script", "--network-only"]]) {
+    assert.equal(startsJail(line(...words), jail), false, words.join(" "));
+  }
+  // The same as a process: a stand-in with Codex's words, started by setpriv and no jail.
+  const folder = mkdtempSync(join(tmpdir(), "no-jail-"));
+  const child = spawn("/usr/bin/setpriv", ["--no-new-privs", "--", "/bin/sh", "-c", "read line; :", "codex", "app-server"], { env: { PATH: process.env.PATH, CODEX_HOME: folder }, stdio: ["pipe", "ignore", "ignore"] });
+  t.after(() => { child.kill("SIGKILL"); rmSync(folder, { recursive: true, force: true }); });
+  await once(child, "spawn");
+  let seen = [];
+  for (const until = Date.now() + 10_000; !seen.length && Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 20))) seen = appServers(folder);
+  assert.ok(seen.length > 0, "it is seen");
+  assert.notEqual(seen[0].at(-1)[1], "pane", JSON.stringify(seen[0]));
+});
 
 const noHeldCodex = (!real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") || (!findCodex() && "no pinned Codex here");
 test("a run on its host's ChatGPT login and its follow-up complete under AGENTRUN_LOGIN_EGRESS=required, the pinned Codex in the jail on its one port, the login's token on each request", { skip: noHeldCodex, timeout: 180_000 }, async (t) => {

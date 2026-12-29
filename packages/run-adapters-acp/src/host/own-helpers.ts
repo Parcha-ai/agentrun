@@ -9,10 +9,11 @@ import { endedSince, environOf, EXEC_GRACE_MS, readAgain, type FileId, type Orig
 
 /** One of a helper's arguments, in order:
  *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
- *    HOME of the agent's start, `{agent}` the agent's own pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly
- *    N lowercase hex digits (N from 1 to 128), none of which holds a `/` or a `.`, so a path written with them stays
- *    where it is written; and `{env:NAME}` the value the session's model proxy gave this start in that variable
- *    (AcpProxy's `env`), exactly: with none given, or an empty one, nothing matches;
+ *    HOME of the agent's start, `{work}` the folder it works in (none given: nothing matches), `{agent}` the agent's own
+ *    pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly N lowercase hex digits (N from 1 to 128), none of
+ *    the last three holding a `/` or a `.`, so a path written with them stays where it is written; and `{env:NAME}` the
+ *    value the session's model proxy gave this start in that variable (AcpProxy's `env`), exactly: with none given, or
+ *    an empty one, nothing matches;
  *  - `{ sha256 }`: an argument whose UTF-8 bytes have this sha256 (a script the helper runs, pinned with its release);
  *  - `{ rest }`: the last one, at most one, never the first: the arguments left are those of the helper it names, which
  *    this one starts with them ("$@"). They are matched against that helper's here, and again when that process shows. */
@@ -51,7 +52,7 @@ const ARGS_MOST = 128;
 const ARG_CHARS = 4096;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 /** A hole in a string argument. */
-const HOLE = /\{(home|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|env:[A-Z][A-Z0-9_]{0,63})\}/g;
+const HOLE = /\{(home|work|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|env:[A-Z][A-Z0-9_]{0,63})\}/g;
 const SHA256 = /^[0-9a-f]{64}$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -91,7 +92,7 @@ export function helperProblems(helpers: unknown, ownTools: unknown): string[] {
     argv.forEach((arg: unknown, i: number) => {
       if (typeof arg === "string") {
         if (arg.length > ARG_CHARS) problems.push(`${at}'s argument ${i} is longer than ${ARG_CHARS} characters`);
-        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {agent}, {int}, {hex:N}, {env:NAME})`);
+        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {work}, {agent}, {int}, {hex:N}, {env:NAME})`);
         else if (/(?:^|\/)\.\.(?:\/|$)/.test(arg)) problems.push(`${at}'s argument ${i} holds a .. path segment`);
       } else if (isObject(arg) && only(arg, "sha256")) {
         if (typeof arg.sha256 !== "string" || !SHA256.test(arg.sha256)) problems.push(`${at}'s argument ${i} is a sha256 that is not 64 lowercase hex digits`);
@@ -134,7 +135,7 @@ export function resolveHelpers(helpers: readonly AcpHelper[], log: (message: str
 const escaped = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
 /** `template` (a string argument) as a pattern, its holes filled for this start: `home`, the agent's `agent` pid, and
- *  what its proxy gave it (`given`). */
+ *  what this start was given (`given`): its work folder as `work`, and its proxy's variables by their names. */
 function patternOf(template: string, home: string, agent: number, given: Readonly<Record<string, string>>): RegExp {
   const parts = template.split(HOLE);
   // split with the hole's one group: text, a hole's word, text, and so on.
@@ -143,14 +144,24 @@ function patternOf(template: string, home: string, agent: number, given: Readonl
     if (part === "home") return escaped(home);
     if (part === "agent") return String(agent);
     if (part === "int") return "[0-9]{1,10}";
-    if (part!.startsWith("env:")) {
-      const name = part!.slice("env:".length);
+    if (part === "work" || part!.startsWith("env:")) {
+      const name = part === "work" ? part : part!.slice("env:".length);
       // No value for it: a pattern nothing meets.
       return Object.hasOwn(given, name) && given[name] ? escaped(given[name]) : "(?!)";
     }
     return `[0-9a-f]{${Number(part.slice("hex:".length))}}`;
   });
   return new RegExp(`^${source.join("")}$`);
+}
+
+/** Whether an argument is what a helper's entry says of it, for this start; each pattern made once. */
+function matcher(home: string, agent: number, given: Readonly<Record<string, string>>): (arg: string, template: string) => boolean {
+  const patterns = new Map<string, RegExp>();
+  return (arg, template) => {
+    let pattern = patterns.get(template);
+    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent, given)));
+    return pattern.test(arg);
+  };
 }
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -197,11 +208,12 @@ function loadsNothingElse(entries: readonly string[], agent: ReadonlySet<string>
 /** The processes below the launch that are the agent's helpers, by pid, each with the names of every helper it is. A
  *  process is a helper when what started it is a process its entry names as parent (the agent, at pid `agent`, or a
  *  process that is that helper), it runs the entry's file (its real path, and the device and inode it had when the
- *  adapter was made), its arguments are the entry's (`given`: what the start's proxy gave it, for {env:NAME}), and its
- *  environment holds no loader variable the agent was not started with but those its entry names (loadsNothingElse),
- *  each as the walk read them in one pass (ownProcesses). One whose file and environment the kernel refuses this user
- *  (`sealed`) is matched by its parent and arguments alone, and only to an entry whose program is a file this user may
- *  execute and not read. The agent's own environment is read at most once a call. One on
+ *  adapter was made), its arguments are the entry's (`given`: the start's work folder as `work`, for {work}, and what
+ *  its proxy gave it, for {env:NAME}), and its environment holds no loader variable the agent was not started with but
+ *  those its entry names (loadsNothingElse), each as the walk read them in one pass (ownProcesses). One whose file and
+ *  environment the kernel refuses this user (`sealed`) is matched by its parent and arguments alone, and only to an
+ *  entry whose program is a file this user may execute and not read. The agent's own environment is read at most once a
+ *  call. One on
  *  the launch's way (`way`), or whose program cannot be read yet (pending: forked, not exec'd), is never one: a pending
  *  one has its grace (strayOf), and what it starts no helper's parent. `below` lists a parent before its children, as
  *  ownProcesses does. A process may exec while the walk reads it or its children (env into the shell it runs, in the
@@ -214,12 +226,7 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   if (helpers.length === 0) return found;
   let agentEnv: ReadonlySet<string> | undefined;
   const named = new Map(helpers.map((helper) => [helper.name, helper]));
-  const patterns = new Map<string, RegExp>();
-  const matches = (arg: string, template: string) => {
-    let pattern = patterns.get(template);
-    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent, given)));
-    return pattern.test(arg);
-  };
+  const matches = matcher(home, agent, given);
   /** The helpers started by one of `parents` that the process read as `p` is. One whose file is not its shape's
    *  (`again`: once) is read again and matched as it is now. */
   const helpersOf = (p: Read, parents: readonly string[], again = true): string[] => {
@@ -228,7 +235,13 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
     // such a file: one that can be read must be read. What it starts is still matched as any other.
     if (p.sealed) return helpers.filter((h) => h.sealed && parents.includes(h.parent) && argsMatch(p.argv, h.argv, named, matches)).map((h) => h.name);
     const shaped = helpers.filter((h) => parents.includes(h.parent) && h.exe !== undefined && h.exe === p.exe && argsMatch(p.argv, h.argv, named, matches));
-    if (shaped.length === 0) return [];
+    if (shaped.length === 0) {
+      // Its file read before an exec and its arguments after it (env, then the shell it runs in the same pid): the file of
+      // one helper of this parent and the exact arguments of another. That alone is read again; anything else is no helper.
+      const torn = again && helpers.some((h) => parents.includes(h.parent) && h.exe !== undefined && h.exe === p.exe) && helpers.some((h) => parents.includes(h.parent) && argsMatch(p.argv, h.argv, named, matches));
+      const now = torn ? reads.again(p.pid, p.start) : undefined;
+      return now ? helpersOf({ ...p, ...now }, parents, false) : [];
+    }
     // A file or an environment the walk could not read is no helper's, unless the process ended while the walk read it
     // (gone, its pid another's, or a zombie, by its start): it runs no more, and is judged without it. Best effort for a
     // process that lives under a few ms; one that still runs and cannot be read is no helper.
@@ -289,4 +302,67 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
     if (was !== undefined && was.start === p.start) origins.set(p.pid, { ...was, names });
   }
   return found;
+}
+
+/** What of one read of a process is not what a helper's entry says, for the log: never an argument's text or a value. */
+export interface HelperMiss {
+  /** The helper it is nearest to. */
+  readonly helper: string;
+  /** Not its parent, not its file's path, not that file (or "unread"): each only when so. */
+  readonly parent?: true;
+  readonly path?: true;
+  readonly file?: "other" | "unread";
+  /** The first argument that is not the entry's, by its number, and how many there are. */
+  readonly argument?: number;
+  readonly arguments?: number;
+  /** The loader variables it holds that neither the agent nor the entry gives it: a name some entry pins, as it is, any
+   *  other as "another name" (whoever starts a process names its variables). "unread": its own or the agent's could not
+   *  be read. */
+  readonly variables?: readonly string[] | "unread";
+}
+
+/** `argv` with its rest written out as the arguments of the helper it names, so that each is compared by its number. */
+function restWritten(argv: readonly AcpHelperArg[], named: ReadonlyMap<string, AcpHelper>): readonly AcpHelperArg[] {
+  return argv.flatMap((each) => (typeof each === "object" && "rest" in each ? restWritten(named.get(each.rest)?.argv ?? [], named) : [each]));
+}
+
+/** Why the process read as `p`, started by the helpers named `parents`, is none of `helpers`: the entry the fewest parts
+ *  of it miss, and those parts. For the log alone: nothing is allowed by it. Undefined with no entry to compare it with. */
+export function missOf(p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">, parents: readonly string[], agent: number, helpers: readonly ResolvedHelper[], home: string, agentEnv: readonly string[] | undefined, given: Readonly<Record<string, string>> = {}): HelperMiss | undefined {
+  const matches = matcher(home, agent, given);
+  const named = new Map(helpers.map((helper) => [helper.name, helper]));
+  const own = new Set(agentEnv);
+  const known = new Set(helpers.flatMap((h) => Object.keys(h.env ?? {})));
+  let nearest: { miss: HelperMiss; parts: number } | undefined;
+  for (const h of helpers) {
+    const want = restWritten(h.argv, named);
+    const wrong = argsMatch(p.argv, want, named, matches) ? undefined : p.argv.findIndex((_, i) => !argsMatch(p.argv.slice(0, i + 1), want.slice(0, i + 1), named, matches));
+    const variables = agentEnv && p.environ?.filter((entry) => !loadsNothingElse([entry], own, h.env)).map((entry) => entry.split("=", 1)[0]!).map((name) => (known.has(name) ? name : "another name"));
+    const miss: HelperMiss = {
+      helper: h.name,
+      ...(parents.includes(h.parent) ? {} : { parent: true }),
+      ...(h.exe !== undefined && h.exe === p.exe ? {} : { path: true }),
+      ...(p.file === undefined ? { file: "unread" } : h.file?.dev === p.file.dev && h.file.ino === p.file.ino ? {} : { file: "other" }),
+      ...(wrong === undefined ? {} : { argument: wrong < 0 ? p.argv.length : wrong, arguments: p.argv.length }),
+      ...(variables === undefined ? { variables: "unread" } : variables.length ? { variables: [...new Set(variables)] } : {}),
+    };
+    const parts = [miss.parent, miss.path, miss.file, miss.argument, miss.variables].filter((part) => part !== undefined).length;
+    if (!nearest || parts < nearest.parts || (parts === nearest.parts && (miss.argument ?? Infinity) > (nearest.miss.argument ?? Infinity))) nearest = { miss, parts };
+  }
+  return nearest?.miss;
+}
+
+/** What the log says of `stray`, a process that ends the run: the file it runs, why it is none of `helpers`
+ *  (missOf), and what one more read of it says ("gone", "fits" one of them, or its own miss). Read while the agent and
+ *  the process are still there, for the log alone: nothing it finds lets a process be. A read that fails says so. */
+export function strayWords(stray: OwnProcess, parents: readonly string[], agent: number, helpers: readonly ResolvedHelper[], home: string, given: Readonly<Record<string, string>> = {}, reads: ProcessReads = PROC_READS): Record<string, unknown> {
+  // Read of an agent that has ended, an environment is empty: no words of what it had.
+  const read = reads.environ(agent);
+  const env = read?.length ? read : undefined;
+  const now = reads.again(stray.pid, stray.start);
+  const said = (p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">) => {
+    const miss = missOf(p, parents, agent, helpers, home, env, given);
+    return miss && Object.keys(miss).length === 1 ? "fits" : miss;
+  };
+  return { file: stray.exe?.replace(/[^\x20-\x7e]/g, "?").slice(0, 100), miss: said(stray), again: now ? said(now) : "gone" };
 }

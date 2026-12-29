@@ -106,7 +106,8 @@ test("stop returns false and writes nothing for a run its moment read going on t
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a");
   await store.runs.update(claim, { state: "ended" });
-  assert.deepEqual(await stop(store, moment({ id })), { stopped: false });
+  // `atRest`: no command of the run says that a person stopped it, so the route keeps that itself.
+  assert.deepEqual(await stop(store, moment({ id })), { stopped: false, atRest: true });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 

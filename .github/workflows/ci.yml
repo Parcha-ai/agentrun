@@ -459,9 +459,9 @@ jobs:
 
   serve-postgres:
     # @parcha/agentrun-serve's store on Postgres (`pnpm --filter ./packages/serve run test:pg`), against a Postgres service
-    # container. The plan job names the shares and the files (scripts/ci-shard.mjs --matrix): in the merge queue five jobs,
-    # each with a database of its own and a fifth of the suite's files (packages/serve/scripts/test-pg-files.mjs), one job for
-    # each multi-process test (*-pg.test.mjs), whose length sets how long a job's tests take; on a pull request the files
+    # container. The plan job names the shares and the files (scripts/ci-shard.mjs --matrix): in the merge queue PG_SHARDS jobs,
+    # each with a database of its own and an equal share of the suite's files (packages/serve/scripts/test-pg-files.mjs), one job
+    # for each multi-process test (*-pg.test.mjs), whose length sets how long a job's tests take; on a pull request the files
     # nearest its changes, or every one for a change to the Postgres store.
     name: serve store on Postgres (${{ matrix.shard }})
     # Left out of a release-only change, and of a pull request that picks none of its files. It tests the build job's output,

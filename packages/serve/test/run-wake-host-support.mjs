@@ -50,8 +50,9 @@ export const hostedOn = (storeOnTarget) => async function hosted(t, { wakes = tr
     host, hook, clock, run,
     api: (...args) => server.api(...args),
     hands: () => hook.got.map((one) => one.sent),
-    /** A wake the run set, due at `due`; with `every_s`, again and again. */
-    wake: async (id, { due = T + MINUTE, until: last = T + 30 * DAY, reason = NOTE, every_s } = {}) => {
+    /** A wake the run set, due at `due`; with `every_s`, again and again. Its last time is by default ahead of the real
+     *  clock too, which is what a run's answer reads it against: one past there is not shown as the run's wake. */
+    wake: async (id, { due = T + MINUTE, until: last = Math.max(T, Date.now()) + 30 * DAY, reason = NOTE, every_s } = {}) => {
       const source = every_s ? { kind: "schedule", every_s, start_at: iso(due) } : { kind: "schedule", at: iso(due) };
       await server.store.triggers.create({ id, agentId: "chat", name: `wake ${id}`, enabled: true, source, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason, ...(last === null ? {} : { until: iso(last) }) } } });
       set.push(id);

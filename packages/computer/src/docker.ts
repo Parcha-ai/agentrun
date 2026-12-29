@@ -87,7 +87,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail, withBrought } from "./result.js";
 import { epochOf, epochProblem, OWNER_LABEL, OWNER_SERVER_LABEL, RUN_LABEL, runProblem } from "./labels.js";
 import { CreateRequests, endedWords, otherSpecWords } from "./create-requests.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
@@ -1170,7 +1170,7 @@ export class DockerProvider implements ComputerProvider {
 			if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 			const words = stderr.trim() || hello.error.message;
 			const why = `cannot reach the daemon in ${ref.name}: ${words}`;
-			return noSuchContainer(words) ? fail("not_found", why) : vendorFail("docker", why);
+			return withBrought(noSuchContainer(words) ? fail("not_found", why) : vendorFail("docker", why), hello.error);
 		}
 		return ok({ client, hello: hello.value, close });
 	}

@@ -23,7 +23,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryId, EntryQuery, EntryRecord, InboxState, LiveState } from "@earendil-works/pi-durable";
 import type { AttachDoor } from "../codex-run-front.js";
 import { capSaid } from "../cap-terminal.js";
-import { proxyAnswerOf, requestOutcomeOf } from "../../timeline/legacy-cap-refusal.js";
+import { LEGACY_CAP_REFUSAL_PREFIX, legacyCapRefusal, requestOutcomeOf } from "../../timeline/legacy-cap-refusal.js";
 import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
 import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
@@ -81,13 +81,19 @@ const COST = new Set(["cost"]);
 const isObject = (value: unknown): value is Frame => typeof value === "object" && value !== null && !Array.isArray(value);
 const omit = (value: Frame, keys: ReadonlySet<string>): Frame => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.has(key)));
 
-/** A message as a client is sent it: pi's own price of its request (`usage.cost`: not what the run is billed) and every
- *  content part's provider signature left out, a cap refusal (requestOutcomeOf, falling back to proxyAnswerOf for
- *  legacy entries) in the words the other terminals say (capSaid) and a refusal for its length in plain words
- *  (tooLongWords); the rest as pi keeps it. */
-function shown(message: Frame): Frame {
+/** Whether the run's cap refused `message`'s request: its own mark says so, or, on an older entry that has none, its error
+ *  is the cap's words alone or the model proxy's answer with the cap's code. */
+function capRefused(message: Frame): boolean {
   const outcome = requestOutcomeOf(message);
-  const plain = (message.stopReason === "error" && (outcome === "cap" || (outcome === "legacy" && proxyAnswerOf(message.errorMessage)?.code === "spend_cap_reached")) ? capSaid(message.errorMessage) : undefined) ?? tooLongWords(message);
+  if (message.stopReason !== "error" || outcome === "answer") return false;
+  return outcome === "cap" || LEGACY_CAP_REFUSAL_PREFIX.test(String(message.errorMessage)) || legacyCapRefusal(message.errorMessage) !== undefined;
+}
+
+/** A message as a client is sent it: pi's own price of its request (`usage.cost`: not what the run is billed) and every
+ *  content part's provider signature left out, a cap refusal (capRefused) in the words the other terminals say
+ *  (capSaid) and a refusal for its length in plain words (tooLongWords); the rest as pi keeps it. */
+function shown(message: Frame): Frame {
+  const plain = (capRefused(message) ? capSaid(message.errorMessage) : undefined) ?? tooLongWords(message);
   return Object.fromEntries(Object.entries(plain === undefined ? message : { ...message, errorMessage: plain }).map(([key, value]) => [key, key === "usage" && isObject(value) ? omit(value, COST) : key === "content" && Array.isArray(value) ? value.map((part) => (isObject(part) ? omit(part, SIGNATURES) : part)) : value]));
 }
 
@@ -358,9 +364,10 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const member: Member = { client, kept: [], keptBytes: 0, overflowed: false, gone: false };
       void onLine(() => join(member));
       // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: it must reach
-      // the turn running now. The turns it sent before the stop that the door has not taken yet are stopped too, once
-      // taken: it stops what it typed, as Claude's hub does. If the door refuses them all, no second stop is sent: the
-      // turn running then may be another client's. The turns it sends after the stop wait for it.
+      // the turn running now. One stop stops one thing: with no answer from the door that it found it, the turns sent
+      // before the stop that the door has not taken yet are stopped too, once taken, as Claude's hub does. If the door
+      // refuses them all, no second stop is sent: the turn running then may be another client's. The turns it sends after
+      // the stop wait for it.
       let turns: Promise<void> = Promise.resolve();
       let waiting = 0;
       let taken = 0;
@@ -389,8 +396,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           }
           if (type === "abort") {
             const before = taken;
-            const stopped = Promise.resolve().then(() => door.interrupt()).then(() => answer(), refused);
-            const held = waiting > 0 ? turns.then(() => (taken > before ? door.interrupt() : undefined)).catch(() => undefined) : turns;
+            let found = false;
+            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), refused);
+            const held = waiting > 0 ? Promise.all([turns, stopped]).then(() => (taken > before && !found ? door.interrupt() : undefined)).catch(() => undefined) : turns;
             turns = Promise.all([held, stopped]).then(() => undefined);
             return;
           }

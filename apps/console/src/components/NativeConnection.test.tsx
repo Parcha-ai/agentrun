@@ -28,6 +28,7 @@ it("discovers on the server host without running, connects the selected native t
   const field = host.querySelector<HTMLInputElement>('input[aria-label="Project on server host"]')!;
   act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "/workspace/project"); field.dispatchEvent(new Event("input", { bubbles: true })); });
   await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Discover")!.click());
+  expect(host.textContent).toContain("Self-improving: corrections · Learned workflows: not served · Usage: supported");
   expect(calls).toEqual([{ path: "/v2/native/discover", body: { project: "/workspace/project" } }]);
   expect(host.textContent).toContain("Needs verification");
   expect(host.textContent).not.toContain("Ready to run");

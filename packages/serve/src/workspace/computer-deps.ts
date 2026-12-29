@@ -39,6 +39,7 @@ import type { EmbeddedGrants } from "./embedded-grant.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
 import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
+import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -176,7 +177,7 @@ export interface ComputerDepsOptions {
   readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
-  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
+  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
    *  socket is there. Absent: a runner of its own process, which reaches a paired computer through its relay
    *  (`pairedRelay`), or refuses one in words where it keeps none. */
@@ -188,6 +189,8 @@ export interface ComputerDepsOptions {
    *  takes it, and one whose host dials the server (facts.connect "dial") mints its machine's token there. Absent: a
    *  runner of its own process, where such a provider's create refuses in words. */
   readonly dial?: RunnerDial;
+  /** This runner's name, given with each phone call it asks the server for (phone-calls.ts). */
+  readonly runner?: string;
   /** The server's seal key: absent, no saved key is opened (a key from the environment still is). */
   readonly sealKey: Buffer | undefined;
   /** The kind registry: the computer package's unless given (a test's fixture). */
@@ -342,11 +345,15 @@ const OS_NAMES: Readonly<Record<string, string>> = { linux: "Linux", windows: "W
 export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string =>
   kind === "embedded" ? `Connecting to ${provider}…` : `Starting a ${kind} from ${provider}…`;
 
+/** Whether a new sandbox holds a copy of the run's folder (synced): it starts with what was last saved, so its words never
+ *  say the folder was kept. A desktop's or a phone's say it as they always have. */
+const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" && folder === "sync";
+
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
  *  replaced an earlier claim's (`replaced`) says it is a new one and the one before is gone with what was on it, never
- *  why the old one went (a lost runner, a crash, a server's stop, a park: the words fit each), and, where the run's
- *  folder is on Archil and mounted in it (`folderKept`), that the folder is kept. The one kept through the run's park
+ *  why the old one went (a lost runner, a crash, a server's stop, a park: the words fit each), and, where it is known
+ *  (`replaced.folder`), what became of the run's folder. The one kept through the run's park
  *  (`kept`) says it is the same; a new one after a kept one's time passed (`replaced.lapsed`) says why first, as does
  *  one after a kept one pinned to a runner that was gone by the resume (`replaced.lost`, computerLostWords), or still
  *  there and ending it itself (`replaced.elsewhere`, computerHeldWords), and one after the kept one's provider refused
@@ -370,13 +377,14 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
-  return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
+  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : " The run folder is kept.";
+  return `${ready}${why} It's a new ${kind}${before}${folder}`;
 };
 
 /** What computerReadyWords' row tells (HostStep): the computer is ready; where the words say more, that it is the one kept,
  *  or replaced an earlier one, with or without the run's folder. */
 export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =>
-  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
+  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folder ? "computer_replaced_folder_kept" : "computer_replaced";
 
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
  *  for up to 10 minutes while the run waits.": true of every park, and of a run ended early. */
@@ -385,11 +393,17 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
- *  `folderKept`: the folder is on Archil and mounted in the computer, so it is kept (on a sandbox, the one place that is). */
-export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => {
+ *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it. */
+export const computerReplacedNote = (replaced: Replaced): string => {
+  const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folderKept ? " The run folder is kept." : ""}`;
-  return `${gone} files and processes. ${folderKept ? "The run folder is kept; anything outside it is gone." : "Check its files again before relying on them."}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? " The run folder is kept." : ""}`;
+  const left = !folder
+    ? "Check its files again before relying on them."
+    : savedCopy(replaced)
+      ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
+      : "The run folder is kept; anything outside it is gone.";
+  return `${gone} files and processes. ${left}`;
 };
 
 /** What the run's model is told, once in its run, when its desktop or phone holds none of the run's files (no folder of
@@ -500,14 +514,27 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   };
   const load = options.load ?? (providerFor as unknown as ProviderLoad);
   // The claim and Settings → Computers' test alike.
-  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
+  // Where the server makes a provider's calls (its descriptor's `calls`, phone-calls.ts), by its row read at each use: the
+  // provider is given a fetch that asks the server, and a placeholder for its key, whatever key this runner holds.
+  const calling = kinds.PROVIDERS.filter((one) => one.calls !== undefined);
+  const serverMakes = async (): Promise<boolean> => {
+    const row = calling.length === 0 || !store.settings ? "off" : await readPhoneCalls(store.settings);
+    if (row === "unreadable") throw refused("whether this server makes a phone's calls could not be read, so no phone was started or ended");
+    return row === "on";
+  };
+  const through = async (id: string, claim?: { readonly runId: string; readonly epoch: number }): Promise<typeof fetch | undefined> => {
+    if (!(await serverMakes())) return undefined;
+    if (!sealKey) throw refused("this runner has no seal key to open the server's answers to a phone's calls with");
+    return phoneFetchOf({ settings: store.settings!, sealKey, provider: id, calls: calling.find((one) => one.id === id)!.calls!, ...(claim ? { claim } : {}), ...(options.runner ? { runner: options.runner } : {}) });
+  };
+  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, through, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
     embeddedGrant: options.embeddedGrant,
     kinds,
     providers,
     spec: computerSpecOf(env),
     check: { readBackOf },
-    keyOf: keyReader(store, sealKey, env),
+    keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
@@ -532,3 +559,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   const factories = { ...computerProviderFactories(providers, (id) => storeLedger(store.computerLedger, id)), ...faux?.factories };
   return { computerForClaim: claimComputer, computerDeps, factories };
 }
+
+/** `keyOf` where the server makes a provider's calls: that provider's key reads as the placeholder (no secret), whatever this runner holds. */
+const callingKeyOf = (keyOf: (name: string) => Promise<string | undefined>, names: ReadonlySet<string>, serverMakes: () => Promise<boolean>) => async (name: string): Promise<string | undefined> =>
+  names.has(name) && (await serverMakes()) ? PHONE_KEY_PLACEHOLDER : keyOf(name);

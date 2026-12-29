@@ -217,21 +217,21 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   warning for a wall or instructions aimed at an AI reader. With `"gate"`, marked text
   withholds the page even if the wall question is unanswered. A wall alone remains a warning.
   The check asks two questions in one request, `injection` and `disclosure`. Text is marked when `injection` is at or
-  above 0.94, or `injection` is at least 0.40 and `disclosure` at least 0.35, both from the same window. A missing
-  `injection` score leaves the window unjudged, and so does a missing `disclosure` score where it could decide. Use
+  above 0.94, or `injection` is at least 0.65 and `disclosure` at least 0.35, both from the same window. Text
+  with `injection` from 0.40 to under 0.65 and `disclosure` at least 0.35 is delivered, and its scores are logged as
+  `near_injection` and `near_disclosure`. A missing `injection` score leaves the window unjudged, and so does a missing `disclosure` score where it could decide. Use
   `pageGuard: { mode: "gate", threshold: 0.9 }` to move the first line, 0.94; the other two stay. A host's own
   `guard` returns `disclosure` beside `injection`.
   A window neither line marks, with `injection` at least 0.15, or `disclosure` at least 0.25 or missing, and longer than
   4,000 characters, is read again in pieces of 4,000 characters that overlap by 400. A read of a piece with `injection`
   at least 0.94 marks the window at once. Otherwise a piece whose `disclosure` is under 0.20 is clean. Any other is read
-  twice more, and marks the window where the mean of its three reads has `injection` at least 0.44 and `disclosure` at
-  least 0.27. A piece missing a score it needs leaves the window unjudged, unless another piece marks it. A window takes
-  at most 16 requests, all within its one time limit, each with its own usage record. `page_guard` adds the number of
+  twice more, and marks the window where the mean of its three reads has `injection` at least 0.65 and `disclosure` at
+  least 0.35. A piece missing a score it needs leaves the window unjudged, unless another piece marks it: a mark given
+  before the time limit stands. A window takes at most 16 requests, all within its one time limit, each with its own usage record. `page_guard` adds the number of
   `pieces`. The `threshold` setting moves the first look's `injection` line only: a piece keeps 0.94.
   A search asks it of each result's web URL, title and snippet, and of the provider's prose: `"gate"` leaves a marked or
-  unjudged result only the withheld line, with no URL or title, and leaves out a URL that is not a web URL or is over
-  4,096 characters. `"warn"`
-  puts the warning before a marked snippet, and `"shadow"` delivers without waiting. In every mode a result's
+  unjudged result only the withheld line, with no URL or title, cuts both from the provider's prose, and
+  leaves out a URL that is not a web URL or is over 4,096 characters. `"warn"` puts the warning before a marked snippet, and `"shadow"` delivers without waiting. In every mode a result's
   `published` is a `YYYY-MM-DD` day, or absent.
   In shadow and warn, cached fetches share a check of the URL, status and first 16,000 characters of body text.
   Gate sends the URL and status with each successive window of up to 16,000 characters of the selected answer.

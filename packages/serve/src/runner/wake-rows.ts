@@ -5,27 +5,34 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue } from "../errors.js";
+import { saidByHost } from "../goal-says.js";
 import { forModel } from "../result.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX, WAKE_RESTS, WAKES_SPENT_KEPT, wakeEndedAt, wakeOf, wakeTarget } from "../run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKE_RESTS, wakeEndedAt, wakeOf, WAKES_MAX, WAKES_SPENT_KEPT, wakeTarget } from "../run-wakes.js";
 import { originOf } from "../timeline/index.js";
-import { AgentArchived, AgentDeleting, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
+import { AgentArchived, AgentDeleting, type RunRow, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
+import { goesOn } from "../run-wake-view.js";
+import { goalRowId } from "../store/goal-row.js";
+import { commandRequest } from "./loop.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import type { PullRequestAsk } from "../learning-judge.js";
+import type { WakeAsk } from "../learning-judge.js";
 import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from "../wake-pull-request.js";
+import { CONNECTION_DAYS_MAX, connectionOf, connectionSource, instant, sameConnection, watchedConnection } from "../wake-connection.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
+import { anyOpen, teamWakeId, type Workers } from "../team-workers.js";
+import { RUN } from "../wake-run.js";
 
 /** The last instant a date-time of this server names. */
 const DATE_LAST_MS = Date.parse("9999-12-31T23:59:59Z");
 const TIMES = ["in_s", "at", "every_s", "cron"] as const;
-const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
+const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "connection", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
 
 export type WakeRun = {
   readonly runId: string; readonly agentId: string; readonly labels?: Readonly<Record<string, string>>;
-  /** Asks the launch hook's host whether a pull request is the run's own. */
-  readonly askPull?: PullRequestAsk;
+  /** Asks the launch hook's host whether the run may wait for a pull request, or for an event at a connection. */
+  readonly ask?: WakeAsk;
 };
 
 const NOT_HEARD = "on this server a run can't wait for this pull request: set a time and look at it then.";
@@ -39,22 +46,25 @@ const NOT_CLAIMED: Readonly<Record<string, (code: string) => string>> = {
   taken: () => "another run waits for it already.",
   try_later: () => "GitHub could not be asked just now. Try once more, or set a time and look at it then.",
 };
-type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "wakesAtHost" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
+const NOT_OFFERED = "this server hears of no such event at a connection: set a time and look then.";
+/** Why the host did not claim a connection's event for the run, by the host's code; any other is NOT_OFFERED. */
+const CONNECTION_NOT_CLAIMED: Readonly<Record<string, string>> = {
+  no_connection: "there is no such connection.",
+  no_access: "that connection is not yours to use.",
+  unknown_event: "that connection has no such event to wait for. Set a time and look then.",
+  no_thread: "that thread is not one you began, or it can't be read. Set a time and look then.",
+  try_later: "the connection could not be asked just now. Try once more, or set a time and look then.",
+};
+type Rows = Pick<Store, "triggers" | "runs" | "triggerSettings" | "commands" | "runOfOrigin">;
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
-/** An RFC 3339 date-time with its offset, in ms. */
-const instant = (value: unknown): number | undefined => {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i.test(value)) return undefined;
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? at : undefined;
-};
 
 /** A wake as the run reads it. */
 const viewOf = (row: TriggerRow) => {
   const { kind: _, start_at: _start, accept: _accept, ...source } = row.source as Json;
   const wake = wakeOf(row.target)!;
-  return { id: row.id, reason: wake.reason, ...source, until: wake.until, next_at: row.nextAt === null ? null : iso(row.nextAt) };
+  return { id: row.id, reason: wake.reason, ...source, until: wake.until, next_at: row.nextAt === null || connectionOf(row.source) ? null : iso(row.nextAt) };
 };
 
 /** The clock source `args` name, with its first time after `now`: or why there is none. */
@@ -83,15 +93,41 @@ function timed(args: Record<string, unknown>, now: number, until: number): { sou
   return { source, next };
 }
 
-/** The wakes `run` set on itself, `all` of them and those still `live`: set, or their last time come and not told yet. */
-async function wakesOf({ triggers }: { readonly triggers: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost"> }, run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<{ all: TriggerRow[]; live: TriggerRow[]; waiting: Set<string> }> {
-  const all = (await triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && (row.target as { run_id?: unknown }).run_id === run.runId);
+/** The wakes `run` set on itself (never the server's own, Wake.goal), `all` of them and those still `live`: set, or their last time come and not told yet. */
+async function wakesOf(store: Workers & { readonly triggers: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost"> }, run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<{ all: TriggerRow[]; live: TriggerRow[]; waiting: Set<string> }> {
+  const { triggers } = store;
+  const all = (await triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && (row.target as { run_id?: unknown }).run_id === run.runId);
   // Its time has come and it is not told yet: it waits here, or its host has it.
   const waiting = new Set([...(await triggers.pending()).filter((firing) => firing.status === "due"), ...(await triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
-  return { all, waiting, live: all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null)) };
+  // A lead's wake for its workers stands while one is open or its news is untold, on or off: nothing else would end it.
+  const team = all.some((row) => row.id === teamWakeId(run.runId) && row.disabled === null) && (await anyOpen(store, run.runId, now));
+  return { all, waiting, live: all.filter((row) => (row.id === teamWakeId(run.runId) ? team : row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null)) };
 }
 /** Whether `run` has a wake standing: one the wake tool's list shows. */
 export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<boolean> => (await wakesOf(store, run, now)).live.length > 0;
+
+/** Whether `run`, whose turn is over, goes on by itself: a wake of its own stands, or the server's, its goal still open
+ *  (run-wake-view.ts goesOn), which opens a failed or broken-off end too. */
+export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
+  if (run.state === "ended" && (await wakeStands(store, { runId: run.id, agentId: run.agentId }, now))) return true;
+  const status = run.state === "ended" ? "completed" : run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
+  return goesOn(store, { run_id: run.id, agent_id: run.agentId, status });
+}
+
+/** What run `runId`'s journal does not say of its goal (going-on.ts Aside). `stopped`: when a person last stopped it as it
+ *  slept, as its goal's row keeps it (Triggers.stoppedAsleep), or by a stop its end took no more, one behind the host's own
+ *  among them; ms, 0 for never. `host`: the requests its host's own messages came under. `input`: whether its first input is the
+ *  host's own too. */
+export type GoalAside = { readonly stopped: number; readonly host: readonly string[]; readonly input: boolean };
+export async function goalAside(store: Pick<Store, "commands"> & { readonly triggers: Pick<Store["triggers"], "get"> }, runId: string, input: boolean): Promise<GoalAside> {
+  const commands = await store.commands(runId, 0);
+  const late = commands.flatMap(({ kind, refused, createdAt, body }) => (kind === "stop" && refused !== null && !saidByHost(body) ? [createdAt] : []));
+  const host = commands.flatMap(({ id, body }) => {
+    const sent = saidByHost(body) ? (body as { message_id?: unknown }).message_id : undefined;
+    return typeof sent === "string" ? [commandRequest(id), sent] : [];
+  });
+  return { stopped: Math.max(wakeOf((await store.triggers.get(goalRowId(runId)))?.target)?.stopped ?? 0, ...late), host, input };
+}
 
 /** One call of the wake tool by `run`, answered in the model's words; `now` in ms. */
 export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, unknown>, callId: string | undefined, now: number): Promise<ToolExecutionResult> {
@@ -119,13 +155,16 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const given = TIMES.filter((field) => args[field] !== undefined && args[field] !== null);
   const pull = args.pull_request == null ? undefined : watchedPull(args.pull_request);
   if (args.pull_request != null && !pull) return refuse('pull_request is { repository: "owner/name", number }.');
-  if (given.length + (pull ? 1 : 0) !== 1) return refuse("give exactly one of in_s, at, every_s, cron and pull_request.");
+  const place = args.connection == null ? undefined : watchedConnection(args.connection);
+  if (args.connection != null && !place) return refuse("connection is { name, event, thread? }: the connection's and the event's short names in lower case, and the thread's id.");
+  if (given.length + (pull ? 1 : 0) + (place ? 1 : 0) !== 1) return refuse("give exactly one of in_s, at, every_s, cron, pull_request and connection.");
   if (args.timezone != null && given[0] !== "cron") return refuse("timezone goes with cron.");
-  const repeats = pull !== undefined || given[0] === "every_s" || given[0] === "cron";
-  if (args.until != null && !repeats) return refuse("until goes with every_s, cron or pull_request.");
+  const repeats = pull !== undefined || place !== undefined || given[0] === "every_s" || given[0] === "cron";
+  if (args.until != null && !repeats) return refuse("until goes with every_s, cron, pull_request or connection.");
   const until = args.until == null ? Infinity : instant(args.until);
   if (until === undefined) return refuse("until is an ISO date-time with an offset.");
   if (until <= now + WAKE_MIN_S * 1000) return refuse(`until is more than ${WAKE_MIN_S} s from now.`);
+  if (place && until > now + CONNECTION_DAYS_MAX * 86_400_000) return refuse(`a wake on a connection needs until, its last day, ${CONNECTION_DAYS_MAX} days from now at most: you are told when it comes.`);
   let source: Source;
   let next: number | null = null;
   if (pull) {
@@ -134,6 +173,11 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     // that is.
     if (workspace == null && !(await store.triggerSettings.get("github", GITHUB_SCOPE)).some((row) => row.field === GITHUB_FIELDS.webhookSecret)) return refuse("this server has no GitHub App connected, so it hears of no pull request: set a time and look at it then.");
     source = pullSource(pull);
+  } else if (place) {
+    if (live.some((row) => sameConnection(connectionOf(row.source), place))) return refuse("you have a wake for this already: list shows it.");
+    if (workspace == null) return refuse(NOT_OFFERED);
+    source = connectionSource(place);
+    next = until;
   } else {
     const when = timed(args, now, until);
     if ("refused" in when) return refuse(when.refused);
@@ -149,8 +193,12 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   // Asked last, so a call refused for any other reason claims nothing.
   if (pull && workspace != null) {
     const code = branchCode(run.runId);
-    const said = await run.askPull?.({ kind: "pull_request", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace, repository: pull.repository, number: pull.number, branch_code: code });
+    const said = await run.ask?.({ kind: "pull_request", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace, repository: pull.repository, number: pull.number, branch_code: code });
     if (!said?.claimed) return refuse((said?.code !== undefined && Object.hasOwn(NOT_CLAIMED, said.code) ? NOT_CLAIMED[said.code]!(code) : undefined) ?? NOT_HEARD);
+  }
+  if (place) {
+    const said = await run.ask?.({ kind: "connection", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace: workspace!, wake: id, ...place, until: iso(until) });
+    if (!said?.claimed) return refuse(said?.code !== undefined && Object.hasOwn(CONNECTION_NOT_CLAIMED, said.code) ? CONNECTION_NOT_CLAIMED[said.code]! : NOT_OFFERED);
   }
   // Its ended wakes past the last few to end go, but those a person ended: a run that wakes itself each hour leaves no
   // thousand rows.

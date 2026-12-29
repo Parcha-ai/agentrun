@@ -9,24 +9,23 @@ on a separate board after a crossing.
 
 ## Try it
 
-Use Node 24.22.3 or newer. From the repository root install with
+Use Node 24.22.3 or newer. Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through
 `pnpm install --frozen-lockfile`. To use just the example in an empty private
-folder, copy `bridge.mjs` there and install `ws@8.23.1`.
+folder, copy `bridge.mjs` there and run `npm install ws@8.23.1`. Skip the `cd` below in that case.
 
 1. Ask the installation operator to enable a `thermometer.v1` reservation
    as described in [the server guide](../../packages/serve/README.md#multiple-reservations-and-event-only-devices).
    Use its computer ID, the device API address and a fresh pairing code.
-2. Start pairing. Paste the code at the hidden prompt. A successful pairing
+2. Run the commands below through `node bridge.mjs pair`. Paste the code at the hidden prompt. A successful pairing
    saves a bearer in the current user's private home directory. Keep the file
    out of shared folders, repositories and logs. If pairing stops after you submit
    the code, the service may have used it. Check Settings and revoke any incomplete
    pairing before requesting a new code.
-3. Create a device trigger on a deployed agent with a small spending limit.
-   Select the paired thermometer and `above: 85` in Fahrenheit. Set
-   `max_active_runs: 2` so the two sample jobs can overlap. Give the job
-   a task such as “Report the room temperature in one sentence.” A job for
-   each crossing can incur model costs. Leave device control off for this test.
-4. Run the six-line sample once. Watch job history as well as the bridge.
+3. Have the workspace backend create and enable the device trigger in the server guide. It needs a launch hook and a deployed agent with a small spending limit.
+   Use the paired thermometer's ID and `above: 85` in Fahrenheit. Set
+   `max_active_runs: 2` at the top level of the trigger so the two sample jobs can overlap. Give the job
+   a task such as “Report the room temperature in one sentence.” Each live report needs a model key and can incur costs. Leave device control off for this test.
+4. Run the final `printf` command below once. Watch job history as well as the bridge.
    A firing is an accepted event for one subscription. Check the job's final
    state to see whether the task finished.
 

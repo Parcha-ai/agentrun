@@ -19,6 +19,7 @@ import { answerStoppedCalls, INTERRUPT_MS, openCodeHarness, sentSubmissions, typ
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { OpenCodeEgress } from "./host/egress.js";
 import type { ConfineChild } from "./host/server.js";
+import type { FoundOpenCode } from "./binary.js";
 import { verifyOpenCode } from "./verify.js";
 import { learnedFront } from "../learn/workflow-draft.js";
 
@@ -49,6 +50,9 @@ export interface OpenCodeAdapterOptions {
   /** The provider's model id, or one per tier (`default` when a node names none). */
   model: string | { default: string; fast?: string; strong?: string };
   provider: OpenCodeProvider;
+  /** The OpenCode to run, as the host found it (an image's own install of it): checked against the pins as any other, and
+   *  no other is looked for. Absent: the one this machine has (findOpenCode). */
+  binary?: FoundOpenCode;
   /** Start OpenCode under the host's confinement (a `setpriv --no-new-privs` prefix, say). It may only add in front of
    *  the pinned binary and its arguments, and never touches its environment. */
   confine?: ConfineChild;
@@ -127,7 +131,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
     // A test runner's own mark (node --test's NODE_TEST_CONTEXT), never NODE_ENV=test, which a production server can carry.
     if (!process.env.NODE_TEST_CONTEXT) throw new TypeError("opencode: a stand-in for OpenCode runs only under a test runner");
   }
-  const checked = options.standIn ? undefined : verifyOpenCode(undefined, undefined, { start: !options.provider?.egress }).path;
+  const checked = options.standIn ? undefined : verifyOpenCode(options.binary, undefined, { start: !options.provider?.egress }).path;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;

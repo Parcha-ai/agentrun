@@ -211,7 +211,14 @@ const DEAR = (n) => (n === 3 ? 9_850 : 150);
 // Each row mostly waits, so they run beside each other.
 describe("the cap's note, counted from the run's records", { concurrency: 6 }, () => {
 rows("a run far from its cap does all its steps, with no note and no call refused", {}, wholeTask);
-rows("a run a second runner takes up while a command is at work does all its steps, with no note and no call refused", { lostAt: 4, during: "command" }, wholeTask);
+rows("a run a second runner takes up while a command is at work does all its steps, with no note and no call refused", { lostAt: 4, during: "command" }, (got, program) => {
+  wholeTask(got);
+  if (program !== "Codex") return;
+  // Codex sends its conversation on unchanged: the second runner's first request is held at the last answer the records say was billed.
+  const { bound, by, billed } = got.bounds.find(({ claim }) => claim === 2);
+  assert.equal(by, "recorded");
+  assert.ok(bound >= billed, `held at ${bound}, billed ${billed}`);
+});
 rows("a run whose conversation grew a lot since its last answer does all its steps", { resultBytes: GREW }, wholeTask);
 rows("a run a second runner takes up after its conversation grew a lot does all its steps", { resultBytes: GREW, lostAt: 4, during: "command" }, wholeTask);
 rows("a run with no cap that a second runner takes up is told nothing of a budget", { capUsd: undefined, lostAt: 4, during: "command" }, wholeTask);

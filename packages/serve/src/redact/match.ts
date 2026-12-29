@@ -221,6 +221,8 @@ const none = (next: number): Found => ({ start: -1, end: -1, next });
 export type Shape = {
   readonly kind: string;
   readonly prefixes: readonly string[];
+  /** What else it starts with, found together in one pass over the text; the scan is given what was found. */
+  readonly parts?: RegExp;
   readonly ci?: boolean;
   readonly credential?: string;
   readonly scan: (text: string, at: number, prefix: string) => Found;
@@ -436,11 +438,21 @@ function keyBodyLines(text: string, header: number): number {
  *    end. Text after the body that is no such line (prose, a field) stays.
  *  - A header with not even an empty line after it (prose on its line, another header glued to it) is cut alone, as
  *    the header shape before this one cut it.
+ *  - Lines of a body with no BEGIN line before them are cut from the key's own first bytes (keyFromStart), or up from its
+ *    END line, which stays (keyTail). Lines from a body's middle alone are any base64, and stay.
  *  A block read whole or through its lines reads on from its end: a "-----BEGIN" inside it can only stand in a header
  *  line's text, already cut. Each part is bounded, a line break's spellings try the line after it at most three times,
  *  and the search for the END line stops at the next "-----": the reading stays linear. */
 const PRIVATE_KEY: Pick<Shape, "scan"> = {
-  scan(text, at) {
+  scan(text, at, prefix) {
+    if (prefix === "-----END") {
+      const lines = armorEnd(text, at, 8) < 0 ? undefined : keyTail(text, at);
+      return lines ? { start: lines[0], end: lines[1], next: at + 1 } : none(at + 1);
+    }
+    if (prefix !== "-----BEGIN") {
+      const part = keyFromStart(text, at, prefix);
+      return part ? { start: part[0], end: part[1], next: part[1] } : none(at + 1);
+    }
     const header = armorEnd(text, at, 10);
     if (header < 0) return none(at + 1);
     const whole = keyEndLine(text, header);
@@ -449,6 +461,189 @@ const PRIVATE_KEY: Pick<Shape, "scan"> = {
     return lines >= 0 ? { start: at, end: lines, next: lines } : { start: at, end: header, next: at + 1 };
   },
 };
+
+/** The fewest base64 characters of a key's body cut with no BEGIN line before them, and the most characters before a body
+ *  line's base64 on its line (a line's number, a path and a number, a diff's sign, a quote). */
+const KEY_PART_MIN = 16;
+const KEY_LEAD_MAX = 128;
+/** A line's lead with its numbers and blanks alike, so two lines' leads compare equal ("     9→" and "    10→"). */
+const leadOf = (lead: string): string => lead.replace(/\d+/g, "0").replace(/[ \t]+/g, " ").replace(/^ /, "").replace(/[:-]/g, ":");
+/** What of a lead is inside its last quote: a quoted string's first line has the string's own beginning before that. */
+const quotedLead = (lead: string): string => /["'`]([^"'`]*)$/.exec(lead)?.[1] ?? lead;
+/** What a tool or a source file puts before a line, whatever stood before the one above it: a path and a number, a line's
+ *  number, a diff's or a quote's sign, a quote. It ends before a digit or a "+", which may be the line's own first. */
+const KEY_LEAD = /(?:[^\s:"'`\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[ \t\d:>|→+"'`-]|\\{1,8}(?:["'t]|u2192)){0,24}(?<![\d+])/y;
+/** Base64 this long is no word: such a run is a body line also where more text follows it on its line. */
+const KEY_LINE_SURE = 40;
+
+/** Where the line break that ends at `at` starts (LF, CRLF or CR, or one escaped in a quoted string), or `at` with none. */
+function breakStart(text: string, at: number): number {
+  scanned.chars += 2;
+  const before = text[at - 1];
+  if (before === "\n") return text[at - 2] === "\r" ? at - 2 : at - 1;
+  if (before === "\r") return at - 1;
+  if ((before !== "n" && before !== "r") || text[at - 2] !== "\\") return at;
+  let start = at - 2;
+  while (start > 0 && at - start < 9 && text[start - 1] === "\\") start--;
+  scanned.chars += at - start;
+  return before === "n" && text[start - 1] === "r" && text[start - 2] === "\\" ? breakStart(text, start) : start;
+}
+
+/** Where the line that holds `from` starts, or -1: more than KEY_LEAD_MAX characters before it, or past a "--", which no
+ *  body line's lead holds. */
+function keyLineStart(text: string, from: number): number {
+  let at = from;
+  while (at > 0 && breakStart(text, at) === at) {
+    if (from - at >= KEY_LEAD_MAX || (text[at - 1] === "-" && text[at - 2] === "-")) return -1;
+    at--;
+  }
+  return at;
+}
+
+/** The line that ends at `end` read from its end: where it starts (`at`, keyLineStart; -1 with no base64 at its end), its last run of base64 (`from` to `to`, `count` characters, a "/" maybe
+ *  escaped) and what stands before that run (`lead`). What ends a string literal's line (`\n" +`) is passed over. */
+function keyLineBack(text: string, end: number): { at: number; from: number; to: number; count: number; lead: string } {
+  let to = end;
+  while (to > 0 && end - to < 16 && " \t\"'`,+".includes(text[to - 1]!) && !(text[to - 1] === "+" && (text[to - 2] === "/" || KEY_BASE64(text.charCodeAt(to - 2))))) to--;
+  if (to < end) to = breakStart(text, to);
+  let from = to;
+  let count = 0;
+  for (; from > 0 && count < KEY_BODY_MAX; count++) {
+    const code = text.charCodeAt(from - 1);
+    if (KEY_BASE64(code) || code === 47) from--;
+    else break;
+    if (code === 47) while (from > 0 && text[from - 1] === "\\") from--;
+  }
+  scanned.chars += end - from + 2;
+  if (count === 0) return { at: -1, from, to, count, lead: "" };
+  // The letters of an escape before the run (`\nMIIE`, `\u2192MIIE`) are not the run's.
+  if (text[from - 1] === "\\") {
+    const letters = "nrt".includes(text[from]!) ? 1 : text.startsWith("u2192", from) ? 5 : 0;
+    from += letters;
+    count -= letters;
+  }
+  const at = keyLineStart(text, from);
+  return { at, from, to, count, lead: text.slice(Math.max(at, from - KEY_LEAD_MAX), from) };
+}
+
+/** Where the body lines right before a private key's END line at `at` start and end, or undefined: a text whose beginning was cut (a
+ *  command's last lines, a file read from its middle) holds a key's rest with no BEGIN line to read it from. Read a line
+ *  at a time from the END line up, at most KEY_BODY_MAX characters and KEY_LINES lines. A key's lines are all as long as
+ *  each other but its last, so what stands above them is not read as one; the uppermost may be cut short. Each has the
+ *  END line's own lead, or one with no letter in it; the uppermost may be a quoted string's first. */
+function keyTail(text: string, at: number): [number, number] | undefined {
+  let line = keyLineStart(text, at);
+  const own = leadOf(text.slice(Math.max(line, 0), at));
+  let start = at;
+  let stop = at;
+  let total = 0;
+  let width = 0;
+  let last = 0;
+  for (let lines = 0; line > 0 && lines < KEY_LINES && at - line <= KEY_BODY_MAX; lines++) {
+    const edge = breakStart(text, line);
+    if (edge === line) break;
+    const { at: next, from, to, count, lead } = keyLineBack(text, edge);
+    const quoted = quotedLead(lead);
+    const first = from === 0 || (quoted !== lead && (quoted === "" || leadOf(quoted) === own));
+    if (count === 0 || (width && count > width)) break;
+    if (/[A-Za-z]/.test(lead) && leadOf(lead) !== own && !first) break;
+    const full = width ? count === width : lines === 0 || count >= Math.max(last, KEY_PART_MIN);
+    if (!full && !first && count < KEY_PART_MIN) break;
+    start = from;
+    if (lines === 0) stop = to;
+    total += count;
+    if (!full) break;
+    if (lines > 0) width = count;
+    last = count;
+    line = next;
+  }
+  return total >= KEY_PART_MIN ? [start, stop] : undefined;
+}
+
+/** How a private key's own bytes start in base64, whatever its lines' length: an OpenSSH key's name; the version and the
+ *  algorithm of a PKCS#8 key (RSA, EC, Ed25519, X25519), a PKCS#1 RSA key's version and modulus, a SEC1 EC key's version.
+ *  `before`: the characters of it before the prefix, which hold its length. A public key's and a certificate's differ. */
+const KEY_STARTS: Readonly<Record<string, number>> = {
+  b3BlbnNzaC1rZXktdjE: 0,
+  IBADANBgkqhkiG9w0BAQEFAASC: 6,
+  IBAAKCAQEA: 6, IBAAKCAYEA: 6, IBAAKCAgEA: 6, IBAAKBgQ: 6,
+  AgEAMBMGByqGSM49AgEG: 4, AgEAMBAGByqGSM49AgEG: 4,
+  MC4CAQAwBQYDK2V: 0,
+  MHcCAQEEI: 0, MIGkAgEBBD: 0, MIHcAgEBBE: 0,
+};
+const KEY_START = new RegExp(Object.keys(KEY_STARTS).join("|"), "g");
+/** What a private key's lines are found by beside its BEGIN line. */
+const KEY_PARTS = new RegExp(`-----END|${KEY_START.source}`, "g");
+/** The end of a string literal's line, and its line break (`\n" +`). */
+const LITERAL_BREAK = /(?:\\{1,8}n)?["'`][ \t]{0,8}[+,]?[ \t]{0,8}\r?\n/y;
+
+/** Where a private key's body whose first bytes' base64 holds `prefix` (KEY_STARTS) at `at` starts and ends, with no
+ *  BEGIN line before it (a key kept as one line, or read from its second line), or undefined: its run, then the lines
+ *  after it that are as long, and a shorter last one, each after the first one's lead, none, or a tool's (KEY_LEAD). */
+function keyFromStart(text: string, at: number, prefix: string): [number, number] | undefined {
+  const start = at - KEY_STARTS[prefix]!;
+  scanned.chars += 8;
+  if (start < 0 || (start < at && !text.startsWith("MI", start))) return undefined;
+  const runs = (from: number): [number, number] => {
+    const to = keyBase64(text, from);
+    return [to, text.slice(from, to).replaceAll("\\", "").length];
+  };
+  let [end, width] = runs(start);
+  if (width < 2 * KEY_PART_MIN) return undefined;
+  const line = keyLineStart(text, start);
+  const lead = line < 0 ? "" : text.slice(line, start);
+  const leads = [...new Set([lead, quotedLead(lead)])].filter(Boolean);
+  for (let lines = 1; lines < KEY_LINES && end - start <= KEY_BODY_MAX; lines++) {
+    let next: [number, number] | undefined;
+    const edge = keyBlanks(text, end);
+    LITERAL_BREAK.lastIndex = edge;
+    const literal = LITERAL_BREAK.exec(text);
+    for (const after of literal ? [LITERAL_BREAK.lastIndex] : keyBreaks(text, edge)) {
+      // Where the line's base64 may start, and the fewest characters it has there.
+      const starts = new Map([[after, 1]]);
+      for (const own of leads) for (const size of [own.length, own.length + 1]) if (leadOf(text.slice(after, after + size)) === leadOf(own)) starts.set(after + size, 1);
+      KEY_LEAD.lastIndex = after;
+      KEY_LEAD.exec(text);
+      if (!starts.has(KEY_LEAD.lastIndex)) starts.set(KEY_LEAD.lastIndex, KEY_PART_MIN);
+      scanned.chars += KEY_LEAD.lastIndex - after;
+      for (const [from, least] of starts) {
+        const [to, count] = runs(from);
+        if (count >= least && count <= width && (count >= KEY_LINE_SURE || keyLineEnds(text, keyBlanks(text, to)))) next ??= [to, count];
+      }
+    }
+    if (!next || (next[1] < KEY_PART_MIN && next[1] % 4 !== 0)) break;
+    end = next[0];
+    if (next[1] < width) break;
+  }
+  return [start, end];
+}
+
+/** The part of a private key with no BEGIN line that crosses `at` (keyTail's, to its END line's end, or keyFromStart's),
+ *  or undefined. key-refusal.ts reads it so that no piece of an answer ends inside one: an END line within KEY_BODY_MAX
+ *  after `at`, and a key's start within `reach` before it. */
+export function keyPartAcross(text: string, at: number, reach: number): readonly [number, number] | undefined {
+  // `at` may stand inside the END line itself, after a blank in it.
+  const base = Math.max(0, at - KEY_LEAD_MAX);
+  const around = text.slice(base, at + KEY_BODY_MAX);
+  for (let found = find(around, "-----END", 0); found >= 0; found = find(around, "-----END", found + 8)) {
+    const dashes = base + found;
+    const end = armorEnd(text, dashes, 8);
+    if (end >= 0 && end <= at) continue;
+    const lines = end < 0 ? undefined : keyTail(text, dashes);
+    if (lines && lines[0] < at) return [lines[0], end];
+    if (dashes >= at) break;
+  }
+  const from = Math.max(0, at - reach);
+  const before = text.slice(from, at);
+  scanned.chars += before.length;
+  let read = 0;
+  for (const found of before.matchAll(KEY_START)) {
+    const part = found.index < read ? undefined : keyFromStart(text, from + found.index, found[0]);
+    if (part && part[1] > at) return part;
+    if (part) read = part[1] - from;
+  }
+  return undefined;
+}
 
 /** Where the private key block whose "-----BEGIN" stands at `at` ends, as PRIVATE_KEY cuts it: past its END line, or, with
  *  none in reach, past its body's lines, or its header alone; -1 with no key's header there. key-refusal.ts reads it so
@@ -661,7 +856,8 @@ type RuntimeFormat = Extract<ShapeRow, { scan: "fixed" | "run" | "named" }>;
 
 function formatShape(row: RuntimeFormat): Shape {
   if (row.scan === "named") {
-    return { kind: row.name, prefixes: row.prefixes, ...(row.ci ? { ci: true } : {}), scan: NAMED_FORMATS[row.id].scan };
+    const parts = row.id === "private-key-block" ? { parts: KEY_PARTS } : {};
+    return { kind: row.name, prefixes: row.prefixes, ...parts, ...(row.ci ? { ci: true } : {}), scan: NAMED_FORMATS[row.id].scan };
   }
   const chars = FORMAT_CHARS[row.chars];
   if (row.scan === "fixed") return prefixFixed(row.name, row.prefixes, chars, row.count);
@@ -761,8 +957,9 @@ export const MONEY_SHAPES: readonly Shape[] = SHAPE_ROWS
  *  shape found in any case. */
 function spansOf(text: string, lower: () => string, shape: Shape, first = false): Span[] {
   const hay = shape.ci ? lower() : text;
-  const { prefixes } = shape;
+  const { prefixes, parts } = shape;
   const next = prefixes.map(() => -1);
+  let part = { at: parts ? -1 : Number.POSITIVE_INFINITY, prefix: "" };
   const out: Span[] = [];
   for (let from = 0; ; ) {
     let at = Number.POSITIVE_INFINITY;
@@ -774,6 +971,13 @@ function spansOf(text: string, lower: () => string, shape: Shape, first = false)
         prefix = prefixes[i]!;
       }
     }
+    if (parts && part.at < from) {
+      parts.lastIndex = from;
+      const match = parts.exec(hay);
+      scanned.chars += (match ? parts.lastIndex : hay.length) - from;
+      part = { at: match?.index ?? Number.POSITIVE_INFINITY, prefix: match?.[0] ?? "" };
+    }
+    if (part.at < at) ({ at, prefix } = part);
     if (at === Number.POSITIVE_INFINITY) return out;
     const found = shape.scan(text, at, prefix);
     if (found.start >= 0) {

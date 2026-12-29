@@ -45,8 +45,29 @@ export function openCodePackages(platform = process.platform, arch = process.arc
   return [base];
 }
 
+/** This machine's platform as OpenCode's packages name it (`linux-x64`, `linux-x64-musl`): the two x64 builds, for CPUs
+ *  with and without AVX2, are one platform's. */
+export function openCodePlatform(): string {
+  const [first] = openCodePackages();
+  return first === undefined ? `${process.platform}-${process.arch}` : first.slice("opencode-".length).replace("-baseline", "");
+}
+
 /** The binary's name inside a platform package. */
 const binName = (platform = process.platform) => (platform === "win32" ? "opencode.exe" : "opencode");
+
+/** A binary to run: its path, the platform package it is in and that package's version. */
+export type FoundOpenCode = { path: string; pkg?: string; packageVersion?: string };
+
+/** The binary an install in `dir` holds, from its own platform packages (`dir`/node_modules) alone: the one that fits this
+ *  machine best, or undefined. Never OPENCODE_BIN, and never a package above `dir`. */
+export function openCodeIn(dir: string): FoundOpenCode | undefined {
+  for (const pkg of openCodePackages()) {
+    const home = join(dir, "node_modules", pkg);
+    const path = join(home, "bin", binName());
+    if (existsSync(path)) return { path, pkg, packageVersion: packageVersion(home) };
+  }
+  return undefined;
+}
 
 /**
  * The binary to run, the platform package it came from and that package's version, or `undefined` if none is installed:
@@ -54,7 +75,7 @@ const binName = (platform = process.platform) => (platform === "win32" ? "openco
  * 1. `OPENCODE_BIN`;
  * 2. the first platform package (`openCodePackages`) installed next to the `opencode-ai` this package depends on.
  */
-export function findOpenCode(): { path: string; pkg?: string; packageVersion?: string } | undefined {
+export function findOpenCode(): FoundOpenCode | undefined {
   if (env.OPENCODE_BIN) return { path: env.OPENCODE_BIN };
   let launcher: string;
   try {

@@ -1,3 +1,5 @@
+import { visibleQuestionPlaces } from "./timeline/question-places.js";
+
 export type Answer = { question: number; picked?: string[]; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
 export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[] };
@@ -143,6 +145,7 @@ export function fitQuestions(questions: Question[]) {
   }
 }
 
-export const questionText = (questions: Question[]) => questions.map((q, i) =>
-  (questions.length > 1 ? `${i + 1}. ` : "") + q.question + (q.options ? ` [${q.options.map(o => o.label).join(", ")}]` : "")
-).join("\n\n");
+export const questionText = (questions: Question[]) => visibleQuestionPlaces(questions).map((place, i, places) => {
+  const q = questions[place]!;
+  return (places.length > 1 ? `${i + 1}. ` : "") + q.question + (q.options ? ` [${q.options.map(o => o.label).join(", ")}]` : "");
+}).join("\n\n");

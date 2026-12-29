@@ -1,7 +1,7 @@
 import { type Answer, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
@@ -35,7 +35,7 @@ const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonl
 export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
-export type TimelineEvent = {
+export type TimelineEvent = ResultFields & {
   id: string;
   timestamp: string;
   created_at: string;
@@ -83,8 +83,9 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a
+   *  person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, and
+   *  nothing was lost with one before it; `computer_kept`,
    *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
@@ -996,7 +997,7 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
 };
 
 /** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
- *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  reaches, where its files are, a command a person stopped, and a cap told before anything has a price are words for the model alone. A replaced
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
@@ -1004,7 +1005,7 @@ function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number]
     const some = (left: unknown) => Array.isArray(left) && left.length > 0;
     return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
   }
-  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true || data?.stopped !== undefined ? "model_note" : "computer_replaced_note";
   if (data?.nonePriced === true) return "model_note";
   return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
 }
@@ -1234,7 +1235,7 @@ function createProjector(options: TimelineOptions) {
     const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
     const lengths = resultCut(obj(view.details)?.agentrunResultCut);
-    return make("tool_result", conv, rowId, {
+    const row = make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
@@ -1242,6 +1243,10 @@ function createProjector(options: TimelineOptions) {
       ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
+    if (row.tool_status === "success" && row.tool_result_preview && row.tool_result_preview !== "[redacted]") {
+      Object.assign(row, resultFieldsOf(labelled(tool.name), shown.text));
+    }
+    return row;
   };
 
   /** The call a browser charge belongs to (BROWSER_CHARGE): the one it names, else its session's last charged call, else
@@ -1441,6 +1446,8 @@ function createProjector(options: TimelineOptions) {
             const named = nameFor(name, callArgs, before.view, before.shown);
             use.summary = clean(named, caps.summary);
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
+            if (fresh.wake) before.row.wake = fresh.wake;
+            else delete before.row.wake;
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
             rows.splice(rows.indexOf(before.row), 1);
             rows.splice(rows.indexOf(use) + 1, 0, before.row);

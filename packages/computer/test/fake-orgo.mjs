@@ -252,7 +252,7 @@ export function selectionsOf(box) {
  * channel.calls holds every call, { op, computer, argv | path, how }; channel.boxes each computer's state, its
  * probes' targets in box.probes.
  */
-export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxPatch = {}, notListening = 0, startFails, bridge = "ok", initDies = false, rootPorts = [8231, 5900], sockets = ["/run/dbus/system_bus_socket", "/tmp/dbus-3fd5ustF2v"], lockdown, processes = ORGO_AUTOCUTSELS, primarySync } = {}) {
+export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxPatch = {}, notListening = 0, startFails, bridge = "ok", initDies = false, rootPorts = [8231, 5900], sockets = ["/run/dbus/system_bus_socket", "/tmp/dbus-3fd5ustF2v"], lockdown, processes = ORGO_AUTOCUTSELS, primarySync, says = 0 } = {}) {
 	const boxes = new Map();
 	const calls = [];
 	let waiting = notListening;
@@ -356,7 +356,8 @@ export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxP
 			});
 			const stream = { readable, writable, close: async () => void readable.end(), said: () => (listening ? "" : "computerd stdio: no daemon listens at /run/agentrun/computerd.sock") };
 			box.streams.push(stream);
-			if (!listening) queueMicrotask(() => readable.end());
+			// Its last words are `says` lines on the same terminal.
+			if (!listening) queueMicrotask(() => readable.end("no daemon listens yet\n".repeat(says)));
 			return { ok: true, value: stream };
 		},
 	};

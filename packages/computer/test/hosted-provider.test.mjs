@@ -82,6 +82,25 @@ test("keeping an agent's computer needs pause and an opt-in: a host without it r
 	assert.throws(() => setup({}, { facts: { keeps: "pause" } }), /parks/);
 });
 
+test("a host that is not Archil never pauses a computer with an Archil mount: refused, left running, and never paused; one with no mount is", async () => {
+	const { fake, provider } = setup({}, { box: { reached: [] } });
+	const paused = [];
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async (id) => void paused.push(id), resume: async () => {} });
+	const mounted = made(await create(provider, ARCHIL_SPEC));
+	const refused = await provider.release(mounted, "stop");
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "refused");
+	assert.match(refused.error.message, /does not pause it/);
+	assert.deepEqual(paused, []);
+	assert.equal((await fake.host.get(mounted.id, { timeoutMs: 1_000 })).state, "running");
+	const plain = made(await create(provider));
+	made(await provider.release(plain, "stop"));
+	assert.deepEqual(paused, [plain.id]);
+	made(await provider.release(mounted, "delete"));
+	made(await provider.release(plain, "delete"));
+});
+
 test("capabilities come from the host's descriptor (network, mounts, the kind's groups and GPUs), its facts and the adapter's options alone", () => {
 	const { provider } = setup({ kind: "desktop" });
 	assert.deepEqual(provider.capabilities(), {

@@ -83,6 +83,55 @@ def _patterns():
 
 _PATTERNS = _patterns()
 
+# A private key's body with no BEGIN line before it: a command's last lines, a file read from its middle, a key kept as
+# one line. Between two of its lines stand a line break (escaped in a JSON string, at any depth), what a string literal
+# puts around it, and the next line's lead: a path and a number, a line number, a diff's or a quote's sign, or a log's own
+# words, which end in a number, a sign or a time with a blank after it. A plain word alone after those is the log's.
+_KEY_CHAR = r"(?:[A-Za-z0-9+]|\\{0,8}/)"
+_KEY_RUN = _KEY_CHAR + r"{%s,16384}={0,2}"
+_KEY_BREAK = r"(?:\r?\n|\r|\\{1,8}r\\{1,8}n|\\{1,8}[nr])"
+_KEY_LINE_END = r"(?=[ \t]*(?:[\r\n\"'`<]|\\{1,8}[nr\"']|\Z))"
+_KEY_LEAD = r"(?:(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}|[^\r\n\\\"'`]{0,99}(?:[^\sA-Za-z\\\"'`]|\dZ)[ \t]{1,8}(?!(?:[A-Z]?[a-z]{1,39}|[A-Z]{1,39})" + _KEY_LINE_END + "))"
+_KEY_NEXT = r"(?:\\{1,8}n)?[\"'`,+ \t]{0,8}" + _KEY_BREAK + _KEY_LEAD
+# The key's own first bytes: an OpenSSH key's name, or the version and the algorithm of an RSA, EC, Ed25519 or X25519 key.
+_KEY_START = re.compile(
+    r"(?:b3BlbnNzaC1rZXktdjE|MC4CAQAwBQYDK2V|MHcCAQEEI|MIGkAgEBBD|MIHcAgEBBE|MI[GH][A-Za-z0-9+/]AgEAMB[AM]GByqGSM49AgEG|"
+    r"MI[A-Za-z0-9+/]{4}(?:IBADANBgkqhkiG9w0BAQEFAASC|IBAAKC(?:A[QYg]|BA)EA|IBAAKBgQ))"
+    + _KEY_CHAR + "{8,16384}={0,2}"
+    # A run shorter than 40 may be a word: it is a line of the key where the line ends after it.
+    + "(?:" + _KEY_NEXT + "(?:" + _KEY_RUN % 40 + "|" + _KEY_RUN % 16 + _KEY_LINE_END + "))*"
+    # A shorter last line: whole groups of four, alone on its line.
+    + "(?:" + _KEY_NEXT + "(?:" + _KEY_CHAR + "{4}){0,3}" + _KEY_CHAR + r"{2}(?:==|" + _KEY_CHAR + "(?:=|" + _KEY_CHAR + "))" + _KEY_LINE_END + ")?"
+)
+# Its lines above its END line. They are found from that line up, on the text read backwards: a search forward would
+# start again at every line of a long base64 text.
+_KEY_BACK_CHAR = r"(?:/\\{0,8}|(?!(?:[nrt]|2912u)\\)[A-Za-z0-9+])"
+_KEY_BACK_BREAK = r"(?:\n\r?|\r|n\\{1,8}r\\{1,8}|[nr]\\{1,8})"
+_KEY_BACK_LEAD = r"(?:(?:[\s\d:>|\u2192+\"'`-]|(?:t|2912u)\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:\\]{1,100})?|[ \t]{1,8}(?:[^\sA-Za-z\\\"'`]|Z\d)[^\r\n\\\"'`]{0,99})"
+# A "+" that ends a string literal's line stands after a quote or a blank; after base64 it is the line's own.
+_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"(?:[\"'`, \t]|\+(?![A-Za-z0-9+/])){0,8}(?:n\\{1,8})?"
+# As above: a run shorter than 40 is a line where only a lead stands before it on its line, or in its string.
+_KEY_BACK_RUN = (
+    "={0,2}(?:" + _KEY_BACK_CHAR + "{40,16384}|" + _KEY_BACK_CHAR + "{%s,39}(?=" + _KEY_BACK_LEAD + "(?:" + _KEY_BACK_BREAK + r"|[\"'`]|\Z)))"
+)
+_KEY_TAIL = re.compile(
+    r"-----YEK ETAVIRP (?:[A-Z0-9]+ )*DNE-----" + _KEY_BACK_NEXT
+    + "(" + _KEY_BACK_RUN % 1 + "(?:" + _KEY_BACK_NEXT + _KEY_BACK_RUN % 16 + ")*"
+    # The uppermost line, cut short by the text's own beginning.
+    + "(?:" + _KEY_BACK_NEXT + _KEY_BACK_CHAR + r"{1,15}(?=[\"'`]|\Z))?)"
+)
+
+
+def _cut_key_lines(text):
+    """``text`` with a private key's lines cut where no BEGIN line stands before them. Its END line stays."""
+    text = _KEY_START.sub(REDACTED, text)
+    if "-----END" not in text:
+        return text
+    back = text[::-1]
+    for match in reversed([found for found in _KEY_TAIL.finditer(back) if len(found[1]) >= 16]):
+        back = back[: match.start(1)] + REDACTED[::-1] + back[match.end(1) :]
+    return back[::-1]
+
 
 def _cut(match):
     """What a secret's match shows: ``[redacted]``, after the colour code read with it."""
@@ -95,4 +144,4 @@ def redact_shapes(text):
         text = pattern.sub(replacement, text)
     for pattern in _PATTERNS:
         text = pattern.sub(_cut, text)
-    return text
+    return _cut_key_lines(text)

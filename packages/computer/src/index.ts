@@ -5,7 +5,7 @@ export * from "./ui-engine.js";
 export * from "./attach.js";
 export * from "./mount.js";
 export { SDK_MISSING } from "./vendor-sdk.js";
-export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedStep, type UiActOptions, type UiQuery, UiSession, UNASKED_BYTES, UNASKED_LINES } from "./client.js";
+export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedStep, type UiActOptions, type UiQuery, UiSession, UNASKED_BYTES, UNASKED_LINES, UnaskedRecord } from "./client.js";
 export { type ActionFailure, actStepsMs, batchMs, type CheckActionsOptions, checkActions, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, isKey, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "./actions.js";
 export { pullTar, pullTarStream, pushTar, readFile, writeFile, type PulledTar } from "./files.js";
 export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncSink } from "./sync-folder.js";
@@ -142,7 +142,7 @@ export {
 	providers,
 } from "./providers.js";
 export { DAEMON_VERSION } from "./daemon-version.js";
-export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
+export { CALL_OPERATIONS, type CallOperationName, connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderCalls, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
 export { withConfiguredImage } from "./box-image.js";
 export {
 	AGENT37,

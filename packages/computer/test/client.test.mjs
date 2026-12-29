@@ -1,8 +1,10 @@
 // DaemonClient's framing against an in-memory pair of streams: no daemon, no Docker.
 import assert from "node:assert/strict";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { CANCEL_METHOD, DaemonClient, MAX_LINE_BYTES, UNASKED_BYTES, UNASKED_LINES } from "../dist/index.js";
+import { CANCEL_METHOD, DaemonClient, MAX_LINE_BYTES, UNASKED_BYTES, UNASKED_LINES, UnaskedRecord } from "../dist/index.js";
 
 /** A fake daemon's end: the lines the client wrote, one at a time, and a way to answer. */
 function pair() {
@@ -229,8 +231,9 @@ test("a connection takes UNASKED_LINES lines nobody asked for, of any kind, and 
 		const pending = client.call("ping", {});
 		await next();
 		fromDaemon.write(lines(1));
-		assert.deepEqual(await pending, { ok: false, error: { code: "gone", message: UNASKED, unasked: true } }, kind);
-		assert.deepEqual(await client.call("ping", {}), { ok: false, error: { code: "gone", message: UNASKED, unasked: true, goneReason: "not_connected" } }, kind);
+		const why = { code: "gone", message: UNASKED, unasked: true, unaskedSent: { lines: UNASKED_LINES + 1, bytes: Buffer.byteLength(lines(UNASKED_LINES + 1)) - UNASKED_LINES - 1 } };
+		assert.deepEqual(await pending, { ok: false, error: why }, kind);
+		assert.deepEqual(await client.call("ping", {}), { ok: false, error: { ...why, goneReason: "not_connected" } }, kind);
 		assert.equal(client.unasked, true, kind);
 		assert.equal(fromDaemon.destroyed, true, `${kind}: nothing more is read`);
 	}
@@ -286,4 +289,86 @@ test("the late answers to calls given up are never counted, however many and lar
 	fromDaemon.write(ids.slice(0, UNASKED_LINES + 1).map((id) => answer(id, "")).join(""));
 	await tick();
 	assert.equal(client.unasked, true);
+});
+
+test("a connection that ends by itself says how many lines nobody asked for it had brought, and nothing when it brought none", async () => {
+	for (const lines of [0, 900]) {
+		const { client, fromDaemon } = pair();
+		fromDaemon.write("{}\n".repeat(lines));
+		fromDaemon.end();
+		await tick();
+		const { error } = await client.call("ping", {});
+		assert.deepEqual([error.unasked, error.unaskedSent], [undefined, lines === 0 ? undefined : { lines, bytes: 2 * lines }]);
+	}
+});
+
+test("a computer's connections are over after two that were ended for it, or once the lines of all come to twice either limit; one counts once", () => {
+	const said = (lines, bytes = 0, unasked) => ({ code: "gone", message: "", ...(unasked ? { unasked } : {}), unaskedSent: { lines, bytes } });
+	const over = (...errors) => {
+		const record = new UnaskedRecord();
+		const connections = {};
+		for (const [on, error] of errors) record.note((connections[on] ??= {}), error);
+		return record.over;
+	};
+	const none = { code: "gone", message: "" };
+	assert.equal(over(["a", none], ["b", none], ["c", none], ["d", none]), false);
+	assert.equal(over(["a", said(900)], ["b", said(900)]), false);
+	assert.equal(over(["a", said(900)], ["b", said(900)], ["c", said(900)]), true);
+	assert.equal(over(["a", said(900)], ["a", said(900)], ["a", said(900)]), false, "one connection, three calls");
+	assert.equal(over(["a", said(1, UNASKED_BYTES)], ["b", said(1, UNASKED_BYTES)]), false);
+	assert.equal(over(["a", said(1, UNASKED_BYTES)], ["b", said(1, UNASKED_BYTES)], ["c", said(1, 1)]), true);
+	assert.equal(over(["a", said(1_001, 0, true)]), false);
+	assert.equal(over(["a", said(1_001, 0, true)], ["b", { ...none, unasked: true }]), true);
+});
+
+test("fifty connections that each hang up on one line nobody asked for and an unfinished 1 MiB leave nothing held, and count by those bytes", async () => {
+	setFlagsFromString("--expose_gc");
+	const gc = runInNewContext("gc");
+	const held = async () => {
+		for (let n = 0; n < 3; n++) (await tick(), gc());
+		const { arrayBuffers, heapUsed } = process.memoryUsage();
+		return arrayBuffers + heapUsed;
+	};
+	const record = new UnaskedRecord();
+	const clients = [];
+	const piece = Buffer.alloc(MAX_LINE_BYTES - 1, "x");
+	const before = await held();
+	let last = 0;
+	for (let n = 1; n <= 50; n++) {
+		const { client, fromDaemon } = pair();
+		fromDaemon.write("{}\n");
+		fromDaemon.write(piece);
+		fromDaemon.end();
+		await tick();
+		const { error } = await client.call("ping", {});
+		assert.deepEqual(error.unaskedSent, { lines: 1, bytes: 2 + piece.length });
+		assert.equal(error.unasked, undefined);
+		record.note(client, error);
+		if (!record.over) last = n;
+		clients.push(client);
+	}
+	const took = (await held()) - before;
+	assert.ok(took < 4 * 1024 * 1024, `${took} bytes held with the clients`);
+	assert.equal(last, 7, "over at the eighth: 8 MiB");
+	const gone = clients.splice(0).map((client) => new WeakRef(client));
+	await held();
+	assert.ok(gone.filter((one) => one.deref() !== undefined).length <= 1, "the record keeps no connection");
+	assert.equal(record.over, true);
+});
+
+test("a line that comes byte by byte is read whole, up to the limit, and takes no more memory than twice its size", async () => {
+	const { client, next, fromDaemon } = pair();
+	const pending = client.call("ping", {});
+	const text = JSON.stringify({ jsonrpc: "2.0", id: (await next()).id, result: { said: "é✓".repeat(5_000) } });
+	for (const byte of Buffer.from(`${text}\n`)) fromDaemon.write(Buffer.from([byte]));
+	assert.equal((await pending).value.said, "é✓".repeat(5_000));
+	const flood = pair();
+	const before = process.memoryUsage().arrayBuffers + process.memoryUsage().heapUsed;
+	const one = Buffer.from("x");
+	for (let n = 0; n < MAX_LINE_BYTES; n++) flood.fromDaemon.emit("data", one);
+	const took = process.memoryUsage().arrayBuffers + process.memoryUsage().heapUsed - before;
+	assert.equal(flood.client.unasked, false);
+	assert.ok(took < 32 * 1024 * 1024, `${took} bytes`);
+	flood.fromDaemon.emit("data", one);
+	assert.equal(flood.client.unasked, true, "one byte over the limit");
 });

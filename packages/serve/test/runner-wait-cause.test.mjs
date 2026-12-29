@@ -88,7 +88,7 @@ async function runToPark(t, prior = []) {
     journal: () => journal, flush: () => store.flush(), signal: new AbortController().signal,
     redact: heldRedactor(keepText),
   });
-  assert.deepEqual(await loop.start(claim), { state: "parked" });
+  assert.deepEqual(await loop.start(claim), { state: "parked", forMessage: true });
   return trace;
 }
 

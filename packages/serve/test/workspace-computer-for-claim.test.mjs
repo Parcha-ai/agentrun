@@ -453,7 +453,7 @@ test("a resumed claim on a fresh computer, its earlier claim's let go, says it's
   const said = [];
   const { run } = await claim({ kind: "sandbox", provider: "docker" }, { existing: [OLDER], onConnected: (one) => void said.push(one) });
   const answer = await run();
-  assert.deepEqual(answer.replaced, { kind: "sandbox", folderKept: false });
+  assert.deepEqual(answer.replaced, { kind: "sandbox" });
   assert.equal(said.length, 1);
   assert.equal(computerReadyWords(said[0]), `The sandbox is ready: Linux (amd64), from Docker. ${NEW_WORDS("sandbox")}`);
   await answer.release();
@@ -467,7 +467,7 @@ test("a later claim of every kind with no older computer left (a server's stop d
     [{ kind: "phone", provider: "phone-harness" }, { keys: { PHONE_HARNESS_API_KEY: "fake-test-key" }, groups: ["screen", "input.touch", "input.keys", "apps", "ui"], machine: "android" }, "phone", "Android 15 (amd64), from Phone harness"],
   ];
   for (const [setting, options, kind, from] of kinds) {
-    for (const [had, expected] of [[true, { kind, folderKept: false }], [false, undefined]]) {
+    for (const [had, expected] of [[true, { kind }], [false, undefined]]) {
       const said = [];
       const asked = [];
       const { run, made } = await claim(setting, { ...options, hadComputer: async () => (asked.push(1), had), onConnected: (one) => void said.push(one) });
@@ -630,7 +630,7 @@ test("a Mode 2 computer that mounts the run's folder says the run folder is kept
   const { record, run } = await claim({ kind: "desktop", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups: DESKTOP, spec, existing: [OLDER], onConnected: (one) => void said.push(one) });
   const answer = await run();
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted");
-  assert.deepEqual(answer.replaced, { kind: "desktop", folderKept: true });
+  assert.deepEqual(answer.replaced, { kind: "desktop", folder: "bind" });
   assert.equal(computerReadyWords(said[0]), `The desktop is ready: Linux (amd64), from E2B. ${NEW_WORDS("desktop")} The run folder is kept.`);
   await answer.release();
 });

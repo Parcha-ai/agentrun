@@ -531,6 +531,24 @@ test("a client that joins while messages wait for the turn is sent them after it
   assert.deepEqual(two.frames, [{ history: [], open: true }]);
 });
 
+test("a stop whose door answers that it found what it stops goes once, also with a turn the door still holds back", async (t) => {
+  const hub = await piAttachHub(fakeRoot(), ctx);
+  t.after(() => hub.close());
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const own = door({ submit: (text) => (text === "typed" ? taking : undefined), interrupt: () => true });
+  const one = client();
+  const attached = hub.attach(one, own);
+  await until(() => one.frames.length === 1, "the history");
+  attached.receive({ event: { type: "prompt", message: "typed" }, ack: "p1" });
+  attached.receive({ event: { type: "abort" }, ack: "s1" });
+  attached.receive({ event: { type: "prompt", message: "after" }, ack: "p2" });
+  await until(() => one.acks().some((frame) => frame.ack === "s1"), "the stop's answer");
+  take();
+  await until(() => one.acks().length === 3, "every answer");
+  assert.deepEqual(own.calls.map((call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt")), ["submit typed", "interrupt", "submit after"]);
+});
+
 test("a stop also stops the turns its client sent before it that the door takes after it, once taken, never one the door refused; the turns sent after it wait for it", async (t) => {
   const hub = await piAttachHub(fakeRoot(), ctx);
   t.after(() => hub.close());
@@ -627,6 +645,23 @@ test("a spend-cap refusal as a stream error, where the JSON is the whole text, r
   assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
   await root.emit({ entries: [failed(3, roomBare), failed(4, bareBare)], docs: {} });
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+});
+
+test("a cap refusal an older run keeps as plain words reaches a client in the words of today, in the history and live; the code inside another error does not", async (t) => {
+  const failed = (id, errorMessage, more) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage, ...more }] });
+  const bare = "spend_cap_reached: the next model request was not sent. It could cost more than is left.";
+  const room = "spend_cap_reached (out of budget): Not sent: the next model request needs more than is left.";
+  const quoted = "400 The upstream said: spend_cap_reached: the next model request was not sent.";
+  const answer = { agentrunRequestOutcome: { kind: "answer" } };
+  const root = fakeRoot({ store: [failed(1, bare), failed(2, room), failed(3, quoted), failed(4, bare, answer)], first: { entries: [], before: 4, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_STOPPED, CAP_PAUSED, quoted, bare]);
+  await root.emit({ entries: [failed(5, bare), failed(6, room), failed(7, quoted), failed(8, bare, answer)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_STOPPED, CAP_PAUSED, quoted, bare]);
 });
 
 test("another proxy refusal code and a provider error mentioning a cap reach a client unchanged", async (t) => {

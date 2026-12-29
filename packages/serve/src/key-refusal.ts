@@ -8,7 +8,7 @@ import { harnessOf } from "./harness-table.js";
 import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -546,9 +546,12 @@ function keyWhole(text: string, from: number, end: number): number {
   const window = text.slice(start, end);
   const begin = window.lastIndexOf("-----BEGIN");
   scanned.chars += window.length;
-  if (begin < 0) return end;
-  const block = privateKeyEnd(text, start + begin);
-  if (block <= end) return end;
+  const block = begin < 0 ? -1 : privateKeyEnd(text, start + begin);
+  if (block <= end) {
+    // A key's lines with no BEGIN line before them: the piece ends where they start, or, started by them, where they end.
+    const part = keyPartAcross(text, end, end - start);
+    return part ? (part[0] > from ? part[0] : part[1]) : end;
+  }
   const before = window.slice(0, begin);
   const space = before.search(/\s\S*$/);
   if (before.includes("-----", space + 1)) return start + begin;
@@ -713,12 +716,14 @@ export function redactedLive(text: string, secrets: readonly string[]): string {
  *  - pi-ai: `401: <body>` (its OpenAI-shaped APIs, OpenRouter's chat completions among them), `401 <body>` (Anthropic's
  *    SDK), or `<provider> API error (401): <body>` (its Responses API, serve's gateway's `agent-model API error (401): …`);
  *  - the Claude CLI, named by its adapter: `claude-agent: Failed to authenticate. API Error: 401 <message>`;
- *  - the Codex binary, named by its adapter: `codex: unexpected status 401 Unauthorized: <message>, url: …`;
+ *  - the Codex binary, named by its adapter: `codex: unexpected status 401 Unauthorized: <message>, url: …`, or, its tries
+ *    used up, `exceeded retry limit, last status: 429 Too Many Requests. Try again later. …`, whose advice is Codex's own,
+ *    so the match takes it in;
  *  - the model proxy's own words for a provider's refusal of the request's model (the kernel's modelRefusedWords), which
  *    a CLI harness's turn ends on, named by its adapter: `claude-agent: the model provider does not serve <model> (HTTP
  *    404): name a model it serves`. These are AgentRun's words, never the provider's, so its status is read from them.
  *  The match ends at the status, and the provider's words follow it. */
-const STATUS = /^(?:(\d{3})\b|[^:\n]*\berror \((\d{3})\)|(?:claude-agent: )?(?:Failed to authenticate\. )?API Error: (\d{3})\b|(?:codex: )?unexpected status (\d{3})\b|(?:[a-z][\w-]*: )?the model provider does not serve [^\n]+? \(HTTP (\d{3})\))/;
+const STATUS = /^(?:(\d{3})\b|[^:\n]*\berror \((\d{3})\)|(?:claude-agent: )?(?:Failed to authenticate\. )?API Error: (\d{3})\b|(?:codex: )?unexpected status (\d{3})\b|(?:codex: )?exceeded retry limit, last status: (\d{3})\b(?:[^.\n]*\. Try again later\. If this keeps happening, check your provider's rate limits\.)?|(?:[a-z][\w-]*: )?the model provider does not serve [^\n]+? \(HTTP (\d{3})\))/;
 
 /** The failure status (4xx, 5xx) a model request failed with (its provider's, or a gateway's in front of it), read from its harness's envelope at the start of `text`, a run's
  *  error (STATUS), never from the provider's words; undefined when there is none. With its match's length. */

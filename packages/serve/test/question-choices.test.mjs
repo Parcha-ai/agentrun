@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { answerText } from "../dist/question-answers.js";
+import { pendingOf } from "../dist/run-view.js";
 import { askPerson } from "../dist/tools.js";
 
 const options = [{ label: "Move" }, { label: "Stay" }];
@@ -12,6 +14,65 @@ test("1. a plain ask keeps its result", async () => {
     details: { question: "Where?" }, control: { terminate: true },
     output: [{ type: "text", text: "Asked the person: Where?. Waiting for their answer." }],
   });
+});
+
+const plain = question => ({ question, multiSelect: false });
+const choice = { ...one, multiSelect: false };
+const introduction = "The person answered the agent's questions:";
+
+async function checkAsk(input, questions, text) {
+  const { details } = await askPerson.execute(input);
+  const pending = pendingOf([{ kind: "waiting", text: details.question, questions: details.questions }]);
+  assert.deepEqual(details.questions, questions);
+  assert.deepEqual(pending.questions, questions);
+  assert.equal(details.question, text);
+  assert.equal(pending.question, text);
+}
+
+for (const question of ["Where?", "  Where? "]) {
+  test(`draw only the choices for ${JSON.stringify(question)} and keep both places`, async () => {
+    await checkAsk({ question, questions: [one] }, [plain(question), choice], "Where? [Move, Stay]");
+  });
+
+  test(`report the pick at place 1 once for ${JSON.stringify(question)}`, () => {
+    assert.equal(answerText([plain(question), choice], [{ question: 1, picked: ["Stay"] }]),
+      [introduction, 'Question 1: "Where?"', 'Picked: "Stay"'].join("\n"));
+  });
+}
+
+test("the third question keeps place 2 when drawn second", async () => {
+  const questions = [plain("Where?"), choice, plain("Why?")];
+  await checkAsk({ question: "Where?", questions: [one, { question: "Why?" }] }, questions,
+    "1. Where? [Move, Stay]\n\n2. Why?");
+  assert.equal(answerText(questions, [{ question: 2, text: "Nearer" }, { question: 1, picked: ["Move"] }]),
+    [introduction, 'Question 1: "Where?"', 'Picked: "Move"', 'Question 2: "Why?"', 'Text: "Nearer"'].join("\n"));
+});
+
+test("report a reply at the plain place, including when both places were answered", () => {
+  const questions = [plain("Where?"), choice];
+  const first = { question: 0, text: "Here" };
+  const said = [introduction, 'Question 1: "Where?"', 'Text: "Here"'];
+  assert.equal(answerText(questions, [first]), said.join("\n"));
+  assert.equal(answerText(questions, [first, { question: 1, picked: ["Stay"] }]),
+    [...said, 'Question 2: "Where?"', 'Picked: "Stay"'].join("\n"));
+});
+
+test("a reply at the plain place stands for the next copy alone: a further set of choices reads as not answered", () => {
+  const letters = (...labels) => ({ ...choice, options: labels.map((label) => ({ label })) });
+  assert.equal(answerText([plain("Where?"), letters("A", "B"), letters("C", "D")], [{ question: 0, text: "Here" }]),
+    [introduction, 'Question 1: "Where?"', 'Text: "Here"', 'Question 2: "Where?"', "not answered"].join("\n"));
+});
+
+test("keep single questions, distinct wording, headers and separate sets of choices", async () => {
+  await checkAsk({ question: "Where?" }, undefined, "Where?");
+  await checkAsk({ questions: [one] }, [choice], "Where? [Move, Stay]");
+  for (const question of ["Why?", "where?", "Where", "Whe re?"]) {
+    await checkAsk({ question, questions: [one] }, [plain(question), choice], `1. ${question}\n\n2. Where? [Move, Stay]`);
+  }
+  for (const first of [{ ...plain("Where?"), header: "Start" }, { ...choice, options: [{ label: "A" }, { label: "B" }] }]) {
+    await checkAsk({ questions: [first, one] }, [first, choice],
+      `1. Where?${first.options ? " [A, B]" : ""}\n\n2. Where? [Move, Stay]`);
+  }
 });
 
 test("3. ask_person takes either form, ignores answers and keeps the first four places", async () => {

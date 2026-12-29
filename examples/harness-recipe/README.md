@@ -29,31 +29,33 @@ What each part does:
   the adapter leaves it out before matching the two. agy's title (`Run mcp_agentrun_<tool>`) names nothing.
 - `state`: `.gemini/antigravity-cli/conversations`, where agy 1.5.14 keeps each conversation (a SQLite file), so
   another runner's agent loads it after a kill.
-- `declares`: the agent's `initialize` advertises `loadSession` and no MCP over HTTP, so AgentRun's tools reach it over
-  stdio.
+- `declares`: the agent advertises `loadSession`. It also accepts MCP over HTTP without advertising it.
+  The recipe sets `quirks.mcpHttp` to `"unadvertised"` so AgentRun can use HTTP.
 - `quirks.permissionTie`: `"title"`. agy asks permission for every MCP call, AgentRun's included, and the adapter answers
   allow once a request whose title names a tool of ours, for a call `announces` named as that same tool. The host's gate
   is asked at the MCP call itself.
 
 ## Use it
 
+Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through `pnpm run build`. From the repository root, install the recipe. Pass its default data directory to the server so it finds the install. For the check, replace `...` with your Gemini API key.
+
 ```sh
-agentrun harness install antigravity
-ANTIGRAVITY_GEMINI_API_KEY=... agentrun harness-check --recipe antigravity
-agentrun-serve --harness-recipe antigravity
+pnpm exec agentrun harness install antigravity
+ANTIGRAVITY_GEMINI_API_KEY=... pnpm exec agentrun harness-check --recipe antigravity
+pnpm exec agentrun-serve --data "$HOME/.agentrun" --harness-recipe antigravity
 ```
 
 The install downloads about 100 MB, which unpacks to one binary of about 270 MB (linux-x86_64). `harness-check` runs on
 `ANTIGRAVITY_GEMINI_API_KEY` and never on a sign-in. It takes no `--model` for a plan-billed agent: it runs on the
 agent's default model, or on `model.id` when the recipe names one. The server's runs of it go on the key saved for it
-alone in Settings → Harness keys (`agentrun harness keys` prints the link,
+alone in Settings → Harness keys (while the server is running, `pnpm exec agentrun harness keys` prints the link,
 [Its keys](../../HARNESS.md#its-keys)).
 
 On your own machine alone, your own runs can go on your own Google sign-in instead:
 
 ```sh
-agentrun harness sign-in --recipe antigravity
-agentrun-serve --harness-recipe antigravity --harness-sign-in
+pnpm exec agentrun harness sign-in --recipe antigravity
+pnpm exec agentrun-serve --data "$HOME/.agentrun" --harness-recipe antigravity --harness-sign-in
 ```
 
 The sign-in warns once that Google's terms may not cover use through AgentRun, then prints a Google address: open it in

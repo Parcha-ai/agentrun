@@ -2,7 +2,7 @@
 # AgentRun Server on Fly.io, from fly.toml beside this script (deploy/README.md#flyio). It makes the app, then its token
 # and seal key with openssl, once, as Fly secrets: handed to `fly secrets import` on stdin, never printed, never in a
 # file or on a command line. Then it deploys one Machine with its volume and prints the setup link from the log.
-# Run it again to upgrade to the image fly.toml pins: it keeps the app, the secrets and the volume, and deploys in the
+# Run it again to upgrade to the newest release (the image fly.toml names): it keeps the app, the secrets and the volume, and deploys in the
 # volume's region.
 #
 #   sh deploy/fly/launch.sh <app name> [region]     (region: iad unless given; `fly platform regions` lists them)

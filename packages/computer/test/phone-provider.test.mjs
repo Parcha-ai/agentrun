@@ -1027,7 +1027,7 @@ test("without phoned's jar, connect is not_found in words naming the build; a ph
 	});
 	const quiet = await silent.provider.connect((await silent.provider.create(SPEC, req())).value);
 	assert.equal(quiet.ok, false);
-	assert.deepEqual([quiet.error.code, quiet.error.vendor], ["vendor", "phone-harness"]);
+	assert.deepEqual([quiet.error.code, quiet.error.vendor, quiet.error.unaskedSent?.lines], ["vendor", "phone-harness", 1], "its words are kept, and the line it brought counts");
 	assert.match(quiet.error.message, new RegExp(`^phoned did not say hello on the phone \\(gone: .+\\); its log on the phone is ${REMOTE.replace(/\.jar$/, ".log").replaceAll(".", "\\.")}$`));
 	assert.equal(silent.fake.phone.connected.size, 0);
 });
@@ -1666,6 +1666,20 @@ test("a ledger put that fails once the phone's id is known ends the phone and an
 		assert.match(created.error.message, /the phone ledger could not be written: the disk is full; the phone was ended$/, when);
 		assert.ok(fake.requests().some((r) => r.method === "DELETE" && r.path === "/sessions/sess_0001"), `${when}: DELETE sent`);
 		assert.equal(fake.sessions.size, 0, `${when}: no phone is left running`);
+	}
+});
+
+test("credit reads the account's whole cents by one GET /me and rents nothing; an answer without them is an error that repeats none of the account's details", async () => {
+	for (const [balance_cents, cents] of [[1234, 1234], [0, 0], [-12, -12], [99.9, 99]]) {
+		const { provider, fake } = await setup({ me: { email: "owner@example.test", balance_cents } });
+		assert.deepEqual(await provider.credit(), { ok: true, value: { cents } });
+		assert.deepEqual(fake.requests().map((r) => `${r.method} ${r.path}`), ["GET /me"]);
+	}
+	for (const me of [{ email: "owner@example.test" }, { email: "owner@example.test", balance_cents: "1234" }, null, "owner@example.test"]) {
+		const read = await (await setup({ me })).provider.credit();
+		assert.equal(read.ok, false);
+		assert.ok(!read.error.message.includes("owner"), read.error.message);
+		noKey(read);
 	}
 });
 

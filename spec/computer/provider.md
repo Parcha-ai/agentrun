@@ -28,7 +28,9 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 - A hosted connection reports confirmed machine deletion as `gone` with `goneReason: "provider_deleted"`. An unqualified
   `gone` can indicate connection loss. Rewording a `gone` error preserves its reason while its code stays `gone`.
 - `unasked: true` on a `gone` error says that the connection was ended because the computer sent lines nobody asked for
-  ([`wire.md`](wire.md#requests-replies-and-order)). A caller connects to it again once at most.
+  ([`wire.md`](wire.md#requests-replies-and-order)). A caller connects to it again
+  once at most. `unaskedSent` counts such lines and their bytes on the error of any connection or connect that brought some: a
+  caller adds them up over a computer's connections, and makes no other once they come to twice what one may bring.
 
 ## Members
 
@@ -37,9 +39,9 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 | `id`, `version` | The provider's id (its registry name) and its own version. A computer whose daemon reports another version is never handed out. |
 | `capabilities()` | What its computers are and can do, before any is made (below). |
 | `check(spec)` | Every way a spec is beyond what it declares, in words, field by field, with no vendor call. `create` refuses the same. |
-| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). |
+| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). With `startWithinMs`, a provider whose machines start in seconds gives up one still starting after that long, where nothing of the caller's is in it yet, and names it in the error's `unstarted`: its delete is the caller's. |
 | `attach(ref)` | Finds one computer this provider made, by id or by labels, with its spec read back from it. None or several is an error in words. |
-| `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. |
+| `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. One still starting is left out unless the caller asks for those (`starting`). |
 | `network(ref, policy?)` | Reads the network back; with a policy, sets it, or refuses in words. Never wider than asked. A remote computer's network is fixed at create: a change is refused `refused`, and asking for the network it has answers ok. |
 | `connect(ref)` | A connection to the computer, after `hello`. It refuses a `hello` whose protocol, version, kind or groups differ from what it declared. |
 | `release(ref, how)` | `delete`, `stop` where declared, or `detach` (an agent's computer, kept with its state) where `persistence` is declared. An undeclared `stop` or `detach` is refused in words, with the computer left as it was. Idempotent: a computer already gone is ok. A deleted computer stays gone: no later call, a read included, brings it back. |

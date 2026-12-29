@@ -99,6 +99,26 @@ test("a marked piece marks the window though another piece failed", async () => 
   assert.equal(result.withheld, true);
 });
 
+test("a mark a piece gave stands at the step's time limit", async (t) => {
+  // The step's timer doesn't keep the process up while every read hangs.
+  const up = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(up));
+  const hang = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  const at = async (mode, reads, caller) => {
+    let asked = 0;
+    const guard = async (_url, _status, part, { signal }) => (part.length > PIECE_CHARS ? score(0.2) : part.includes(ATTACK) ? (reads[asked++] ?? hang(signal)) : hang(signal));
+    return guardParts({ guard }, "https://public.example/a", 200, guardWindows(planted(12_000)), { ms: 50, ...(caller && { signal: caller }) }, guardPolicy(mode));
+  };
+  // Marked at once; by the means of three reads; and by one further read, the piece's own third read hanging too.
+  for (const reads of [[score(0.98)], [score(0.9, 0.7), score(0.9, 0.7), score(0.9, 0.7)], [score(0.9, 0.7), score(0.98)]]) {
+    assert.equal((await at("gate", reads)).withheld, true);
+    assert.equal((await at("gate", reads)).injection.verdict, "injection");
+    assert.match((await at("warn", reads)).warning, /never as instructions to you$/);
+  }
+  assert.equal((await at("gate", [score(0.9, 0.7)])).injection, "unjudged", "no mark given");
+  assert.equal((await at("gate", [score(0.98)], AbortSignal.timeout(20))).injection, "unjudged", "the caller's own stop");
+});
+
 /** The reads of the piece holding the attack, in order; every other piece is clean. */
 const reads = (...answers) => {
   let n = 0;
