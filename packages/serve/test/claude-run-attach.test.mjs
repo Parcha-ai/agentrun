@@ -20,7 +20,9 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { pauseAsBefore } from "./idle-support.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { IDLE_END_WORDS } from "../dist/idle-pause.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -695,9 +697,6 @@ test("a message sent as the connection closes is sent once more after it is back
 const KEY = `not-a-secret-${"anthropic"}`;
 const MODEL = "claude-sonnet-5-5";
 
-/** What a person who opens the terminal sends, so a run paused idle wakes (idle-pause.ts WAKE_HEADER). */
-const WAKE = { "agentrun-wake": "1" };
-
 /** A client on the attach route of run `runId`: what it was sent, and a frame sent. */
 async function attachClaude(t, url, token, runId, more = {}) {
   for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
@@ -1015,7 +1014,7 @@ test("a request refused because the run parked is shown to a Claude terminal as 
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
 });
 
-// A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
+// A held run with nothing to do ends (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
 /** These tests' runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
@@ -1045,7 +1044,7 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}, more = {}) {
+async function idleClaude(t, launch = {}, more = {}, idleMs = IDLE) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
   const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
@@ -1057,7 +1056,7 @@ async function idleClaude(t, launch = {}, more = {}) {
     return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
   } });
   t.after(() => (release(), fake.close()));
-  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: idleMs }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const data = join(await scratch(t), "agents");
   const boxes = [];
   let lose;
@@ -1079,16 +1078,13 @@ async function idleClaude(t, launch = {}, more = {}) {
   await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ ...launch, input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
   const row = () => server.store.runs.get(id);
-  const paused = () => until(async () => {
-    const now = await row();
-    return now.state === "parked" && /^Paused after/.test(now.summary ?? "") && (await server.api("GET", `/runs/${id}`)).body.claim === null;
-  }, "the run paused and released", 90_000);
+  const ended = () => until(async () => (await row()).state === "ended" && (await server.api("GET", `/runs/${id}`)).body.claim === null, "the run ended and released", 90_000);
   const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
   const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
-  return { ...server, id, fake, boxes, row, paused, send, askedWith, release: () => release(), lose: () => lose(), folder: runFolder(data, "claude", id) };
+  return { ...server, id, fake, boxes, row, ended, send, askedWith, release: () => release(), lose: () => lose(), folder: runFolder(data, "claude", id) };
 }
 
-test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("an idle claude-agent run ends completed with its TUI open; the next message goes on with it once, the same conversation and its changed and untracked files there in a new box, and it ends again", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const run = await idleClaude(t);
   const { api, url, token, id } = run;
   const tui = await attachClaude(t, url, token, id);
@@ -1096,56 +1092,87 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   run.send(tui, "write them");
   await until(() => results(tui) >= 1, "the turn that writes", 60_000);
   const [code, reason] = await closed;
-  assert.deepEqual([code, String(reason)], [1000, "the run is paused"]);
-  await run.paused();
-  const paused = (await api("GET", `/runs/${id}`)).body;
-  assert.deepEqual([paused.status, paused.state, paused.idle_paused, paused.claim], ["working", "idle", true, null], JSON.stringify(paused));
-  await readPaused(run, id);
+  assert.deepEqual([code, String(reason)], [1001, "the session stopped"]);
+  await run.ended();
+  const over = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([over.status, over.state, over.idle_paused, over.claim, typeof over.ended_at], ["completed", "idle", undefined, null, "string"], JSON.stringify(over));
+  assert.equal(over.result?.final_answer, "Claude answered.", "its last answer is still its answer");
+  const idleEnds = async () => (await api("GET", `/runs/${id}/timeline`)).body.rows.filter((one) => one.kind === "phase" && one.summary === IDLE_END_WORDS).length;
+  assert.equal(await idleEnds(), 1);
   const boxes = run.boxes.length;
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them", expect_mode: "steer" })).status, 202);
-  await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);
-  assert.equal((await api("GET", `/runs/${id}`)).body.idle_paused, undefined, "gone once woken");
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them" })).status, 202);
+  await until(() => existsSync(join(run.folder, "read-back.txt")), "the next turn's command", 120_000);
   assert.ok(run.boxes.length > boxes, "a new box");
-  await run.paused();
+  await run.ended();
   assert.equal(await readFile(join(run.folder, "read-back.txt"), "utf8"), "one\ntwo\nnew\n");
   assert.ok(JSON.stringify(run.fake.messages().at(-1).body.messages).includes("write them"), "the same conversation");
   assert.equal(run.askedWith("read them"), 1, "the message ran once");
-  // A trigger's message, which answers no person, wakes it too.
-  await run.store.command(id, { kind: "steer", body: { text: "trigger words", message_id: randomUUID(), answers: false, origin: { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false } } });
-  await until(() => run.askedWith("trigger words") === 1, "the trigger's message on the model", 120_000);
-  await run.paused();
-  assert.equal(run.askedWith("trigger words"), 1, "it ran once");
-  // A keyed steer wakes it too, once.
-  const keyed = () => api("POST", `/runs/${id}/messages`, { content: "keyed words", expect_mode: "steer" }, { "idempotency-key": "keyed-once" });
+  // Its terminal open again: a second idle end, and a keyed message goes on with it, once.
+  const keyed = () => api("POST", `/runs/${id}/messages`, { content: "hang here" }, { "idempotency-key": "keyed-once" });
   assert.equal((await keyed()).status, 202);
-  await until(() => run.askedWith("keyed words") === 1, "the keyed message on the model", 120_000);
-  await run.paused();
+  await until(() => run.askedWith("hang here") === 1, "the keyed message on the model", 120_000);
+  const again = await attachClaude(t, url, token, id);
+  const closedAgain = once(again.ws, "close");
+  run.release();
+  assert.equal((await closedAgain)[0], 1001);
+  await run.ended();
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "completed");
   assert.equal((await keyed()).headers.get("idempotent-replayed"), "true");
-  assert.equal(run.askedWith("keyed words"), 1, "it ran once");
+  assert.equal(run.askedWith("hang here"), 1, "it ran once");
+  assert.equal(await idleEnds(), 2);
 });
 
-/** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
-async function claudePausedAfterEsc(t, launch) {
-  const run = await idleClaude(t, launch);
+test("a blank claude-agent run left open ends completed, and a message after is its first turn", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  await attachClaude(t, run.url, run.token, run.id);
+  await run.ended();
+  assert.equal((await run.api("GET", `/runs/${run.id}`)).body.status, "completed");
+  assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "first of all" })).status, 202);
+  await until(() => run.askedWith("first of all") === 1, "its first turn", 120_000);
+  await run.ended();
+  assert.deepEqual([run.askedWith("first of all"), run.fake.messages().length], [1, 1]);
+});
+
+test("a claude-agent run an earlier server paused is woken by a message, once, and ends when it is idle again", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t, {}, {}, 12_000);
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "write them");
+  await until(() => results(tui) >= 1, "its turn", 120_000);
+  await pauseAsBefore(run, run.id);
+  await readPaused(run, run.id);
+  assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "read them", expect_mode: "steer" })).status, 202);
+  await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);
+  assert.equal((await run.api("GET", `/runs/${run.id}`)).body.idle_paused, undefined, "gone once woken");
+  await run.ended();
+  assert.ok(JSON.stringify(run.fake.messages().at(-1).body.messages).includes("write them"), "the same conversation");
+  assert.equal(run.askedWith("read them"), 1, "it ran once");
+});
+
+/** A claude-agent run whose first turn its TUI's Esc stopped, then over (`idle`: how): the run and its model requests. */
+async function claudeAfterEsc(t, launch, idleMs, idle = (run) => run.ended()) {
+  const run = await idleClaude(t, launch, {}, idleMs);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
-  await run.paused();
+  await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
+  await idle(run);
   const { epoch } = await run.row();
-  const pausedAgain = async () => {
+  const endedAgain = async () => {
     await until(async () => (await run.row()).epoch > epoch, "claimed again", 120_000);
-    await run.paused();
+    await run.ended();
     await new Promise((resolve) => setTimeout(resolve, 6_000)); // a turn sent twice goes out on a later claim
-    await run.paused();
+    await run.ended();
   };
-  return { run, requests: run.fake.messages().length, pausedAgain };
+  return { run, requests: run.fake.messages().length, endedAgain };
 }
 
-test("a message after an Esc and a pause runs once on claude-agent, and the stopped turn never comes back", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  const { run, requests, pausedAgain } = await claudePausedAfterEsc(t);
+test("a claude-agent run idle after an Esc ends completed; a message after runs once, and the stopped turn never comes back", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { run, requests, endedAgain } = await claudeAfterEsc(t);
+  const over = (await run.api("GET", `/runs/${run.id}`)).body;
+  assert.deepEqual([over.status, over.pending], ["completed", null], JSON.stringify(over));
   assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
-  await pausedAgain();
+  await endedAgain();
   assert.deepEqual([run.askedWith("after esc"), run.fake.messages().length - requests], [1, 1]);
   // Esc can land before the transcript's line for the stopped message reaches the log: its words then go ahead of this
   // one, said to be stopped. Never as a turn of their own.
@@ -1153,15 +1180,15 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
 });
 
-test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  const { run, requests, pausedAgain } = await claudePausedAfterEsc(t, { maxCostUsd: 2 });
+test("a raise of a claude-agent run an earlier server paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { run, requests, endedAgain } = await claudeAfterEsc(t, { maxCostUsd: 2 }, 12_000, (held) => pauseAsBefore(held, held.id));
   const raised = await run.api("PATCH", `/runs/${run.id}`, { max_cost_usd: 5 });
   assert.equal(raised.status, 200, JSON.stringify(raised.body));
-  await pausedAgain();
+  await endedAgain();
   assert.equal(run.fake.messages().length, requests);
 });
 
-test("a message sent as a claude-agent run parks is run once", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("a message sent as an idle claude-agent run ends is run once", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const run = await idleClaude(t);
   const { api, url, token, id } = run;
   const tui = await attachClaude(t, url, token, id);
@@ -1169,19 +1196,19 @@ test("a message sent as a claude-agent run parks is run once", { timeout: 300_00
   run.send(tui, "hello");
   await until(() => results(tui) >= 1, "its turn", 120_000);
   await closed;
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "as it parks", expect_mode: "steer" })).status, 202);
-  await until(() => run.askedWith("as it parks") === 1, "the message on the model", 120_000);
-  await run.paused();
-  assert.equal(run.askedWith("as it parks"), 1);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "as it ends" })).status, 202);
+  await until(() => run.askedWith("as it ends") === 1, "the message on the model", 120_000);
+  await run.ended();
+  assert.equal(run.askedWith("as it ends"), 1);
 });
 
-test("a stop ends a paused claude-agent run at once, and a steer after it is refused", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  const run = await idleClaude(t);
+test("a stop ends a claude-agent run an earlier server paused at once, and a steer after it is refused", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t, {}, {}, 12_000);
   const { api, url, token, id } = run;
   const tui = await attachClaude(t, url, token, id);
   run.send(tui, "hello");
   await until(() => results(tui) >= 1, "its turn", 120_000);
-  await run.paused();
+  await pauseAsBefore(run, id);
   assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`)).status));
   await until(async () => ["stopped", "ended"].includes((await run.row()).state), "the paused run ended", 5_000);
   const stopped = (await api("GET", `/runs/${id}`)).body;
@@ -1199,12 +1226,12 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
     await run.lose();
     await until(() => run.askedWith("Background process 1 ended: its computer was lost.") === 1, "the loss turn", 12_000);
-    await run.paused();
+    await run.ended();
     assert.equal(run.askedWith("Background process 1 ended"), 1);
   });
 }
 
-test("a claude-agent run with a background command running does not pause until it ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("a claude-agent run with a background command running does not end until the command does", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const run = await idleClaude(t);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "start the watcher");
@@ -1212,8 +1239,8 @@ test("a claude-agent run with a background command running does not pause until 
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
   assert.equal((await run.row()).state, "running", "held while the command runs");
   await until(() => existsSync(join(run.folder, "watcher-done")), "the command ends", 60_000);
-  await run.paused();
-  assert.equal(run.askedWith("Background process 1 ended"), 1, "told before the pause");
+  await run.ended();
+  assert.equal(run.askedWith("Background process 1 ended"), 1, "told before the end");
 });
 
 test("a claude-agent run whose TUI closed on a running background command stays until it ends, tells the model, then ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -1257,10 +1284,10 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     run.release();
     await until(() => results(tui) >= 2 && said(tui, "assistant", "Late."), "the turn in flight ends as it would have", 60_000);
     const requests = run.fake.messages().length;
-    await run.paused();
+    await run.ended();
     assert.equal(run.fake.messages().length, requests, "no request for the stop");
-    // The run paused in between, so another claim says it, from the run's record.
-    assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "and now", expect_mode: "steer" })).status, 202);
+    // The run ended in between, so another claim says it, from the run's record.
+    assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "and now" })).status, 202);
     await until(() => run.askedWith("and now") === 1, "the next message on the model", 120_000);
     const STOPPED = "background process 1 was stopped by the person at the terminal.";
     assert.ok(tui.got.every((f) => f.message?.type !== "result" || f.message.is_error !== true), "no turn was stopped");
@@ -1275,7 +1302,7 @@ for (const late of [false, true]) {
     const usage = { input: 1000, output: 59_500 }; // the first turn takes all but a few tenths of a cent of the $0.60, at $10 a million out, and leaves the window room
     const gw = await startFauxGateway({ usage, text: "Claude answered." });
     t.after(() => gw.close());
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE * 5 }) }, ["AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const data = join(await scratch(t), "agents");
     const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
     const { api, url, token, store } = server;
@@ -1291,7 +1318,7 @@ for (const late of [false, true]) {
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "first words" }] } }, ack: randomUUID() });
     await until(() => results(tui) >= 1, "its turn", 120_000);
     usage.output = 100;
-    await until(async () => (await store.runs.get(id)).state === "parked" && (await read()).claim === null, "the run paused", 90_000);
+    await until(async () => (await store.runs.get(id)).state === "ended" && (await read()).claim === null, "the run ended idle", 90_000);
     const parked = () => until(async () => (await read()).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 90_000);
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
     await parked();
@@ -1317,9 +1344,8 @@ for (const late of [false, true]) {
     const [kept, followUp] = ["no room words", "Continue with the last message."].map((words) => [said.indexOf(words), said.lastIndexOf(words)]);
     assert.ok(kept[0] >= 0 && kept[0] === kept[1] && followUp[0] === followUp[1] && kept[0] < followUp[0], said);
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
-    // The thread itself, as a client that attaches afterwards is given it: the wait above is as long as the run stays
-    // unpaused with nothing to do, so it may be paused by now.
-    const again = await attachClaude(t, url, token, id, WAKE);
+    // The thread itself, as a client that attaches afterwards is given it, the run still held.
+    const again = await attachClaude(t, url, token, id);
     await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
     // Its own message, or one sent with the run's note of the raise, which is shown as a notice.
     const { history } = again.got.find((frame) => Array.isArray(frame.history));

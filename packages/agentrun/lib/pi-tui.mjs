@@ -27,7 +27,7 @@ export const CWD = "/workspace";
 
 /** The words for a command the run takes from no terminal (the hub's NOT_OFFERED), said here without asking the run. */
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
-const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const COMPLETED_NOTICE = "agentrun: the run ended. Its conversation is kept, and your next message here goes on with it.";
 
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
 export function parkOf(answer) {

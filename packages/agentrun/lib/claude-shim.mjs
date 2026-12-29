@@ -485,7 +485,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     clearTimeout(lost);
     if (lost !== true) lost = undefined;
     const asks = now.asks !== undefined && now.id !== answered;
-    const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
+    const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended";
     const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
     // The answer this terminal was not there for, as the run's read has it (without the spaces around it). It names what
     // was typed here, so that a message sent before the cut is drawn above it.

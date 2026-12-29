@@ -6,7 +6,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { putAgentAttach } from "../agent-attach.js";
 import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
-import { type AttachCli, attachSlot } from "../attach-clis.js";
+import { type AttachCli, attachSlot, followsRecord } from "../attach-clis.js";
 import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
@@ -116,9 +116,9 @@ export const heldSince = (entries: readonly { readonly kind: string; readonly da
   return typeof at === "number" && Number.isFinite(at) ? at : undefined;
 };
 
-/** The idle pause of a run whose session takes clients (idle-pause.ts, `attaches`), a CLI's and pi's alike. `woken`: this
- *  claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
-export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, attaches: boolean) {
+/** The idle bound of a run whose session takes `cli`'s terminal (idle-pause.ts), a CLI's and pi's alike. `endsIdle`: at it
+ *  the run ends, else it pauses. `woken`: this claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
+export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, cli: AttachCli | undefined) {
   // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
   // in it: such a run stays held (idle-pause.ts).
   const pauses = run.checkout !== "pull_request";
@@ -130,7 +130,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
   let pausedOnce = woken;
   let heldSinceEnd = false;
   let heldAt: number | undefined;
-  if (attaches && claim.epoch > 1) {
+  if (cli && claim.epoch > 1) {
     const journal = deps.journal(claim);
     if (await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) {
       const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
@@ -141,6 +141,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
     }
   }
   return {
+    endsIdle: !followsRecord(cli),
     woken,
     pausedOnce,
     options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({
