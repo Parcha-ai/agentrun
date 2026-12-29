@@ -1,5 +1,5 @@
-// Machines that outlive the run that uses them: a coding task's computer lives as long as the task, over many runs and
-// many runners. What such a machine needs of a vendor and a run's machine does not is here: a fork of a prepared one, a
+// Machines that outlive the run that uses them: one is kept over many runs and many runners, for as long as its caller
+// wants it. What such a machine needs of a vendor and a run's machine does not is here: a fork of a prepared one, a
 // stop and a start, a pause and a wake the caller decides, the outbound rule set and read back, a time limit the vendor
 // holds, and a way into one port with a token that can be taken away.
 //

@@ -1,4 +1,4 @@
-// Archil's lasting machines (./lasting.ts): the sandboxes that live as long as a coding task, each a fork of a stopped
+// Archil's lasting machines (./lasting.ts): the sandboxes that outlive a run, each a fork of a stopped
 // template. They are apart from the runs' own (./archil.ts): another name, labels that are not packed, and no call here
 // repeats another's. Sources as ./archil-sdk.ts names them, and Archil's API reference (docs.archil.com).
 //
@@ -219,7 +219,7 @@ export class ArchilLasting implements LastingMachines {
 		const no = (why: string) => new HostError("invalid", `the template ${id} is refused: ${why}`);
 		if (sandbox === undefined) throw no("Archil has no sandbox of that id");
 		if (sandbox.status !== "stopped") throw no(`it is ${sandbox.status}, and a fork comes from a stopped one alone, its disk and never its memory`);
-		if (sandbox.onTimeout !== "pause") throw no(`at its limit Archil would ${sandbox.onTimeout ?? "do what it does not say"}, its forks too, and a task's computer pauses`);
+		if (sandbox.onTimeout !== "pause") throw no(`at its limit Archil would ${sandbox.onTimeout ?? "do what it does not say"}, its forks too, and a machine that outlives a run pauses`);
 		if (some(sandbox.mounts)) throw no("it mounts a disk, which its forks would share");
 		if (some(sandbox.endpoints)) throw no("it holds a service of Archil's that publishes a port, which starts by itself in a fork before its outbound rule can be read");
 		const [ports, rule] = await Promise.all([

@@ -13,8 +13,8 @@ const { isMine, UnclearAnswer } = await import("../dist/lasting.js");
 
 const DENY = { egress: { default: "deny" } };
 const HOUR = 3_600_000;
-const MINE = { namePrefix: "task-", labels: { "example.task": "yes" } };
-const REQUEST = { name: "task-1-1", labels: { "example.task": "yes", "example.id": "1" }, limitMs: 6 * HOUR };
+const MINE = { namePrefix: "kept-", labels: { "example.kept": "yes" } };
+const REQUEST = { name: "kept-1-1", labels: { "example.kept": "yes", "example.id": "1" }, limitMs: 6 * HOUR };
 /** Bounds in ms, so a wait that ends by its bound ends soon. */
 const CTX = { timeoutMs: 80 };
 
@@ -36,7 +36,7 @@ test("a fork comes from the disk of a stopped template, under its own name and l
 	const { vendor, lasting } = setup();
 	const source = template(vendor, { maxTtlSeconds: 129_600 });
 	const made = await lasting.fork(source.id, REQUEST, CTX);
-	assert.deepEqual({ name: made.name, labels: made.labels, state: made.state }, { name: "task-1-1", labels: REQUEST.labels, state: "running" });
+	assert.deepEqual({ name: made.name, labels: made.labels, state: made.state }, { name: "kept-1-1", labels: REQUEST.labels, state: "running" });
 	const record = vendor.records.get(made.id);
 	assert.equal(record.forkedFrom, "disk");
 	assert.deepEqual([record.maxTtlSeconds, record.idleTtlSeconds, record.onTimeout], [21_600, 0, "pause"]);
@@ -168,7 +168,7 @@ test("a fork refused because its name is taken is unclear while nobody can say w
 
 test("a name another machine has is refused, and that machine is not touched", async () => {
 	const { vendor, lasting } = setup();
-	const other = vendor.seed({ name: REQUEST.name, labels: { "example.task": "yes", "example.id": "2" } });
+	const other = vendor.seed({ name: REQUEST.name, labels: { "example.kept": "yes", "example.id": "2" } });
 	await assert.rejects(lasting.fork(template(vendor).id, REQUEST, CTX), coded("exists", /another machine's/));
 	assert.equal(other.maxTtlSeconds, 86_400);
 	assert.equal(sent(vendor, "fork"), 0);
@@ -179,9 +179,9 @@ test("a fork's request is held to what Archil takes: a name, labels and a limit 
 	const source = template(vendor);
 	for (const [change, words] of [
 		[{ name: "" }, /name/],
-		[{ name: "Task 1" }, /name/],
+		[{ name: "Kept 1" }, /name/],
 		[{ labels: {} }, /needs a label/],
-		[{ labels: { "example.task": "a b" } }, /takes a label/],
+		[{ labels: { "example.kept": "a b" } }, /takes a label/],
 		[{ limitMs: 1_000 }, /60 s at least and 36 hours/],
 		[{ limitMs: 37 * HOUR }, /60 s at least and 36 hours/],
 		[{ limitMs: Number.NaN }, /60 s at least and 36 hours/],
@@ -446,15 +446,15 @@ test("a token's delete whose answer is lost is settled by the tokens left", asyn
 
 test("list and delete take only a machine with both the name and every label", async () => {
 	const { vendor, lasting } = setup();
-	const ours = vendor.seed({ name: "task-1-1", labels: { "example.task": "yes", "example.id": "1" } });
+	const ours = vendor.seed({ name: "kept-1-1", labels: { "example.kept": "yes", "example.id": "1" } });
 	const others = [
-		vendor.seed({ name: "task-2-1", labels: { "example.id": "1" } }),
-		vendor.seed({ name: "computer-0123456789ab", labels: { "example.task": "yes" } }),
-		vendor.seed({ name: "task-3-1", labels: { "example.task": "no" } }),
+		vendor.seed({ name: "kept-2-1", labels: { "example.id": "1" } }),
+		vendor.seed({ name: "computer-0123456789ab", labels: { "example.kept": "yes" } }),
+		vendor.seed({ name: "kept-3-1", labels: { "example.kept": "no" } }),
 	];
 	assert.deepEqual((await lasting.list(MINE, CTX)).map(({ id }) => id), [ours.id]);
 	for (const { id, name } of others) await assert.rejects(lasting.delete(id, MINE, CTX), coded("denied", /is not deleted/), name);
-	for (const mine of [{ namePrefix: "", labels: MINE.labels }, { namePrefix: "task-", labels: {} }]) {
+	for (const mine of [{ namePrefix: "", labels: MINE.labels }, { namePrefix: "kept-", labels: {} }]) {
 		assert.deepEqual(await lasting.list(mine, CTX), []);
 		await assert.rejects(lasting.delete(ours.id, mine, CTX), coded("denied", /is not deleted/));
 		assert.equal(isMine(ours, mine), false);
@@ -464,14 +464,14 @@ test("list and delete take only a machine with both the name and every label", a
 	assert.deepEqual([ours.status, sent(vendor, "stop"), sent(vendor, "delete")], ["deleted", 1, 1]);
 	await lasting.delete(ours.id, MINE, CTX);
 	assert.equal(sent(vendor, "delete"), 1, "one Archil no longer has is done");
-	const failed = vendor.seed({ name: "task-4-1", labels: MINE.labels, status: "failed" });
+	const failed = vendor.seed({ name: "kept-4-1", labels: MINE.labels, status: "failed" });
 	await lasting.delete(failed.id, MINE, CTX);
 	assert.deepEqual([failed.status, sent(vendor, "stop"), sent(vendor, "start")], ["deleted", 1, 0], "a failed one is deleted as it is");
 });
 
 test("a delete whose answer is lost is settled by the read, a pause under way is waited out, and one with forks is refused", async () => {
 	const { vendor, lasting } = setup();
-	const mine = (fields = {}) => vendor.seed({ name: "task-1-1", labels: MINE.labels, ...fields });
+	const mine = (fields = {}) => vendor.seed({ name: "kept-1-1", labels: MINE.labels, ...fields });
 	const taken = mine();
 	vendor.fail("delete", { taken: true });
 	await lasting.delete(taken.id, MINE, CTX);
@@ -504,7 +504,7 @@ test("a caller that stopped sends nothing, and a read past its bound is a timeou
 test("the runs' host never lists or takes a lasting machine, and its own handle is a new one after a wake", async () => {
 	const { vendor, client } = setup();
 	const host = new ArchilHost(client);
-	const { id } = vendor.seed({ name: "task-1-1", labels: MINE.labels });
+	const { id } = vendor.seed({ name: "kept-1-1", labels: MINE.labels });
 	assert.deepEqual(await host.list({}, CTX), []);
 	await host.get(id, CTX);
 	await host.lasting.pause(id, CTX);
@@ -567,12 +567,12 @@ async function wire(t) {
 	return { lasting: new ArchilLasting(client, { pollMs: 5 }), requests, bodies, boxes, set drop(says) { held.drop = says; }, set says(answer) { held.says = answer; } };
 }
 
-test("the wire: a task's life through the real SDK, from the template to the delete", async (t) => {
+test("the wire: a kept machine's life through the real SDK, from the template to the delete", async (t) => {
 	const { lasting, requests, bodies, boxes } = await wire(t);
 	const ctx = { timeoutMs: 5_000 };
 	const { id } = await lasting.fork("t1", REQUEST, ctx);
 	const forked = bodies.find(({ line }) => line === "POST /api/sandboxes/t1/fork");
-	assert.deepEqual(forked.body, { name: "task-1-1", checkpoint: "cp-1", labels: REQUEST.labels });
+	assert.deepEqual(forked.body, { name: "kept-1-1", checkpoint: "cp-1", labels: REQUEST.labels });
 	assert.equal(forked.query.wait, "false");
 	assert.deepEqual(bodies.find(({ line }) => line === "POST /api/sandboxes/f1/timeout").body, { timeout: 21_600, idle_ttl_seconds: 0 });
 	await lasting.limit(id, 6 * HOUR, ctx);
@@ -587,7 +587,7 @@ test("the wire: a task's life through the real SDK, from the template to the del
 		await lasting[call](id, ctx);
 		assert.equal((await lasting.read(id, ctx)).state, state);
 	}
-	assert.deepEqual((await lasting.list(MINE, ctx)).map(({ name }) => name), ["task-1-1"]);
+	assert.deepEqual((await lasting.list(MINE, ctx)).map(({ name }) => name), ["kept-1-1"]);
 	await lasting.delete(id, MINE, ctx);
 	assert.deepEqual([...boxes.keys()], ["t1"], "the template is left");
 	assert.equal(boxes.get("t1").status, "stopped");

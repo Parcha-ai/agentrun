@@ -4141,8 +4141,8 @@ status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invali
 
 #### Sandboxes that outlive a run
 
-`ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that lives as long as
-a coding task, over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
+`ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that
+is kept over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
 through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
 prefix: that is how the listing above, and the janitor behind it, never see one.
 
