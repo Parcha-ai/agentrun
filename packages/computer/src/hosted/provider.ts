@@ -385,7 +385,7 @@ const DEFAULTS: HostedTimeouts = {
 	listedStableMs: 1_000,
 	mountMs: 120_000,
 	// A first pause writes all of the memory: up to 229 s measured on an Archil 4 vCPU / 8 GB box with 6 GB in use.
-	parkedMs: 300_000,
+	parkedMs: 1_800_000,
 };
 /** The adapter's timeouts, the caller's over its defaults: what a host reads for its own requestMs or pollMs. */
 export const timeoutsOf = (timeouts: Partial<HostedTimeouts> = {}): HostedTimeouts => ({ ...DEFAULTS, ...timeouts });
