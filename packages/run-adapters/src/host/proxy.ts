@@ -3415,18 +3415,21 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
       // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
       // And so is a refused credential its host has none in place of (`gone`), in the host's words.
+      // And so is a spent key's refusal at 429, in the gateway's words: a client reads that status as a rate limit, asks
+      // again, and may end on the status alone.
       /** An error answer that ends the run or refuses the key: its client gets that, never `failedAnswer`'s words. */
       let ends = false;
       let errorType: string | undefined;
-      if (!upstream.ok && (policy.finalError || gone !== undefined || hooks.keySpent || upstream.status === 400 || upstream.status === 404)) {
+      const spentAt429 = spentKeyWords !== undefined && upstream.status === 429;
+      if (!upstream.ok && (policy.finalError || gone !== undefined || hooks.keySpent || spentAt429 || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
         let final: { message: string; code: string; planLimit?: PlanLimit } | undefined = gone === undefined ? undefined : { message: gone, code: CREDENTIAL_UNAVAILABLE };
         try {
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
-          const refusedKey = final === undefined && hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
+          const refusedKey = final === undefined && (hooks.keySpent || spentAt429) && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
           if (refusedKey !== undefined) {
             final = { message: credentials.filter(Boolean).reduce((words, one) => words.split(one).join("[redacted]"), refusedKey), code: "model_key_spent" };
-            hooks.keySpent!(final.message);
+            hooks.keySpent?.(final.message);
           } else final ??= policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });

@@ -461,6 +461,8 @@ export type RunViewMeta = {
   limits?: RunLimits;
   approvals?: Record<string, ApprovalAnswer>;
   stopped_after?: number;
+  /** What stopped it is its team alone (team.ts stoppedByTeam). */
+  stopped_by_team?: true;
 };
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
@@ -625,7 +627,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;

@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -751,6 +751,7 @@ if (process.argv[2] === "eval-template") {
     switchFrom(WEB_JEV_OFF_ENV);
     switchFrom(RUN_WAKES_ENV);
     runGoesOnFrom();
+    switchFrom(RUN_TEAMS_ENV);
     switchFrom(DIAL_HANDOVER_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);

@@ -48,7 +48,9 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV, runWakes } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
+import { teamListOf } from "./team-list.js";
+import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
@@ -199,7 +201,8 @@ import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { keyMoveOf, signInMoveOf } from "./model-access-move.js";
-import { revisionMoveOf } from "./run-revision-move.js";
+import { workerOf } from "./team-proof.js";
+import { REVISION_CODES, revisionMoveOf } from "./run-revision-move.js";
 import { hostLoginAnswers, type HostLoginProvider, modelAccessBody, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { modelLoginCheck } from "./model-login-claim.js";
 import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
@@ -213,6 +216,7 @@ import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
 import { requestReporting } from "./request-reporting.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
+import { STARTED_BY, STARTED_BY_REFUSED } from "./wake-run.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
 import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
@@ -701,7 +705,7 @@ export type ServeOptions = {
   feedsAt?: (url: string) => string | null | undefined;
   /** The server's store (store/index.ts), where the triggers and their firings live, with the agents they run as. Without
    *  it the trigger routes answer unavailable and nothing fires. */
-  store?: Pick<Store, "triggers" | "runs" | "agents" | "commands"> & Partial<Pick<Store, "liveViewers">>;
+  store?: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin"> & Partial<Pick<Store, "liveViewers">>;
   /** A test's seam: the trigger sources this server has (default the registry, trigger-adapters.ts). */
   triggerAdapters?: readonly TriggerAdapter[];
   /** A test's seam: GitHub's API, which Connect GitHub converts its code with and asks of the App's installations
@@ -3825,7 +3829,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
    *  still lacks, and its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change.
    *  `toolsUnnamed`, `workspace` and `asker` are saveRefusals'. */
-  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker; agentId?: string }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     const { warnings, checked } = await saveWarnings(revision, previous, options);
     if (!checked) return { warnings, stamp: {} };
     const { listing, monid, harnessId } = checked;
@@ -3842,7 +3846,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
    *  still lacks for it, the save's warnings, and what the save goes on with (saveRefusals' `checked`). It writes and
    *  starts nothing, so an apply's plan (planTemplate) warns with it what the apply's save would. */
-  async function saveWarnings(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
+  async function saveWarnings(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker; agentId?: string }) {
     const { unlearned, checked } = await saveRefusals(revision, previous, options);
     if (!checked) return { warnings: unlearned, checked };
     const { blockers, usage, shape, harnessId, workflowWarnings, listing, monid } = checked;
@@ -3866,7 +3870,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const defaults = revision.kind === "agentic" ? defaultTools(envAtPlace(env, shape.place), { kind: "agentic", body: agentic }, shape.place, settings.get()).granted : [];
     const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where, listed: (grant) => wildcardListed(grant, listing.tools, monid), effectOf: (tool) => listedEffect(tool, listing.tools) }) : [];
     const unapproved = asking.length && !(await readApprovers(store.settings)) ? asking : [];
-    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved], checked };
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved, ...unlisted(body)], checked };
+  }
+
+  /** A grant of `team` with no agent listed leads nobody (team-list.ts): said at the save, where teams are on. */
+  function unlisted(body: { tools?: string[]; toolSettings?: unknown }): InputIssue[] {
+    if (!runTeams(env) || !body.tools?.includes(TEAM_TOOL) || teamListOf(body.toolSettings).length) return [];
+    return [{ field: "definition.tool_settings.team.agents", reason: "missing", message: `This agent grants ${TEAM_TOOL} and lists no agent its runs may start, so they start none: list them in definition.tool_settings.team.agents.` }];
+  }
+
+  /** Refuses a team list that names the agent itself (`self`, where the save knows it), or anything but an agent of its
+   *  own workspace: in the same words for an agent of another one as for none. */
+  async function teamSaveIssues(toolSettings: unknown, workspace: string | null, self: string | undefined): Promise<InputIssue[]> {
+    const issues: InputIssue[] = [];
+    for (const [index, id] of teamListOf(toolSettings).entries()) {
+      const field = `definition.tool_settings.team.agents[${index}]`;
+      if (id === self) issues.push({ field, reason: "not_allowed", message: "An agent never starts itself: leave its own id out." });
+      else if (!(await store.agents.get(id)) || ((await store.agents.workspace(id)) ?? null) !== workspace) issues.push({ field, reason: "not_found", message: `There is no agent ${id} here to start.` });
+    }
+    return issues;
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
@@ -3884,7 +3906,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  this host runs (none for a native, CLI-learning or SDK agent, which runs elsewhere), what the save goes on with
    *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked, its
    *  harness and a workflow's own warnings. */
-  async function saveRefusals(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
+  async function saveRefusals(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition", agentId }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker; agentId?: string }) {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
@@ -3892,6 +3914,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The operator's single embedded grant is the only exception for a workspace. The claim checks it again.
     const setting = workspace === null ? undefined : settingOfDefinition(body)?.computer;
     if (setting && namesPaired(setting) && !(await pairedAllowed(workspace, setting))) throw invalid([{ field: body.computer !== undefined ? "definition.computer" : "definition.place", reason: "not_an_option", message: scopedPairedWords(setting.provider) }]);
+    const team = await teamSaveIssues(body.toolSettings, workspace, agentId ?? previous?.agentId);
+    if (team.length) throw invalid(team);
     if (nativeOf(body)) {
       const overrides = nativeModelOverrides(body);
       if (overrides.length) throw invalid(overrides.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_MODEL_SETTINGS_UNSUPPORTED })));
@@ -4003,7 +4027,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A template's apply says whether its package named its tools (applyWith): one that named none, and no computer
       // list, is the agent that would get Docker's box, whatever its grants compiled to, and is refused where there is none.
       // Its refusals name agent.md's fields, which its author edits, not the definition it compiled to.
-      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null, asker: template ? "package" : "definition" });
+      const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null, asker: template ? "package" : "definition", ...(typeof definition.definition.id === "string" ? { agentId: definition.definition.id } : {}) });
       warnings = saved.warnings;
       return saved.stamp;
     }, place.mode === "sandbox" && tools ? { place, tools } : undefined, template, receipt);
@@ -4220,6 +4244,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (isObject(body.learning)) issues.push(...runLearningIssues(body.learning));
     else if (body.learning !== undefined && body.learning !== RUN_LEARNING_USE) issues.push({ field: "learning", reason: "not_an_option", message: `learning is "${RUN_LEARNING_USE}" (the run starts from what its agent learned and keeps nothing), an object { settings } (the run learns for its agent with these loop numbers, on its own model_key inside its own max_cost_usd), or absent (its agent's own)` });
     issues.push(...labelsIssues(body.labels));
+    // Refused only where teams are on: elsewhere the label is the caller's, as it was. It gives no right either way (team-stop.ts workerOf).
+    if (runTeams(env) && isObject(body.labels) && body.labels[STARTED_BY] !== undefined) issues.push({ field: `labels.${STARTED_BY}`, reason: "not_allowed", message: STARTED_BY_REFUSED });
     issues.push(...toolQuotasIssues(body.tool_quotas));
     // A run's own denies (run-tool-settings.ts): on every server, launch hook or not, as a deny only takes a tool away.
     issues.push(...runToolSettingsIssues(body.tool_settings));
@@ -4327,7 +4353,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
-    store, beside, needRun, runStatusState, idempotent, keyedMessage, send,
+    store, sealKey, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal,
     revisionMove: async (run, { revision: asked, ...given }) => {
@@ -4335,6 +4361,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const row = await store.runs.get(run.id);
       const from = row && (await store.agents.revision(row.revisionId));
       if (!from) throw new ApiError("not_found", `no run ${run.id}`);
+      // A lead's worker was compared with its lead at one version (runner/team-rows.ts start): it stays on it, whoever asks.
+      if (await workerOf(store, row.id, row.labels)) throw new ApiError("not_continuable", "This run stays on the version it is on: it is a lead's worker, and its rights were compared with its lead's at that version. Start a new run on the new version.", { details: { reason: REVISION_CODES.kind, kind: "worker" } });
       const to = await agents.revision(run.agentId, asked);
       return revisionMoveOf(startDeps, await needAgent(run.agentId), row, readLaunchBody((await store.runs.launch(run.id)).body), from as unknown as Revision, to ? { revision: to.revision as unknown as Revision, version: to.version } : undefined, { asked, ...given });
     },
@@ -5757,6 +5785,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const costHeal = startCostHeal(store, log);
   const notices = createRunNotices({
     store, webhooks, slack, push, log,
+    ...(runWakes(env) ? { starter: { awaits: async (id) => (await triggers.starterWake(id)) !== undefined, tell: (run, marker, waits) => triggers.ranNews(run, marker, waits) } } : {}),
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),

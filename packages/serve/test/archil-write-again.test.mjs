@@ -349,7 +349,9 @@ test("a start whose file copy the gateway reset with ENHANCE_YOUR_CALM 4 times c
 
 test("a start whose file copy the gateway reset on every try is refused by its deadline, saying its files' number and size and the tries, never a file's name", async (t) => {
   runnerLines(t);
-  const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 1_500, backoff: { baseMs: 100, capMs: 400, jitter: Math.random } });
+  // Tries at about 0, 110, 330 and 770 ms; the next would start at 1,650. So the last ends well before the deadline: one
+  // still out at the deadline is refused in the other words, "took longer than".
+  const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 1_500, backoff: { baseMs: 110, capMs: 5_000 } });
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
   const at = Date.now();
   const error = await files.place("run-never", "agent-never", launch()).then(() => undefined, (failure) => failure);
@@ -429,7 +431,8 @@ test("the files: left line names the folder and never the account key, even when
 
 test("a start whose copy gave up at its deadline is refused, never placed, and its folder is gone", async (t) => {
   runnerLines(t);
-  const { files, failing, launch, inputs } = await mode2(t, { placeTimeoutMs: 800, backoff: { baseMs: 100, capMs: 200, jitter: () => 0.5 } });
+  // Tries at about 0, 60, 180 and 420 ms; the next would start at 900, past the deadline.
+  const { files, failing, launch, inputs } = await mode2(t, { placeTimeoutMs: 800, backoff: { baseMs: 60, capMs: 5_000 } });
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
   const outcome = await files.place("run-give", "agent-give", launch()).then((placed) => placed, (error) => error);
   assert.ok(outcome instanceof ApiError && outcome.code === "upstream_failed", `refused, not placed: ${JSON.stringify(outcome?.launch ?? String(outcome))}`);

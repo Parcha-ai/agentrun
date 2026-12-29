@@ -6,10 +6,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { goalRowId } from "../dist/store/goal-row.js";
 import { GOAL_OPENS } from "../dist/run-wakes.js";
-import { server } from "./goes-on-support.mjs";
+import { server as serverOf } from "./goes-on-support.mjs";
 import { messages } from "./run-wake-tool-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { follow, scratch } from "./support.mjs";
 import { PRIVATE_OK, receiver } from "./webhook-support.mjs";
+
+/** The server of goes-on-support.mjs, on the store this run of the file is for. */
+const server = async (...given) => {
+  await serverStoreOnTarget();
+  return serverOf(...given);
+};
 
 const told = (hook, run) => hook.got.map(({ body }) => JSON.parse(body)).filter(({ type, data }) => type === "run.ended" && data.run_id === run).map(({ data }) => [data.status, data.goes_on]);
 const until = async (check, what) => { for (let i = 0; !(await check()); i++) { assert.ok(i < 1_800, what); await new Promise((resolve) => setTimeout(resolve, 50)); } };

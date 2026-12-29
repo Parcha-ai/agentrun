@@ -73,6 +73,32 @@ export async function server(t, reading, { goes = "granted", closing, opening, r
 /** The environment of a server of another suite whose runs go on. */
 export const goingOn = (t) => withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
 
+/** For the server of another suite with teams, on the model above: its environment (`env`, `faux`), and the check that what
+ *  its lead wrote to worker `run` is nobody's goal, while a person's own word to it is one. `wrote`: the lead's words,
+ *  each answered by now; `say`: a person's message to a run. */
+export async function teamGoals(t) {
+  const file = join(await scratch(t), "reading.json");
+  writeFileSync(file, JSON.stringify({ answer: "not_yet", nearer: false, reason: "Not all is counted." }));
+  const goals = () => (existsSync(`${file}.asked`) ? readFileSync(`${file}.asked`, "utf8").trim().split("\n") : []).map((line) => JSON.stringify(JSON.parse(line).messages).split("THE SERVER SAYS")[0]);
+  const ends = async (store, run) => (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.end).length;
+  return {
+    env: { AGENTRUN_RUN_GOES_ON: "granted", AGENTRUN_TEST_READER: file }, faux: FAUX, ends,
+    check: async ({ store, run, wrote, say }) => {
+      assert.equal(await ends(store, run), wrote.length, "each of the lead's words had its turn");
+      assert.deepEqual((await runEntries(store, run)).filter(({ kind }) => kind === KINDS.goingOn), [], "no end of it was read");
+      assert.ok(!(await store.triggers.get(goalRowId(run))), "no wake of the server's is set");
+      assert.ok(goals().length > 0 && !goals().some((goal) => wrote.some((words) => goal.includes(words))), "the lead's own end is read, the worker's is not");
+      await say("Count the shelves.", run);
+      for (let i = 0; !(await store.triggers.get(goalRowId(run)))?.enabled; i++) {
+        assert.ok(i < 1_200, "a person's word to the worker is its goal");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const goal = goals().find((one) => one.includes("Count the shelves."));
+      assert.ok(goal && !wrote.some((words) => goal.includes(words)), goal);
+    },
+  };
+}
+
 /** The server's wake of run `run` and one the run set itself, both to come in ten minutes. A turn that no person began (a
  *  wake's, an event's) leaves the server's standing, so they are set once the turn is at work. `gone`: what the person's
  *  Esc in that turn leaves, the run paused under its open terminal: the server's wake is taken away, none is set, nobody

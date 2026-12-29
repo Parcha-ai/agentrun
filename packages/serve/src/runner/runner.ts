@@ -48,6 +48,9 @@ import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUME
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
+import { stoppedOnItsWay } from "../team-stop.js";
+import { BY_TEAM } from "../team.js";
+import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { saidByHost } from "../goal-says.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
@@ -1659,9 +1662,10 @@ export function startRunner(options: RunnerOptions): Runner {
 
   /** Whether the run under `claim` never started: its journal has no conversation yet, so no input of it went out. A
    *  journal that cannot be read says no (the claim's loop applies the stop as it would). */
+  const noInputYet = async (claim: Claim): Promise<boolean> => (await store.journal(claim).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT)).items.length === 0;
   const neverStarted = async (claim: Claim): Promise<boolean> => {
     try {
-      return (await store.journal(claim).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT)).items.length === 0;
+      return await noInputYet(claim);
     } catch {
       return false;
     }
@@ -2637,6 +2641,22 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
           if (!stop) {
+            await giveBack(false);
+            continue;
+          }
+        }
+        // A worker whose start was on its way when its lead was stopped ends before its first turn (team-stop.ts).
+        // Asked on each claim while no input of it went out, since a read that failed gives the claim back. Once: a stop
+        // taken before is this one, or the person's, and their later message opens the run. The claim brings the labels:
+        // a read for each claim would wait behind every held run's writes (runner-batched-traffic.test.mjs).
+        if (!stop && claim.labels && store.triggers && store.runs.workspace) {
+          try {
+            if ((await stoppedOnItsWay(store as unknown as Parameters<typeof stoppedOnItsWay>[0], claim.runId, claim.labels)) && (await noInputYet(claim)) && !(await store.commands(claim.runId, 0)).some((row) => row.kind === "stop" && row.takenAt !== null)) {
+              await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: BY_TEAM });
+              stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
+            }
+          } catch (error) {
+            emit({ type: "error", runId: claim.runId, step: "claim", message: message(error) });
             await giveBack(false);
             continue;
           }

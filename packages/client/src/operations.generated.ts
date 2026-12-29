@@ -90,6 +90,7 @@ export type Agent = {
           used_percent?: number;
           resets_at?: string;
         };
+        by_team?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -353,6 +354,10 @@ export type DefinitionInput = {
     };
     wake?: {
       permission?: "allow" | "ask" | "deny";
+    };
+    team?: {
+      permission?: "allow" | "ask" | "deny";
+      agents?: Array<string>;
     };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -767,6 +772,7 @@ export type RunSummary = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1272,6 +1278,7 @@ export type Run = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1859,7 +1866,7 @@ export type TimelineRow = {
   source?: "user_shell";
   trigger?: {
     id: string;
-    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection";
+    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection" | "run";
     owner: boolean;
     name?: string;
   };
@@ -5567,7 +5574,7 @@ export type GetTriggerConversationResponse = {
 /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
 export type GetTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -6066,7 +6073,7 @@ export type PutWorkspaceArchilResponse = {
 export type ReceiveHookComposioResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -6090,7 +6097,7 @@ export type ReceiveHookComposioResponse = {
 } | {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -8755,6 +8762,9 @@ export type PutToolSettingsBody = {
   wake?: {
     permission?: "allow" | "ask" | "deny";
   };
+  team?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -9088,6 +9098,9 @@ export type CreateTriggerResponse = {
       event: string;
       thread?: string;
     };
+  } | {
+    kind: "run";
+    run: string;
   };
   target: {
     kind: "start_run";
@@ -9152,7 +9165,7 @@ export type CreateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9196,7 +9209,7 @@ export interface FireTriggerParams {
 }
 export type FireTriggerResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -9218,7 +9231,7 @@ export type FireTriggerResponse = {
 export type ListTriggerFiringsResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9369,6 +9382,9 @@ export type GetTriggerResponse = {
       event: string;
       thread?: string;
     };
+  } | {
+    kind: "run";
+    run: string;
   };
   target: {
     kind: "start_run";
@@ -9433,7 +9449,7 @@ export type GetTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9593,6 +9609,9 @@ export type ListTriggersResponse = {
         event: string;
         thread?: string;
       };
+    } | {
+      kind: "run";
+      run: string;
     };
     target: {
       kind: "start_run";
@@ -9657,7 +9676,7 @@ export type ListTriggersResponse = {
     updated_at: string;
     last_firing: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -9692,7 +9711,7 @@ export type ReleaseTriggerFiringBody = {
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -10005,6 +10024,9 @@ export type UpdateTriggerResponse = {
       event: string;
       thread?: string;
     };
+  } | {
+    kind: "run";
+    run: string;
   };
   target: {
     kind: "start_run";
@@ -10069,7 +10091,7 @@ export type UpdateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;

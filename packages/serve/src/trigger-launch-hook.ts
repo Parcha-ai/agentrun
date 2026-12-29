@@ -28,6 +28,11 @@
 // repeats, each whole, by the id its 202 answered (null for the run's first input). Each stands word for word in
 // input.content, in that order (`before_stop` first), with the server's fixed sentences alone before and between them; what
 // comes after the last is the server's note and is to be read as words from outside.
+// A run's team (team.ts) says so: team { lead, name }, on a lead's start of a worker (agent_id's, input the task) and on
+// a message to one, there with from, "lead" or the worker that wrote it. It is the server's own row's alone, never a
+// request's. A message's input is the writer's words as they are: the host marks them as another agent's. A start's
+// final no is told to the lead, by the answer's code and message; so is a message's. A message answered RUN_ASKS (4xx)
+// waits and is handed again: its run waits on its person, whose answer it never is.
 // Who delivers: trigger_firing on a message is taken only from a request a server token (AGENTRUN_TOKENS) opened naming
 // no person (no AgentRun-Caller): the host's. A key made in the console, a console or owner session, or a server token
 // with AgentRun-Caller is 403 forbidden at trigger_firing (server.ts byHost). RunCreate's trigger_firing keeps its rule:
@@ -69,12 +74,12 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
  *  hand of it told (FiringRow.hooked): a retry sends the lower of it and the target's cap by then, and the host's start
  *  runs under the lower of it and the target's cap at the start (toldCap), never past what the host was last told. A
  *  null means the agent's default when the host starts the run. */
-export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
+export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null; /** A lead's start of a worker: the lead's run, and the worker's name. */ team?: { lead: string; name: string } };
 /** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
  *  an event of (null for a message_run firing). */
 export type HookGoal = { readonly messages: readonly GoalMessage[]; readonly before_stop?: readonly GoalMessage[] };
 export type GoalMessage = { readonly message_id: string | null; readonly text: string };
-export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The server set it, the run's goal still open: the person's messages it repeats. */ goal?: HookGoal; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[] };
+export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The server set it, the run's goal still open: the person's messages it repeats. */ goal?: HookGoal; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[]; /** A message in a team: the lead's run, the worker it is for, and who wrote it, "lead" or a worker's name. */ team?: { lead: string; name: string; from: string } };
 
 /** A handed firing's cap: the lower of the lowest its hook told the host (`told`) and its target's now, so a target
  *  lowered after the hand lowers it and one raised after never raises it. A told null (the agent's default) takes the
@@ -93,12 +98,13 @@ export type Handed = { taken: true; /** A wake's: the host will bring it to the 
  *  trigger's retry policy; any other answer fails the firing. Its code is hook_failed, and its words begin with it and
  *  the failure, so a firing's error and reason say which. */
 /** `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word); `wake`: what it
- *  said of a run's own wake, whatever the status, with its `code` beside it (`wakeCode`). */
+ *  said of a run's own wake, whatever the status, with its `code` beside it (`wakeCode`); `hostWords`: a 4xx's `message`,
+ *  the words a lead reads of its start or message (team.ts). */
 export class HookFailed extends Error {
   override name = "HookFailed";
   readonly code = "hook_failed";
   readonly retryable: boolean;
-  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string, readonly wake?: HostWake, readonly wakeCode?: string) {
+  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string, readonly wake?: HostWake, readonly wakeCode?: string, readonly hostWords?: string) {
     super(`hook_failed (${failure}): the launch hook ${why}, so its host did not take this firing.`);
     this.retryable = typeof failure !== "number" || failure >= 500 || failure === 429;
   }
@@ -157,16 +163,26 @@ export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMess
   const failure = await answerOf(res);
   const wake = ofWake ? hostWakeOf(said) : undefined;
   if (failure === undefined && wake === undefined) return { taken: true, ...(ofWake ? takenWakeOf(said) : {}) };
-  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined);
+  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined, refused ? wordsOf(said) : undefined);
 }
 
 /** The most of an answer's body read for its code. */
 const CODE_BODY_BYTES = 4096;
+/** The most of a host's words kept. */
+const HOST_WORDS_MAX = 500;
+/** The host's code for a message in a team whose run waits on its person, or at its cap. */
+export const RUN_ASKS = "run_asks";
 
 /** The `code` of a host's JSON answer: a snake_case word of 64 characters or fewer; undefined for any other. */
 function codeOf(said: unknown): string | undefined {
   const code = isObject(said) ? said.code : undefined;
   return typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : undefined;
+}
+
+/** The `message` of a host's JSON answer, on one line and cut; undefined for any other. */
+function wordsOf(said: unknown): string | undefined {
+  const words = isObject(said) && typeof said.message === "string" ? said.message.replace(/\s+/g, " ").trim() : "";
+  return words ? Array.from(words).slice(0, HOST_WORDS_MAX).join("") : undefined;
 }
 
 /** A host's JSON answer, of CODE_BODY_BYTES at most; undefined for any other body, or one that does not read. */

@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { delimiter, join, resolve } from "node:path";
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
-import { GROK_PIN, type GrokRelease } from "./grok-facts.js";
+import { GROK_PIN, grokFacts, type GrokRelease } from "./grok-facts.js";
 import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
@@ -44,9 +44,6 @@ const SET_ELSEWHERE: ReadonlySet<string> = new Set([...Object.values(GROK_PROXY_
 const MODEL_KEY = "agentrun";
 /** A model name as a gateway gives one: printable ASCII but `"`, `\` (TOML's) and `$` (Grok expands a variable there). */
 const MODEL_NAME = /^[!#%-[\]-~]{1,200}$/;
-/** The most UTF-8 bytes of a tool's result Grok 2.0.25 hands its model: a longer one it writes to a file under HOME and
- *  gives the model the path alone, which no tool here reads. Measured: 40,000 whole, 40,004 a file. */
-const RESULT_MAX_BYTES = 40_000;
 /** The `-c` settings Grok's agent host runs git with, as recorded. */
 const SAFE_GIT = ["safe.bareRepository=explicit", "core.fsmonitor=", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "submodule.recurse=false", "fetch.recurseSubmodules=false", "diff.submodule=short", "status.submoduleSummary=false", "log.showSignature=false", "log.diffMerges=separate", "gpg.openpgp.program=/dev/null", "gpg.x509.program=/dev/null", "gpg.ssh.program=/dev/null"].flatMap((c) => ["-c", c]);
 /** The config Grok's agent host hands that git in its environment besides, as recorded: a loader variable Grok itself is
@@ -206,7 +203,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
   return acpAdapter({
     ...rest,
     ...(contextWindow ? { contextWindow } : {}),
-    resultMaxBytes: RESULT_MAX_BYTES,
+    resultMaxBytes: grokFacts.resultMaxBytes,
     turnShare: false,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.

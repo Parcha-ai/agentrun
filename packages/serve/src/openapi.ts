@@ -1,3 +1,4 @@
+import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
@@ -1209,7 +1210,13 @@ const FAL_ONLY_LISTED = {
   description: "An agent's own setting on fal only, never the server's: true makes its fal tool make jobs on its listed models (`models`) alone, on the model gateway too, where a model it does not list is otherwise looked up in fal's catalog and made if this server can price it. A model not listed is refused unsent, and fal's catalog is not asked. Left out: as before.",
   "x-agentrun-serve": "fal-only-listed/1",
 };
-/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting and fal's models (and only_listed). */
+/** runteams/1: the agents a lead's runs may start, on team in an agent's own tool settings (team-list.ts). */
+const TEAM_LIST = {
+  type: "array", minItems: 1, maxItems: TEAM_AGENTS_MAX, uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+  description: `An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.`,
+  "x-agentrun-serve": "runteams/1",
+};
+/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting, fal's models (and only_listed) and team's agents. */
 const AGENT_TOOL_SETTINGS = {
   ...TOOL_SETTINGS,
   additionalProperties: { type: "object", additionalProperties: false, properties: { permission: PERMISSION, pin: PIN, pin_broken: PIN_BROKEN, file: FILE_SETTING } },
@@ -1219,6 +1226,7 @@ const AGENT_TOOL_SETTINGS = {
     ...Object.fromEntries(SCOPED_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, scope: EMAIL_SCOPE } }])),
     ...Object.fromEntries(JEV_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, jev: JEV_OFF } }])),
     [FAL_TOOL]: { ...TOOL_SETTINGS.properties[FAL_TOOL], properties: { ...TOOL_SETTINGS.properties[FAL_TOOL]!.properties, models: FAL_MODELS, only_listed: FAL_ONLY_LISTED } },
+    team: { ...TOOL_SETTINGS.properties.team, properties: { ...TOOL_SETTINGS.properties.team!.properties, agents: TEAM_LIST } },
   },
 };
 /** What a capability resolves to on each harness: `native`, `kernel`, `firecrawl`, `firecrawl-keyless`, `exa-keyless`, `parallel`, `browserbase`, or `unavailable: <reason>`. */
@@ -5771,6 +5779,7 @@ const pendingSchema = (listed: boolean): Json => ({
         reason: { type: "string", description: `Why the turn stopped, when no person stopped it: the run's model login (RunCreate \`model_access\`) could not go on, and the code says how (\`${MODEL_LOGIN_STOPS.join("`, `")}\`). An open set. Absent when a person stopped it.` },
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
+        by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
       },
       description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
       "x-agentrun-serve": "stoppedpending/1",
@@ -7341,6 +7350,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
   // falgateway/2: fal's models, ids alone, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
   fields.push(`DefinitionInput.tool_settings.${FAL_TOOL}.models`, `DefinitionInput.tool_settings.${FAL_TOOL}.only_listed`);
+  // runteams/1: who a lead's runs may start, inside its tool settings (AGENT_TOOL_SETTINGS).
+  fields.push("DefinitionInput.tool_settings.team.agents");
   // Where a workflow run reads its file_ids (runner/workflow-spec.ts workFolderOf): noted on the contract's field before
   // POST /runs' body takes it.
   const runCreateFields = (schemas.RunCreate as Json & { properties: Record<string, Json> }).properties;

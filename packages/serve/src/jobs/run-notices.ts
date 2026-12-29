@@ -19,6 +19,11 @@ type NoticeDeps = Pick<WaitsDeps, "view" | "timeline" | "rereadMs" | "goesOn"> &
   webhooks: Pick<Webhooks, "emit" | "emitComputer" | "hears">;
   slack: Pick<SlackPosts, "emit" | "hears">;
   push: Pick<Push, "emit" | "hears">;
+  /** The run that started a run, where it waits for it (triggers.ts starterWake, ranNews). Absent where no run is woken. */
+  starter?: {
+    awaits(runId: string): Promise<boolean>;
+    tell(run: RunNotice, marker: string, waits?: string): Promise<void>;
+  };
   summary: WaitsDeps["view"];
   computer(id: string, summary: Record<string, unknown>): ReturnType<typeof runComputerRead>;
   endComputer(run: Parameters<typeof computerEnd>[1]): ReturnType<typeof computerEnd>;
@@ -90,6 +95,11 @@ export function createRunNotices(deps: NoticeDeps) {
   runNotices.onWaits(async (run, wait, marker) => {
     if ((await push.emit(run, wait, marker)) === "unsaved") throw new Error("its push notification is not saved yet");
   }, () => push.hears());
+  const { starter } = deps;
+  if (starter) {
+    runNotices.onEnded((run, marker) => starter.tell(run, marker));
+    runNotices.onWaits((run, wait, marker) => starter.tell(run, marker, wait?.kind ?? ""), () => true);
+  }
   /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push
    *  drops a message whose question was answered before it was sent. */
   const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | "unreadable" | undefined> => {
@@ -159,6 +169,19 @@ export function createRunNotices(deps: NoticeDeps) {
     unreadSaid.delete(id);
     return true;
   };
+  /** An end from while no server was up, told to the run that waits for it alone: the ledgers that bring the other
+   *  notices back after a restart don't hold this one. False when it is not done. */
+  const tellStarter = async (id: string): Promise<boolean> => {
+    try {
+      if (!starter || !(await starter.awaits(id))) return true;
+      const now = await endNotice(id);
+      if (now?.endedAt && now.notice.status !== "input_required") await starter.tell(now.notice, now.endedAt);
+      return true;
+    } catch (error) {
+      if (!(error instanceof ReadLater)) sayUnread(id, (error as Error).message);
+      return false;
+    }
+  };
   /** A run's row as the store holds it now: undefined when there is no such run, UNREAD when the read failed. */
   const UNREAD = Symbol("unread");
   const rowNow = (id: string) => store.runs.get(id).catch((): typeof UNREAD => UNREAD);
@@ -174,5 +197,5 @@ export function createRunNotices(deps: NoticeDeps) {
     return told;
   };
 
-  return { final, stopRow, endOf, endNotice, tellEnd, tellWait, letGo, tellLetGo, waits, sayUnread, asking };
+  return { final, stopRow, endOf, endNotice, tellEnd, tellStarter, tellWait, letGo, tellLetGo, waits, sayUnread, asking };
 }

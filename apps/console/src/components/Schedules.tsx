@@ -166,7 +166,8 @@ function ScheduleList({ v2, go, agentName, every, now, failuresToPause, noAddres
               <li key={t.id} data-trigger={t.id} className="grid grid-cols-1 gap-x-6 gap-y-1.5 border-b px-4 py-3 last:border-b-0 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <a href={hashOf(t.id)} className="min-w-0 break-words text-prose font-semibold hover:underline">{t.name}</a>
+                    {/* One that messages a run has no page here: its name opens that run. */}
+                    <a href={t.target.kind === "message_run" ? `#/runs/${encodeURIComponent(t.target.run_id)}` : hashOf(t.id)} className="min-w-0 break-words text-prose font-semibold hover:underline">{t.name}</a>
                     <Chip>{TRIGGER_KINDS[t.source.kind].label}</Chip>
                     {!t.enabled && !onceState(t, now()) && <OffChip trigger={t} />}
                   </div>
@@ -233,7 +234,7 @@ function deviceWhen(source: Extract<Trigger["source"], { kind: "device" }>): str
 /** A schedule's line (scheduleLine: when it fires and its next time, or "Done · ran …" for a one time that ran) or a
  *  webhook's requests, then the agent it starts or the run it messages. */
 function whatWords(t: Trigger, agentName: (id: string) => string, now: number): string {
-  const when = t.source.kind === "schedule" ? scheduleLine(t.source, t.next_at, { instead: onceWords(onceState(t, now)), now }) : t.source.kind === "github" ? githubWhen(t.source) : t.source.kind === "composio" ? composioWhen(t.source) : t.source.kind === "email" ? emailWhen(t.source) : t.source.kind === "feed" ? feedWhen(t.source) : t.source.kind === "device" ? `${deviceWhen(t.source)} on ${t.source.computer}` : t.source.kind === "connection" ? `On ${t.source.connection.event} at ${t.source.connection.name}` : hookWhen(t.source);
+  const when = t.source.kind === "schedule" ? scheduleLine(t.source, t.next_at, { instead: onceWords(onceState(t, now)), now }) : t.source.kind === "github" ? githubWhen(t.source) : t.source.kind === "composio" ? composioWhen(t.source) : t.source.kind === "email" ? emailWhen(t.source) : t.source.kind === "feed" ? feedWhen(t.source) : t.source.kind === "device" ? `${deviceWhen(t.source)} on ${t.source.computer}` : t.source.kind === "connection" ? `On ${t.source.connection.event} at ${t.source.connection.name}` : t.source.kind === "run" ? (t.source.run === "any" ? "When a run it started ends or waits" : `When run ${t.source.run} ends or waits`) : hookWhen(t.source);
   return `${when} · ${t.target.kind === "start_run" ? agentName(t.target.agent_id) || t.target.agent_id : `messages run ${runLabel(t.target.run_id)}`}`;
 }
 

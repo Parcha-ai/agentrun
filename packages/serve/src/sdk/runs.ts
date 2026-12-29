@@ -1,5 +1,6 @@
 // Backend SDK calls remain in their application. This inbox only records their evidence and immutable completion;
 // the ordinary fenced runner owns journals, reflection, checking and learning commits.
+import { runTeams } from "../env-switch.js";
 import { cliCaptureOf } from "../source-sync/capture.js";
 import { captureRevisionGuard } from "../source-sync/store.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
@@ -13,6 +14,7 @@ import { uuidv7 } from "../ids.js";
 import { launchBody, type RunLaunch } from "../run-launch.js";
 import { learningStartFor, type StartDeps } from "../runs-over-store.js";
 import { labelsIssues, labelsOf } from "../run-labels.js";
+import { STARTED_BY, STARTED_BY_REFUSED } from "../wake-run.js";
 import { isTerminalStatus } from "../run-status.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { chooseWorkflows, inLearningQueue, type LearnedWorkflow, seedAt, secretsShown } from "../learning.js";
@@ -399,7 +401,7 @@ export class SdkRuns {
     const title = body.title === undefined ? undefined : text(body.title, "title").trim().replace(/\s+/g, " ");
     if (title !== undefined && ([...title].length < 1 || [...title].length > TITLE_LIMIT))
       refuse(`title must be text of 1 to ${TITLE_LIMIT} characters.`);
-    const labelIssues = labelsIssues(body.labels);
+    const labelIssues = [...labelsIssues(body.labels), ...(runTeams(process.env) && isObject(body.labels) && body.labels[STARTED_BY] !== undefined ? [{ field: `labels.${STARTED_BY}`, reason: "not_allowed", message: STARTED_BY_REFUSED }] : [])];
     if (labelIssues.length) throw invalid(labelIssues);
     const labels = labelsOf(body.labels);
     if (labels && canonical(this.clean(labels)) !== canonical(labels))

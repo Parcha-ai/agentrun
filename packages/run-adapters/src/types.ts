@@ -787,6 +787,9 @@ export interface AdapterFacts {
   readonly recoversCutAnswers?: number;
   /** What one run of it holds in memory, in MiB: the host admits runs by it. */
   readonly runMib: number;
+  /** The most UTF-8 bytes of one tool result it hands its model: a longer one is cut at its bound (boundResult), so a
+   *  host that ends a result with words the model needs keeps the whole within it. Absent: the host's bound alone. */
+  readonly resultMaxBytes?: number;
   /** The thinking levels it takes, lowest first: a run's level above its highest runs at that highest. */
   readonly thinking: readonly ("low" | "medium" | "high" | "xhigh" | "max")[];
   /** Its own web search, when the provider runs it: `native`, the provider's search through the session's proxy (its
