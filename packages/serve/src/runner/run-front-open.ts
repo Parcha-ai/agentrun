@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { putAgentAttach } from "../agent-attach.js";
 import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { type AttachCli, attachSlot, followsRecord } from "../attach-clis.js";
+import { readLaunchBody } from "../run-launch.js";
 import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
@@ -116,10 +117,19 @@ export const heldSince = (entries: readonly { readonly kind: string; readonly da
   return typeof at === "number" && Number.isFinite(at) ? at : undefined;
 };
 
+/** Whether run `runId` was handed something for its turns that a message typed in a terminal hands none of again: what its
+ *  launch keeps sealed until its end (a model key, tool keys, its tools' sign-ins, a 1Password token), or a model login its
+ *  host gives each turn. A launch that does not read is taken for such a run's. */
+const wasHanded = async (runs: AdapterSpecDeps["store"]["runs"], runId: string): Promise<boolean> => {
+  const { body, sealed } = await runs.launch(runId);
+  const launch = readLaunchBody(body);
+  return sealed !== null || launch === undefined || launch.modelAccess !== undefined;
+};
+
 /** The idle bound of a run whose session takes `cli`'s terminal (idle-pause.ts), a CLI's and pi's alike. `endsIdle`: at it
- *  the run ends, else it pauses. `woken`: this claim woke a paused run. `pausedOnce`: it was paused since its last end.
- *  `options`: its front's bounds for both. */
-export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, cli: AttachCli | undefined) {
+ *  the run may end, else it pauses. Asked each time, since a message can hand the run a key. `woken`: this claim woke a
+ *  paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
+export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal" | "store">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, cli: AttachCli | undefined) {
   // A pull request's checkout is removed at every claim's release and fetched anew, so an idle end or a pause would
   // lose what was edited in it: such a run stays held (idle-pause.ts), for a message left for its next claim too.
   const pauses = run.checkout !== "pull_request";
@@ -142,7 +152,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
     }
   }
   return {
-    endsIdle: !followsRecord(cli),
+    endsIdle: async () => !followsRecord(cli) && !(await wasHanded(deps.store.runs, claim.runId)),
     pauses,
     woken,
     pausedOnce,

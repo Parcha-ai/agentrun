@@ -2,6 +2,7 @@
 // queued: the run ends as a closed session ends, and the queued message is never sent on the closed session
 // (adapter-loop.ts holdForClients, afterHold). Driven from the real adapter loop, the harness's close in the test's hand.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
@@ -11,6 +12,8 @@ import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { idlePauseOf } from "../dist/runner/run-front-open.js";
 import { CLAUDE_CLI, CODEX_CLI, GROK_CLI, MUSE_CLI, PI_CLI } from "../dist/attach-clis.js";
 import { IDLE_END_WORDS, IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { launchBody } from "../dist/run-launch.js";
+import { sealRunLaunch } from "../dist/store/index.js";
 import { HOST_PHASE } from "../dist/timeline/index.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
@@ -710,10 +713,12 @@ const idleFront = (more = {}) => {
 const desktopOf = (holder) => ({ kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: holder, finish: () => {} } });
 
 for (const [name, more, clientMore, state] of [
-  ["a run whose terminals go on with an ended run ends", {}, { endsIdle: true }, "ended"],
-  ["one that never waits ends too", { neverWaits: "Nothing waits here." }, { endsIdle: true }, "ended"],
-  ["one whose agent has a desktop nobody took ends too", { computer: desktopOf(() => "agent") }, { endsIdle: true }, "ended"],
-  ["a run whose terminals close at a run's end parks, for a message to wake", {}, { endsIdle: false }, "parked"],
+  ["a run whose terminals go on with an ended run ends", {}, { endsIdle: async () => true }, "ended"],
+  ["one that never waits ends too", { neverWaits: "Nothing waits here." }, { endsIdle: async () => true }, "ended"],
+  ["one whose agent has a desktop nobody took ends too", { computer: desktopOf(() => "agent") }, { endsIdle: async () => true }, "ended"],
+  ["a run handed a key, or whose terminals close at a run's end, parks for a message to wake", {}, { endsIdle: async () => false }, "parked"],
+  ["one whose launch can't be read parks", {}, { endsIdle: async () => { throw new Error("no launch"); } }, "parked"],
+  ["one a message handed a key while it was held parks", {}, { endsIdle: ((looks) => async () => (looks += 1) === 1)(0) }, "parked"],
 ]) {
   test(`with nothing to do for the idle bound, a client still there: ${name}`, { timeout: 30_000 }, async (t) => {
     const front = idleFront(clientMore);
@@ -729,7 +734,7 @@ for (const [name, more, clientMore, state] of [
 test("a person who has the run's desktop keeps an idle run open, and it ends one idle bound after they gave it back", { timeout: 30_000 }, async (t) => {
   let holder = "person";
   let uses = 0;
-  const front = idleFront({ endsIdle: true });
+  const front = idleFront({ endsIdle: async () => true });
   const run = await leftOutHold(t, { send: false, more: { computer: desktopOf(() => holder) }, clientMore: { ...front, used: () => ((uses += 1), front.used()) } });
   // Each look counts as a use while they have it, the bound over or not, so the bound counts from their last one.
   uses = 0;
@@ -750,7 +755,7 @@ test("a person who has the run's desktop keeps an idle run open, and it ends one
 });
 
 test("a message left for the run's next claim ends the hold of a run that ends idle: untaken, not sent on the old session, no idle line", { timeout: 30_000 }, async (t) => {
-  const run = await leftOutHold(t, { clientMore: { endsIdle: true } });
+  const run = await leftOutHold(t, { clientMore: { endsIdle: async () => true } });
   const ended = await Promise.race([run.ended, run.after(5_000).then(() => "still held")]);
   assert.equal(ended === "still held" ? ended : ended.state, "ended");
   assert.equal(await run.taken(), false);
@@ -758,8 +763,32 @@ test("a message left for the run's next claim ends the hold of a run that ends i
   assert.equal((await run.lines()).includes(IDLE_END_WORDS), false);
 });
 
-test("the runs that end idle: Codex's, Claude Code's and pi's; Grok Build's and Muse Code's pause", async () => {
-  const endsIdle = async (cli) => (await idlePauseOf({}, { epoch: 1 }, {}, cli)).endsIdle;
-  for (const cli of [CODEX_CLI, CLAUDE_CLI, PI_CLI]) assert.equal(await endsIdle(cli), true, cli);
-  for (const cli of [GROK_CLI, MUSE_CLI]) assert.equal(await endsIdle(cli), false, cli);
+// What a run is handed is gone at its end, and a message after it would run without: only one handed nothing ends idle.
+const SEAL_KEY = randomBytes(32);
+/** Whether run `id` of `cli`, started with the secrets `handed` and `more` in its launch, may end at its idle bound. */
+async function mayEndIdle(store, id, cli, { handed = {}, more = {}, launch } = {}) {
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, launch ?? { body: launchBody({ input: "Job", title: "Job", place: { mode: "runner" }, ...more }), sealed: sealRunLaunch(SEAL_KEY, id, handed) });
+  return (await idlePauseOf({ store }, { runId: id, epoch: 1 }, {}, cli)).endsIdle();
+}
+
+test("the runs that end idle: Codex's, Claude Code's and pi's, handed nothing; Grok Build's and Muse Code's pause", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  for (const cli of [CODEX_CLI, CLAUDE_CLI, PI_CLI]) assert.equal(await mayEndIdle(store, `run-${cli}`, cli), true, cli);
+  for (const cli of [GROK_CLI, MUSE_CLI]) assert.equal(await mayEndIdle(store, `run-${cli}`, cli), false, cli);
 });
+
+for (const [what, options] of [
+  ["a model key", { handed: { model: { key: "synthetic-model-key" } } }],
+  ["a tool's key", { handed: { keys: { HELD_TOOL_KEY: "synthetic-tool-key" } } }],
+  ["a tool server's sign-in", { handed: { mcp: { tracker: { bearer: "synthetic-sign-in" } } } }],
+  ["a 1Password token", { handed: { onepassword: `not-a-secret-${"op"}` } }],
+  ["its host's model login", { more: { modelAccess: { kind: "host_login", provider: "claude", connectionId: "conn-0001", generation: 3 } } }],
+  ["a launch this server can't read", { launch: { body: {} } }],
+]) {
+  test(`a run with ${what} doesn't end idle: it pauses`, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store);
+    for (const cli of [CODEX_CLI, CLAUDE_CLI, PI_CLI]) assert.equal(await mayEndIdle(store, `run-${cli}`, cli, options), false, cli);
+  });
+}

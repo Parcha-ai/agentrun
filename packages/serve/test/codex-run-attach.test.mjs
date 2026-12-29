@@ -22,7 +22,6 @@ import { IDLE_END_WORDS } from "../dist/idle-pause.js";
 import { launchBody } from "../dist/run-launch.js";
 import { RunFinal } from "../dist/store/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { pauseAsBefore } from "./idle-support.mjs";
 import { armed, fakeClock, LOOK_MS } from "./trigger-support.mjs";
 import { WAKE_BEHIND_TURN, WAKE_WORDS } from "../dist/run-wakes.js";
 import { runFolder } from "../dist/workspace/index.js";
@@ -1467,7 +1466,7 @@ test("a message steered into a turn and not read yet when an attached TUI's Esc 
   await tui.close();
 });
 
-test("a run whose turn an attached TUI's Esc ended ends completed once idle, and a message goes on with it", { timeout: 240_000 }, async (t) => {
+test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended, and a message wakes it", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, url, token, store, gw } = server;
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
@@ -1479,11 +1478,11 @@ test("a run whose turn an attached TUI's Esc ended ends completed once idle, and
   const turnId = (await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
   await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
   await tui.ask("turn/interrupt", { threadId: thread, turnId });
-  await endedSoon(server, id);
-  const over = await read(api, id);
-  assert.deepEqual([over.status, over.state, over.pending, typeof over.ended_at, over.claim], ["completed", "idle", null, "string", null], JSON.stringify(over));
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the end" })).status, 202);
-  await until(() => askedWith(gw, "after the end") === 1, "the message on the model", 90_000);
+  await pausedSoon(server, id);
+  const paused = await read(api, id);
+  assert.deepEqual([paused.status, paused.state, paused.ended_at, paused.idle_paused, paused.claim], ["working", "idle", null, true, null], JSON.stringify(paused));
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the pause" })).status, 202);
+  await until(() => askedWith(gw, "after the pause") === 1, "the message on the model", 90_000);
 });
 
 /** The user messages' submission ids in Codex's own rollout files, anywhere in a server's scratch. */
@@ -1689,23 +1688,21 @@ test("a request refused because the run parked is shown to a Codex terminal as a
   assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: said } }]);
 });
 
-// A held run with nothing to do ends (idle-pause.ts), so it holds no slot, and the next message goes on with it. IDLE: the
-// bound these rows shorten it to. HELD: one long enough to pause the run as an earlier server did (idle-support.mjs).
+// A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
+// it. IDLE: the bound these rows shorten it to. HANDED: what their runs start with, so that they pause after a turn that
+// completed too; the rows of a run that ends idle (bareRun) hand it nothing.
 const IDLE = 3_000;
-const HELD = 10_000;
+const HANDED = { model_key: `not-a-secret-${"handed"}` };
 
 /** A TUI attached to a new run of `coder` that has had its first turn: the run, and how its socket closed. */
 async function talked(t, server, words = "first words", id) {
-  id ??= (await server.api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  id ??= (await server.api("POST", "/agents/coder/runs", { input: { content: "" }, ...HANDED })).body.run_id;
   await until(async () => (await server.store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
   const tui = await dial(t, server, id);
   assert.ok(tui, "the TUI attached");
   await tui.turn(words);
   return { id, tui };
 }
-
-/** What a person who opens the terminal sends, so a run paused idle wakes (idle-pause.ts WAKE_HEADER). */
-const WAKE = { "agentrun-wake": "1" };
 
 /** A TUI's socket on run `id` (`headers` beside the bearer), or undefined where the route refuses it. */
 async function dial(t, { url, token }, id, headers = {}) {
@@ -1758,77 +1755,52 @@ async function readPaused({ api, store }, id) {
 }
 
 const read = async (api, id) => (await api("GET", `/runs/${id}`)).body;
-/** Until run `id` ended at its idle bound and is let go; every such end has its line on the timeline. */
-const endedSoon = async (server, id) => {
-  await until(async () => (await server.store.runs.get(id)).state === "ended" && (await read(server.api, id)).claim === null, "the run ended and released", 60_000);
-  const { rows } = (await server.api("GET", `/runs/${id}/timeline`)).body;
-  assert.ok(rows.some((row) => row.kind === "phase" && row.summary === IDLE_END_WORDS), JSON.stringify(rows.slice(-5).map((row) => [row.kind, row.summary])));
+const isPaused = async ({ api, store }, id) => {
+  const row = await store.runs.get(id);
+  return row.state === "parked" && /^Paused after/.test(row.summary ?? "") && (await read(api, id)).claim === null;
 };
+const pausedSoon = (server, id) => until(() => isPaused(server, id), "the run paused and released", 60_000);
 /** The model requests whose newest user message holds `words`: how often the run was given them. */
 const askedWith = (gw, words) => gw.seen.filter(({ body }) => JSON.stringify(body.input?.findLast((item) => item.role === "user") ?? "").includes(words)).length;
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
-  test(`${where}: an idle run with its TUI open ends completed, a queued run that said why takes its slot, and a message goes on with it once with the same thread`, { timeout: 300_000 }, async (t) => {
-    const dialled = Promise.withResolvers();
-    const server = await codexServe(t, { ...more, maxRuns: 1 }, { attachIdleMs: IDLE }, async (body) => {
-      if (JSON.stringify(body.input).includes("next words")) await dialled.promise;
-      return "Codex answered.";
-    });
+  test(`${where}: an idle run with its TUI open pauses, a queued run that said why takes its slot, and a message wakes it once with the same thread`, { timeout: 300_000 }, async (t) => {
+    const server = await codexServe(t, { ...more, maxRuns: 1 }, { attachIdleMs: IDLE });
     const { api, gw, store } = server;
     const { id, tui } = await talked(t, server);
     const second = (await api("POST", "/agents/coder/runs", { input: { content: "second task" } })).body.run_id;
     const queued = await read(api, second);
     assert.equal(queued.waiting?.for, "runner", JSON.stringify(queued));
     assert.match(queued.waiting.message, /^Waiting for a free runner\./);
-    assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
+    assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
     await follow(api, second, ["completed"], { deadlineMs: 90_000 });
     assert.equal((await read(api, second)).waiting, undefined);
-    await endedSoon(server, id);
-    const over = await read(api, id);
-    assert.deepEqual([over.status, over.state, typeof over.ended_at, over.idle_paused, over.claim], ["completed", "idle", "string", undefined, null], JSON.stringify(over));
-    assert.ok(over.result?.final_answer, `its last turn's answer is still served: ${JSON.stringify(over.result)}`);
-    // Nothing opens it again by itself: not a status read, not an attach, one that asks for a wake neither.
+    await pausedSoon(server, id);
+    const paused = await read(api, id);
+    assert.deepEqual([paused.status, paused.state, paused.ended_at, paused.idle_paused, paused.claim], ["working", "idle", null, true, null], JSON.stringify(paused));
+    assert.ok(paused.result?.final_answer, `its last turn's answer is still served: ${JSON.stringify(paused.result)}`);
+    await readPaused(server, id);
+    // Nothing wakes it by itself: not a status read, not an attach that does not ask.
     const { epoch } = await store.runs.get(id);
-    assert.equal(await dial(t, server, id), undefined, "an attach is refused");
-    assert.equal(await dial(t, server, id, WAKE), undefined, "one that asks as well");
+    assert.equal(await dial(t, server, id), undefined, "an attach that does not ask is refused");
     await new Promise((resolve) => setTimeout(resolve, 3_000));
-    assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["ended", epoch]);
-    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "next words" })).status, 202);
-    await until(() => askedWith(gw, "next words") === 1, "the message's turn on the model", 60_000);
-    const again = await dial(t, server, id);
-    dialled.resolve();
-    await again.turn("after that");
+    await read(api, id);
+    assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["parked", epoch]);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words", expect_mode: "steer" })).status, 202);
+    await until(() => askedWith(gw, "wake words") === 1, "the message's turn on the model", 60_000);
+    assert.equal((await read(api, id)).idle_paused, undefined, "gone once woken");
+    // Asking for a wake: on a slow machine the woken run may have paused again by now.
+    let again;
+    await until(async () => (again = await dial(t, server, id, { "agentrun-wake": "1" })) !== undefined, "attached again", 60_000);
+    await again.turn("after the wake");
     // The thread as a TUI that attaches now reads it: the one conversation.
     const thread = JSON.stringify((await dial(t, server, id)).resumed.result);
-    for (const words of ["first words", "next words", "after that"]) assert.ok(thread.includes(words), `${words} in the thread`);
-    assert.equal(askedWith(gw, "next words"), 1, "the message ran once");
-    assert.deepEqual(await again.closed, [1001, "the session stopped"]);
-    await endedSoon(server, id);
+    for (const words of ["first words", "wake words", "after the wake"]) assert.ok(thread.includes(words), `${words} in the thread`);
+    assert.equal(askedWith(gw, "wake words"), 1, "the message ran once");
+    await again.closed;
+    await pausedSoon(server, id);
   });
 }
-
-test("a run an earlier server paused reads paused, is woken by a message, once, or by an attach that asks, and ends when it is idle again", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: HELD });
-  const { api, gw, store } = server;
-  const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
-  await readPaused(server, id);
-  const { epoch } = await store.runs.get(id);
-  assert.equal(await dial(t, server, id), undefined, "an attach that does not ask is refused");
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
-  assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["parked", epoch]);
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words", expect_mode: "steer" })).status, 202);
-  await until(() => askedWith(gw, "wake words") === 1, "the message's turn on the model", 60_000);
-  assert.equal((await read(api, id)).idle_paused, undefined, "gone once woken");
-  await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
-  await pauseAsBefore(server, id);
-  const tui = await dial(t, server, id, WAKE);
-  assert.ok(tui, "the asking attach got a session");
-  await tui.turn("typed after the wake");
-  assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
-  await endedSoon(server, id);
-  assert.deepEqual([askedWith(gw, "wake words"), askedWith(gw, "typed after the wake"), gw.seen.length], [1, 1, 3]);
-});
 
 /** A trigger's message, as trigger-targets.ts has it written: it answers no person, and opens a run that ended again. */
 const triggerSays = async (store, id, words) => {
@@ -1839,41 +1811,38 @@ const triggerSays = async (store, id, words) => {
   });
 };
 
-for (const who of ["a person", "a person with a key", "a trigger"]) test(`a message from ${who} sent as an idle run ends is run once, and a TUI attached to its turn holds the run again`, { timeout: 300_000 }, async (t) => {
-  let dialled = Promise.resolve();
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => (await dialled, "Codex answered."));
+for (const who of ["a person", "a person with a key", "a trigger"]) test(`a message from ${who} sent as the run parks is run once, and an attach that asks as it parks gets a live session`, { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, gw, store } = server;
   let { id, tui } = await talked(t, server);
-  // Just before the bound, at it, and as the client hears of the end: before, during and after it.
+  // Just before the bound, at it, and as the client hears of the pause: before, during and after the park.
   for (const [n, delay] of [IDLE - 150, IDLE, undefined].entries()) {
     if (delay === undefined) await tui.closed;
     else await new Promise((resolve) => setTimeout(resolve, delay));
     const words = `raced message ${n}`;
-    let release;
-    dialled = new Promise((resolve) => (release = resolve));
     if (who === "a trigger") await triggerSays(store, id, words);
     else {
-      const sent = await api("POST", `/runs/${id}/messages`, { content: words }, who === "a person with a key" ? { "idempotency-key": `raced-${n}` } : {});
+      const sent = await api("POST", `/runs/${id}/messages`, { content: words, expect_mode: "steer" }, who === "a person with a key" ? { "idempotency-key": `raced-${n}` } : {});
       assert.equal(sent.status, 202, JSON.stringify(sent.body));
     }
     await until(() => askedWith(gw, words) === 1, `${words} on the model`, 60_000);
-    tui = await dial(t, server, id);
-    assert.ok(tui, "a TUI attached to its turn");
-    release();
     await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     assert.equal(askedWith(gw, words), 1, `${words} ran once`);
-    await tui.turn(`between ${n}`);
+    ({ tui } = await talked(t, server, `between ${n}`, id));
   }
-  assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
-  await endedSoon(server, id);
+  assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+  const asked = await dial(t, server, id, { "agentrun-wake": "1" });
+  assert.ok(asked, "the asking attach got a session");
+  await asked.turn("typed after the wake");
 });
 
-test("a keyed steer wakes a run an earlier server paused once: its key answers the same again and a resolve reads it, and a follow-up after a turn is refused as for any run still going", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: HELD });
+test("a keyed steer wakes a run paused idle once: its key answers the same again and a resolve reads it, and a follow-up after a turn is refused as for any run still going", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, gw, store } = server;
-  const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
+  const { id, tui } = await talked(t, server);
+  assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+  await pausedSoon(server, id);
   const post = (body, key) => api("POST", `/runs/${id}/messages`, body, { "idempotency-key": key });
   const steers = async () => (await store.commands(id, 0)).filter((command) => command.kind === "steer").length;
   const before = await steers();
@@ -1884,21 +1853,21 @@ test("a keyed steer wakes a run an earlier server paused once: its key answers t
   const first = await send();
   assert.equal(first.status, 202, JSON.stringify(first.body));
   await until(() => askedWith(gw, "keyed words") === 1, "the message's turn on the model", 60_000);
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   const { epoch } = await store.runs.get(id);
   for (const again of [await send(), await send({ resolve_only: true })]) {
     assert.deepEqual([again.status, again.body, again.headers.get("idempotent-replayed")], [202, first.body, "true"]);
   }
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   assert.deepEqual([await steers(), askedWith(gw, "keyed words"), (await store.runs.get(id)).epoch], [before + 1, 1, epoch], "nothing run twice");
-  // Keyed with no mode named: it goes on with the run that ended.
+  // Keyed with no mode named: written, and wakes it, as before.
   assert.equal((await post({ content: "no mode named" }, "no-mode")).status, 202);
   await until(() => askedWith(gw, "no mode named") === 1, "its turn on the model", 60_000);
 });
 
 /** A new run of `coder` with a TUI attached and no turn yet. */
 async function opened(t, server, extra = {}, agentId = "coder") {
-  const id = (await server.api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, ...extra })).body.run_id;
+  const id = (await server.api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, ...HANDED, ...extra })).body.run_id;
   await until(async () => (await server.store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
   const tui = await dial(t, server, id);
   assert.ok(tui, "the TUI attached");
@@ -1912,40 +1881,37 @@ const answered = async (tui) => {
   await new Promise((resolve) => setTimeout(resolve, 2_500));
 };
 
-/** A run whose first turn its TUI's Esc stopped, then over (`idle`: how). */
-async function afterEsc(t, server, idle, { extra, agentId, before } = {}) {
+/** A run whose first turn its TUI's Esc stopped, then paused. */
+async function pausedAfterEsc(t, server, extra, agentId, before) {
   const { id, tui } = await opened(t, server, extra, agentId);
   const turnId = (await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
   await until(() => server.gw.seen.length >= 1, "the turn's model request", 60_000);
   await before?.(tui);
   await tui.ask("turn/interrupt", { threadId: "any", turnId });
-  await until(() => tui.got.some((m) => m.method === "turn/completed"), "the stopped turn's end", 60_000);
-  await until(async () => (await read(server.api, id)).state === "idle", "its turn over", 60_000);
-  await idle(server, id);
+  await pausedSoon(server, id);
   return id;
 }
 
-/** Until the claim after `epoch` is over, the run ended idle, and nothing has opened it since: a turn sent twice goes out
- *  on a later claim. */
-const endedAgain = async (server, id, epoch) => {
+/** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
+ *  sent twice goes out on a later claim. */
+const pausedAgain = async (server, id, epoch) => {
   await until(async () => (await server.store.runs.get(id)).epoch > epoch, "claimed again", 60_000);
-  await until(async () => (await server.store.runs.get(id)).state === "ended", "the run ended", 60_000);
-  const { epoch: last } = await server.store.runs.get(id);
+  await pausedSoon(server, id);
   await new Promise((resolve) => setTimeout(resolve, 6_000));
-  assert.equal((await server.store.runs.get(id)).epoch, last, "nothing opened it since");
+  await pausedSoon(server, id);
 };
 
-test("the first message to a run that ended idle before its first turn runs once", { timeout: 300_000 }, async (t) => {
+test("the first message to a run that paused before its first turn runs once", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { id } = await opened(t, server);
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   const { epoch } = await server.store.runs.get(id);
   assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
-  await endedAgain(server, id, epoch);
+  await pausedAgain(server, id, epoch);
   assert.deepEqual([askedWith(server.gw, "very first"), server.gw.seen.length], [1, 1]);
 });
 
-test("a codex run with a background command running does not end until the command does and the model is told", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("a codex run with a background command running does not pause until it ends and the model is told", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const start = (body) => JSON.stringify(body.input ?? "").includes("start the watcher") && !JSON.stringify(body.input).includes("function_call_output");
   const data = join(await scratch(t), "agents");
   const server = await codexServe(t, { data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, { attachIdleMs: IDLE }, (body) => (start(body) ? { name: "bash_background", arguments: JSON.stringify({ command: "sleep 12" }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
@@ -1956,8 +1922,8 @@ test("a codex run with a background command running does not end until the comma
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
   assert.equal((await server.store.runs.get(id)).state, "running", "held while the command runs");
   assert.equal(askedWith(server.gw, "Background process 1 ended"), 0);
-  await endedSoon(server, id);
-  assert.equal(askedWith(server.gw, "Background process 1 ended"), 1, "told before the end");
+  await pausedSoon(server, id);
+  assert.equal(askedWith(server.gw, "Background process 1 ended"), 1, "told before the pause");
 });
 
 const takeoverGrace = 10_000;
@@ -2007,10 +1973,10 @@ test("a replacement claim keeps the held run's original idle deadline", { timeou
   const db = await raw(join(server.data, "store.sqlite"));
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
   await db.close();
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   assert.ok((await server.store.runs.get(id)).epoch > 2);
   const elapsed = Date.now() - start;
-  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.5, `ended after ${elapsed} ms`);
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.5, `paused after ${elapsed} ms`);
 });
 
 test("a second replacement claim keeps the first deadline too", { timeout: 90_000 }, async (t) => {
@@ -2027,9 +1993,9 @@ test("a second replacement claim keeps the first deadline too", { timeout: 90_00
     await until(async () => (await server.store.runs.get(id)).epoch > epoch + 1, "claimed again", 20_000);
   }
   await db.close();
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   const elapsed = Date.now() - start;
-  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.35, `ended after ${elapsed} ms`);
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.35, `paused after ${elapsed} ms`);
 });
 
 test("a turn after the hold, its runner lost at its end, gets the whole idle bound", { timeout: 90_000 }, async (t) => {
@@ -2046,10 +2012,10 @@ test("a turn after the hold, its runner lost at its end, gets the whole idle bou
   void tui.turn("second words").catch(() => undefined);
   await until(async () => (await server.store.runs.get(id)).epoch > epoch, "the claim lost at the second turn's end", 60_000);
   const from = Date.now();
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   assert.equal(askedWith(server.gw, "second words"), 1);
   const elapsed = Date.now() - from;
-  assert.ok(elapsed >= bound - 500, `ended ${elapsed} ms after the second turn`);
+  assert.ok(elapsed >= bound - 500, `paused ${elapsed} ms after the second turn`);
 });
 
 test("a never attached message run taken over after its turn completes without grace", { timeout: 90_000 }, async (t) => {
@@ -2075,12 +2041,12 @@ test("a held message run reopened through the API after its end completes withou
 });
 
 // A woken claim can be handed back (a lost lease, a deploy) after it wrote the pause's words off the row.
-test("a woken run whose claim is lost mid-turn finishes that turn on the next claim, and is held to its idle bound for a client", { timeout: 300_000 }, async (t) => {
+test("a woken run whose claim is lost mid-turn pauses again on the next claim, never ends for want of a client", { timeout: 300_000 }, async (t) => {
   let asked = 0, release;
   const held = new Promise((resolve) => (release = resolve));
-  const server = await codexServe(t, {}, { attachIdleMs: HELD }, async () => { if (asked++ === 0) await held; return "Codex answered."; });
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => { if (asked++ === 0) await held; return "Codex answered."; });
   const { id } = await opened(t, server);
-  await pauseAsBefore(server, id);
+  await pausedSoon(server, id);
   assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
   await until(() => server.gw.seen.length === 1, "the woken turn's request", 60_000);
   const db = await raw(join(server.data, "store.sqlite"));
@@ -2089,20 +2055,20 @@ test("a woken run whose claim is lost mid-turn finishes that turn on the next cl
   const { epoch } = await server.store.runs.get(id);
   release();
   await until(async () => (await server.store.runs.get(id)).epoch > epoch, "claimed again", 60_000);
-  await endedSoon(server, id);
-  assert.equal((await read(server.api, id)).result?.final_answer, "Codex answered.");
+  await pausedSoon(server, id);
+  assert.equal((await read(server.api, id)).status, "working");
 });
 
 // The pause a hand-back reads from the journal is one since the run's last end: a reopened run is no paused one.
-for (const how of ["a stop", "a client that left"]) test(`a run an earlier server paused and then ended by ${how} completes each message sent to it after, with no client`, { timeout: 170_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: HELD, attachGraceMs: 1_000, attachFirstMs: 4_000 });
+for (const how of ["a stop", "a client that left"]) test(`a run that paused and then ended by ${how} completes each message sent to it after, with no client`, { timeout: 170_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE, attachGraceMs: 1_000, attachFirstMs: 4_000 });
   const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
+  await pausedSoon(server, id);
   if (how === "a stop") {
     assert.equal((await server.api("POST", `/runs/${id}/stop`, {})).status, 200);
     await until(async () => (await server.store.runs.get(id)).state === "stopped", "stopped", 20_000);
   } else {
-    const tui = await dial(t, server, id, WAKE);
+    const tui = await dial(t, server, id, { "agentrun-wake": "1" });
     await tui.turn("woken words");
     await tui.close();
     await follow(server.api, id, ["completed"], { deadlineMs: 40_000 });
@@ -2116,29 +2082,27 @@ for (const how of ["a stop", "a client that left"]) test(`a run an earlier serve
   }
 });
 
-for (const [how, bound, idle] of [["ended idle", IDLE, (server, id) => endedSoon(server, id)], ["was paused by an earlier server", HELD, pauseAsBefore]]) {
-  test(`a message to a run that ${how} after an Esc runs once, and the stopped turn never comes back`, { timeout: 300_000 }, async (t) => {
-    const server = await codexServe(t, {}, { attachIdleMs: bound });
-    const id = await afterEsc(t, server, idle, { before: answered });
-    const [{ epoch }, requests] = [await server.store.runs.get(id), server.gw.seen.length];
-    assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "after esc" })).status, 202);
-    await endedAgain(server, id, epoch);
-    assert.deepEqual([askedWith(server.gw, "after esc"), server.gw.seen.length - requests], [1, 1]);
-  });
-}
+test("a message after an Esc and a pause runs once, and the stopped turn never comes back", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const id = await pausedAfterEsc(t, server, undefined, undefined, answered);
+  const [{ epoch }, requests] = [await server.store.runs.get(id), server.gw.seen.length];
+  assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "after esc" })).status, 202);
+  await pausedAgain(server, id, epoch);
+  assert.deepEqual([askedWith(server.gw, "after esc"), server.gw.seen.length - requests], [1, 1]);
+});
 
 // The woken claim reads the stopped turn again, with no message of its own. It is never asked for more: neither for an
 // answer it gave none of, nor for one that misses the agent's output schema.
 for (const said of [false, true]) {
   const contract = said ? { output_schema: { type: "object", required: ["done"], properties: { done: { type: "boolean" } } } } : {};
-  test(`a raise of a run an earlier server paused after an Esc ${said ? "that came after an answer that misses the output schema" : "that came before the model said anything"} sends the model nothing`, { timeout: 300_000 }, async (t) => {
+  test(`a raise of a run paused after an Esc ${said ? "that came after an answer that misses the output schema" : "that came before the model said anything"} sends the model nothing`, { timeout: 300_000 }, async (t) => {
     let asked = 0; // unsaid: the first answer is late, so the Esc stops a turn that has said nothing
-    const server = await codexServe(t, {}, { attachIdleMs: HELD }, () => (!said && asked++ === 0 ? new Promise((resolve) => setTimeout(resolve, 5_000, "Late.")) : "Codex answered."));
+    const server = await codexServe(t, {}, { attachIdleMs: IDLE }, () => (!said && asked++ === 0 ? new Promise((resolve) => setTimeout(resolve, 5_000, "Late.")) : "Codex answered."));
     assert.equal((await server.api("POST", "/agents", agent("asked", { harness: "codex", ...contract }))).status, 201);
-    const id = await afterEsc(t, server, pauseAsBefore, { extra: { max_cost_usd: 2 }, agentId: "asked", before: said ? answered : undefined });
+    const id = await pausedAfterEsc(t, server, { max_cost_usd: 2 }, "asked", said ? answered : undefined);
     const [{ epoch }, requests] = [await server.store.runs.get(id), server.gw.seen.length];
     assert.equal((await server.api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
-    await endedAgain(server, id, epoch);
+    await pausedAgain(server, id, epoch);
     assert.equal(server.gw.seen.length, requests);
   });
 }
@@ -2147,15 +2111,15 @@ test("a run parked at its cap is not woken by an attach that asks to, and its st
   let tokens = 1_199_500;
   const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 8_000 }, undefined, {}, () => tokens);
   const { api, store } = server;
-  const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never" });
+  const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", ...HANDED });
   const { id } = await talked(t, server, "first words", made.body.run_id);
   tokens = 1000;
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
   await until(async () => (await read(api, id)).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked" && (await read(api, id)).claim === null, "parked for a raise", 40_000);
   const { epoch } = await store.runs.get(id);
   const still = async () => assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["parked", epoch]);
-  assert.equal(await dial(t, server, id, WAKE), undefined);
+  assert.equal(await dial(t, server, id, { "agentrun-wake": "1" }), undefined);
   await still();
   const other = await talked(t, server, "other words");
   assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status));
@@ -2164,16 +2128,149 @@ test("a run parked at its cap is not woken by an attach that asks to, and its st
   assert.equal((await store.runs.get(other.id)).state, "running", "the other run holds the only slot");
 });
 
-test("a trigger's message wakes a run an earlier server paused and runs once", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: HELD });
+test("a trigger's message wakes a paused run and runs once", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, gw, store } = server;
   const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
+  await pausedSoon(server, id);
   await triggerSays(store, id, "trigger words");
   await until(() => askedWith(gw, "trigger words") === 1, "the trigger's message on the model", 90_000);
   assert.equal((await read(api, id)).idle_paused, undefined, "gone once woken");
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   assert.equal(askedWith(gw, "trigger words"), 1, "it ran once");
+});
+
+// Handed nothing, a run whose last turn completed ends at the bound instead, and the next message goes on with it.
+/** A new run of `coder` with no first message, handed nothing. */
+const bareRun = async ({ api }) => (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+
+/** Until run `id` ended at its idle bound and is let go; every such end has its line on the timeline. */
+const endedSoon = async (server, id) => {
+  await until(async () => (await server.store.runs.get(id)).state === "ended" && (await read(server.api, id)).claim === null, "the run ended and released", 60_000);
+  const { rows } = (await server.api("GET", `/runs/${id}/timeline`)).body;
+  assert.ok(rows.some((row) => row.kind === "phase" && row.summary === IDLE_END_WORDS), JSON.stringify(rows.slice(-5).map((row) => [row.kind, row.summary])));
+};
+
+/** Until the claim after `epoch` is over, the run ended idle, and nothing has opened it since: a turn sent twice goes out
+ *  on a later claim. */
+const endedAgain = async (server, id, epoch) => {
+  await until(async () => (await server.store.runs.get(id)).epoch > epoch, "claimed again", 60_000);
+  await until(async () => (await server.store.runs.get(id)).state === "ended", "the run ended", 60_000);
+  const { epoch: last } = await server.store.runs.get(id);
+  await new Promise((resolve) => setTimeout(resolve, 6_000));
+  assert.equal((await server.store.runs.get(id)).epoch, last, "nothing opened it since");
+};
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: an idle run with its TUI open ends completed, a queued run that said why takes its slot, and a message goes on with it once with the same thread`, { timeout: 300_000 }, async (t) => {
+    const dialled = Promise.withResolvers();
+    const server = await codexServe(t, { ...more, maxRuns: 1 }, { attachIdleMs: IDLE }, async (body) => {
+      if (JSON.stringify(body.input).includes("next words")) await dialled.promise;
+      return "Codex answered.";
+    });
+    const { api, gw, store } = server;
+    const { id, tui } = await talked(t, server, "first words", await bareRun(server));
+    const second = (await api("POST", "/agents/coder/runs", { input: { content: "second task" } })).body.run_id;
+    const queued = await read(api, second);
+    assert.equal(queued.waiting?.for, "runner", JSON.stringify(queued));
+    assert.match(queued.waiting.message, /^Waiting for a free runner\./);
+    assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
+    await follow(api, second, ["completed"], { deadlineMs: 90_000 });
+    assert.equal((await read(api, second)).waiting, undefined);
+    await endedSoon(server, id);
+    const over = await read(api, id);
+    assert.deepEqual([over.status, over.state, typeof over.ended_at, over.idle_paused, over.claim], ["completed", "idle", "string", undefined, null], JSON.stringify(over));
+    assert.ok(over.result?.final_answer, `its last turn's answer is still served: ${JSON.stringify(over.result)}`);
+    // Nothing opens it again by itself: not a status read, not an attach, one that asks for a wake neither.
+    const { epoch } = await store.runs.get(id);
+    assert.equal(await dial(t, server, id), undefined, "an attach is refused");
+    assert.equal(await dial(t, server, id, { "agentrun-wake": "1" }), undefined, "one that asks as well");
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["ended", epoch]);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "next words" })).status, 202);
+    await until(() => askedWith(gw, "next words") === 1, "the message's turn on the model", 60_000);
+    const again = await dial(t, server, id);
+    dialled.resolve();
+    await again.turn("after that");
+    // The thread as a TUI that attaches now reads it: the one conversation.
+    const thread = JSON.stringify((await dial(t, server, id)).resumed.result);
+    for (const words of ["first words", "next words", "after that"]) assert.ok(thread.includes(words), `${words} in the thread`);
+    assert.equal(askedWith(gw, "next words"), 1, "the message ran once");
+    assert.deepEqual(await again.closed, [1001, "the session stopped"]);
+    await endedSoon(server, id);
+  });
+}
+
+for (const who of ["a person", "a person with a key", "a trigger"]) test(`a message from ${who} sent as an idle run ends is run once, and a TUI attached to its turn holds the run again`, { timeout: 300_000 }, async (t) => {
+  let dialled = Promise.resolve();
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => (await dialled, "Codex answered."));
+  const { api, gw, store } = server;
+  let { id, tui } = await talked(t, server, "first words", await bareRun(server));
+  // Just before the bound, at it, and as the client hears of the end: before, during and after it.
+  for (const [n, delay] of [IDLE - 150, IDLE, undefined].entries()) {
+    if (delay === undefined) await tui.closed;
+    else await new Promise((resolve) => setTimeout(resolve, delay));
+    const words = `raced message ${n}`;
+    let release;
+    dialled = new Promise((resolve) => (release = resolve));
+    if (who === "a trigger") await triggerSays(store, id, words);
+    else {
+      const sent = await api("POST", `/runs/${id}/messages`, { content: words }, who === "a person with a key" ? { "idempotency-key": `raced-${n}` } : {});
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    }
+    await until(() => askedWith(gw, words) === 1, `${words} on the model`, 60_000);
+    tui = await dial(t, server, id);
+    assert.ok(tui, "a TUI attached to its turn");
+    release();
+    await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(askedWith(gw, words), 1, `${words} ran once`);
+    await tui.turn(`between ${n}`);
+  }
+  assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
+  await endedSoon(server, id);
+});
+
+for (const how of ["nobody wrote to", "an Esc stopped before its first answer"]) {
+  test(`a run handed nothing that ${how} pauses once idle, and again after a wake with no message; the message after is run once, and then it ends`, { timeout: 300_000 }, async (t) => {
+    const esc = how.startsWith("an Esc");
+    const server = await codexServe(t, {}, { attachIdleMs: IDLE }, (body) => (JSON.stringify(body.input).includes("after the pause") ? "Codex answered." : new Promise((resolve) => setTimeout(resolve, 5_000, "Late."))));
+    const { api, gw, store } = server;
+    const id = await bareRun(server);
+    await until(async () => (await store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+    const tui = await dial(t, server, id);
+    if (esc) {
+      const turnId = (await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
+      await until(() => gw.seen.length === 1, "the turn's model request", 60_000);
+      await tui.ask("turn/interrupt", { threadId: "any", turnId });
+    }
+    assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+    await pausedSoon(server, id);
+    const { epoch } = await store.runs.get(id);
+    const woken = await dial(t, server, id, { "agentrun-wake": "1" });
+    assert.deepEqual(await woken.closed, [1000, "the run is paused"]);
+    await pausedSoon(server, id);
+    const again = await store.runs.get(id);
+    assert.ok(again.epoch > epoch);
+    const requests = gw.seen.length;
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the pause" })).status, 202);
+    await endedAgain(server, id, again.epoch);
+    assert.deepEqual([askedWith(gw, "after the pause"), gw.seen.length - requests], [1, 1]);
+    assert.equal((await read(api, id)).status, "completed");
+  });
+}
+
+test("a run handed a model key by a later message alone pauses once idle, and the message after runs on that key", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, undefined, { FAKE_CODEX_MODEL: "responses" });
+  const { api, gw } = server;
+  const { id } = await talked(t, server, "first words", await bareRun(server));
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "with a key", ...HANDED })).status, 202);
+  await until(() => askedWith(gw, "with a key") === 1, "its turn on the model", 90_000);
+  await pausedSoon(server, id);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the pause" })).status, 202);
+  await until(() => askedWith(gw, "after the pause") === 1, "the next message on the model", 90_000);
+  assert.deepEqual(gw.seen.map(({ auth }) => auth), [GATEWAY_KEY, HANDED.model_key, HANDED.model_key].map((key) => `Bearer ${key}`));
+  await pausedSoon(server, id);
 });
 
 test("a wake the run set itself comes due with its TUI left open: the run ends at its idle bound, then the wake goes on with it once, and a TUI attached to that turn hears its answer", { timeout: 300_000 }, async (t) => {
@@ -2181,13 +2278,13 @@ test("a wake the run set itself comes due with its TUI left open: the run ends a
   const NOTE = "See whether the build has ended.";
   const clock = fakeClock(new Date().toISOString());
   const dialled = Promise.withResolvers();
-  const server = await codexServe(t, { triggerClock: clock }, { attachIdleMs: HELD }, async (body) => {
+  const server = await codexServe(t, { triggerClock: clock }, { attachIdleMs: 10_000 }, async (body) => {
     if (!JSON.stringify(body.input).includes(NOTE)) return "Codex answered.";
     await dialled.promise;
     return "The build has ended.";
   });
   const { api, gw, store } = server;
-  const { id, tui } = await talked(t, server);
+  const { id, tui } = await talked(t, server, "first words", await bareRun(server));
   const due = clock.now() + 60_000;
   await store.triggers.create({ id: "own-wake", agentId: "coder", name: "own wake", enabled: true, source: { kind: "schedule", at: new Date(due).toISOString() }, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: id, input: { content: "Wake." }, wake: { by: "run", reason: NOTE, until: new Date(due + 86_400_000).toISOString() } } });
   await armed(clock, due);
@@ -2218,7 +2315,7 @@ test("a wake the run set itself comes due with its TUI left open: the run ends a
 
 test("a run a person stopped while it stood idle with its TUI open stays stopped past the idle bound", { timeout: 170_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
-  const { id, tui } = await talked(t, server);
+  const { id, tui } = await talked(t, server, "first words", await bareRun(server));
   await until(async () => (await read(server.api, id)).state === "idle", "its turn over", 60_000);
   assert.equal((await server.api("POST", `/runs/${id}/stop`, {})).status, 200);
   await tui.closed;
@@ -2227,9 +2324,9 @@ test("a run a person stopped while it stood idle with its TUI open stays stopped
   assert.deepEqual([state, outcome], ["stopped", "stopped"]);
 });
 
-// A webhook conversation's run with its TUI left open: the conversation's next event opens it again.
+// A webhook conversation's run with its TUI left open: the conversation's next event goes on with it, ended or paused.
 for (const how of ["after its turn", "after an Esc"]) {
-  test(`a webhook conversation's next event goes on once with its run, which ended idle ${how} with its TUI open`, { timeout: 300_000 }, async (t) => {
+  test(`a webhook conversation's next event goes on once with its run, left idle ${how} with its TUI open`, { timeout: 300_000 }, async (t) => {
     const dialled = Promise.withResolvers();
     const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => (await dialled.promise, "Codex answered."));
     const { api, baseUrl, gw, store } = server;
@@ -2252,7 +2349,7 @@ for (const how of ["after its turn", "after an Esc"]) {
     if (how === "after an Esc") await tui.ask("turn/interrupt", { threadId: "any", turnId: tui.resumed.result.thread.turns.at(-1).id });
     dialled.resolve();
     await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
-    await endedSoon(server, id);
+    await (how === "after an Esc" ? pausedSoon : endedSoon)(server, id);
     const { epoch } = await store.runs.get(id);
     assert.deepEqual(await event("next event"), ["sent", id], "the same run");
     await endedAgain(server, id, epoch);
@@ -2267,16 +2364,16 @@ test("a client attaching is a use of the run: the idle bound counts from it", { 
   const { id, tui } = await talked(t, server);
   await new Promise((resolve) => setTimeout(resolve, IDLE * 0.7));
   const from = Date.now();
-  assert.ok(await dial(t, server, id, WAKE), "a second client");
+  assert.ok(await dial(t, server, id, { "agentrun-wake": "1" }), "a second client");
   await tui.closed;
-  assert.ok(Date.now() - from >= IDLE, `ended ${Date.now() - from} ms after the client attached`);
+  assert.ok(Date.now() - from >= IDLE, `paused ${Date.now() - from} ms after the client attached`);
 });
 
-test("a stop of a run an earlier server paused ends it at once, with every slot taken", { timeout: 300_000 }, async (t) => {
+test("a stop of a paused run ends it at once, with every slot taken", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 8_000 });
   const { api, store } = server;
   const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
+  await pausedSoon(server, id);
   const other = await talked(t, server, "other words");
   assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status));
   await until(async () => ["stopped", "ended"].includes((await store.runs.get(id)).state), "the paused run ended", 5_000);
@@ -2285,11 +2382,11 @@ test("a stop of a run an earlier server paused ends it at once, with every slot 
   assert.equal((await store.runs.get(other.id)).state, "running", "the other run still holds the only slot");
 });
 
-test("a steer to a run cancelled while it was paused is refused", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: HELD });
+test("a steer to a run that ended while it was paused is refused", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, gw } = server;
   const { id } = await talked(t, server);
-  await pauseAsBefore(server, id);
+  await pausedSoon(server, id);
   assert.equal((await api("POST", `/runs/${id}/cancel`)).status, 202);
   await until(async () => (await read(api, id)).status === "cancelled", "cancelled", 30_000);
   const requests = gw.seen.length;
@@ -2298,7 +2395,7 @@ test("a steer to a run cancelled while it was paused is refused", { timeout: 300
   assert.equal(gw.seen.length, requests);
 });
 
-test("an idle run that checks out its pull request stays held", { timeout: 180_000 }, async (t) => {
+test("a run that checks out its pull request does not pause", { timeout: 180_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   assert.equal((await server.api("POST", "/agents", agent("puller", { harness: "codex", checkout: "pull_request" }))).status, 201);
   const { id } = await talked(t, server, "first words", (await server.api("POST", "/agents/puller/runs", { input: { content: "" } })).body.run_id);
@@ -2306,21 +2403,18 @@ test("an idle run that checks out its pull request stays held", { timeout: 180_0
   assert.equal((await server.store.runs.get(id)).state, "running");
 });
 
-// After an idle end the next request is priced with no warm cache, and may not fit under the cap. The run parks for a
+// After a pause the next request is priced with no warm cache, and may not fit under the cap. The woken run parks for a
 // raise, as at any refused model request: the message is kept and nothing of it is sent. A host that never raises ends
 // the run from there.
-test("a message to a run that ended idle with no room left for its model step parks it for a raise with the message kept, and a raise goes on", { timeout: 180_000 }, async (t) => {
+test("a message that wakes a run with no room left for its model step parks it for a raise with the message kept, and a raise goes on", { timeout: 180_000 }, async (t) => {
   let tokens = 1_199_500; // the first turn takes all but $0.0003 of the $1.20, at $1 a million
-  const dialled = Promise.withResolvers(); // the turn after the raise ends once a TUI is there: with none, the run ends with it
-  let gw;
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, async () => (gw?.seen.length === 2 && (await dialled.promise), "Codex answered."), {}, () => tokens);
-  const { api, store } = server;
-  ({ gw } = server);
-  const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never" });
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE }, undefined, {}, () => tokens);
+  const { api, gw, store } = server;
+  const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", ...HANDED });
   assert.equal(made.status, 202, JSON.stringify(made.body));
   const { id } = await talked(t, server, "first words", made.body.run_id);
   tokens = 1000;
-  await endedSoon(server, id);
+  await pausedSoon(server, id);
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
   await until(async () => (await read(api, id)).pending?.kind === "budget", "parked for a raise", 40_000).catch(async (error) => {
     const now = await read(api, id);
@@ -2340,7 +2434,6 @@ test("a message to a run that ended idle with no room left for its model step pa
   let tui;
   await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
   assert.match(JSON.stringify(tui.resumed.result), /no room words/);
-  dialled.resolve();
 });
 
 // A host that cannot raise a parked run as it is (ending its turn revoked the run's key) stops it, sends a message with a
@@ -2348,20 +2441,16 @@ test("a message to a run that ended idle with no room left for its model step pa
 for (const late of [false, true]) {
   test(`a run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 240_000 }, async (t) => {
     let tokens = 1_199_500;
-    const dialled = Promise.withResolvers(); // as above
-    let gw;
-    const server = await codexServe(t, {}, { attachIdleMs: IDLE * 5 }, async () => (gw?.seen.length === 2 && (await dialled.promise), "Codex answered."), { FAKE_CODEX_MODEL: "responses" }, () => tokens);
-    const { api, store } = server;
-    ({ gw } = server);
+    const server = await codexServe(t, {}, { attachIdleMs: IDLE }, undefined, { FAKE_CODEX_MODEL: "responses" }, () => tokens);
+    const { api, gw, store } = server;
     const [first, second] = [`not-a-secret-${"first"}`, `not-a-secret-${"second"}`];
     const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", model_key: first });
     assert.equal(made.status, 202, JSON.stringify(made.body));
     const { id } = await talked(t, server, "first words", made.body.run_id);
     tokens = 1000;
-    await endedSoon(server, id);
+    await pausedSoon(server, id);
     const parked = () => until(async () => (await read(api, id)).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 40_000);
-    // Its own key left with its end, and this server holds none: the message brings it again.
-    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words", model_key: first })).status, 202);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
     await parked();
     const spent = (await read(api, id)).cost.usd;
     assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
@@ -2379,7 +2468,6 @@ for (const late of [false, true]) {
     let tui;
     await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
     assert.match(JSON.stringify(tui.resumed.result), /no room words/);
-    dialled.resolve();
     await until(() => gw.seen.length > 1, "a model request once raised", 60_000);
     await new Promise((resolve) => setTimeout(resolve, IDLE));
     const after = gw.seen.slice(1);
@@ -2389,8 +2477,10 @@ for (const late of [false, true]) {
     const followUp = users.indexOf("The cap was raised. Continue with the last message.");
     assert.ok(kept >= 0 && kept < followUp && users.lastIndexOf("no room words") === kept && users.lastIndexOf("The cap was raised. Continue with the last message.") === followUp, JSON.stringify(users));
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
-    // The thread itself, as a client that attaches afterwards is given it, the run still held.
-    const again = await dial(t, server, id);
+    // The thread itself, as a client that attaches afterwards is given it.
+    let again;
+    await pausedSoon(server, id);
+    await until(async () => (again = await dial(t, server, id, { "agentrun-wake": "1" })) !== undefined, "attached once more", 40_000);
     const inThread = again.resumed.result.thread.turns.flatMap((turn) => turn.items).filter((item) => item.type === "userMessage").map((item) => item.content.map((part) => part.text).join(""));
     assert.equal(inThread.filter((text) => text.includes("no room words")).length, 1, JSON.stringify(inThread));
     assert.ok((await read(api, id)).cost.usd < 5);

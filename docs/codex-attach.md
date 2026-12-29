@@ -63,18 +63,21 @@ app-server.
 
 ## The host: serve and `agentrun codex` (step 2)
 
-- **Idle end.** A held run with nothing to do for 10 minutes (no turn, no `!command` or background command running,
-  no message waiting, nobody using its desktop) ends, terminal open or not (`idle-pause.ts`). It reads `completed`, its
-  last answer is still its result, and its computer goes as at any end. Its clients' sockets close (1001, "the session
-  stopped"). The next message opens the run again under the same id, with its conversation and the files its folder
-  keeps. The terminal stays open and sends that message itself. A turn a person stopped with Esc before the end does not
-  come back. A run whose agent uses `checkout: pull_request` stays held, since that checkout is fetched anew by each
-  claim. Claude Code and pi end the same way.
-- **Idle pause.** A run in Grok Build's or Muse Code's terminal parks there instead, and so did every held run before
-  runs ended idle. Such a run still reads `working`/`idle`, with `idle_paused: true` and no `claim`. A host that ends a
-  run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is paused"). A message
-  wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a person's own action
-  (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing.
+- **Idle pause.** A held run with nothing to do for 10 minutes (no turn, no `!command` or background command running,
+  no message waiting) parks and releases its claim, terminal open or not (`idle-pause.ts`): it holds no runner's slot,
+  its computer is kept as for any park, and it still reads `working`/`idle`, with `idle_paused: true` and no
+  `claim`. A host that ends a run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is
+  paused"). A message wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a
+  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A run
+  whose agent uses `checkout: pull_request` stays held, since that checkout is fetched anew by each claim. Claude
+  Code's TUI is held and paused the same way ([claude-attach.md](claude-attach.md)).
+- **Idle end.** Where its last turn completed and nothing was handed to it, such a run ends instead. It reads
+  `completed`, its last answer is still its result, and its computer goes as at any end. Its clients' sockets close
+  (1001, "the session stopped"). The next message opens the run again under the same id, with its conversation and the
+  files its folder keeps. The terminal stays open and sends that message itself. Handed means a `model_key`, a tool's key
+  or sign-in, a 1Password token or a host's model login: an end erases those, so the next message would have to bring them
+  again. A turn stopped with Esc, or a run nobody has written to, keeps the pause. Claude Code and pi follow the same rule;
+  Grok Build and Muse Code, whose terminals close at a run's end, always pause.
 
 - **The front.** For a Codex-harness run, the runner makes the adapter with `attach` and opens a WebSocket front for
   the session (`runner/codex-run-front.ts`): a token of 32 random bytes, checked in constant time, handed over sealed

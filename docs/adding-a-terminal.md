@@ -121,18 +121,19 @@ background shell off: it would run on the wrong machine and end with the turn.
 
 ### Idle end
 
-For a tool whose terminal goes on with an ended run (Claude Code, Codex, pi).
+For a tool whose terminal goes on with an ended run (Claude Code, Codex, pi). Start the run with no `model_key` and no
+sign-in of its own.
 
 | Do | You must see |
 |---|---|
-| Leave the terminal open with nothing to do for 10 minutes. | The run reads `completed` and no runner holds it. The terminal stays open and says once that the run ended. |
+| Leave the terminal open with nothing to do for 10 minutes after an answer. | The run reads `completed` and no runner holds it. The terminal stays open and says once that the run ended. |
 | Type the next message there. | It is answered once, with the same conversation and the files the run's folder keeps. |
 | Leave it again, and send a message from the API. | It is answered once. |
-| Stop a turn with Esc, leave the run until it ends, then send a message. | Only the new message is answered. The stopped turn does not come back. |
 
 ### Idle pause and wake
 
-For a tool whose terminal closes when its run ends (Grok Build, Muse Code).
+For every tool. A run of Claude Code, Codex or pi pauses when it was handed a `model_key` or a sign-in, or when its last
+turn was stopped with Esc.
 
 | Do | You must see |
 |---|---|
