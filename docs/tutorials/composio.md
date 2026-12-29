@@ -13,8 +13,10 @@ Each step is a click path in the console. The same step as an API call is in the
 <details>
 <summary>Before the API calls</summary>
 
-The calls below use your server's address and token. The ones that send your Composio key take your signed-in
-session instead, since the token can't write a secret. Sign in once and keep the cookie in `jar.txt`.
+The calls below use your server's address and token, and need `curl` and
+[`jq`](https://jqlang.org/download/). `jq` is also a single file you can keep in a folder of your own. The calls that
+send your Composio key take your signed-in session instead of the token, since the token can't write a secret. Sign in
+once and keep the cookie in `jar.txt`.
 
 ```sh
 BASE=http://127.0.0.1:7340
@@ -33,9 +35,10 @@ jq -n --arg p "$PASSWORD" '{password: $p}' | curl -sS -c jar.txt -X POST "$BASE/
 In **Settings → MCP servers → Add from Composio**, paste your Composio project's API key (from the project's settings in
 Composio's dashboard; a user key, `uak_...`, is refused) and press **Continue**. **Connected in Composio** lists the
 apps your project has connected already: pick one and its actions load, and the server will call as that account, with
-nothing to connect. Or pick another toolkit under **Or another app** (`Hacker News · hackernews`): its actions load as
-soon as you pick it. If the list doesn't load, or leaves your toolkit out, press **Not listed? Type its slug**, type it
-(`hackernews`) and press **Load actions**; the screenshot shows the slug typed.
+nothing to connect. Or pick another toolkit under **App** (`Hacker News · hackernews`), which reads **Or another app**
+when something is connected already: its actions load as soon as you pick it. If the list leaves your toolkit out, press
+**Not listed? Type its slug**; if the list doesn't load, the box for the slug is there already. Type it (`hackernews`)
+and press **Load actions**; the screenshot shows the slug typed.
 
 <p align="center">
   <img alt="The Add from Composio form: the Composio API key field, masked, and the toolkit typed as hackernews" src="../assets/tutorials/composio-1-key.png" width="100%">
@@ -94,7 +97,7 @@ Tick the actions the agent may use, name the server and press **Save**. A run ca
   <img alt="The hackernews toolkit's six actions, with HACKERNEWS_GET_ITEM_WITH_ID and HACKERNEWS_SEARCH_POSTS ticked and the name hackernews" src="../assets/tutorials/composio-3-actions.png" width="100%">
 </p>
 
-Then, in the agent's **Tools & skills** step, tick the server's tools. Each one asks you before it runs, until you set
+Then, in the agent's **Tools** step, tick the server's tools. Each one asks you before it runs, until you set
 it to allow under the same step.
 
 <p align="center">
@@ -138,8 +141,8 @@ An app trigger needs your server's public address, since Composio sends each eve
 ([Deploy it](../../README.md#deploy-it), or `AGENTRUN_PUBLIC_URL` behind your own proxy). Without one, **New app
 trigger** is off, with the line "App triggers need this server's public address: set AGENTRUN_PUBLIC_URL and restart."
 
-In **Triggers → New app trigger**, pick the saved `github` server and its event `GITHUB_ISSUE_CREATED_TRIGGER`, fill in
-the event's config (your repository's `owner` and `repo`), then the agent and what each run is asked, and press **Create
+In **Triggers → New app trigger**, pick the saved `github` server and its event (type `GITHUB_ISSUE_CREATED_TRIGGER` to
+find it), fill in the event's config (your repository's `owner` and `repo`), then the agent and what each run is asked, and press **Create
 app trigger**. Leave the cost cap empty unless you want one. This event polls GitHub, so it needs no webhook on the
 repository.
 

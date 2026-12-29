@@ -8,7 +8,7 @@ TypeScript consumers require TypeScript 5.4 or newer.
 
 ## Run a complete example
 
-From the source checkout, with Node 24.22.3 or newer:
+From the source checkout, with Node 24.22.3 or newer and [pnpm 12.22.0](examples.md#run-the-support-example):
 
 ```sh
 pnpm install --frozen-lockfile
@@ -42,7 +42,7 @@ The [configured research walkthrough](live-research.md) wires the same workflow 
 
 Copy the [standalone TypeScript app](../examples/starter/README.md) to build your own workflow. It includes a package file, compiler configuration, offline Jev client, and four tests. It keeps a documentation policy and its emergency exception while dropping a promotional claim. No agent is needed.
 
-Follow its npm installation steps, then run `pnpm test` and `npm start`. `npm start -- --no-evidence` demonstrates the stop condition with exit code `2`. The app uses public imports and runs outside the checkout.
+Follow its npm installation steps, then run `npm test` and `npm start`. `npm start -- --no-evidence` demonstrates the stop condition with exit code `2`. The app uses public imports and runs outside the checkout.
 
 The [Jev adapter's offline example](../packages/jev/README.md#offline-tests) shows the request and response without credentials.
 
@@ -57,7 +57,7 @@ npm install --ignore-scripts @parcha/agentrun-dsl@latest
 node --input-type=module -e 'import { runTriageDemo } from "@parcha/agentrun-dsl/demo"; console.log((await runTriageDemo("billing")).result.output)'
 ```
 
-This prints `{ queue: 'billing', priority: 'normal' }` without a model or key. The core brings only TypeBox; Jev and Pi remain optional. For TypeScript with Zod, install `zod@4.6.6` and add `typescript@5.9.3` plus `@types/node@22` as development dependencies, with `"strict": true`, `"module": "NodeNext"`, and `"moduleResolution": "NodeNext"` in your compiler configuration.
+This prints `{ queue: 'billing', priority: 'normal' }` without a model or key. The core brings Acorn and TypeBox; Jev and Pi remain optional. For TypeScript with Zod, install `zod@4.6.6` and add `typescript@5.9.3` plus `@types/node@22` as development dependencies, with `"strict": true`, `"module": "NodeNext"`, and `"moduleResolution": "NodeNext"` in your compiler configuration.
 
 ## Define the contracts
 
@@ -133,6 +133,8 @@ Only representable JSON contracts are supported. The Zod guard rejects refinemen
 
 ## Inspect before executing
 
+From the root of the built source checkout:
+
 ```sh
 node examples/run-typed-research.ts --export research.json
 node packages/dsl/dist/cli.js inspect research.json
@@ -193,4 +195,4 @@ const candidate = await authorWorkflow({ request, outputDir: './candidates', run
 
 For an authoritative SOP, supply complete `rubricSections` to `authorWorkflow` and the same source text through runtime `sop`. The author conservatively requires every generative node to carry all supplied sections and rejects semantic paths that cannot carry them.
 
-The contract's grammar sentences are enforced by `validateWorkflow`, by engine admission (`sopSection` headings) or by the candidate check `authorWorkflow` runs; the package tests pair 49 of them with a candidate their check refuses. The guarantee is bounded by those checks, not a proof that every accepted workflow is correct. A few sentences state intent that no mechanical check can decide: keep the workflow small, the generative kinds' duties (transcribe, judge, gather, render), keep code away from prose, never paraphrase policy, never invent tools or results, and send uncertainty to an escalation or an explicit fallback. They stay because they define what the language is for. A host's acceptance checks and tool admission judge them.
+The contract's grammar sentences are enforced by `validateWorkflow`, by engine admission (`sopSection` headings) or by the candidate check `authorWorkflow` runs; the package tests pair individual rules with candidates their checks refuse. The guarantee is bounded by those checks, not a proof that every accepted workflow is correct. A few sentences state intent that no mechanical check can decide: keep the workflow small, the generative kinds' duties (transcribe, judge, gather, render), keep code away from prose, never paraphrase policy, never invent tools or results, and send uncertainty to an escalation or an explicit fallback. They stay because they define what the language is for. A host's acceptance checks and tool admission judge them.

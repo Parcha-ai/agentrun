@@ -74,6 +74,7 @@ import { until as untilAbort } from "./until.js";
 import type { Settings } from "./store/index.js";
 import { envelopeOf, type ModelLoginEnvelope } from "./model-login-envelope.js";
 import type { ModelLoginCheck } from "./model-login-claim.js";
+import type { PhoneCallQuestion, PhoneCalls } from "./phone-calls.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
 export const LEARNING_JUDGE_KEY = "learning_judge";
@@ -95,7 +96,13 @@ export const RESULT_CHECK_MS = 30_000;
 export const RESULT_SLOTS = 8;
 const RESULT_POOL = { prefix: "result_ask:", limit: RESULT_SLOTS };
 const HOST_POOL = { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX };
-const poolFor = (ask: HostAsk) => ask.kind === "connector_result" ? RESULT_POOL : HOST_POOL;
+/** The phone calls' own pool (phone-calls.ts): its rows, the vendor calls the relay has in flight, and its polls, so a phone's start never waits behind another ask. */
+export const PHONE_ASKS_MAX = 32;
+export const PHONE_IN_FLIGHT_MAX = 8;
+export const PHONE_RELAY_POLL_MS = 100;
+export const PHONE_ANSWER_POLL_MS = 50;
+const PHONE_POOL = { prefix: "phone_ask:", limit: PHONE_ASKS_MAX };
+const poolFor = (ask: HostAsk) => ask.kind === "connector_result" ? RESULT_POOL : ask.kind === "phone_call" ? PHONE_POOL : HOST_POOL;
 const RESULT_BUSY = "the result check pool is full";
 /** A result check with less than this left stops waiting for a slot: too little to ask in, and its caller still hears busy. */
 const RESULT_ANSWER_MS = 1_000;
@@ -106,7 +113,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -156,7 +163,7 @@ export type ModelLoginQuestion = { readonly kind: "model_login"; readonly run_id
 export type MessageCheckQuestion = { readonly kind: "message_check"; readonly agent_id: string; readonly run_id: string; readonly workspace: string | null; readonly caller: string | null; readonly labels: Readonly<Record<string, string>>; readonly source: "attach" | "api"; readonly text: string; readonly probe?: true };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
  *  GitHub token, or a person's message. */
-export type HostQuestion = LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion;
+export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -167,7 +174,7 @@ export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
  *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
  *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
  *  hook, a status, no answer in time). */
-export type HostVerdict = ({ readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
+export type HostVerdict = ({ readonly keep: true; /** A phone call's answer, status and body, sealed under the server's seal key (phone-calls.ts). */ readonly sealed_call?: string; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
   /** A `message_check` verdict's seal, as the server's relay writes it (message-check.ts sealVerdict): a runner takes
    *  the verdict only when it opens under its seal key, for its ask. */
   readonly seal?: string;
@@ -270,6 +277,7 @@ function verdictRead(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown; result?: unknown; sealed_token?: unknown; expires_at?: unknown; login?: unknown };
   if (one.keep === true) {
+    if (typeof (one as { sealed_call?: unknown }).sealed_call === "string") return { keep: true, sealed_call: (one as { sealed_call: string }).sealed_call };
     // A model login's envelope, as the host sealed it: ciphertext alone, which nothing here opens.
     if (one.login !== undefined) {
       const login = sealedLoginOf(one.login);
@@ -635,7 +643,8 @@ export async function askThroughStore(settings: AskStore, ask: HostAsk, until: n
 /** `ask` put to its host: a send to the email hook's (`emailHook`), any other to the launch hook's (`hook`); unjudged
  *  where the server has no hook for it. A model login's ask goes only while `loginCheck` lets it, and its answer is
  *  dropped where the claim was lost meanwhile; with no check to make, it is never asked. Never throws. */
-const hostAnswer = async (hooks: { readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly loginCheck?: ModelLoginCheck | undefined }, ask: HostAsk, until: number, stop?: AbortSignal, now?: () => number): Promise<HostVerdict> => {
+const hostAnswer = async (hooks: { readonly phone?: PhoneCalls | undefined; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly loginCheck?: ModelLoginCheck | undefined }, ask: HostAsk, until: number, stop?: AbortSignal, now?: () => number): Promise<HostVerdict> => {
+  if (ask.kind === "phone_call") return hooks.phone ? hooks.phone(ask, until, stop) : { unjudged: "this server makes no phone calls" };
   if (ask.kind === "email_send") return hooks.emailHook ? sendToEmailHost(hooks.emailHook, ask, until, stop, now) : { unjudged: "this server has no email hook to send mail with" };
   if (!hooks.hook) return { unjudged: "this server has no launch hook to ask" };
   if (ask.kind !== "model_login") return askHost(hooks.hook, ask, until, stop, now);
@@ -651,10 +660,11 @@ const hostAnswer = async (hooks: { readonly hook?: LaunchHook | undefined; reado
  *  and set), asks its host (`hook`, or for a send `emailHook`: hostAnswer), and writes the verdict on its row; an ask its
  *  runner never took back is removed LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the
  *  next poll; close() stops it and cuts the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "get" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; /** The check a model login's ask passes first (model-login-claim.ts). */ readonly loginCheck?: ModelLoginCheck; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number; /** The server's seal key: a run's GitHub token is written sealed under it (sealToken), and a message check's verdict sealed with it (message-check.ts sealVerdict). */ readonly sealKey?: Buffer; /** Each GitHub token the host gave, and when it expires: the server's secret stores cut it while it lives. */ readonly seen?: (token: string, expiresAt: number) => void; /** Each ask the host answered, with its verdict (message-check.ts: a refusal forgets its person's attach probe). */ readonly answered?: (ask: HostAsk, verdict: HostVerdict) => void }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "get" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; /** The server's phone calls (phone-calls.ts): the relay answers that kind in a pool of its own. */ readonly phone?: PhoneCalls; /** The check a model login's ask passes first (model-login-claim.ts). */ readonly loginCheck?: ModelLoginCheck; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number; /** The server's seal key: a run's GitHub token is written sealed under it (sealToken), and a message check's verdict sealed with it (message-check.ts sealVerdict). */ readonly sealKey?: Buffer; /** Each GitHub token the host gave, and when it expires: the server's secret stores cut it while it lives. */ readonly seen?: (token: string, expiresAt: number) => void; /** Each ask the host answered, with its verdict (message-check.ts: a refusal forgets its person's attach probe). */ readonly answered?: (ask: HostAsk, verdict: HostVerdict) => void }): { close(): Promise<void> } {
   const calls = startPool(deps, LEARNING_ASK_PREFIX, RELAY_IN_FLIGHT_MAX);
   const results = deps.hook && startPool(deps, RESULT_POOL.prefix, RESULT_SLOTS);
-  return { close: async () => { await Promise.all([calls.close(), results?.close()]); } };
+  const phones = deps.phone && startPool(deps, PHONE_POOL.prefix, PHONE_IN_FLIGHT_MAX);
+  return { close: async () => { await Promise.all([calls.close(), results?.close(), phones?.close()]); } };
 }
 
 // Poll independently so even a slow read of result rows cannot hold up a call.
@@ -700,7 +710,7 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
     }
     for (const { key, value, row } of snapshots) {
       if (stopped.signal.aborted) return;
-      if (row && (row.ask.kind === "connector_result") !== results) continue;
+      if (row && poolFor(row.ask).prefix !== prefix) continue;
       if (results && row && key !== prefix + row.ask.event_id) continue;
       const at = now();
       if (!row || (results && row.state === "cancelled") || at > row.until + LEARNING_ASK_SWEEP_MS) {
@@ -734,7 +744,7 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
       tick = pass().finally(() => {
         if (!stopped.signal.aborted) arm();
       });
-    }, deps.pollMs ?? LEARNING_RELAY_POLL_MS);
+    }, deps.pollMs ?? (prefix === PHONE_POOL.prefix ? PHONE_RELAY_POLL_MS : LEARNING_RELAY_POLL_MS));
     timer.unref?.();
   };
   arm();
@@ -760,10 +770,10 @@ const dataKey = (data: string): string => {
 
 /** Sets the judge runners beside a server on `data` ask in its process (the server's hooks: its launch hook, and for a
  *  send its email hook); answers its removal. */
-export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook, seen?: (token: string, expiresAt: number) => void, answered?: (ask: HostAsk, verdict: HostVerdict) => void, sealKey?: Buffer, loginCheck?: ModelLoginCheck): () => void {
+export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook, seen?: (token: string, expiresAt: number) => void, answered?: (ask: HostAsk, verdict: HostVerdict) => void, sealKey?: Buffer, loginCheck?: ModelLoginCheck, phone?: PhoneCalls): () => void {
   const key = dataKey(data);
   const judge = async (ask: HostAsk, until: number, signal?: AbortSignal) => {
-    const verdict = await hostAnswer({ hook, emailHook, loginCheck }, ask, until, signal);
+    const verdict = await hostAnswer({ hook, emailHook, loginCheck, phone }, ask, until, signal);
     if ("keep" in verdict && verdict.token !== undefined) seen?.(verdict.token, verdict.expires_at ?? Date.now());
     answered?.(ask, verdict);
     // Sealed as the relay's are, so a runner takes a message check's verdict on one rule whichever way it came.

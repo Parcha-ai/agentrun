@@ -1,7 +1,7 @@
 // Written for AgentRun.
 import { o200kTokens } from '../host/o200k.js';
 import { HOST_RESULT_MAX_CHARS } from '../types.js';
-import { boundTo, RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
+import { boundTo, type CutRule, RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
 
 /**
  * The turn budget: what a model's context window has left for one turn's tool results, together. Each result alone is
@@ -278,19 +278,19 @@ export class TurnBudget {
 
   /** Count only the text within the result limit. The host tool and the final result hook see the same text, so keep
    *  its charge on the claim until settlement. A cut uses the measured density and keeps the original length in its note. */
-  async bound(callId: string, text: string, max: number, error: boolean, firstLine?: number): Promise<ReturnType<typeof boundTo> & { charge: number }> {
+  async bound(callId: string, text: string, max: number, error: boolean, rule: CutRule = {}): Promise<ReturnType<typeof boundTo> & { charge: number }> {
     const fixed = this.#claims.get(callId)?.fixed;
     if (!fixed) {
-      const result = boundTo(text, max, { error, firstLine });
+      const result = boundTo(text, max, { error, ...rule });
       return { ...result, charge: result.text.length };
     }
     if (fixed.measured?.text === text) return fixed.measured;
-    let result = boundTo(text, fixed.limit, { error, firstLine });
+    let result = boundTo(text, fixed.limit, { error, ...rule });
     let charge = await TurnBudget.resultCharge(result.text);
     // A prefix can be denser than the full result. Count the kept text and its note after each cut.
     for (let cuts = 0; charge > fixed.reserved && cuts < MAX_RESULT_CUTS; cuts++) {
       const limit = Math.floor(result.text.length * fixed.reserved / charge);
-      const cut = boundTo(text, limit, { error, firstLine });
+      const cut = boundTo(text, limit, { error, ...rule });
       if (cut.text === result.text) break;
       result = cut;
       // Keep the full share charged so the remaining calls still get equal shares.

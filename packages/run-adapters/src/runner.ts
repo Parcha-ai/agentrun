@@ -423,14 +423,18 @@ function inputSizeOf(value: unknown): InputSize | undefined {
 
 type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; at: number };
 
+/** What a stop in a new process counts as cached: the policy's share, and whether the last answer's own report of it
+ *  counts where that is more (ProviderPolicy.cachedAcrossTurns, cachedAsReported). */
+type CachedShare = { share: number; asReported: boolean };
+
 /** What the input of a stopped request whose answer reported none is estimated from (booking.ts `stoppedInputOf`): each
  *  model request of the session with its size, and each one's bill, from the records of earlier processes (`records`) and
  *  those this process writes (`learn`). Numbers and ids, never text. */
 function stopBases(records: readonly SessionRecord[]) {
   const asked = new Map<number, SizedRequest>();
-  /** Each answered turn: the input and output its provider billed and when it was booked, none where it is no bill to go
-   *  by. */
-  const answers = new Map<number, { billed: number; output: number; at: number } | undefined>();
+  /** Each answered turn: the input and output its provider billed, how much of that input it read from and wrote to its
+   *  cache, and when it was booked, none where it is no bill to go by. */
+  const answers = new Map<number, { billed: number; cached: number; output: number; at: number } | undefined>();
   const numbered = new Map<SessionRecord, number>();
   metersOf(records, numbered);
   const learn = (added: readonly SessionRecord[]) => {
@@ -441,9 +445,10 @@ function stopBases(records: readonly SessionRecord[]) {
         if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), at: Date.parse(String(data.at)) });
       } else if (record.kind === RUNNER_RECORDS.turn && typeof data.turn === "number" && !answers.has(data.turn)) {
         const usage = data.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
-        const billed = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+        const cached = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+        const billed = (usage?.input ?? 0) + cached;
         const none = data.rule === STOPPED_RULE || data.stopped === true || data.cut === true || data.free === true || data.givenBack === true || data.unsent === true;
-        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
+        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, cached, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
       }
     }
   };
@@ -471,11 +476,11 @@ function stopBases(records: readonly SessionRecord[]) {
    *  conversation: it could be any helper's. */
   const baseOf = (request: Omit<SizedRequest, "at" | "size"> & { size: InputSize }, turn = Infinity) => {
     if (request.unanswered && request.conversation === undefined) return undefined;
-    let last: { turn: number; n: number; billed: number; at: number } | undefined;
+    let last: { turn: number; n: number; billed: number; cached: number; at: number } | undefined;
     for (const [t, e] of asked) {
       if (t >= turn || e.model !== request.model || e.conversation !== request.conversation || e.host !== request.host || e.side !== request.side) continue;
       const answer = answers.get(t);
-      if (answer && e.size?.by === request.size.by && e.thread === request.thread && e.unanswered === request.unanswered && (!last || t > last.turn)) last = { turn: t, n: e.size.n, billed: answer.billed, at: answer.at };
+      if (answer && e.size?.by === request.size.by && e.thread === request.thread && e.unanswered === request.unanswered && (!last || t > last.turn)) last = { turn: t, n: e.size.n, billed: answer.billed, cached: answer.cached, at: answer.at };
     }
     return last;
   };
@@ -491,7 +496,7 @@ function stopBases(records: readonly SessionRecord[]) {
   };
 
   /** The input a stopped request's own cost counts, or undefined: what its path said stands. */
-  const usedInput = (turn: number, ended: Extract<Ended, { end: "stopped" }>, bound: number | undefined, share: number | undefined): InputRead | undefined => {
+  const usedInput = (turn: number, ended: Extract<Ended, { end: "stopped" }>, bound: number | undefined, share: CachedShare | undefined): InputRead | undefined => {
     // An input its own answer reported is never touched; a count asked at the gateway only gains a cached part.
     const counted = ended.input && ended.inputCounted === true && ended.input.cacheRead === 0 ? inputReadOf(ended.input) : undefined;
     const request = asked.get(turn);
@@ -503,15 +508,18 @@ function stopBases(records: readonly SessionRecord[]) {
     const last = baseOf({ ...request, size }, turn);
     const tokens = counted ? counted.input + (counted.cacheWrite ?? 0) : stoppedInputOf({ size: size.n, bound, ...(last ? { base: last } : {}) });
     if (tokens === undefined) return undefined;
-    // A cached part only for a request that grew from its base: what this process expected, else the policy's share
-    // while the base's answer is recent. None across a request that is no answer of the turn, such as a summary: the
-    // conversation it sums up is not sent again.
+    // A cached part only for a request that grew from its base: what this process expected, else, while the base's
+    // answer is recent, the policy's share, or what that answer reported cached where the policy goes by it and it is
+    // more. None across a request that is no answer of the turn, such as a summary: the conversation it sums up is not
+    // sent again.
     let cacheRead = 0;
     const base = last;
     if (base && size.n >= base.n) {
       const age = request.at - base.at;
       if (!counted && ended.cachedInput !== undefined) cacheRead = Math.min(ended.cachedInput, tokens);
-      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS && !earlier.some(([t, e]) => t > base.turn && e.thread === request.thread && e.unanswered !== request.unanswered)) cacheRead = Math.min(base.billed, Math.floor(share * tokens));
+      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS && !earlier.some(([t, e]) => t > base.turn && e.thread === request.thread && e.unanswered !== request.unanswered)) {
+        cacheRead = Math.min(base.billed, tokens, Math.max(Math.floor(share.share * tokens), share.asReported ? base.cached : 0));
+      }
     }
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
@@ -718,6 +726,9 @@ export function turnCostOf(data: { usd?: unknown; bookedUsd?: unknown; cut?: unk
   return { usd: data.usd === undefined ? 0 : (heldFigure(data.usd) ?? null), atMost: false };
 }
 
+/** A paid step that finished with no price stated: $0 for the cap, an unknown cost (answeredUnpriced). */
+export const UNSTATED_RULE = "answered:unstated";
+
 /** Whether a request ended with no price of its own (usd null) under a rule that books it at a figure of the host's: an
  *  answer with no cost (bookRequest's rule `answered`, or `answered:<label>`: its hold), or one lost (`lost`,
  *  `lost:<label>`: its hold). Each counts for the cap at that figure, but as a cost it is unknown, never an estimate
@@ -838,7 +849,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // What a stop's own cost reads of the session's requests: each one's size and bill (stopBases).
   const bases = stopBases(options.records);
   /** The policy's cached share of each request of this process that has one (ModelRequest.cachedAcrossTurns). */
-  const cachedShares = new Map<number, number>();
+  const cachedShares = new Map<number, CachedShare>();
   // This process's requests in flight, oldest first: the turn each was admitted as, and its model.
   const open: InFlight[] = [];
   // Each of them as the session's scope knows it in flight (handoffs), settled once its afterRequest has written or not.
@@ -926,7 +937,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
-  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
+  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
     let inputTokensMax = measured;
     const stopped = options.stopped?.(host === undefined ? {} : { host }) ?? failed;
     if (stopped) throw stopped;
@@ -944,7 +955,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (reservation) reservations.set(turn, reservation);
     // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
     try {
-      const ticket = await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns });
+      const ticket = await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported });
       return counted === undefined ? ticket : { ...ticket, inputTokensCounted: Math.min(counted, measured!) };
     } catch (error) {
       if (reservation) await settleReservation(turn, 0);
@@ -952,8 +963,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     }
   };
   const recordTicket = async (turn: number, verdict: Admitted | void,
-    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns }:
-      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid" | "conversation" | "unanswered" | "inputSize" | "inputSizeWithoutNote" | "thread" | "cachedAcrossTurns">,
+    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported }:
+      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid" | "conversation" | "unanswered" | "inputSize" | "inputSizeWithoutNote" | "thread" | "cachedAcrossTurns" | "cachedAsReported">,
   ): Promise<ModelTicket> => {
     const reservation = verdict?.reservation;
     const hold = verdict && "holdUsd" in verdict ? heldFigure(verdict.holdUsd) : undefined;
@@ -996,7 +1007,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       : undefined;
     await write(receipt ? [start, { kind: "runner.pending", data: { turn, awaitingCharge: receipt } }] : [start]);
     if (rateOf) meters.set(turn, meter);
-    if (typeof cachedAcrossTurns === "number" && cachedAcrossTurns > 0 && cachedAcrossTurns <= 1) cachedShares.set(turn, cachedAcrossTurns);
+    if (typeof cachedAcrossTurns === "number" && cachedAcrossTurns > 0 && cachedAcrossTurns <= 1) cachedShares.set(turn, { share: cachedAcrossTurns, asReported: cachedAsReported === true });
     turns = turn;
     if (host !== undefined) hosts.set(turn, host);
     if (hold !== undefined) held.set(turn, hold);
@@ -1113,7 +1124,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // before, its own cost, else what streamed of a stop, else the hold.
       const usedInput = ended?.end === "stopped" ? bases.usedInput(turn, ended, flight?.inputTokensMax, cachedShares.get(turn)) : undefined;
       const booking = ended ? bookRequest(ended, { ...(usedInput ? { usedInput } : {}), ...(hold === undefined ? (plan ? { hold: 0 } : {}) : { hold }), ...(noUsage === undefined ? {} : { noUsage }), ...(stoppedUsd ? { stoppedPrice: stoppedUsd } : {}), ...(free ? { free } : {}) }) : undefined;
-      const figure = booking ? booking.usd : usage.usd !== null ? usage.usd : stopped === undefined ? unmeteredHold : Math.min(unmeteredHold!, stopped);
+      // A paid step that finished and states no price counts at $0; its record keeps the cost unknown (turnCostOf).
+      const unstated = usage.unstated === true && usage.usd === null && !booking && paidTurns.has(turn);
+      const figure = unstated ? 0 : booking ? booking.usd : usage.usd !== null ? usage.usd : stopped === undefined ? unmeteredHold : Math.min(unmeteredHold!, stopped);
       // Counted once: an ask again takes back the figure the failed one counted, unless it is the same. One that counted
       // an unknown left the spend unknown, and it stays so.
       if (!again) spentUsd = spent(spentUsd, figure ?? undefined);
@@ -1135,6 +1148,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
+      if (unstated) Object.assign(data, { bookedUsd: 0, rule: UNSTATED_RULE });
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
       // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
       if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
@@ -1438,7 +1452,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const records = reportedTurns(await writer.read());
       for (const record of records) {
         if (record.kind !== RUNNER_RECORDS.turn) continue;
-        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge; reservationId?: string; unpricedReservation?: boolean } | null;
+        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge; reservationId?: string; unpricedReservation?: boolean; rule?: string } | null;
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
         // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
@@ -1457,13 +1471,15 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
           }
           return;
         }
-        const previous = held.get(turn);
+        const hold = held.get(turn);
+        // What the spend counts it at until now: its hold, or $0 for one that finished with no price stated.
+        const previous = data.rule === UNSTATED_RULE ? 0 : hold;
         // The rate calculation may be a callback across the runner channel.
         // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
         // the limits its report is priced within (ReceiptLimits) go with any receipt that names them.
         const { usd: amount, billedUsd } = priceParts(await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge)));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
-        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
+        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, hold);
         if (!report) return;
         const { usd } = report;
         // The provider's own figure stays in this record alone, where it counts at less: no reader sums it.

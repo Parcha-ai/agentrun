@@ -209,7 +209,7 @@ export { runEnv };
  *  provider loader in place of the computer package's. Under --faux (the runs' environment names the faux model, as a
  *  --faux server's and a `runner --faux` give it), --faux's computers are beside them, as the server's start check
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
-export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
+export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts" | "runner"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
   computerDepsFrom({ env, store, sealKey, embeddedGrant: embeddedGrantsFrom(operatorEnv), openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
 
@@ -227,7 +227,7 @@ export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv
  *  its launch (harness-loops.ts resolveRunnerLoop), with the data directory, the run environment (runEnv), the store's
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
-export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay): RunnerParts {
+export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay, name?: string): RunnerParts {
   const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
@@ -236,7 +236,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   // view opened with it. A machine that dials goes to this runner's own hub, through the server's relay (`dial`, its
   // relay's: dial-relay.ts); with none, its provider refuses. A paired computer is brought onto that same hub for the run
   // (`paired`, the relay's); with none, it is refused in words.
-  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), serverFacts: () => runnerFacts(env) }, env);
+  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), ...(name ? { runner: name } : {}), serverFacts: () => runnerFacts(env) }, env);
   const loopback = runnerLoopback(env);
   // The operator's bound on owner-allowed private hosts (mcp-private-hosts.ts), read by every dial this runner and its
   // runs' processes make (they inherit it, runEnv): said at the start when it narrows the owner's list.
@@ -394,9 +394,9 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });
-    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, env, sealKey, undefined, dial, paired));
+    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, env, sealKey, undefined, dial, paired, name));
     // A factory of the store (marked by ofStore) is given the store; a loop factory is used as is.
-    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired) : made;
+    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired, name) : made;
     const createLoop = typeof parts === "function" ? parts : parts.createLoop;
     // The janitor sweeps with the computers the loop composed, never a second composition. Its lines are the runner's
     // warnings, said where the runner says its others (warn: stderr unless a test gives its own).
@@ -572,9 +572,9 @@ export function watchFloor(
 const storeFactories = new WeakSet<object>();
 /** A function of the store: startRunnerProcess gives it the store it opens, and its relay's dial and paired computers'
  *  relay where it has a relay. */
-type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
+type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => LoopFactory | RunnerParts;
 /** Marks `make` as a function of the store (StoreFactory). */
-export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => Made {
+export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made {
   storeFactories.add(make);
   return make;
 }
@@ -867,7 +867,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       runsAs: isolation.kind,
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
-      createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
+      createLoop: ofStore((store, sealKey, dial, paired, name) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired, name)),
       // Each run's own process weighed beside its harness's run, by its young generation (memory-claim.ts runProcessMib).
       processMib: runProcessMib(),
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).

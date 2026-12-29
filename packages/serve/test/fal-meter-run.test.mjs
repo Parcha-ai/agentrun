@@ -307,9 +307,9 @@ for (const childRuns of [undefined, {}]) {
     const { view, sent, asked } = await mediaOnLoopback(t, { cap: 1, childRuns });
     assert.deepEqual(asked, [], "the guard refused the read before it connected");
     assert.equal(sent, 1);
-    assert.equal(view.cost.tools_usd, null);
-    assert.equal(view.status, "input_required");
-    assert.equal(view.pending.kind, "budget", "the hold counts toward the next step");
+    assert.equal(view.status, "completed", JSON.stringify([view.error, view.pending]));
+    assert.equal(view.cost.usd, null, "the run's cost reads unknown");
+    assert.equal(view.cost.billable_usd, view.cost.so_far_usd, "the known lines, never the job's figure");
   });
 
   test(`a fal job priced by its input media's length whose media the guard refuses runs with no cap, booked as an unknown charge, absorbed at the run's end and never billed at a figure${where}`, { timeout: 120_000 }, async (t) => {

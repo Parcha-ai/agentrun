@@ -177,7 +177,7 @@ for (const [what, audio, booked, onKey] of JOBS) {
 const capOver = async (store) => (await runCap({ sessions: store, capUsd: () => 200, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION)));
 const limited = (said) => ({ [FAL_COST_HEADER]: "0", [FAL_COUNT_LIMIT_HEADER]: said });
 for (const [what, audio] of JOBS) {
-  for (const [said, cost, counted] of [["1.5", 12, 1.5], ["1.5", 0.4, 0.4], ["190", 180, 180], ["1.5", undefined, 0], ["0.000000", 12, 0], ["hold", 12, 0]]) {
+  for (const [said, cost, counted] of [["1.5", 12, 1.5], ["1.5", 0.4, 0.4], ["190", 180, 180], ["1.5", undefined, 1.5], ["0.000000", 12, 0], ["hold", 12, 0]]) {
     test(`the gateway charges $0 and says ${said}, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
       const store = memorySessionStore();
       const paid = await capOver(store);
@@ -199,7 +199,7 @@ for (const [what, audio] of JOBS) {
 }
 
 for (const [what, audio] of JOBS) {
-  for (const [cost, counted] of [[12, 1.5], [undefined, 0]]) {
+  for (const [cost, counted] of [[12, 1.5], [undefined, 1.5]]) {
     test(`a durable media step the gateway says 1.5 for, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
       const store = memorySessionStore();
       const step = "a".repeat(64);
@@ -211,7 +211,7 @@ for (const [what, audio] of JOBS) {
       const paid = await capOver(store);
       const sent = await falTool({ paid }, audio, { base, fetch: routes.fetch, submitOnly: { step } });
       assert.equal(sent.usd, null, JSON.stringify(sent));
-      assert.equal(submittedUnpriced(sent), true, "its receipt may book a result that states no cost at $0");
+      assert.equal(submittedUnpriced(sent), true, "its receipt may book a result that states no cost");
       near(paid.spentUsd(), HOLD, "until its result is read");
       const next = await capOver(store);
       await bookedIn({ call: "media", paid: next }, () => falJob({ model: H3, request_id: REQ }, { base, fetch: routes.fetch, key: () => "sk-run-key-estimated", wait: async () => {}, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-estimated-"))), models: [H3], lengths: NO_RULES, guard, receiptStep: step, receiptUnpriced: true }));

@@ -323,6 +323,8 @@ export interface ModelRequest {
   thread?: string;
   /** The share of a follow-up's input its provider reads from its cache (ProviderPolicy.cachedAcrossTurns). */
   cachedAcrossTurns?: number;
+  /** Whether what the last answer reported cached counts where it is more (ProviderPolicy.cachedAsReported). */
+  cachedAsReported?: true;
   /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
    *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
    *  the refusal names the cap that sends that next request, not this one. */
@@ -352,6 +354,9 @@ export interface ModelRequest {
 export interface ModelUsage {
   /** Only a paid step answered at unknown cost can carry a later charge. */
   awaitingCharge?: import("./reported-charge.js").AwaitingCharge;
+  /** A paid step that finished and whose result states no price at all: booked at $0 for the cap, its cost unknown
+   *  (`usd` null). A charge reported later still takes its place. */
+  unstated?: true;
   /** Record any amount the provider stated above the admission hold. */
   trackOverage?: true;
   input: number;

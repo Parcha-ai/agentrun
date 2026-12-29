@@ -149,6 +149,27 @@ for (const [what, first, second, counted] of [
   });
 }
 
+for (const [what, said, beside, counted] of [
+  ["an amount", "4.5", {}, 4.5], ["its hold", FAL_COUNT_AT_HOLD, {}, 3],
+  ["an amount, lowered beside the result", "4.5", upTo("2"), 2], ["an amount, 0 beside the result", "4.5", upTo("0.000000"), 0],
+]) {
+  test(`limited to ${what}, a result that states no cost: the job counts at the limit, and a cost read later changes nothing`, async () => {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 20);
+    const gw = fake("gateway", { submit: upTo(said), result: json({ seed: 7 }, 200, beside) });
+    assert.equal((await submit(cap, gw)).ok, true);
+    near(cap.paid.spentUsd(), counted, "the cap");
+    for (const cost of [0.4, 12]) {
+      gw.routes[`GET ${gw.requests}/${REQ}`] = bill(cost);
+      await collect(cap, gw);
+      near(cap.paid.spentUsd(), counted, `the cap, a later cost of ${cost}`);
+    }
+    near(await journalSpend(store), counted, "the journal");
+    near((await capOver(store, 20)).paid.spentUsd(), counted, "the next claim");
+    assert.equal((await charges(store)).length, 1, "booked once");
+  });
+}
+
 test("an amount that can't be read, at submit and result: the whole bill counts, and the job is handed over", async () => {
   for (const said of ["", " ", "-1", "+1", "1e3", "0x5", "NaN", "Infinity", "1,5", ".5", "5.", "5 USD", "9999999999"]) {
     const store = memorySessionStore();

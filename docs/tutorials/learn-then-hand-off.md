@@ -5,13 +5,17 @@ only sees the hard cases. It's how we took [merchant codes from $0.89 to $0.12](
 
 ## 1. Pick two models
 
-The agent runs on the strong one. Workflow steps on the `fast` tier run on the cheap one.
+The agent runs on the strong one. Workflow steps on the `fast` tier run on the cheap one. Both models below are
+[OpenRouter](https://openrouter.ai)'s, so you need an OpenRouter API key: without one a run doesn't start.
 
 ```sh
+OPENROUTER_API_KEY=sk-or-... \
 AGENT_MODEL=openrouter/anthropic/claude-opus-5.5 \
 AGENT_MODEL_FAST=openrouter/openai/gpt-6-luna \
 npx @parcha/agentrun
 ```
+
+Leave it running, and run the rest in a second terminal.
 
 ## 2. Make the agent
 
@@ -49,7 +53,7 @@ file whole before it starts. Cover every field you care about: the one you never
 ## 4. Watch it learn
 
 Open the agent's **Learning** tab. Your corrections show up first, one line each. Once the agent has 20 completed runs
-(`learning: { "compile_after": 20 }` is the default), one run's end compiles the job into a workflow, which is checked
+(`learning: { "serve_after": 20 }` is the default), one run's end compiles the job into a workflow, which is checked
 once on those runs' inputs before it serves. From then on every run reaches for the workflow first.
 
 ## 5. Check the bill
@@ -61,9 +65,9 @@ it took (the agent by hand, a learned workflow that handed back, or the workflow
 the agent's cost before learning as a dashed line, a marker at the first run the workflow finished alone, and the
 level after it. Once 20 runs stand behind that level, it says how many times cheaper it is.
 
-![The cost per run chart: about $0.89 a run by hand, a marker where the learned workflow took over at run 21, then about $0.13 a run, 7.0x cheaper (marked Example data); under it, who finished each run, a column a run coloured by its path, the learned workflow's from run 21](../assets/tutorials/cost-per-run.png)
+![The cost per run chart: about $0.89 a run by hand, a marker where the learned workflow took over at run 21, then about $0.12 a run, 7.7x cheaper (marked Example data); under it, who finished each run, a column a run coloured by its path, the learned workflow's from run 21](../assets/tutorials/cost-per-run.png)
 
-The chart above is an invented agent's runs. `agentrun learning cost <agent> --format csv` writes your agent's series as
+The chart above is an invented agent's runs. `npx @parcha/agentrun learning cost <agent> --format csv` writes your agent's series as
 CSV, to plot or check yourself (`GET /v2/agents/{id}/learning/cost` answers it as JSON).
 
 Under the chart, **who finished each run** colours each run by its path on the same run axis (a column a run where the
