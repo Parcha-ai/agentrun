@@ -360,10 +360,10 @@ interface Pieces {
 }
 
 const NO_PATHS: ReadonlySet<string> = new Set();
-/** A turn of the event loop of its own for the next step of a long listing: one folder's step a turn, whichever folders of
- *  this process are over a cap, so timers and other runs' work come between them. */
 /** How many entries of a long listing are read in one turn. */
 const TURN_ENTRIES = 10_000;
+/** A turn of the event loop of its own for the next step of a long listing: one folder's step a turn, whichever folders of
+ *  this process are over a cap, so timers and other runs' work come between them. */
 let turns: Promise<void> = Promise.resolve();
 const ownTurn = (): Promise<void> => (turns = turns.then(() => new Promise<void>((resolve) => void setImmediate(resolve))));
 const NONE: AsyncIterable<Uint8Array> = { async *[Symbol.asyncIterator]() {} };
