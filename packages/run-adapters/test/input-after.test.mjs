@@ -6,7 +6,10 @@
 // provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { imageInputOf, imageTokens, messagesInputAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { modelPortFor } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { addResponsesNote, LOCAL_COUNT_MARGIN, responsesInputAfter, imageInputOf, imageTokens, messagesInputAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const KEY = 'session-key-for-tests';
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
@@ -81,9 +84,77 @@ test("an image the later request adds counts at what the routed model bills it a
   assert.equal(messagesInputAfter(earlier, { ...second, messages: [ask, env, call, shot] }), 900 + bytes([call, shot]) - image.bytes + imageTokens('claude-main', image));
 });
 
+const large = { ...result, content: [{ ...result.content[0], content: 'x'.repeat(490_000) }] };
+const clientBody = { ...first, messages: [ask, call, large] };
+const added = [{ role: 'assistant', content: 'Paris.' }, { role: 'user', content: 'And Spain?' }];
+const next = { ...first, messages: [...clientBody.messages, ...added] };
+const withNote = (body, text) => ({
+  ...body, messages: [...body.messages.slice(0, -1), { ...large, content: [...large.content, { type: 'text', text }] }],
+});
+const noted = { body: withNote(clientBody, 'Finish now.'), clientBody, inputTokens: 200_000 };
+
+test('a note in a large tool result message leaves only the new messages to count', () => {
+  assert.equal(messagesInputAfter(noted, next), noted.inputTokens + bytes(added));
+  assert.equal(messagesInputAfter(noted, noted.body), noted.inputTokens + bytes([]), 'the sent prefix can be longer');
+  assert.ok(messagesInputAfter(noted, clientBody) >= noted.inputTokens);
+});
+
+test('a separate note before trailing system messages leaves those messages covered by the bill', () => {
+  const clientBody = { ...first, messages: [ask, call, env] };
+  const body = { ...first, messages: [ask, call, { role: 'user', content: 'Finish now.' }, env] };
+  assert.equal(messagesInputAfter({ body, clientBody, inputTokens: 900 }, { ...first, messages: [...clientBody.messages, result] }), 900 + bytes([result]));
+});
+
+test('a noted bill gives no saving on edited history and no figure for changed tools or an added document', () => {
+  const edited = { ...next, messages: [{ ...ask, content: 'Edited.' }, ...next.messages.slice(1)] };
+  assert.equal(messagesInputAfter(noted, edited), noted.inputTokens + bytes(edited.messages));
+  assert.equal(messagesInputAfter(noted, { ...next, tools: [] }), undefined);
+  assert.equal(messagesInputAfter(noted, { ...next, messages: [...next.messages, { role: 'user', content: [{ type: 'document' }] }] }), undefined);
+});
+
+test('Responses can carry all client items without the appended note', () => {
+  const clientBody = { model: 'test', input: [{ type: 'message', ...ask }] };
+  const body = addResponsesNote(clientBody, 'Finish now.');
+  const item = { type: 'message', ...added[0] };
+  const later = { ...clientBody, input: [...clientBody.input, item] };
+  const bill = { body, clientBody, inputTokens: 900 };
+  assert.equal(responsesInputAfter(bill, later), 900 + bytes([item]) + LOCAL_COUNT_MARGIN.perItem + LOCAL_COUNT_MARGIN.perRequest);
+  assert.equal(responsesInputAfter(bill, { ...later, input: [item] }), undefined);
+  assert.equal(responsesInputAfter(bill, { ...later, tools: [] }), undefined);
+});
+
+test('the cap admits the next request by the earlier noted bill only in the same conversation', async (t) => {
+  const model = { id: first.model, api: 'anthropic-messages', price: { input: 1, output: 1 }, outputCeiling: 4096 };
+  const writer = await memorySessionStore().open('chat');
+  const { models } = await modelPortFor(writer, { key: 'chat', beforeRequest: beforeRequestOf({ capUsd: () => 0.55, modelOf: () => model }) });
+  const bounds = [];
+  let thread = 'main';
+  let offered = false;
+  const { asked, send } = await proxied(t, {
+    usage: { input: noted.inputTokens, output: 10, cacheRead: 0 },
+    note: () => { if (!offered) { offered = true; return 'Finish now.'; } },
+    policy: {
+      addNote: withNote, conversationOf: () => thread, outputAsked: (body) => body.max_tokens,
+      limitOutput: (body, max_tokens) => ({ ...body, max_tokens }),
+    },
+    models, price: () => 0.20001,
+    log: (text, detail) => { if (text.endsWith('input bound')) bounds.push(detail.by); },
+  });
+  assert.equal(await send(clientBody), '{}');
+  assert.equal(asked[0].noted, true);
+  thread = 'other';
+  assert.equal(JSON.parse(await send(next)).error.code, 'spend_cap_reached');
+  assert.equal(asked[1].inputTokensMax, bytes(next));
+  thread = 'main';
+  assert.equal(await send(next), '{}');
+  assert.equal(asked[2].inputTokensMax, noted.inputTokens + bytes(added));
+  assert.ok(asked[2].inputTokensMax < bytes(next));
+  assert.equal(bounds[1], 'earlier');
+});
+
 /** A proxy on a gateway (no provider count) under a Messages-like policy whose answers report `usage` (or none): what
  *  each request was held at, and a sender. */
-async function proxied(t, { usage = { input: 4, output: 10, cacheRead: 600, cacheWrite: 296 }, note } = {}) {
+async function proxied(t, { usage = { input: 4, output: 10, cacheRead: 600, cacheWrite: 296 }, note, policy: extra, models, price = () => 0.001, log = () => {} } = {}) {
   const asked = [];
   const policy = {
     id: 'messages',
@@ -95,9 +166,10 @@ async function proxied(t, { usage = { input: 4, output: 10, cacheRead: 600, cach
     usageOf: () => (typeof usage === 'function' ? usage() : usage),
     inputAfter: messagesInputAfter,
     addNote: (body, text) => ({ ...body, messages: [...body.messages, { role: 'user', content: text }] }),
+    ...extra,
   };
-  const hooks = { beforeRequest: async (r) => void asked.push(r), afterRequest: async () => {}, ...(note ? { note } : {}) };
-  const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
+  const hooks = { beforeRequest: async (r) => { asked.push(r); return models?.beforeRequest(r); }, afterRequest: models?.afterRequest ?? (async () => {}), ...(note ? { note } : {}) };
+  const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price, log, fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
   t.after(() => p.close());
   const send = async (body) => (await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) })).text();
   return { asked, send };
