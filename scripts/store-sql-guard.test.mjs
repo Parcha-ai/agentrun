@@ -61,6 +61,12 @@ const PLACED_LINES = [
 ];
 /** The lines of `source` that name a database, its driver, its file or a statement's parts, trimmed. */
 const databaseLines = (source) => source.split("\n").map((line) => line.trim()).filter((line) => !/^(?:\/\/|\/?\*)/.test(line) && /\b(?:db|file|table|put)\b|sqlite|DatabaseSync|\.(?:exec|prepare|run)\(|\b(?:ATTACH|VACUUM|PRAGMA)\b/i.test(line));
+/** The files outside the store that hold SQL a program in a computer runs, on a database it makes there: the mount
+ *  conformance cases have a Python program write and check one in the folder, as a tool of a person's does. agentrun
+ *  opens none of it: such a file takes no SQLite driver. */
+const IN_COMPUTER = [
+  "packages/computer/src/conformance/cases/mount.ts",
+];
 /** Why `source` (a file of IMAGES) is no reader of an image in memory alone; undefined when it is one. */
 function imageReaderProblem(source, file) {
   const drivers = driversIn(source, file);
@@ -194,7 +200,7 @@ test("the store holds the SQL: its SQLite adapter and its schema", () => {
 
 test("no SQL or PRAGMA outside the store, but for today's files on the list", () => {
   const outside = withSql.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file) && !PLACED.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file) && !PLACED.includes(file) && !IN_COMPUTER.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
 });
 
 test("a copier outside the store opens its databases read-only, takes node:sqlite alone, and runs only the check, the count and the copy", () => {
@@ -272,6 +278,14 @@ test("a read-only reader waits on a lock, and its open says so: node:sqlite's ti
 
 test("the guard sees a write in a read-only reader's SQL", () => {
   assert.deepEqual(sqlStringsIn(`db.all("UPDATE session SET title = ? WHERE id = ?");`).filter((text) => !/^\s*SELECT\b/i.test(text) || WRITES.test(text)).length, 1);
+});
+
+test("a file whose SQL runs in a computer takes no SQLite driver, and still holds SQL", () => {
+  for (const file of IN_COMPUTER) {
+    const source = readFileSync(join(ROOT, file), "utf8");
+    assert.ok(sqlIn(source, file), `${file} holds no SQL now: take it off IN_COMPUTER`);
+    assert.deepEqual(driversIn(source, file), [], `${file} takes a SQLite driver, so agentrun opens a database there`);
+  }
 });
 
 test("the list only shrinks: a listed file with no SQL left is taken off it", () => {

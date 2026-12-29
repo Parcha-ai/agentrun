@@ -9,6 +9,8 @@ import { readFileSync } from "node:fs";
 export const PREFLIGHT_MARK = "# agentrun-computer: archil preflight";
 /** The first line of the package's view script (mount-archil.ts VIEW): the workspace disk's shared folders at /ws. */
 export const VIEW_MARK = "# agentrun-computer: archil view";
+/** The first line of the last sync as root (mount-archil.ts FINAL_SYNC). */
+export const SYNC_MARK = "# agentrun-computer: sync";
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
 const HELPER_SHA = createHash("sha256").update(readFileSync(new URL("../box/agentrun-archil", import.meta.url))).digest("hex");
 /** What the preflight prints in a computer as the Archil image makes it. */
@@ -16,7 +18,7 @@ export const GOOD_PREFLIGHT = ["uid 0", `helper ${HELPER_SHA} -rwxr-xr-x 0 0`, "
 /** The verb of a root command: the helper's, or the preflight; undefined for any other command. */
 export function rootVerb(command) {
 	if (command?.[0] === ARCHIL_HELPER) return command[1];
-	if (command?.[0] === "/usr/bin/archil" && command[1] === "sync") return "sync";
+	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${SYNC_MARK}\n`)) return "sync";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${PREFLIGHT_MARK}\n`)) return "preflight";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${VIEW_MARK}\n`)) return "view";
 	return undefined;

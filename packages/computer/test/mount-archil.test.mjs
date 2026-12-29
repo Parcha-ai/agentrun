@@ -4,10 +4,14 @@
 // the release. The token reaches the helper's stdin alone, and no refusal, error, argv or label holds it.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import * as computer from "../dist/index.js";
+import { FINAL_SYNC } from "../dist/mount-archil.js";
 
 const {
 	ARCHIL_HELPER,
@@ -52,10 +56,10 @@ function fakeRoot(answers = {}) {
 	const calls = [];
 	return {
 		calls,
-		verbs: () => calls.map(({ argv }) => (argv[0] === ARCHIL_HELPER ? argv[1] : "preflight")),
+		verbs: () => calls.map(({ argv }) => (argv[0] === ARCHIL_HELPER ? argv[1] : argv[2] === FINAL_SYNC ? "sync" : "preflight")),
 		async run(argv, options) {
 			calls.push({ argv: [...argv], stdin: options.stdin });
-			const verb = argv[0] === ARCHIL_HELPER ? argv[1] : "preflight";
+			const verb = argv[0] === ARCHIL_HELPER ? argv[1] : argv[2] === FINAL_SYNC ? "sync" : "preflight";
 			const answer = answers[verb] ?? (verb === "preflight" ? { exitCode: 0, output: GOOD_PREFLIGHT } : { exitCode: 0, output: "" });
 			return typeof answer === "function" ? answer(argv, options) : "ok" in answer ? answer : ok(answer);
 		},
@@ -669,6 +673,40 @@ test("archilRelease: a final sync through computerd, then checkin as root; nothi
 	assert.equal(result.ok, false);
 	assert.match(result.error.message, /final sync/);
 	assert.deepEqual(failing.verbs(), ["checkin"], "checkin ran anyway");
+});
+
+test("a folder that takes no write after a sync is not saved: a call that wrote says so, and so does the release, both ways", async () => {
+	const saved = await archilSync(fakeClient({ syncs: [ok({ exitCode: 90 })] }))();
+	assert.equal(saved.ok, false);
+	assert.match(saved.error.message, /\/workspace took no write, so it is not known to be saved/);
+	const byClient = await archilRelease({ root: fakeRoot(), client: fakeClient({ syncs: [ok({ exitCode: 90 })] }), timeoutMs: 1000 });
+	assert.match(byClient.error.message, /final sync failed .*took no write/);
+	const root = fakeRoot({ sync: { exitCode: 90, output: "" } });
+	const asRoot = await archilRelease({ root, client: undefined, programsEnded: true, timeoutMs: 1000 });
+	assert.match(asRoot.error.message, /final sync failed .*took no write/);
+	assert.deepEqual(root.verbs(), ["sync", "checkin"], "the folder is let go all the same");
+});
+
+test("FINAL_SYNC: the client's sync, then the folder's own mode set again; the client's exit code, or 90 for a folder that takes no write; nothing in the folder changes", () => {
+	const dir = mkdtempSync(join(tmpdir(), "final-sync-"));
+	try {
+		const client = (name, code) => {
+			writeFileSync(join(dir, name), `#!/bin/sh\n[ "$1" = sync ] || exit 9\nexit ${code}\n`, { mode: 0o755 });
+			return join(dir, name);
+		};
+		const folder = join(dir, "folder");
+		mkdirSync(folder);
+		chmodSync(folder, 0o2750);
+		const sync = (program, at) => spawnSync("sh", ["-c", FINAL_SYNC, "sh", program, at]).status;
+		assert.equal(sync(client("good", 0), folder), 0);
+		assert.equal(statSync(folder).mode & 0o7777, 0o2750);
+		assert.deepEqual(readdirSync(folder), []);
+		assert.equal(sync(client("bad", 5), folder), 5, "the client's own failure is told as it is");
+		assert.equal(sync(client("good", 0), join(dir, "gone")), 90);
+		if (process.getuid() !== 0) assert.equal(sync(client("good", 0), "/usr"), 90, "a folder this user may not write");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("helperSha256 is the shipped helper's", () => {

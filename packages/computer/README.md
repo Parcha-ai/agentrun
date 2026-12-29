@@ -4427,7 +4427,10 @@ Core and Full follow the Kubernetes agent-sandbox conformance levels (KEP-539.2)
   `files.write` makes there is read outside, and `cat <file>` run through `exec.run` with `cwd: "/workspace"` prints
   it. For Archil, no read-back holds the token. `mount.undeclared-kind`: each kind the provider does not declare is
   refused by `check` with `field: "mount"` in words, and by `create` with `check`'s words, before any vendor call, with
-  the token in no refusal; a provider that declares every kind skips it.
+  the token in no refusal; a provider that declares every kind skips it. Two more hold an Archil computer to what a
+  tool may do in its folder: `mount.archil-folder-requests` (a tool's request to the mount itself is refused by the
+  computer, and the folder is written and saved after it as before) and `mount.archil-ordinary-work` (git, an npm
+  install and a SQLite database work there as anywhere).
 
 A case needs groups (declared by both `capabilities().groups` and hello), networks, the janitor, a user, a mount kind, or an optional
 provider method (`extend`, `stream`, declared by being there). When a Core case needs what its kind requires and the

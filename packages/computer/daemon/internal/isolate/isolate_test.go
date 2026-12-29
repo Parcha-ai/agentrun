@@ -347,9 +347,34 @@ func errnoWords(err error) string {
 	return err.Error()
 }
 
+// ioctlRequests are requests a program may make of a file: the mounted folder's own (requestType), each refused, and
+// others, each let through.
+var ioctlRequests = map[string]uintptr{
+	"mount-0":         0x40000000,
+	"mount-0-plain":   0x0,
+	"mount-0-read":    0x80000000,
+	"mount-0-both":    0xc0000000,
+	"mount-2-read":    0x80000002,
+	"mount-2-both":    0xc0000002,
+	"mount-3-plain":   0x3,
+	"mount-6-plain":   0x6,
+	"mount-6-read":    0x80000006,
+	"mount-1-sized":   0x00080001,
+	"mount-2-sized":   0x00080002,
+	"mount-2":         0x40000002,
+	"mount-sized":     0x40080003,
+	"mount-high-half": 0x7_4000_0002,
+	"ioctl-fibmap":    0x1,
+	"ioctl-figetbsz":  0x2,
+	"ioctl-tcgets":    0x5401,
+	"ioctl-fionread":  0x541b,
+	"ioctl-ficlone":   0x40049409,
+	"ioctl-fsgetattr": 0x801c581f,
+}
+
 // denySocketsChild sets no_new_privs on every thread, holds threads of its own, calls DenySockets, and prints what its
-// threads and a program it starts then see: each thread's Seccomp field, the errno a vsock socket, io_uring_setup and
-// setns meet, whether an IPv4 and a unix socket open, and the program's vsock errno.
+// threads and a program it starts then see: each thread's Seccomp field, the errno a vsock socket, io_uring_setup,
+// setns and each of ioctlRequests meet, whether an IPv4 and a unix socket open, and the program's vsock errno.
 func denySocketsChild() int {
 	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetNoNewPriv, 1, 0); errno != 0 {
 		fmt.Fprintln(os.Stderr, "no_new_privs:", errno)
@@ -383,6 +408,12 @@ func denySocketsChild() int {
 	// A descriptor of no namespace meets EBADF from the kernel; a filter that refused setns would answer EPERM first.
 	_, _, errno = syscall.Syscall(sysSetns, ^uintptr(0), 0, 0)
 	fmt.Println("setns", errnoWords(errno))
+	// Made on no file: one the filter lets through meets EBADF from the kernel, one it refuses EPERM. The size and the
+	// number are the caller's to choose, and the kernel reads the low half of the request alone.
+	for name, request := range ioctlRequests {
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, ^uintptr(0), request, 0)
+		fmt.Println(name, errnoWords(errno))
+	}
 	fmt.Println("inet", errnoWords(socketErr(syscall.AF_INET)))
 	fmt.Println("unix", errnoWords(socketErr(syscall.AF_UNIX)))
 	program, err := exec.Command(os.Args[0], vsockArg).Output()
@@ -407,6 +438,12 @@ func TestDenySocketsRefusesVsockAndIOURingOnEveryThreadAndInEveryProgram(t *test
 	// setns passes: nsenter, `ip netns exec` and rootless containers join namespaces their own user made.
 	ebadf := fmt.Sprintf("errno %d", int(syscall.EBADF))
 	want := map[string]string{"vsock": eperm, "io_uring": eperm, "setns": ebadf, "inet": "opened", "unix": "opened", "program vsock": eperm}
+	for name := range ioctlRequests {
+		want[name] = ebadf
+		if strings.HasPrefix(name, "mount-") {
+			want[name] = eperm
+		}
+	}
 	threads := 0
 	got := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {

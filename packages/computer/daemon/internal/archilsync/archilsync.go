@@ -4,8 +4,9 @@
 // The server runs as root, holds no token, and listens on a unix socket in a folder of its own (0750, root and the tool
 // user's group; the socket 0660). It takes one fixed request byte on a connection the client then half-closes, runs
 // `archil sync <mountpoint>` (every write so far durable when it returns), and answers that sync's exit code as one
-// byte. Any other input is refused: the connection is closed and nothing runs. Requests during a sync in flight wait for
-// it, then share one more. It exits when the archil mount is gone from the mount table, or when its socket is taken away
+// byte, or NotWritable where the folder takes no write after it (writable): such a sync is told as no save. Any other
+// input is refused: the connection is closed and nothing runs. Requests during a sync in flight wait for it, then share
+// one more. It exits when the archil mount is gone from the mount table, or when its socket is taken away
 // (the helper's checkin removes it first), and then removes its socket only if it is still its own.
 package archilsync
 
@@ -32,6 +33,9 @@ const SocketPath = "/run/agentrun-archil/archil.sock"
 
 // Request is the one byte that asks for a sync.
 const Request byte = 's'
+
+// NotWritable is a sync's answer when the client synced and the folder then took no write (writable).
+const NotWritable = 90
 
 // ErrNotMounted is a Listen with no archil mount at the mountpoint: nothing to sync (the helper's exit 3).
 var ErrNotMounted = errors.New("nothing is mounted at the mountpoint as an archil mount")
@@ -330,8 +334,23 @@ func answer(ctx context.Context, conn net.Conn, requests chan chan int) {
 	}
 }
 
-// RunSync is one `archil sync <mountpoint>` with a clean environment, bounded by timeout: its exit code, 124 past the
-// bound, 127 when it could not start.
+// writable is whether the mountpoint takes a write now: its own mode set again, as it is, through an open handle. That is
+// a write of the folder's own which leaves nothing in it, and it follows no name a program there could have changed.
+func writable(mountpoint string) error {
+	dir, err := os.OpenFile(mountpoint, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(dir.Fd()), &st); err != nil {
+		return err
+	}
+	return syscall.Fchmod(int(dir.Fd()), uint32(st.Mode)&0o7777)
+}
+
+// RunSync is one `archil sync <mountpoint>` with a clean environment, bounded by timeout: its exit code, NotWritable
+// when it exits 0 and the folder takes no write (writable), 124 past the bound, 127 when it could not start.
 func RunSync(archil, mountpoint string, timeout time.Duration) func(context.Context) int {
 	return func(ctx context.Context) int {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -346,7 +365,18 @@ func RunSync(archil, mountpoint string, timeout time.Duration) func(context.Cont
 		var exit *exec.ExitError
 		switch {
 		case err == nil:
-			return 0
+			// On its own, so a mount that stopped answering holds a sync no longer than its bound.
+			took := make(chan error, 1)
+			go func() { took <- writable(mountpoint) }()
+			select {
+			case err := <-took:
+				if err != nil {
+					return NotWritable
+				}
+				return 0
+			case <-ctx.Done():
+				return 124
+			}
 		case errors.As(err, &exit):
 			if code := exit.ExitCode(); code >= 0 {
 				return code

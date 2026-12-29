@@ -37,6 +37,22 @@ function appendOf(argv, computer) {
 	return { exitCode: 0, stdout: "", stderr: "" };
 }
 
+/** What mount.archil-folder-requests' tool prints: each request refused, or taken where the computer lets them by (requestsTaken). */
+function askOf(argv, computer) {
+	if (argv[0] !== "python3" || !argv[2]?.includes("fcntl.ioctl(folder")) return undefined;
+	return { exitCode: 0, stdout: argv.slice(4).map(() => (computer.requestsTaken ? "taken\n" : "EPERM\n")).join(""), stderr: "" };
+}
+
+/** What mount.archil-ordinary-work's programs print, and the one file of theirs the case reads back. */
+function workOf(argv, computer) {
+	if (argv[0] !== "sh" || !argv[2]?.includes("git gc -q")) return undefined;
+	const host = bound(computer, argv[4]);
+	if (host === undefined) return { exitCode: 1, stdout: "", stderr: `mkdir: cannot create directory '${argv[4]}'\n` };
+	mkdirSync(join(host, "repo"), { recursive: true });
+	writeFileSync(join(host, "repo", "g0.txt"), "line 0\n");
+	return { exitCode: 0, stdout: `git 100 0\nnpm 42\nsqlite ${computer.databaseBroken ? "1000 malformed" : "1000 ok"}\n`, stderr: "" };
+}
+
 /** What `cat <path>` with cwd prints in a computer with a mount, or undefined when argv is not that. */
 function catOf(argv, cwd, computer) {
 	if (argv[0] !== "cat" || argv.length !== 2) return undefined;
@@ -176,7 +192,7 @@ function fakeDaemon(hello, computer) {
 							? { exitCode: 0, stdout: Array.from({ length: computer.gpus.count }, (_, i) => `GPU ${i}: NVIDIA ${computer.gpus.type} (UUID: GPU-${i}-fake)\n`).join(""), stderr: "" }
 							: { exitCode: 127, stdout: "", stderr: "sh: nvidia-smi: not found\n" }
 						: undefined;
-				const ran = cat ?? sudo ?? smi ?? appendOf(request.params.argv, computer) ?? { exitCode: 0, stdout: output(request.params.argv, { ...computer, user: request.params.user }), stderr: "" };
+				const ran = cat ?? sudo ?? smi ?? appendOf(request.params.argv, computer) ?? askOf(request.params.argv, computer) ?? workOf(request.params.argv, computer) ?? { exitCode: 0, stdout: output(request.params.argv, { ...computer, user: request.params.user }), stderr: "" };
 				reply({ result: { exitCode: ran.exitCode, stdout: b64(ran.stdout), stderr: b64(ran.stderr), timedOut: false, truncated: false } });
 			} else if (request.method === "files.read" && request.params.path === "/proc/self/environ") {
 				// Root's once init has dropped to its programs' uid (non-dumpable), as on a real computer: unreadable.
@@ -291,6 +307,8 @@ export function fakeComputers({
 	probeRaised = [],
 	agentAnswers = [],
 	toolCannotWrite = false,
+	requestsTaken = false,
+	databaseBroken = false,
 	pathSockets = [],
 	socketSearchIncomplete = [],
 	listeners = [],
@@ -406,6 +424,8 @@ export function fakeComputers({
 					filesPage,
 					bound: folderOf(spec.mount),
 					toolCannotWrite,
+					requestsTaken,
+					databaseBroken,
 					pathSockets,
 					socketSearchIncomplete,
 					listeners,

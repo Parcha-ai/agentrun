@@ -368,6 +368,47 @@ func TestConfigOfTakesTheHelpersFixedArgumentsAlone(t *testing.T) {
 	}
 }
 
+// A client whose sync exits 0 beside a folder that takes no write: the answer is no 0. Here the folder is another user's,
+// a link, or gone.
+func TestRunSyncAnswersNoZeroForAFolderThatTakesNoWrite(t *testing.T) {
+	dir := t.TempDir()
+	archil := filepath.Join(dir, "archil")
+	if err := os.WriteFile(archil, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "folder")
+	if err := os.Mkdir(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Set apart from the umask, which may take bits from Mkdir's.
+	if err := os.Chmod(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if code := archilsync.RunSync(archil, folder, time.Second)(context.Background()); code != 0 {
+		t.Fatalf("RunSync of a folder that takes writes = %d, want 0", code)
+	}
+	info, err := os.Stat(folder)
+	if err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("the folder after it: %v, %v; want its mode as it was", info, err)
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+		t.Fatalf("the folder after it holds %v, %v; want nothing", entries, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(folder, link); err != nil {
+		t.Fatal(err)
+	}
+	refusing := []string{link, filepath.Join(dir, "gone")}
+	if os.Geteuid() != 0 {
+		refusing = append(refusing, "/usr")
+	}
+	for _, one := range refusing {
+		if code := archilsync.RunSync(archil, one, time.Second)(context.Background()); code != archilsync.NotWritable {
+			t.Errorf("RunSync of %s = %d, want %d", one, code, archilsync.NotWritable)
+		}
+	}
+}
+
 func TestRunSyncAnswersTheClientsExitCode(t *testing.T) {
 	dir := t.TempDir()
 	archil := filepath.Join(dir, "archil")

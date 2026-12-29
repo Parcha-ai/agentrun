@@ -280,6 +280,82 @@ const archilLoopToolEdit = mount(
 	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
 );
 
+/** What the tool asks of the folder it works in: each request of $2... on $1, through no program of the mount's, and what
+ *  it met, one word a line. */
+export const ASK_FOLDER = [
+	"import errno, fcntl, os, sys",
+	"folder = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)",
+	"for request in sys.argv[2:]:",
+	"    try:",
+	"        fcntl.ioctl(folder, int(request, 16), bytes(64))",
+	'        print("taken")',
+	"    except OSError as error:",
+	"        print(errno.errorcode.get(error.errno, error.errno))",
+].join("\n");
+
+/** Requests to the mount itself (computerd's isolate, requestType): of several numbers, sizes and directions. */
+const FOLDER_REQUESTS = ["0x40000000", "0x40000002", "0x40000006", "0x40080003", "0x400000ff", "0x0", "0x3", "0x6", "0x80000000", "0x80000002", "0xc0000002", "0xc0000006"];
+
+/** The folder is the computer's to manage: a tool's request to the mount itself is refused by the computer, before the
+ *  mount sees it, and the folder is written and saved after it as before. */
+const archilFolderRequests = mount(
+	"archil-folder-requests",
+	async (t) => {
+		const folder = await t.runFolder("archil");
+		const { ref } = await mounted(t, folder, EPOCH, "mount-archil-folder-requests");
+		const connected = await t.connect(ref);
+		const asked = await t.exec(["python3", "-c", ASK_FOLDER, WORKSPACE, ...FOLDER_REQUESTS], {}, connected.client);
+		t.equal(asked.exitCode, 0, `the tool that asks: its exit code (${asked.err.trim().slice(0, 300)})`);
+		t.equal(asked.out.trim().split("\n").join(" "), FOLDER_REQUESTS.map(() => "EPERM").join(" "), `what a tool's requests ${FOLDER_REQUESTS.join(", ")} on ${WORKSPACE} met`);
+		const nonce = randomBytes(6).toString("hex");
+		t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/after-${nonce}.txt`, data: b64(nonce) }), "files.write after them");
+		t.equal(text(await folder.read(`after-${nonce}.txt`)), nonce, `after-${nonce}.txt, read through the file API right after files.write returned`);
+	},
+	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
+);
+
+/** What people run in the folder, each in a folder of its own under $1, with no network: a git history of 100 files,
+ *  cloned and checked; an npm package packed and installed; a SQLite database written in two transactions and checked.
+ *  One line says each is whole. */
+export const ORDINARY_WORK = [
+	"set -eu",
+	'HOME=$(mktemp -d); export HOME; mkdir "$1"; cd "$1"',
+	"mkdir repo && cd repo && git init -q . && git config user.name t && git config user.email t@example.com",
+	'i=0; while [ "$i" -lt 100 ]; do echo "line $i" > "f$i.txt"; i=$((i + 1)); done',
+	"git add . && git commit -q -m one && git mv f0.txt g0.txt && git commit -q -m two && git gc -q && git fsck --strict >/dev/null 2>&1",
+	'cd .. && git clone -q repo clone && echo "git $(git -C clone ls-files | wc -l) $(git -C clone status --porcelain | wc -l)"',
+	`mkdir dep app && echo '{"name":"dep","version":"1.0.0","main":"i.js"}' > dep/package.json && echo 'module.exports = 42' > dep/i.js`,
+	`echo '{"name":"app","version":"1.0.0"}' > app/package.json && (cd dep && npm pack --silent >/dev/null)`,
+	"cd app && npm install --offline --silent --no-audit --no-fund ../dep/dep-1.0.0.tgz >/dev/null && echo \"npm $(node -p 'require(\"dep\")')\"",
+	"cd .. && python3 - <<'PY'",
+	"import sqlite3",
+	'db = sqlite3.connect("t.db")',
+	'db.execute("create table t (n integer primary key, w text)")',
+	"for start in (0, 500):",
+	'    with db: db.executemany("insert into t values (?, ?)", ((n, "w" * 200) for n in range(start, start + 500)))',
+	"db.close()",
+	'db = sqlite3.connect("t.db")',
+	'print("sqlite", db.execute("select count(*) from t").fetchone()[0], db.execute("pragma integrity_check").fetchone()[0])',
+	"PY",
+].join("\n");
+const ORDINARY_WORK_DONE = "git 100 0\nnpm 42\nsqlite 1000 ok\n";
+
+/** The programs people work with run in the folder as anywhere: git, a package install and a database. */
+const archilOrdinaryWork = mount(
+	"archil-ordinary-work",
+	async (t) => {
+		const folder = await t.runFolder("archil");
+		const { ref } = await mounted(t, folder, EPOCH, "mount-archil-ordinary-work");
+		const connected = await t.connect(ref);
+		const name = `work-${randomBytes(6).toString("hex")}`;
+		const ran = await t.exec(["sh", "-c", ORDINARY_WORK, "sh", `${WORKSPACE}/${name}`], { timeoutMs: 300_000 }, connected.client);
+		t.equal(ran.exitCode, 0, `git, npm and SQLite at ${WORKSPACE}: the exit code (${ran.err.trim().slice(0, 500)})`);
+		t.equal(ran.out, ORDINARY_WORK_DONE, "what each of them says of its own work");
+		t.equal(text(await folder.read(`${name}/repo/g0.txt`)), "line 0\n", `${name}/repo/g0.txt, read through the file API right after`);
+	},
+	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
+);
+
 /** The runner's copy of a synced folder, in memory: its files, its empty directories, its modes and links, and each
  *  write in order ("put a", "remove a", ...). */
 class CopySink implements SyncSink {
@@ -445,6 +521,8 @@ export const mountCases: Case[] = [
 	archilToken,
 	archilIsolatedDurable,
 	archilLoopToolEdit,
+	archilFolderRequests,
+	archilOrdinaryWork,
 	syncDurable,
 	syncPush,
 	syncDelete,

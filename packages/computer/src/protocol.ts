@@ -985,8 +985,8 @@ export interface DeadlineExtendResult {
 
 /**
  * mount.sync: asks the computer's resident Archil sync server (its socket, ARCHIL_SYNC_SOCKET) for one sync of
- * /workspace, coalesced with any in flight, and answers its exit code: 0 is every write so far durable. A computer with
- * no Archil mount has no server: not_found.
+ * /workspace, coalesced with any in flight, and answers its exit code: 0 is every write so far durable, and the folder
+ * still takes writes (90 where it does not). A computer with no Archil mount has no server: not_found.
  */
 export interface MountSyncResult {
 	exitCode: number;

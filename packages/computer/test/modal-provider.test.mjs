@@ -854,7 +854,7 @@ test("a conformance run's mount cases fit Modal's 10 tags and 512 bytes: each co
 	const results = report.results.map(({ id, status, reason }) => `${id} ${status}: ${reason}`).join("\n");
 	assert.deepEqual(
 		made.map(roleOf).sort(),
-		["mount-archil", "mount-archil-durable", "mount-archil-isolated-durable", "mount-archil-loop-tool-edit", "mount-archil-takeover-1", "mount-archil-token", "mount-sync-cap", "mount-sync-delete", "mount-sync-durable", "mount-sync-push", "the run's shared computer"],
+		["mount-archil", "mount-archil-durable", "mount-archil-folder-requests", "mount-archil-isolated-durable", "mount-archil-loop-tool-edit", "mount-archil-ordinary-work", "mount-archil-takeover-1", "mount-archil-token", "mount-sync-cap", "mount-sync-delete", "mount-sync-durable", "mount-sync-push", "the run's shared computer"],
 		`every mount case Modal takes, and the run's shared computer, reached sandboxes.create:\n${results}`,
 	);
 	for (const tags of made) {

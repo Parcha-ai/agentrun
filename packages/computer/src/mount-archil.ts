@@ -507,13 +507,33 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	}
 }
 
+/** The answer of a sync after which the folder took no write: computerd's (daemon/internal/archilsync, NotWritable) and
+ *  FINAL_SYNC's. Such a sync saved nothing that can be relied on, whatever the client said. */
+const NOT_WRITABLE = 90;
+
+/** Why a sync that answered `exitCode`, not 0, is no save, in words. */
+const syncFailed = (exitCode: number): string => (exitCode === NOT_WRITABLE ? `after the sync ${WORKSPACE} took no write, so it is not known to be saved` : `archil sync exited ${exitCode}`);
+
+/**
+ * The last sync of a computer whose programs were ended, as root: [archil client, folder]. As computerd's own does, it
+ * then sets the folder's mode again, as it is, and a folder that refuses that write is NOT_WRITABLE. A failed sync
+ * exits the client's own code.
+ */
+export const FINAL_SYNC = [
+	"# agentrun-computer: sync",
+	"set -eu",
+	"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	'"$1" sync "$2"',
+	`mode=$(stat -c %a "$2") && chmod "$mode" "$2" || exit ${NOT_WRITABLE}`,
+].join("\n");
+
 /** An Archil computer's sync, for syncingClient: computerd's mount.sync, which asks the resident serve to sync. */
 export function archilSync(client: ComputerClient): () => Promise<Result<void>> {
 	return async () => {
 		try {
 			const synced = await client.call("mount.sync", {});
 			if (!synced.ok) return fail(synced.error.code, synced.error.message);
-			if (synced.value.exitCode !== 0) return fail("refused", `archil sync exited ${synced.value.exitCode}`);
+			if (synced.value.exitCode !== 0) return fail("refused", syncFailed(synced.value.exitCode));
 			return ok(undefined);
 		} catch (error) {
 			return fail("refused", `archil sync could not be asked: ${error instanceof Error ? error.message : String(error)}`);
@@ -764,11 +784,11 @@ const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
 export async function archilRelease({ root, client, programsEnded, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	let syncWords: string | undefined;
 	const synced = programsEnded
-		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
+		? await root.run(["sh", "-c", FINAL_SYNC, "sh", ARCHIL_CLIENT, WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
 		: await client?.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
 	if (synced !== undefined) {
 		if (!synced.ok) syncWords = synced.error.message;
-		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
+		else if (synced.value.exitCode !== 0) syncWords = syncFailed(synced.value.exitCode);
 	}
 	const checkin = await root.run(helper("checkin"), { timeoutMs, ...(signal ? { signal } : {}) });
 	const checkinWords = !checkin.ok
