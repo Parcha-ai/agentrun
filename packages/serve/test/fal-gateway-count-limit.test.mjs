@@ -171,7 +171,7 @@ for (const [what, said, beside, counted] of [
 }
 
 for (const [what, body, headers] of [
-  ["an unknown queue state", { status: "RETRYING" }, {}], ["a status of null", { status: null }, {}], ["an array", [], {}],
+  ["an unknown queue state", { status: "RETRYING" }, upTo("4.5")], ["a status of null", { status: null }, upTo("4.5")], ["an array", [], upTo("4.5")],
   ["an unknown queue state beside billed units", { status: "RETRYING" }, { "x-fal-billable-units": "0.5" }],
 ]) {
   test(`limited to an amount, a 200 that is no finished result (${what}): nothing is booked until the result's own cost, once`, async () => {
