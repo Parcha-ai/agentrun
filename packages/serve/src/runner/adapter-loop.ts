@@ -5574,6 +5574,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         signal.throwIfAborted();
       } catch { projectCheckpoint = project.uncertain(); }
     }
+    const written = async (record: CliRecord) => {
+      const { race, timer } = settleRace(Promise.race([record.written(), on.closed.catch(() => undefined)]), specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+      await race;
+      clearTimeout(timer);
+    };
     // The pull request's checkout goes before the end is committed: a run that reads final never still holds its code.
     await specNow?.endCheckout?.();
     // A CLI's own session goes before the end is committed, as its checkout does: the end lets the claim go (an ending
@@ -5584,9 +5589,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await closeCliSession();
       // The last words of a turn a stop cut may still wait behind an earlier write of the record: the end goes after them.
       // Bounded as a stop's settle is, and over with the Session: past that the end is asked for without them.
-      const { race, timer } = settleRace(Promise.race([cliRecord.written(), on.closed.catch(() => undefined)]), specNow?.stopSettleMs ?? STOP_SETTLE_MS);
-      await race;
-      clearTimeout(timer);
+      await written(cliRecord);
     }
     // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
     // before the end's patch reads the cost (releaseHost's `end` left it owed).
@@ -5678,6 +5681,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // `exec`) ends after the rows of its calls (their withdrawals above it in this commit); its own end on its way is
     // written first. Marked `withRun`: a park or a stop failed nothing, so its row reads interrupted, never failed.
     while (ownWrites.size > 0) await Promise.allSettled([...ownWrites]);
+    // So is a sub-agent's word on its way: one that has just said it rests is not among those still working.
+    await written(ends);
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
