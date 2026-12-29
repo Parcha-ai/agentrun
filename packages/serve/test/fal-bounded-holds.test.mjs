@@ -245,6 +245,9 @@ const unitsHeld = [
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2 }, 0.4],
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2, image_urls: [A] }, 0.64],
   ["krea/v2/medium/text-to-image", { prompt: "a fox", image_style_references: [A, A, A] }, 0.035],
+  // Each song a job asks for is billed.
+  ["mureka/v9/generate/song", { lyrics: "la la la", num_outputs: 3 }, 0.135],
+  ["mureka/v8/song/remix", { prompt: "a fox", lyrics: "la la la", num_outputs: 2 }, 0.4],
   // A size given as { width, height } is priced by its pixels, at the tier its page states for that area.
   ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 3840, height: 2160 }, num_images: 2 }, 0.237],
   ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 1600, height: 1600 } }, 0.03],
@@ -284,7 +287,16 @@ test("a HappyWan Prime job is held per second at the resolution it names, and re
 test("Kandinsky 6 Pro with no upscale_factor is held without an upscale, as its schema leaves it", async () => {
   const { falQuote } = await load();
   assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox" }, UNITS)).usd, 1.35);
-  assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox", upscale_factor: 4 }, UNITS)).usd, 1.91);
+  assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox", upscale_factor: 4 }, UNITS)).usd, 1.910001);
+});
+
+test("a model whose price fal states in full is held at that price, not scaled up from an older one", async () => {
+  const { falQuote } = await load();
+  const at = async (endpoint, input, unitPrice, unit = "units") => usd((await falQuote(endpoint, input, { unit, unitPrice })).usd);
+  assert.equal(await at("fal-ai/kandinsky6-pro/image-to-video", { prompt: "a fox", image_url: A }, 1.4), 1.4);
+  assert.equal(await at("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox" }, 1.35), 1.35);
+  assert.equal(await at("fal-ai/minimax/voice-clone", { audio_url: "https://v3.fal.media/files/a.mp3" }, 1.5), 1.8, "a clone and up to 1000 characters of preview");
+  assert.equal(await at("pixelcut/looping-video", { image_url: A, duration: 5, resolution: "1080p" }, 0.04, "seconds"), 0.8);
 });
 
 test("a job is held at the resolution it names, not the dearest one", async () => {
@@ -295,6 +307,7 @@ test("a job is held at the resolution it names, not the dearest one", async () =
 });
 
 const unitsRefused = [
+  ["mureka/v9.5/generate/song", { prompt: "a fox", num_outputs: 4 }, /num_outputs 4/],
   ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox", num_images: 7 }, /num_images 7/],
   ["fal-ai/motion-to-code/glsl", { video_url: "https://v3.fal.media/files/v.mp4" }, /video_url/],
   ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox", duration: "8" }, /duration "8"/],

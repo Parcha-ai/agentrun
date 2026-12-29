@@ -84,7 +84,7 @@ test("a job that names no length is held at the longest its schema allows, never
   // A Kling v3 job with no duration and no shots: 15 s.
   const kling = await worstQuote(KLING_V3, { prompt: "a fox", generate_audio: false }, { unit: "seconds", unitPrice: 0.14 });
   assert.equal(kling.units, 15);
-  assert.ok(near(kling.usd, 2.1), `audio off, at get_pricing's $0.14 (its floor): ${JSON.stringify(kling)}`);
+  assert.ok(near(kling.usd, 1.68), `audio off, at the page's $0.112: ${JSON.stringify(kling)}`);
   // Veo 3.1 at 4k with audio: its "8s", at the model page's $0.60.
   const veo = await worstQuote("fal-ai/veo3.1", { prompt: "a fox", resolution: "4k" }, { unit: "seconds", unitPrice: 0.4 });
   assert.equal(veo.units, 8, JSON.stringify(veo));

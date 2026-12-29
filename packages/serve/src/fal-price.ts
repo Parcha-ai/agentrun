@@ -596,8 +596,8 @@ type Tier = { rate: number; words: string } | { why: string };
  *    ($0.50 and $0.75; $0.25 and $0.40) that both the price block and get_pricing contradict.
  *  - Kling v3 pro (image-to-video and text-to-video): $0.112 a second with audio off, $0.168 with audio on (the
  *    default), $0.196 with voice control (an element with a voice_id, its OpenAPI). Kling v3 standard: $0.084, $0.126
- *    and $0.154. get_pricing states $0.14 for all four, a rate the page names for none of them, so each is held at the
- *    higher of the page's rate and $0.14. Kling v3 4k image-to-video: $0.42 with audio on or off; the page names no rate
+ *    and $0.154. get_pricing states $0.14 for all four, a rate the page names for none of them. fal's bills
+ *    for audio off are at the page's rate; with audio each is held at the higher of the page's rate and $0.14. Kling v3 4k image-to-video: $0.42 with audio on or off; the page names no rate
  *    for voice control, which it takes.
  *  - sync-lipsync v2: $3 a minute for lipsync-2 (the default, get_pricing's), $5 for lipsync-2-pro: ratio 5/3.
  *  - Nano Banana Pro (and its edit), also served as Gemini 3 Pro Image Preview (and its edit): $0.15 an image at 1K
@@ -643,8 +643,9 @@ const veo = (base: number, rates: Readonly<Record<string, { off: number; on: num
 });
 const VEO31 = veo(0.4, { "720p": audio(0.2, 0.4), "1080p": audio(0.2, 0.4), "4k": audio(0.4, 0.6) });
 const VEO31_FAST = veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15), "4k": audio(0.3, 0.35) });
-/** Kling v3's rate: audio off, on (the default) or with voice control (any element naming a voice_id), each held at no
- *  less than `floor` (get_pricing's rate where the page disagrees with it). `voice` is undefined where the page names
+/** Kling v3's rate: audio off, on (the default) or with voice control (any element naming a voice_id). With audio it is
+ *  held at no less than `floor` (get_pricing's rate where the page disagrees with it); without, fal bills the page's rate,
+ *  read from its bills. `voice` is undefined where the page names
  *  no rate for voice control. */
 const kling = (base: number, page: { off: number; on: number; voice?: number }, floor = 0): Tiers => ({
   base,
@@ -661,7 +662,7 @@ const kling = (base: number, page: { off: number; on: number; voice?: number }, 
     if (voiced && page.voice === undefined) return { why: "voice control sets (an element's voice_id), and fal's model page names no rate for voice control" };
     if (voiced && !sound.value) return { why: "its generate_audio and voice control set, and fal's model page names no rate for voice control with generate_audio false" };
     if (voiced) return { rate: held(page.voice!), words: `${sound.words}, with voice control (an element's voice_id)` };
-    return { rate: held(sound.value ? page.on : page.off), words: sound.words };
+    return { rate: sound.value ? held(page.on) : page.off, words: sound.words };
   },
 });
 const IDEOGRAM_V3 = byOne("images", "rendering_speed", 0.03, new Map([["TURBO", 0.03], ["BALANCED", 0.06], ["QUALITY", 0.09]]), "BALANCED");
