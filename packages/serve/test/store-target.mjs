@@ -351,6 +351,13 @@ export async function raw(place, { readOnly = false, timeout = 5_000 } = {}) {
   };
 }
 
+/** The store's claim on run `id` taken from its runner, as a lost one's. */
+export async function loseClaim(data, id) {
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+}
+
 /** A test server's runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
 export const releasedRunners = async ({ data }) => {
   const db = await raw(join(data, "store.sqlite"));

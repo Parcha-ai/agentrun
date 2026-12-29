@@ -17,7 +17,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw, releasedRunners } from "./store-target.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
@@ -535,13 +535,6 @@ for (const [where, more] of MODES) {
 
 // An agent whose output schema no answer here meets: a turn read again after a pause is never asked for more either.
 const SCHEMA = { type: "object", required: ["done"], properties: { done: { type: "boolean" } } };
-/** The store's claim on run `id` taken from its runner, as a lost one's. */
-async function loseClaim(data, id) {
-  const db = await raw(join(data, "store.sqlite"));
-  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
-  await db.close();
-}
-
 // `asked`: the run started with that turn as its input; else blank, its turns the terminal's.
 for (const [later, asked] of [[false, false], [true, false], [false, true]]) {
   test(`a pi run's ${asked ? "input's" : later ? "later" : "first"} turn an Esc stopped before the pause never comes back: not on a terminal's wake, a lost runner's or the next message`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -1162,11 +1155,11 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
   assert.equal(allLive.includes("HELD_TAIL_NEVER_SENT"), false, "held tail never flushed as live piece on abort");
 });
 
-for (const stopped of [false, true]) test(`a pi run paused idle after ${stopped ? "an Esc: its own wake waits for the person's next turn, and comes once after it" : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a pi run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const file = join(mkdtempSync(join(tmpdir(), "pi-wakes-")), "requests");
   t.after(() => rmSync(join(file, ".."), { recursive: true, force: true }));
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file }, ["AGENTRUN_RUN_GOES_ON"]);
-  const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(lost ? { attachIdleMs: IDLE } : PAUSE_BOUNDS) } });
   await releasedRunners(served);
   const id = await blankRun(served.api, served.store, "goer");
   const tui = await attachPi(t, served.url, served.token, id);
@@ -1177,7 +1170,26 @@ for (const stopped of [false, true]) test(`a pi run paused idle after ${stopped 
     await until(() => transcript(tui).includes("user: Slowly, please."), "the slow turn", 60_000);
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     tui.send({ event: { type: "abort" }, ack: "a3" });
+    await until(() => tui.got.some((frame) => frame.ack === "a3"), "the Esc taken", 30_000);
+    if (lost) {
+      await until(async () => (await read(served.api, id)).state === "idle", "the turn over", 30_000);
+      await loseClaim(served.data, id);
+    }
   }
   await paused(served.api, id);
-  await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped });
+  const comes = async () => void (await attachPi(t, served.url, served.token, id, WAKE));
+  const comesAndStopsATurn = async () => {
+    const again = await attachPi(t, served.url, served.token, id, WAKE);
+    const before = notedRequests(file).length;
+    again.send({ event: { type: "prompt", message: "Slowly, please." }, ack: "b1" });
+    await until(() => notedRequests(file).length > before, "the turn's request", 60_000);
+    again.send({ event: { type: "abort" }, ack: "b2" });
+    await until(() => again.got.some((frame) => frame.ack === "b2"), "the Esc taken", 30_000);
+    return 1;
+  };
+  const comesAndIsLost = async () => {
+    await comes();
+    await loseClaim(served.data, id);
+  };
+  await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped, back: stopped ? [comes, comesAndStopsATurn, comesAndIsLost] : [comes] });
 });

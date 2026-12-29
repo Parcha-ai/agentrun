@@ -12,7 +12,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { releasedRunners } from "./store-target.mjs";
+import { loseClaim, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
@@ -1411,17 +1411,23 @@ for (const late of [false, true]) {
   });
 }
 
-for (const stopped of [false, true]) test(`a claude-agent run paused idle after ${stopped ? "an Esc: its own wake waits for the person's next turn, and comes once after it" : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
   const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "set a wake");
   await until(() => results(tui) >= 1, "the turn that sets it", 60_000);
   if (stopped) {
+    // Between turns: a message steered into the turn that ends is sent again after an Esc.
+    await until(async () => (await run.api("GET", `/runs/${run.id}`)).body.state === "idle", "between turns", 30_000);
     run.send(tui, "hang here");
     await until(() => run.askedWith("hang here") === 1, "the turn's model request", 60_000);
     tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+    if (lost) {
+      await until(() => results(tui) >= 2, "the turn over", 30_000);
+      await loseClaim(run.data, run.id);
+    }
   }
   await run.paused();
-  await wakeAtPause(run, { run: run.id, agentId: "claude", asked: () => run.fake.messages().length, paused: run.paused, opens: !stopped });
+  await wakeAtPause(run, { run: run.id, agentId: "claude", asked: () => run.fake.messages().length, paused: run.paused, opens: !stopped, back: [async () => void (await attachClaude(t, run.url, run.token, run.id, WAKE))] });
 });

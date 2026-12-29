@@ -1947,7 +1947,7 @@ class SqliteStore implements Store, LeaseStore {
         (await db.all<FiringRecord & { free: number | boolean; parked: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
-               AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}) AND NOT (w.state = 'parked' AND w.summary = '${IDLE_PAUSED_WORDS}' AND ${pauseOpens(d, "w.id")}))
+               AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}) AND NOT (CASE WHEN w.state = 'parked' AND w.summary = '${IDLE_PAUSED_WORDS}' THEN ${pauseOpens(d, "w.id")} ELSE false END))
                  ELSE ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})

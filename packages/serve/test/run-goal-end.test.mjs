@@ -320,10 +320,19 @@ async function pausedIdle(t, takesWakes) {
   return { store, pause, sends };
 }
 
+/** Whether the firing of the wake `own`, waiting for the run's turn to be over, is free to go. */
+const freed = async (store) => {
+  await store.triggers.settle("own", "k-own", { waitsOn: `turn:${RUN}`, reason: WAKE_BEHIND_TURN });
+  return (await store.triggers.waiting(T0 + 6_000)).find(({ key }) => key === "k-own").free;
+};
+
 test("a run paused idle that its own wakes may open takes one as its next turn, and the next waits behind that one", async (t) => {
   const { store, pause, sends } = await pausedIdle(t, true);
   assert.equal(await sends("plain", { kind: "message_run", run_id: RUN, input: { content: "Hello." } }), false, "no wake of its own");
-  assert.equal(await sends(), true);
+  await store.triggers.create({ id: "own", agentId: (await store.runs.get(RUN)).agentId, name: "own", enabled: true, source: { kind: "schedule", at: new Date(T0 + 5_000).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: T0 + 5_000, catchupWindowS: 3_600 });
+  await store.triggers.record("own", [{ key: "k-own", by: "schedule", nominalAt: T0 + 5_000, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
+  assert.equal(await freed(store), true);
+  assert.equal(await sends("first"), true);
   assert.deepEqual(await store.runs.claimable(), [RUN]);
   assert.equal(await sends("second"), false);
   const claim = await store.claim(RUN, "runner-b", LEASE);
@@ -333,7 +342,9 @@ test("a run paused idle that its own wakes may open takes one as its next turn, 
 });
 
 for (const mark of [undefined, false, "yes"]) test(`a run paused idle whose pause says ${JSON.stringify(mark) ?? "nothing"} of its wakes takes none`, async (t) => {
-  assert.equal(await (await pausedIdle(t, mark)).sends(), false);
+  const { store, sends } = await pausedIdle(t, mark);
+  assert.equal(await sends(), false);
+  assert.equal(await freed(store), false, "it is not asked for again until the run moves");
 });
 
 for (const kind of ["stop", "cancel", "steer"]) test(`a run paused idle with a ${kind} waiting takes no wake of its own`, async (t) => {

@@ -155,7 +155,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, pauseTakesWakes, wokenInVain } from "../going-on.js";
+import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { goalTarget } from "../run-wakes.js";
 import { goalRowId } from "../store/goal-row.js";
 import type { GoalWake, ServerWake } from "../store/store.js";
@@ -2063,8 +2063,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The turn under way, and the one a client stopped (Esc). */
   let turnNow: unknown;
   let pressedIn: unknown;
-  /** The turn that completed last, where this claim ran it from its start. */
+  /** The turn that completed last, but for one the claim took up. */
   let endedWell: unknown;
+  /** How many entries the root held as this pass opened it: with no turn's start after them, a turn that reads completed is an
+   *  old one read back (idleTurnOf), and what was pressed in it is not known here. */
+  let rootAtOpen = 0;
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
   /** A client's own stop of the turn under way: its end sets no wake (goOn), however late it comes. Known here at once,
    *  whatever the store does, and on the record for a claim after a lost runner, before any later message, since the
@@ -3834,8 +3837,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's notes and show-up,
         // a takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
-        const foundEntries = restarts === 0 ? (await entriesOf(gate.journal, root.id, context)).filter(({ id }) => !notesPlaced.has(id)) : [];
-        falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
+        const atOpen = await entriesOf(gate.journal, root.id, context);
+        rootAtOpen = atOpen.length;
+        const foundEntries = restarts === 0 ? atOpen.filter(({ id }) => !notesPlaced.has(id)) : [];
+        falDelivery.restore(restarts === 0 ? foundEntries : atOpen, KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
@@ -5482,7 +5487,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The run's own wakes may open the pause after a turn that completed and that no client stopped, a stop that came late
     // too. One with no turn since the pause before is as that one was.
     const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && everWoke(entries)) || pauseTakesWakes(entries));
+    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && entries.slice(rootAtOpen).some(startsTurn) && everWoke(entries)) || pauseTakesWakes(entries));
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now(), ...(takesWakes ? { takesWakes } : {}) } }), context);

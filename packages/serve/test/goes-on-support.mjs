@@ -132,12 +132,19 @@ export async function dueWake({ store }, agentId, run, id = `due-${run}`) {
 
 /** The run's wake at a run paused idle under its open terminal. `asked` counts the model's requests, `paused` waits for the
  *  next pause. One that may open it (`opens`) is one turn, and the run's own read says so before and after. Another leaves
- *  the run as it is and waits: it comes once, after the turn of the person's next message. */
-export async function wakeAtPause({ api, store }, { run, agentId, asked, paused, opens }) {
+ *  the run as it is and waits: it comes once, after the turn of the person's next message. `back`: what a terminal does that
+ *  wakes the run and goes, once or more, the turns it had stopped its answer; each leaves the run as it was. */
+export async function wakeAtPause({ api, store }, { run, agentId, asked, paused, opens, back = [] }) {
   const says = async () => (await api("GET", `/runs/${run}`)).body.takes_wakes;
   const again = async (from) => { await until(async () => (await store.runs.get(run)).epoch > from, 90_000, "claimed again"); await paused(); };
   await hasWoken({ store }, run);
   assert.equal(await says(), opens ? true : undefined);
+  for (const [n, comes] of back.entries()) {
+    const from = [(await store.runs.get(run)).epoch, asked()];
+    const turns = (await comes()) ?? 0;
+    await again(from[0]);
+    assert.deepEqual([asked(), await says()], [from[1] + turns, opens ? true : undefined], `terminal ${n + 1} changed nothing`);
+  }
   const listed = (await api("GET", "/runs")).body.runs.find((one) => one.run_id === run);
   assert.deepEqual([listed.idle_paused, "takes_wakes" in listed], [true, false], "a list leaves it out");
   let before = asked(), { epoch } = await store.runs.get(run);
@@ -156,4 +163,9 @@ export async function wakeAtPause({ api, store }, { run, agentId, asked, paused,
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   await paused();
   assert.deepEqual([asked(), await says()], [before + 1, true], "one turn, and the pause after it takes the next");
+  if (!opens) return;
+  ({ epoch } = await store.runs.get(run));
+  await dueWake({ store }, agentId, run, `next-${run}`);
+  await again(epoch);
+  assert.deepEqual([asked(), await says()], [before + 2, true], "the next one: one turn more");
 }

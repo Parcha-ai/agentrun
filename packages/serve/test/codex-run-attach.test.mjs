@@ -11,7 +11,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { raw, releasedRunners } from "./store-target.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
 import { dueWake, goingOn, hasWoken, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -2363,7 +2363,7 @@ const goes = async (t, server, extra = {}) => {
   await hasWoken(server, said.id);
   return said;
 };
-const atPause = (server, id, opens) => wakeAtPause(server, { run: id, agentId: "goer", asked: server.asked, paused: () => pausedSoon(server, id), opens });
+const atPause = (server, id, opens, back) => wakeAtPause(server, { back, run: id, agentId: "goer", asked: server.asked, paused: () => pausedSoon(server, id), opens });
 
 test("a codex run's own wake opens its idle pause on the key the run holds, also on a server started again, and after a terminal that came and went with no turn", { timeout: 300_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
@@ -2386,6 +2386,11 @@ test("a codex run's own wake opens its idle pause on the key the run holds, also
 
 for (const [what, stop] of [
   ["the turn was stopped from the terminal", async (tui, turn) => tui.ask("turn/interrupt", { threadId: "any", turnId: await turn("hold this") })],
+  ["the turn was stopped from the terminal and its runner was lost", async (tui, turn, server, id) => {
+    await tui.ask("turn/interrupt", { threadId: "any", turnId: await turn("hold this") });
+    await until(async () => (await read(server.api, id)).state === "idle", "the turn over", 30_000);
+    await loseClaim(server.data, id);
+  }],
   ["the stop came once the turn was over", async (tui, turn) => { const turnId = await turn("one more"); await answered(tui); await tui.ask("turn/interrupt", { threadId: "any", turnId }); }],
 ]) {
   test(`a codex run paused idle after ${what}: its own wake waits for the person's next turn, and comes once after it`, { timeout: 300_000 }, async (t) => {
@@ -2397,9 +2402,18 @@ for (const [what, stop] of [
       const { result } = await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-stopped", input: [{ type: "text", text: words }] });
       await until(() => server.asked() > before, "the turn's model request", 60_000);
       return result.turn.id;
-    });
+    }, server, id);
     await pausedSoon(server, id);
-    await atPause(server, id, false);
+    await atPause(server, id, false, [
+      async () => assert.ok(await dial(t, server, id, { "agentrun-wake": "1" }), "a terminal that asks"),
+      async () => {
+        const [again, asked] = [await dial(t, server, id, { "agentrun-wake": "1" }), server.asked()];
+        const { result } = await again.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-again", input: [{ type: "text", text: "hold this" }] });
+        await until(() => server.asked() > asked, "the turn's model request", 60_000);
+        await again.ask("turn/interrupt", { threadId: "any", turnId: result.turn.id });
+        return 1;
+      },
+    ]);
   });
 }
 

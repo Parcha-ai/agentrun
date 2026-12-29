@@ -143,7 +143,7 @@ const answerOf = (entry: Row): GoingOnData | undefined => {
   return data && (GOING_ON_ANSWERS as readonly unknown[]).includes(data.answer) && Number.isFinite(data.at) ? data : undefined;
 };
 /** A user-role message, whoever wrote it: what a turn starts on. */
-const startsTurn = (entry: Row): boolean =>
+export const startsTurn = (entry: Row): boolean =>
   entry.kind === "pi.user" || entry.kind === KINDS.input || (entry.kind === KINDS.message && ["person", "steer"].includes(String((entry.data as { role?: unknown } | undefined)?.role)));
 
 /** The reader's answers since the person's newest word, oldest first. */
