@@ -728,14 +728,22 @@ for (const [name, more, clientMore, state] of [
 
 test("a person who has the run's desktop keeps an idle run open, and it ends one idle bound after they gave it back", { timeout: 30_000 }, async (t) => {
   let holder = "person";
+  let uses = 0;
   const front = idleFront({ endsIdle: true });
-  const run = await leftOutHold(t, { send: false, more: { computer: desktopOf(() => holder) }, clientMore: front });
+  const run = await leftOutHold(t, { send: false, more: { computer: desktopOf(() => holder) }, clientMore: { ...front, used: () => ((uses += 1), front.used()) } });
+  // Each look counts as a use while they have it, the bound over or not, so the bound counts from their last one.
+  uses = 0;
+  await run.after(1_000);
+  assert.ok(uses > 0, "the idle bound starts again while they have it");
   front.lapse();
   await run.after(1_000);
   assert.equal(run.over(), false);
   assert.equal(front.idle(), false, "the idle bound starts again");
   holder = "agent";
   await run.after(500);
+  const given = uses;
+  await run.after(1_000);
+  assert.equal(uses, given, "and no more once they gave it back");
   assert.equal(run.over(), false);
   front.lapse();
   assert.equal((await run.ended).state, "ended");

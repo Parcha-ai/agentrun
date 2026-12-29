@@ -1647,6 +1647,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
       for (;;) {
         ended = await holdWhile(() => {
+          // A person at the run's desktop or phone is using it: the idle bound counts from when they gave it back.
+          if (attached.endsIdle && !mayLeave()) attached.used();
           const go = attached.held() && waiting() && !leftToClaim();
           if (go && markHold) {
             markHold();
