@@ -418,10 +418,12 @@ test("with folder search on, what goes into a run's computer is on its row befor
   await claim.enters(["fake-value-2"]);
   assert.deepEqual(await held(), ["fake-value-1", "fake-value-2", token].sort());
   for (const one of [claim, await made()]) assert.deepEqual([...new Set(await one.entered())].sort(), await held(), "a copy of the folder is searched for these");
-  await (await claim.links.linksOf())([Buffer.from(`x/${token}`)]);
+  await (await claim.links.mounting())("box-1");
+  await (await claim.links.linksOf("box-1"))([Buffer.from(`x/${token}`)]);
   assert.deepEqual((await values.read(at)).read, { links: 1, found: true });
   await claim.links.mounting();
   assert.equal((await values.read(at)).read, undefined, "one more computer mounts the folder");
+  assert.equal(await claim.links.linksOf("box-1"), undefined);
 
   assert.ok(await values.through(at, (await values.read(at)).mac));
   // A kept computer attached again: this claim mints none, and what it hands in is written all the same.

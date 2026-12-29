@@ -674,9 +674,9 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
   };
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
   const values = deps.sealKey && folderSearch(deps.env) ? folderValues(settings, deps.sealKey, () => store.sealedKeys.clock()) : undefined;
-  const linksOf = async (run: RunRow, { disk, epoch }: Kept) => {
+  const linksOf = async (run: RunRow, { disk, id }: Kept) => {
     if (!values || !disk) return undefined;
-    return values.linksOf({ runId: run.id, agentId: run.agentId, disk }, epoch);
+    return values.linksOf({ runId: run.id, agentId: run.agentId, disk }, id);
   };
   const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, ...(values ? { linksOf } : {}), deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;

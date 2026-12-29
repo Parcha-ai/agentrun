@@ -19,6 +19,7 @@
 // writes the run's folder; they go at the claim's release, or at claimGone. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
+import { randomUUID } from "node:crypto";
 import { folderSearch } from "../env-switch.js";
 import { folderValues, markMounted } from "./folder-values.js";
 import type { FolderLinks } from "./links-read.js";
@@ -251,18 +252,18 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   /** What went into the run's computer or will, kept for its folder's search; none written before the folder is mounted. */
   const entered = new Set<string>();
   const record = options.sharedFolder || options.mount === undefined || !folderSearch(env ?? {}) ? undefined
-    : { at: { runId: options.mount.runId, agentId: run.agentId, disk: chosen.diskId }, epoch: options.mount.epoch, values: folderValues(run.store.settings, sealKey!, () => options.keys.clock()) };
+    : { at: { runId: options.mount.runId, agentId: run.agentId, disk: chosen.diskId }, values: folderValues(run.store.settings, sealKey!, () => options.keys.clock()) };
   // A turn after a folder's search writes files too, with or without a computer: they are searched at its end.
-  if (record && (await record.values.read(record.at)).state !== "none") await record.values.add(record.at, [], record.epoch);
+  if (record && (await record.values.read(record.at)).state !== "none") await record.values.add(record.at, []);
   /** From the first try to mount on, one that failed too: what enters is written before it is handed in. */
   let mounts = false;
   let marked = false;
-  const written = async (): Promise<void> => {
+  const written = async (mount?: string): Promise<void> => {
     if (!record) return;
     mounts = true;
     if (!marked) await markMounted(disk, record.at);
     marked = true;
-    await record.values.add(record.at, [...entered], record.epoch);
+    await record.values.add(record.at, [...entered], mount);
   };
   const enters = async (values: readonly string[]): Promise<void> => {
     for (const value of values) entered.add(value);
@@ -436,7 +437,14 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
         return [...entered, ...(now.state === "holding" ? now.values : [])];
       },
     } : {}),
-    ...(record ? { links: { mounting: written, linksOf: () => record.values.linksOf(record.at, record.epoch) } } : {}),
+    ...(record ? { links: {
+      mounting: async () => {
+        const name = randomUUID();
+        await written(name);
+        return (computer: string) => record.values.mounted(record.at, name, computer);
+      },
+      linksOf: (computer: string) => record.values.linksOf(record.at, computer),
+    } } : {}),
     revoke,
     inherit: async () => {
       inherited = true;

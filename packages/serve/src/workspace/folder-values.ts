@@ -39,8 +39,8 @@ type Row = {
   readonly busy?: number;
   /** The searches begun after this end: each keeps the next off for twice as long. */
   readonly tries?: number;
-  /** The epoch of the claim that added last. */
-  readonly epoch?: number;
+  /** `holding`: the last mount of the folder, by a name of its own, and the computer it was for once that one is made. */
+  readonly by?: { readonly mount: string; readonly computer?: string };
   /** `holding`: the links the last computer of the folder had as it let go, their texts searched (linksOf). */
   readonly read?: { readonly links: number; readonly found: boolean };
   /** `through`: how many links, whose targets are not checked. A folder with one is not to be opened to another run. */
@@ -111,30 +111,40 @@ export function folderValues(settings: Rows, sealKey: Buffer, now: () => Promise
     read: async (at: SearchedFolder): Promise<FolderValues> => opened(at, await settings.get(keyOf(at.runId))),
 
     /** `values` held for `at` beside the ones held already, and its last day taken back: resolves once they are written.
-     *  A run's first add makes the row, one with no value included. `epoch`: its claim's, whose computer's links are read. */
-    add: async (at: SearchedFolder, values: readonly string[], epoch?: number): Promise<void> => {
+     *  A run's first add makes the row, one with no value included. `mount` names one more mount of the folder, about to
+     *  be made: no computer counts as its last until `mounted` says which. */
+    add: async (at: SearchedFolder, values: readonly string[], mount?: string): Promise<void> => {
       await move(at, (was) => {
         const held = opened(at, was);
         const lost = held.state === "lost" || held.state === "unreadable" || (held.state === "holding" && held.lost);
         const all = [...new Set([...(held.state === "holding" ? held.values : []), ...values.filter(Boolean)])];
         const row = rowOf(was);
         const earlier = row?.found ? row.mac : row?.earlier;
+        const by = mount === undefined ? row?.by : { mount };
         const sealed = Buffer.from(sealColumn(sealKey, placeOf(at, "values"), JSON.stringify(all))).toString("base64");
-        return { v: 1, state: "holding", mac: macOf(sealKey, all), sealed, ...(lost ? { lost: true as const } : {}), ...(earlier ? { earlier } : {}), ...(epoch === undefined ? {} : { epoch }) };
+        return { v: 1, state: "holding", mac: macOf(sealKey, all), sealed, ...(lost ? { lost: true as const } : {}), ...(earlier ? { earlier } : {}), ...(by ? { by } : {}) };
       });
     },
 
-    /** What is told the texts of the folder's links, all of them, as a computer of claim `epoch` lets it go, or undefined
-     *  for not all read: they are searched for what is held, and kept with the row as it reads now. An add since, which
-     *  every mount makes, may be a later computer's, so it keeps them out. Undefined where that claim's add is not the last. */
-    linksOf: async (at: SearchedFolder, epoch: number): Promise<LinksRead | undefined> => {
+    /** The mount named `mount` was for `computer`; nothing where another mount was begun since. */
+    mounted: async (at: SearchedFolder, mount: string, computer: string): Promise<void> => {
+      await move(at, (was) => {
+        const row = rowOf(was);
+        return row?.state === "holding" && row.by?.mount === mount ? { ...row, by: { mount, computer } } : undefined;
+      });
+    },
+
+    /** What is told the texts of the folder's links, all of them, as `computer` lets it go, or undefined for not all
+     *  read: they are searched for what is held, and kept with the row as it reads now. A mount or a value since keeps
+     *  them out. Undefined where that computer is not known to be the last that mounted the folder. */
+    linksOf: async (at: SearchedFolder, computer: string): Promise<LinksRead | undefined> => {
       const now = await settings.get(keyOf(at.runId));
       const held = opened(at, now);
       const from = rowOf(now);
-      if (held.state !== "holding" || from?.epoch !== epoch) return undefined;
+      if (held.state !== "holding" || from?.by?.computer !== computer) return undefined;
       const same = (was: unknown): Row | undefined => {
         const row = rowOf(was);
-        // Each seal has its own IV: another add's differs, one of no new value too.
+        // Each seal has its own IV: another add's differs, a mount's and one of no new value too.
         return row?.state === "holding" && row.sealed === from.sealed ? row : undefined;
       };
       return async (texts) => {

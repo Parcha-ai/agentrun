@@ -44,7 +44,8 @@ async function ended(t, files = { "notes.md": "clean", "bad.md": `see ${CANARY}`
   const claim = await db.claim("run-1", "runner-a");
   const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
   const values = folderValues(db.settings, sealKey, sealedKeys.clock);
-  await values.add(at, [CANARY], claim.epoch);
+  await values.add(at, [CANARY], "m-1");
+  await values.mounted(at, "m-1", "box-1");
   await intervals.opened({ provider: "e2b", providerId: "box-1", runId: "run-1", kind: "sandbox", startedAt: 1 });
   const control = archilControlFetch({ existing: [{ identifier: "u-1", type: "token", nickname: `agentrun:run-1:${claim.epoch}`, token: "fake-token", disk: DISK }, { identifier: "u-2", type: "token", nickname: "agentrun:run-2:1", token: "fake-token-2", disk: DISK }] });
   const log = [];
@@ -215,19 +216,27 @@ test("a link alone doesn't keep the values: it is counted, and never handed on",
 
 /** The run's computer let its folder go: `texts` of its links read, or not. */
 const letGo = async (run, texts) => {
-  const provider = vendorOf(run, run.claim.epoch, () => texts);
+  const provider = vendorOf(run, () => texts);
   await provider.attach({ id: "box-1" });
   await provider.release({ id: "box-1" }, "delete");
 };
-/** What a claim at `epoch` makes its computers with, each of whose deletes reads the links `texts` answers. */
-const vendorOf = (run, epoch, texts) => {
-  let n = 0;
+/** What a claim keeps of the run's links (archil-claim.ts). */
+const linksIn = ({ values, at }) => ({
+  mounting: async () => {
+    const mount = `m-${Math.random()}`;
+    await values.add(at, [], mount);
+    return (computer) => values.mounted(at, mount, computer);
+  },
+  linksOf: (computer) => values.linksOf(at, computer),
+});
+/** One provider object of a claim, each of whose deletes reads the links `texts` answers. */
+const vendorOf = (run, texts) => {
   const provider = {
-    create: async () => ({ ok: true, value: { id: `box-${epoch}-${++n}` } }),
+    create: async () => ({ ok: true, value: { id: `box-${Math.random()}` } }),
     attach: async ({ id }) => ({ ok: true, value: { id } }),
     release: async (_ref, _how, context) => (context?.links?.(texts()?.map((text) => Buffer.from(text))), { ok: true }),
   };
-  return linksReadBy(provider, { mounting: () => run.values.add(run.at, [], epoch), linksOf: () => run.values.linksOf(run.at, epoch) });
+  return linksReadBy(provider, linksIn(run));
 };
 
 test("a key only in a link's text, copied into a file by a later turn, is not shown; a folder of clean links shows its new files", async (t) => {
@@ -264,11 +273,17 @@ test("links read before the folder was mounted once more say nothing of it", asy
   await letGo(run, undefined);
   assert.equal((await run.values.read(run.at)).read, undefined, "a later computer's were not read");
   // A computer that is slow to go: the run's next claim has mounted the folder before its links are written down.
-  const late = await run.values.linksOf(run.at, run.claim.epoch);
-  await run.values.add(run.at, [], run.claim.epoch + 1);
+  const late = await run.values.linksOf(run.at, "box-1");
+  await linksIn(run).mounting();
   await late([Buffer.from("a.md")]);
   assert.equal((await run.values.read(run.at)).read, undefined);
-  assert.equal(await run.values.linksOf(run.at, run.claim.epoch), undefined, "nor does a delete begun after it count");
+  assert.equal(await run.values.linksOf(run.at, "box-1"), undefined, "nor does a delete begun after it count");
+  // Two mounts begun, the older one's computer known last: it doesn't take the newer one's place.
+  const older = await linksIn(run).mounting();
+  await (await linksIn(run).mounting())("box-3");
+  await older("box-2");
+  assert.equal(await run.values.linksOf(run.at, "box-2"), undefined);
+  assert.ok(await run.values.linksOf(run.at, "box-3"));
   await run.end();
   await run.gone();
   await run.pass();
@@ -297,15 +312,22 @@ test("only the links of the computer that mounted the folder last count, as it w
       await provider.release(value, "delete");
       assert.deepEqual(await read(run), { links: 1, found: false });
     }],
+    // A claim takes the kept computer on, gives it up, and makes its next one with another provider object.
+    ["one attached before", async (run, provider) => {
+      await provider.attach({ id: "box-1" });
+      return () => provider.release({ id: "box-1" }, "delete");
+    }],
   ]) {
     const run = await ended(t, { "a.md": "clean" });
     run.disk.links.set(NAME, "a.md");
-    const epoch = run.claim.epoch + 1;
-    await run.values.add(run.at, [], epoch);
-    const provider = vendorOf(run, epoch, texts(run));
-    await before(run, provider);
+    await run.values.add(run.at, []);
+    const provider = vendorOf(run, texts(run));
+    const slow = await before(run, provider);
     if (why.startsWith("an earlier")) assert.equal(await read(run), undefined, why);
-    await provider.create(mount, {});
+    await vendorOf(run, texts(run)).create(mount, {});
+    // The old one's delete begins only now.
+    await slow?.();
+    assert.equal(await read(run), undefined, why);
     // Its program changes one link's text, and it is killed: nothing of it is read.
     run.disk.links.set(NAME, `x/${CANARY}`);
     assert.equal(await read(run), undefined, why);
@@ -316,11 +338,10 @@ test("only the links of the computer that mounted the folder last count, as it w
   // One that is slow to go: the next one mounts the folder before its links are written down.
   const run = await ended(t, { "a.md": "clean" });
   run.disk.links.set(NAME, "a.md");
-  const epoch = run.claim.epoch;
   let began;
   let go;
   const slow = { create: async () => ({ ok: true, value: { id: `n-${Math.random()}` } }), release: (_ref, _how, { links }) => (links([Buffer.from("a.md")]), new Promise((done) => { go = () => done({ ok: true }); began?.(); })) };
-  const provider = linksReadBy(slow, { mounting: () => run.values.add(run.at, [], epoch), linksOf: () => run.values.linksOf(run.at, epoch) });
+  const provider = linksReadBy(slow, linksIn(run));
   const { value } = await provider.create(mount, {});
   const begun = new Promise((done) => { began = done; });
   const going = provider.release(value, "delete");
