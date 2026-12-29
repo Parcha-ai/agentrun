@@ -8488,11 +8488,13 @@ left out: 2 sessions still being written: they come in next time
      answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
      only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
      under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
-     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
-     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
+     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A run
+     told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
+     step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
+     whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
      trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
      CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
-     that finds the continue's turn ended on the record never asks again. A host that bills a run on what it delivered maps this end to no
+     that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A

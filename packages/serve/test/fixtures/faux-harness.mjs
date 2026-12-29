@@ -362,6 +362,10 @@ export function script(spec, session = {}) {
   if (/The first turn writes, then answers nothing\./.test(text)) return [{ call: "write", args: { path: "note.md", content: "noted" }, usd: 0.001 }, { end: true, usd: 0.001 }, { say: "Went on.", usd: 0.001 }, { end: true, usd: 0.001 }];
   // A first turn that says a line, writes, then ends with nothing to show after the write; every turn after it shows nothing.
   if (/The first turn says a line, writes, then answers nothing\./.test(text)) return [{ calls: [{ call: "write", args: { path: "note.md", content: "noted" }, say: "Let me write it." }], usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
+  // A $0.40 request, then one whose turn ends with nothing to show; the turn after it answers, or, "cut at <file>", its
+  // request is cut by the crash that comes once it is admitted, and a process opened once `<file>` exists answers.
+  const toldSilent = /Near the cap, the first turn answers nothing(?:, the next one's request cut at (\S+))?\./.exec(text);
+  if (toldSilent) return [{ call: "read", args: { path: "a.txt" }, usd: 0.4, outputTokensAsked: 1_024 }, { end: true, usd: 0.01 }, ...(toldSilent[1] && !existsSync(toldSilent[1]) ? [{ cut: true }] : []), { say: "What is done.", usd: 0.01 }, { end: true, usd: 0.001 }];
   // Every turn ends with nothing to show.
   if (/Every turn answers nothing\./.test(text)) return [{ end: true, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
   // The harness halts its first turn (as a spend cap of its own does): the turn ends failed, naming why.
