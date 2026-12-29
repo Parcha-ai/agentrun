@@ -12,7 +12,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gzip } from "node:zlib";
-import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
+import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens, refusedError } from "../attach.js";
+import { UnaskedTries } from "../client.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
@@ -336,7 +337,7 @@ export interface HostedDial {
 	/** The server's machine tokens: one minted at each create, revoked at its delete. */
 	tokens: MachineTokens;
 	/** The server's AttachHub, which the server's attach route gives each minted machine's socket. */
-	hub: Pick<AttachHub, "online" | "connection" | "revoke">;
+	hub: Pick<AttachHub, "online" | "connection" | "revoke" | "refused">;
 }
 
 const VERSION: string = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
@@ -2310,6 +2311,7 @@ export class HostedProvider implements ComputerProvider {
 			// A dial machine's connection is over the socket it dialed, which the hub holds under its name: a drop fails the
 			// calls in flight gone, and the first call after a redial is refused gone (attach.ts, AttachHub.connection).
 			const connection = this.#dial?.hub.connection(ref.name);
+			if (connection === undefined && this.#dial?.hub.refused(ref.name)) return { ok: false, error: refusedError(ref.name) };
 			if (connection === undefined) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: `${ref.name} is not attached to this server now: its computerd dials back on its own, so try again shortly` } };
 			// The hub holds the hello of the machine's dial; a desktop's display answered after it, so each open asks again,
 			// as a bridge's open does.
@@ -2343,6 +2345,7 @@ export class HostedProvider implements ComputerProvider {
 		let carried = ready;
 		let said: string[] = [];
 		let tries = 0;
+		const brought = new UnaskedTries();
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2352,7 +2355,7 @@ export class HostedProvider implements ComputerProvider {
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
 			tries += 1;
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
+			const opened = brought.add(await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard));
 			if (carried !== undefined) {
 				if (opened.ok) {
 					// ready passed (the bridge runs only after it), and said so before the first frame; stderr is read on its
@@ -2367,7 +2370,7 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+			if (opened.ok || !opened.notListening || brought.over || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
 				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
 				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
 				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
@@ -3569,6 +3572,7 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 				close() {
 					void release().catch(() => undefined);
 				},
+				brought: () => connection.client.brought?.(),
 			};
 			return { ...connection, client, close: release };
 		},
@@ -3625,6 +3629,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 			close() {
 				void close();
 			},
+			brought: () => client.brought?.(),
 		},
 		close,
 	};

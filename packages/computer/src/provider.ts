@@ -767,6 +767,12 @@ export interface ComputerProvider {
 	 */
 	testConnection?(context?: CallContext): Promise<Result<{ detail: string }>>;
 	/**
+	 * What is left of the account's prepaid credit, in whole US cents: one read of the account that spends nothing. A
+	 * vendor whose credit runs out starts no computer, so the janitor's sweep writes it to the log. Optional: a provider
+	 * whose vendor bills afterwards, or doesn't say, has none.
+	 */
+	credit?(context?: CallContext): Promise<Result<{ cents: number }>>;
+	/**
 	 * The values Settings offers for a key a person picks rather than types (its descriptor key's `picked`), by the
 	 * create() option it fills, read from the vendor with the provider's other keys and never making a computer: Orgo's
 	 * workspaces, each its id and its name. ok with each value and its words; an error in words where there is none to

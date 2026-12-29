@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
-import { TurnConflict } from "./store/store.js";
+import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -356,7 +356,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners" | "settings">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, newKey, afterMessageId, relaunch, env }: { /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
+  { requestId, answers = true, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, newKey, afterMessageId, relaunch, revision, env }: { /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -447,18 +447,21 @@ export async function message(
     });
     return { mode: "follow_up", messageId };
   }
-  const moves = relaunch && { relaunch: ((launch, end) => relaunch(launch, { messageId, afterTurn: `${end.epoch}.${end.endedAt}`, at: end.now })) satisfies Relaunch };
+  const moves = relaunch && { relaunch: ((launch, end) => relaunch(launch, { messageId, afterTurn: `${end.epoch}.${end.endedAt}`, at: end.now })) satisfies Relaunch, ...(revision ? { revision } : {}) };
   // A move is the first write of a turn that has not begun, so it only ever opens the run again: never a steer into a turn
   // that runs on the login, nor an answer to one that waits.
   if (moves && !completed) {
     await refuseNeverFits(store, moment, env);
     await refuseReopen();
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
-      if (!(error instanceof RunFinal)) throw error;
+      if (error instanceof RevisionMovedOn) throw revisionMovedOn();
+      // A firing's own door reads the run again (trigger-targets.ts openingMessage).
+      if (firing || !(error instanceof RunFinal)) throw error;
+      if (revision) throw modeNotExpected(modeOf(moment));
       const current = readLaunchBody((await store.runs.launch(moment.id)).body);
       if (current?.modelAccessMoved && !current.modelAccessMoves) throw alreadyMoved();
       const state = (await store.runs.get(moment.id))?.state;
@@ -501,6 +504,7 @@ export async function message(
         }
         throw usageUnavailable();
       }
+      if (error instanceof RevisionMovedOn) throw revisionMovedOn();
       if (error instanceof TurnConflict || (completed.expectedTurnId && error instanceof RunFinal)) throw staleTurn();
       if (error instanceof RunFinal) throw modeNotExpected(mode);
       throw error;
@@ -514,6 +518,8 @@ export async function message(
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
+
+const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: the run moved to another version of its agent while this message was written. Send it again.", { retry_after_ms: 1000 });
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
 export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };

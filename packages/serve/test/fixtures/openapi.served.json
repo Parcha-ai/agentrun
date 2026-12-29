@@ -42,6 +42,7 @@
         "GET /runs/{run_id}/graph",
         "GET /runs/{run_id}/recordings",
         "GET /runs/{run_id}/trace",
+        "GET /runs/{run_id}/changes",
         "GET /agents/{agent_id}/panes",
         "GET /rollouts",
         "GET /runs/{run_id}/rollouts",
@@ -61,6 +62,7 @@
         "DELETE /runs/{run_id}",
         "PATCH /runs/{run_id}",
         "POST /runs/{run_id}/pull-request-events",
+        "POST /runs/{run_id}/wake-events",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -317,6 +319,7 @@
         "Limits.fal_quote_max_body_bytes",
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
+        "MessageResult.agent_version",
         "MessageResult.max_cost_usd",
         "MessageCreate.answers",
         "MessageCreate.file_ids",
@@ -330,6 +333,8 @@
         "MessageCreate.learn",
         "MessageCreate.model_key",
         "MessageCreate.model_access",
+        "MessageCreate.revision",
+        "MessageCreate.effort",
         "MessageCreate.mcp_auth",
         "MessageCreate.trigger_firing",
         "MessageCreate.onepassword_token",
@@ -415,6 +420,7 @@
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.web_ranking",
+        "Run.revision_moves",
         "Run.model_payer",
         "Run.plan_limit",
         "Run.github",
@@ -632,6 +638,7 @@
         "Features.runs.recordings",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
@@ -7206,6 +7213,162 @@
         "x-agentrun-audience": "customer"
       }
     },
+    "/runs/{run_id}/changes": {
+      "get": {
+        "x-agentrun-serve": "runchanges/1",
+        "operationId": "getRunChanges",
+        "tags": [
+          "runs"
+        ],
+        "summary": "What a run changed in files, step by step",
+        "description": "Each file the run's edits and writes changed, with the lines each call added and removed and a patch for each. Readable while the run goes. Its words are the run's Timeline's, cut the same way, so a text cut or withheld there has no numbers here. Only calls that succeeded count. What a command changed is not in it: `partial` says the run ran one. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's changes as they stand.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id",
+                    "files",
+                    "partial",
+                    "more",
+                    "final"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "$ref": "#/components/schemas/Id"
+                    },
+                    "files": {
+                      "type": "array",
+                      "description": "The files the run's edits and writes changed, in the order each was first changed. At most 200.",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "path",
+                          "added",
+                          "removed",
+                          "steps"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string",
+                            "description": "The file as the agent named it: plain text. Two spellings of one file are two entries."
+                          },
+                          "added": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "The sum of its steps' known numbers. Null when none is known."
+                          },
+                          "removed": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "The sum of its steps' known numbers. Null when none is known."
+                          },
+                          "steps": {
+                            "type": "array",
+                            "description": "Each call that changed the file, in order.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "tool_use_id",
+                                "added",
+                                "removed",
+                                "whole"
+                              ],
+                              "properties": {
+                                "tool_use_id": {
+                                  "type": "string",
+                                  "description": "The call, as its Timeline rows name it."
+                                },
+                                "added": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "minimum": 0,
+                                  "description": "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare."
+                                },
+                                "removed": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "minimum": 0,
+                                  "description": "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known."
+                                },
+                                "whole": {
+                                  "type": "boolean",
+                                  "description": "The file was written whole, or its texts could not be compared: there is no patch."
+                                },
+                                "patch": {
+                                  "type": "string",
+                                  "description": "The change as unified hunks, one for each place the call changed. A hunk's line numbers count from the start of the text the agent gave, since the record does not say where in the file that stands. Absent where `whole` is true, and past the bounds (100,000 characters for a step, 1,000,000 for the answer), where the numbers stay."
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "partial": {
+                      "type": "boolean",
+                      "description": "The run also made calls whose changes to files are not known (a command, another tool, one cut off), so more may have changed than is listed."
+                    },
+                    "more": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The changed files left out past the most this lists."
+                    },
+                    "final": {
+                      "type": "boolean",
+                      "description": "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
     "/agents/{agent_id}/panes": {
       "get": {
         "x-agentrun-serve": "panes/1",
@@ -10302,6 +10465,112 @@
                     "taken": {
                       "type": "boolean",
                       "description": "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/runs/{run_id}/wake-events": {
+      "post": {
+        "x-agentrun-serve": "runwake/3",
+        "operationId": "handWakeEvent",
+        "tags": [
+          "runs"
+        ],
+        "summary": "The launch hook's host hands over what happened at a connection a run waits on",
+        "description": "On a server with a launch hook, a run of a workspace that sets a wake on an event at a connection (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"connection\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"wake\", \"name\", \"event\", \"thread\"?, \"until\"}`, signed as its firings are, and waits 10 s at most. `name` is the connection's, `thread` the one conversation it waits for, `until` its last day, 30 days ahead at most. The host answers 200 `{\"claimed\": true}`, the same for the same wake asked again, or `{\"unavailable\": \"<code>\"}` (`no_connection`, `no_access`, `unknown_event`, `no_thread`, `try_later`); any other answer sets no wake. The claim ends with the wake: GET /triggers/{trigger_id} then answers 404 or `enabled: false`.\n\nWhat happens there then comes here, with `wake` as the ask named it. The run is told the event's name, its time and its id, and reads the rest itself; a body with any other field is refused. Events are gathered for a minute, or for 15 once they alone began 3 turns in a row, and told in one turn. `connection_ended` is the last thing the wake brings. Send an event again, under the same key, when this answers 5xx or not at all. Taken only from a server token that names no person.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "wake",
+                  "event",
+                  "at"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]+$",
+                    "description": "Names the event, the same each time it is sent: a wake takes a key once."
+                  },
+                  "wake": {
+                    "type": "string",
+                    "pattern": "^trg_[0-9a-f]{24}$",
+                    "description": "The wake, as the ask named it."
+                  },
+                  "event": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "description": "What happened. `connection_ended`: the connection is gone."
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "When it happened."
+                  },
+                  "about": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
+                    "description": "The id of what it is about. One of another shape is left out."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Read; the same event need not be sent again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "taken"
+                  ],
+                  "properties": {
+                    "taken": {
+                      "type": "boolean",
+                      "description": "True: this run has this wake, and has the event, now or before under this key; past what a wake holds the run is told that there may be more. False: the run has no such wake now."
                     }
                   }
                 }
@@ -42576,6 +42845,43 @@
                                     "maximum": 250
                                   }
                                 }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "connection"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "const": "connection"
+                                  },
+                                  "connection": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "name",
+                                      "event"
+                                    ],
+                                    "properties": {
+                                      "name": {
+                                        "type": "string",
+                                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                      },
+                                      "event": {
+                                        "type": "string",
+                                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                      },
+                                      "thread": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
+                                        "description": "The one conversation it waits for."
+                                      }
+                                    },
+                                    "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
+                                  }
+                                }
                               }
                             ],
                             "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -42952,9 +43258,10 @@
                                       "webhook",
                                       "github",
                                       "composio",
-                                      "device"
+                                      "device",
+                                      "connection"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -45041,6 +45348,43 @@
                               "maximum": 250
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "connection"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "connection"
+                            },
+                            "connection": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "event"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "event": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "thread": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
+                                  "description": "The one conversation it waits for."
+                                }
+                              },
+                              "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -45417,9 +45761,10 @@
                                 "webhook",
                                 "github",
                                 "composio",
-                                "device"
+                                "device",
+                                "connection"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -46481,6 +46826,43 @@
                               "maximum": 250
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "connection"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "connection"
+                            },
+                            "connection": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "event"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "event": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "thread": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
+                                  "description": "The one conversation it waits for."
+                                }
+                              },
+                              "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -46857,9 +47239,10 @@
                                 "webhook",
                                 "github",
                                 "composio",
-                                "device"
+                                "device",
+                                "connection"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -48928,6 +49311,43 @@
                               "maximum": 250
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "connection"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "connection"
+                            },
+                            "connection": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "event"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "event": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                },
+                                "thread": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
+                                  "description": "The one conversation it waits for."
+                                }
+                              },
+                              "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -49304,9 +49724,10 @@
                                 "webhook",
                                 "github",
                                 "composio",
-                                "device"
+                                "device",
+                                "connection"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -49643,9 +50064,10 @@
                         "webhook",
                         "github",
                         "composio",
-                        "device"
+                        "device",
+                        "connection"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -49768,9 +50190,10 @@
                         "webhook",
                         "github",
                         "composio",
-                        "device"
+                        "device",
+                        "connection"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50118,9 +50541,10 @@
                             "webhook",
                             "github",
                             "composio",
-                            "device"
+                            "device",
+                            "connection"
                           ],
-                          "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                          "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                         },
                         "nominal_at": {
                           "type": "string",
@@ -50271,9 +50695,10 @@
                         "webhook",
                         "github",
                         "composio",
-                        "device"
+                        "device",
+                        "connection"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50461,9 +50886,10 @@
                               "webhook",
                               "github",
                               "composio",
-                              "device"
+                              "device",
+                              "connection"
                             ],
-                            "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                            "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                           },
                           "nominal_at": {
                             "type": "string",
@@ -50641,9 +51067,10 @@
                         "webhook",
                         "github",
                         "composio",
-                        "device"
+                        "device",
+                        "connection"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50945,9 +51372,10 @@
                         "webhook",
                         "github",
                         "composio",
-                        "device"
+                        "device",
+                        "connection"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -51435,9 +51863,21 @@
                                   }
                                 },
                                 "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                              },
+                              "web_fetch": {
+                                "const": "deny",
+                                "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                              },
+                              "web_search": {
+                                "const": "deny",
+                                "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                              },
+                              "browser": {
+                                "const": "deny",
+                                "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                               }
                             },
-                            "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                            "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                             "x-agentrun-serve": "bash-policy/1"
                           },
                           "computer": {
@@ -52342,9 +52782,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {
@@ -53201,9 +53653,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {
@@ -54286,9 +54750,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {
@@ -55701,9 +56177,10 @@
                                       "webhook",
                                       "github",
                                       "composio",
-                                      "device"
+                                      "device",
+                                      "connection"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -55896,9 +56373,10 @@
                                   "webhook",
                                   "github",
                                   "composio",
-                                  "device"
+                                  "device",
+                                  "connection"
                                 ],
-                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                               },
                               "nominal_at": {
                                 "type": "string",
@@ -56117,9 +56595,10 @@
                                       "webhook",
                                       "github",
                                       "composio",
-                                      "device"
+                                      "device",
+                                      "connection"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -56286,9 +56765,10 @@
                                   "webhook",
                                   "github",
                                   "composio",
-                                  "device"
+                                  "device",
+                                  "connection"
                                 ],
-                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
+                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
                               },
                               "nominal_at": {
                                 "type": "string",
@@ -66312,6 +66792,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "revision": {
+                "type": "boolean",
+                "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
+                "x-agentrun-serve": "revisionmove/1"
+              },
               "files": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While `features.message_check` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1479 or later or is this server's own, or while none is there.",
@@ -66613,7 +67098,7 @@
                 "chatgpt"
               ]
             },
-            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1800 or later or a canary of this server's own build, or while none is; and never while this server or such a runner is set to hold a login's network (`AGENTRUN_LOGIN_EGRESS`), which can't be done for Codex yet. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
+            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {
@@ -70615,7 +71100,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of its Claude CLI can't be held as `AGENTRUN_LOGIN_EGRESS` asks, and on `chatgpt` while that setting asks for it at all, as Codex's network can't be held yet (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
@@ -72681,6 +73166,44 @@
             "description": "On the run read alone, never a list's: that Jev ranks no search results and picks no passages for this run's web tools, whatever its agent's `tool_settings` say. `host_login`: the run is on a model login its host supplies (RunCreate `model_access`). The page safety check is not part of it. Absent for any other run: its agent's `jev` and the server decide, as they say.",
             "x-agentrun-serve": "webranking/1"
           },
+          "revision_moves": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from",
+                "to",
+                "after_turn",
+                "message_id",
+                "at"
+              ],
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "description": "The version the run left, by id."
+                },
+                "to": {
+                  "type": "string",
+                  "description": "The version it went on with."
+                },
+                "after_turn": {
+                  "type": "string",
+                  "description": "The last turn before the move (its `completed_turn`)."
+                },
+                "message_id": {
+                  "type": "string",
+                  "description": "The message that moved the run: its turn is the first on the new version."
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            },
+            "description": "Each time a message moved the run to another version of its agent (MessageCreate `revision`), oldest first. Absent for a run that has stayed on its first.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
           "model_payer": {
             "type": "object",
             "additionalProperties": false,
@@ -72911,7 +73434,7 @@
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
               }
             },
-            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "waiting": {
@@ -75246,7 +75769,7 @@
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
               }
             },
-            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "computer": {
@@ -77426,7 +77949,7 @@
               "background_ended",
               "approval_declined"
             ],
-            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
+            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
             "x-agentrun-serve": "rowphase/1"
           },
           "origin": {
@@ -77466,7 +77989,8 @@
                   "composio",
                   "email",
                   "feed",
-                  "device"
+                  "device",
+                  "connection"
                 ],
                 "description": "What fired it, by the trigger's definition."
               },
@@ -78133,6 +78657,17 @@
             "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The version of its agent the run goes on with, by id (GET /agents/{agent_id}/revisions): the run, its conversation, its folder, its spend and its cap stay, and from this message's turn on its model, instructions, tools and skills are that version's. Taken only from the launch hook's host (403 otherwise), with or without `trigger_firing`, and only for a run that has completed (412 `precondition_failed`, `details.reason` `mode_not_expected`, otherwise). The version the run is on already changes nothing. With `revision`, `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none. A `model_key` left out is kept. A run that began without learning stays without it; on a version that does not learn, its own learning ends. The run's cap is never the version's: a run without one stays without, and what the turn may spend is what is left of the run's own.\n\nRefused with nothing written, by `details.reason`: `revision_unknown` (422 `input_invalid`), no version of this run's agent; and 409 `not_continuable`: `revision_harness`, the version runs on another harness, or the run's harness moves to none; `revision_computer`, on another kind of computer or provider, or on other settings of a computer kept between runs; `revision_repo`, on another repository; `revision_run_kind`, a run that stays on its version, `details.kind` saying why (`workflow`, `native`, `pane`, `held`, `media`, `project`, `model_login`); `revision_run_state`, a run that takes no message now, the message saying why. A refusal any message can get keeps its own reason (`archived`, `run_working`). What that version lacks here (a tool's key, a model) is refused as a start of it is. The run read's `revision_moves` lists each move.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
+          "effort": {
+            "type": "string",
+            "description": "Only beside `revision`: the reasoning effort the run goes on at, as RunCreate `effort` takes it. Absent: the version's own.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
           "mcp_auth": {
             "type": "object",
             "maxProperties": 8,
@@ -78292,6 +78827,12 @@
           "poll_after_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "agent_version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The number of the version of its agent the run is on after the message, when the message sent `revision`; absent otherwise.",
+            "x-agentrun-serve": "revisionmove/1"
           },
           "max_cost_usd": {
             "type": "number",
@@ -79506,7 +80047,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of its Claude CLI can't be held as `AGENTRUN_LOGIN_EGRESS` asks, and on `chatgpt` while that setting asks for it at all, as Codex's network can't be held yet (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {

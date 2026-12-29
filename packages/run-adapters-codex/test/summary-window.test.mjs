@@ -19,6 +19,8 @@ import { verifyCodexBinary } from '../dist/verify.js';
 const binary = verifyCodexBinary(findCodex());
 const problem = binary instanceof Error ? binary.message : undefined;
 const skip = problem && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;
+/** The run's step for a summary, the words of a Pi run's timeline. */
+const STEP = 'Summarized older context';
 const base = { model: 'gpt-5.5', baseUrl: 'http://127.0.0.1:1/v1', envKey: 'K' };
 
 test("Codex summarises before a turn's results run out, on every window; one of 163,840 or more keeps Codex's own point", () => {
@@ -51,7 +53,7 @@ const script = (files) => [{ type: 'custom_tool_call', name: 'exec', input: `for
 function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer, reading, booking }) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-summary-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const requests = [];
+  const requests = [], events = [];
   let n = 0;
   const adapter = codexAdapter({
     model,
@@ -94,12 +96,15 @@ function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 12
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [read], context: 'fresh', contextWindow: window }, {
       writer, signal: new AbortController().signal,
       models: booking ? await booking(writer) : { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
-      onEvent: () => {}, gate: async () => 'allow',
+      onEvent: (event) => events.push(event), gate: async () => 'allow',
     });
     t.after(() => session.close());
     return session;
   };
-  return { requests, open };
+  const steps = () => events.filter((event) => event.type === 'notice' && event.text === STEP);
+  /** The calls and the summary steps in the order the host heard them, each stretch of calls once. */
+  const order = () => events.flatMap((event) => (event.type === 'tool_end' ? ['calls'] : event.type === 'notice' && event.text === STEP ? ['summary'] : [])).filter((one, i, all) => one !== all[i - 1]);
+  return { requests, events, steps, order, open };
 }
 const stream = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
 const sizes = (requests) => requests.map((one) => `${one.summary ? 'S' : ''}${one.size}${one.withheld ? `(${one.withheld} withheld)` : ''}`).join(' ');
@@ -169,7 +174,37 @@ test("a sub-agent's own long turn is summarised as the main one's", { skip, time
   const own = w.requests.filter((one) => one.who !== '/root');
   assert.equal(asked, 24, sizes(own));
   assert.ok(w.requests.some((one) => one.summary), sizes(w.requests));
+  // Its summaries are steps of its own conversation.
+  for (const end = Date.now() + 10_000; w.steps().length < w.requests.filter((one) => one.summary).length && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(w.steps().length, w.requests.filter((one) => one.summary).length, JSON.stringify(w.steps()));
+  assert.ok(w.steps().every((event) => typeof event.conversation === 'string'), JSON.stringify(w.steps()));
   assert.ok(Math.max(...own.map((one) => one.size)) < resultsEnd(128_000), sizes(own));
+});
+
+test('a conversation summarised twice has two steps, in the order of the work, and the session opened again says neither again', { skip, timeout: 90_000 }, async (t) => {
+  let asked = 0, after = 0, lost = true, late;
+  const reached = new Promise((resolve) => (late = resolve));
+  // The turn is left open two requests after the second summary, as a runner lost there leaves it.
+  const w = world(t, { answer: ({ summary, signal }) => {
+    if (summary) return [words('THE-SUMMARY')];
+    if (!lost) return [words('All read.')];
+    if (w.requests.filter((one) => one.summary).length === 2 && ++after === 3) return new Promise((_, no) => { signal?.addEventListener('abort', () => no(signal.reason), { once: true }); late(); });
+    return lookup([++asked]);
+  } });
+  const first = await w.open();
+  await first.send('Read the files.');
+  await reached;
+  assert.deepEqual(w.order(), ['calls', 'summary', 'calls', 'summary', 'calls'], sizes(w.requests));
+  assert.equal(w.steps().length, 2);
+  assert.ok(w.steps().every((event) => event.conversation === undefined));
+  await first.close();
+  lost = false;
+  const heard = w.events.length;
+  const again = await w.open();
+  await again.recover();
+  assert.deepEqual(await again.turnEnd(), { status: 'completed' }, sizes(w.requests));
+  assert.equal(w.requests.filter((one) => one.summary).length, 2, sizes(w.requests));
+  assert.deepEqual(w.events.slice(heard).filter((event) => event.type === 'notice' && event.text === STEP), []);
 });
 
 test('a session left above the point, opened again by a new process, is summarised once and goes on', { skip, timeout: 90_000 }, async (t) => {
@@ -182,6 +217,7 @@ test('a session left above the point, opened again by a new process, is summaris
   await again.send('And now?');
   assert.deepEqual(await again.turnEnd(), { status: 'completed' });
   assert.deepEqual(w.requests.map((one) => one.summary), [false, true, false], sizes(w.requests));
+  assert.equal(w.steps().length, 1);
   assert.match(w.requests[2].text, /THE-SUMMARY/);
 });
 
@@ -227,6 +263,7 @@ test('a stop while the summary is being written ends the turn as stopped, and th
   stopped = true;
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, 'interrupted');
+  assert.equal(w.steps().length, 0, 'a summary that was stopped is no step');
   await session.send('Go on.');
   assert.deepEqual(await session.turnEnd(), { status: 'completed' }, sizes(w.requests));
 });
@@ -247,6 +284,7 @@ for (const [how, answer] of [
     await session.send('Read the files.');
     const ended = await session.turnEnd();
     assert.equal(ended.status, 'failed', JSON.stringify(ended));
+    assert.equal(w.steps().length, 0, 'a summary that failed is no step');
     const before = w.requests.length;
     await session.send('Go on.');
     assert.deepEqual(await session.turnEnd(), { status: 'completed' }, sizes(w.requests));

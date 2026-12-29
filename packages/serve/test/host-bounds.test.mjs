@@ -46,6 +46,7 @@ import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { wakeRegistration } from "../dist/wake-tool.js";
 import { pullSource } from "../dist/wake-pull-request.js";
+import { connectionSource } from "../dist/wake-connection.js";
 import { calendarError, calendarRegistrations, calendarText } from "../dist/calendar/tools.js";
 const PRIVATE_HOST = "10.0.0.1"; // key-gate: denylist an address the guard must refuse
 
@@ -126,11 +127,13 @@ test("every host tool's largest result is within the host's result bound, which 
   const widestCalendar = JSON.parse(calendars[0]);
   assert.ok(widestCalendar.truncated === true && widestCalendar.events.length > 0 && widestCalendar.events.length < 200, "the events that do not fit are dropped from the end, and the answer says truncated");
   keep("calendar_events", ...calendars);
-  // wake: the most wakes a run has, each with the longest reason and the longest repository's name.
-  const wakes = await Promise.all(fills.map(async (fill) => {
-    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
+  // wake: the most wakes a run has, each with the longest reason and the longest name of what it waits for:
+  // a repository, or a connection, its event and a thread.
+  const waited = [pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), connectionSource({ name: "n".repeat(64), event: "e".repeat(64), thread: "t".repeat(256) })];
+  const wakes = await Promise.all(fills.flatMap((fill) => waited.map(async (source) => {
+    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source, target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
     return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] }, runs: { workspace: async () => "org:one" } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
-  }));
+  })));
   keep("wake", ...wakes);
 
   // web_save: its answers made by its own code from inputs past every cap: a URL at URL_MAX, a path at PATH_MAX_CHARS

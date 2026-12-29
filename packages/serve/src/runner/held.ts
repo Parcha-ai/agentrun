@@ -243,6 +243,8 @@ export interface Held {
   calendarEvents(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** One call of the wake tool, for the claim's own run (wake-rows.ts). */
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
+  /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
+  wakeStands(): Promise<boolean>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts

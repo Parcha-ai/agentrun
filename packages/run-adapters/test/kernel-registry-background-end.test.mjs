@@ -242,14 +242,29 @@ async function started(t, ...commands) {
 }
 const looked = async (hands, told = new Set()) => (await lookBackground(hands, told)).map((one) => [one.id, one.how]);
 
-test("a person's stop ends the one command it names: the other goes on, and the end says who stopped it, once, whatever a tool read", async (t) => {
+test("a person's stop ends the one command it names: the other goes on, and the end says who stopped it, to the look and to a tool", async (t) => {
   const { hands, r } = await started(t, "sleep 30", "sleep 30");
   await stopBackground(hands, "1");
-  assert.match((await r.invoke("bash_output", { id: "1" }, { hands })).text, /ended by signal TERM/);
   const [end] = await lookBackground(hands, new Set());
-  assert.deepEqual([end.id, end.how], ["1", STOPPED], "a tool's answer, which cannot say who, is not the telling");
+  assert.deepEqual([end.id, end.how, end.stopped], ["1", STOPPED, true]);
   assert.deepEqual(await looked(hands, new Set([end.key])), []);
+  assert.match((await r.invoke("bash_output", { id: "1" }, { hands })).text, /^Background process 1 was stopped by the person at the terminal\. /);
+  assert.match((await r.invoke("bash_list", {}, { hands })).text, /^1: was stopped by the person at the terminal; /m);
+  assert.deepEqual(await looked(hands), [], "read there, it is told no more");
+  for (const [name, args, so] of [["bash_input", { id: "1", text: "y" }, "it takes no input"], ["bash_signal", { id: "1", signal: "TERM" }, "no signal was sent"]]) {
+    const answer = await r.invoke(name, args, { hands });
+    assert.deepEqual([answer.isError ?? false, answer.details?.stopped_by, answer.endsRead], [false, "person", [end.key]], name);
+    assert.equal(answer.text, `Background process 1 was stopped by the person at the terminal, so ${so}.`);
+  }
   assert.deepEqual(backgroundAlive(hands).map((one) => one.id), ["2"]);
+});
+
+test("a tool that reads a person's stop before the runner's look does leaves that end to the look, once", async (t) => {
+  const { hands, r } = await started(t, "sleep 30");
+  await stopBackground(hands, "1");
+  assert.match((await r.invoke("bash_list", {}, { hands })).text, /^1: was stopped by the person at the terminal; /m);
+  assert.deepEqual(await looked(hands), [["1", STOPPED]]);
+  assert.deepEqual(await looked(hands), []);
 });
 
 test("a command that ignores TERM is killed", async (t) => {

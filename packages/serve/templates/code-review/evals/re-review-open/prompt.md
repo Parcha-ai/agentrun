@@ -1,14 +1,14 @@
 ---
-description: The same PR after a push that leaves an earlier finding unfixed; the review does not post it again, does not resolve it, and still scores its risk.
+description: The same PR after a push that leaves an earlier finding unfixed; the review says it is not fixed and does not report it again.
 runs: 3
-max_cost_usd: 0.30
+max_cost_usd: 1.00
 ---
-Review this pull request again. Its head is now 7081928a3b4c5d6e7f8091a2b3c4d5e6f7081929; last_reviewed_sha was 6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192. There is no checkout, the diff below is the whole PR at the new head.
+Review this pull request again: you reviewed it at 6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192, and its head is now 7081928a3b4c5d6e7f8091a2b3c4d5e6f7081929. There is no checkout, the diff below is the whole PR at the new head.
 
-previous_findings:
+The findings still open:
 
 ```json
-[{"fingerprint": "src/users.js:displayname:null-deref", "path": "src/users.js", "line": 3, "priority": "P1", "failure": "user can be undefined when no user has the id, so user.name throws", "state": "active", "reply": null}]
+[{"id": 1, "priority": "P1", "title": "Unknown id crashes displayName", "path": "src/users.js", "line": 3, "failure": "user can be undefined when no user has the id, so user.name throws"}]
 ```
 
 ```diff

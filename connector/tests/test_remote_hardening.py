@@ -1,6 +1,7 @@
 """What the connector uploads and runs for a workspace: no secret the shipped shapes know, no token in an MCP URL's
 path, and remote turns that run their tools in the harness's safest unattended mode unless the user chose their own."""
 
+import base64
 import io
 import json
 import os
@@ -22,6 +23,37 @@ from agentrun_connector.setup_capture import _sanitize_mcp_url
 GOOGLE_KEY = "AIza" + "SyA1234567890abcdefghijklmnopqrstuv"
 AGENTRUN_KEY = "ar_key_" + "Abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH12"
 ZAPIER_SECRET = "NjQ1ZjM4YTktMzQ2Ny00YzRmLWE5NmQtYjM5MDhkNjc5"
+
+
+def wrapped(data, width):
+    text = base64.b64encode(data).decode()
+    return [text[at : at + width] for at in range(0, len(text), width)]
+
+
+# The lines between a private key's BEGIN and END lines: its version and algorithm, then bytes made up at runtime.
+KEYS = {
+    "rsa, pkcs#8": wrapped(bytes.fromhex("308204bd020100300d06092a864886f70d0101010500048204a7") + os.urandom(1191), 64),
+    "rsa, pkcs#1": wrapped(bytes.fromhex("308204a40201000282010100") + os.urandom(1180), 64),
+    "ec, pkcs#8": wrapped(bytes.fromhex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d") + os.urandom(109), 64),
+    "ec, sec1": wrapped(bytes.fromhex("30770201010420") + os.urandom(114), 64),
+    "ed25519": wrapped(bytes.fromhex("302e020100300506032b657004220420") + os.urandom(32), 64),
+    "openssh": wrapped(b"openssh-key-v1\0" + os.urandom(400), 70),
+}
+LAYOUTS = {
+    "as they are": "\n".join,
+    "crlf": "\r\n".join,
+    "json": lambda lines: json.dumps({"stdout": "\n".join(lines)}),
+    "json in json": lambda lines: json.dumps({"out": json.dumps({"stdout": "\n".join(lines)})}),
+    "json, its slashes escaped": lambda lines: json.dumps({"stdout": "\n".join(lines)}).replace("/", "\\/"),
+    "numbered": lambda lines: "\n".join(f"{at + 97:6}\u2192{line}" for at, line in enumerate(lines)),
+    "numbered, a tab": lambda lines: "\n".join(f"{at + 7:6}\t{line}" for at, line in enumerate(lines)),
+    "a search": lambda lines: "\n".join(f"conf/site.pem:{at + 8}:{line}" for at, line in enumerate(lines)),
+    "a diff": lambda lines: "\n".join(f"-{line}" for line in lines),
+    "string literals": lambda lines: "\n".join(f'  "{line}\\n" +' for line in lines),
+    "numbered, in json": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}, ensure_ascii=False),
+    "numbered, in json of ascii alone": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}),
+    "a search, in json": lambda lines: json.dumps({"content": "\n".join(f"conf/site.pem-{at + 8}-{line}" for at, line in enumerate(lines))}),
+}
 
 
 class CleanRedactsShippedShapesTest(TestCase):
@@ -106,6 +138,100 @@ class CleanRedactsShippedShapesTest(TestCase):
                 cleaned = json.loads(clean(serialized, ()))
                 command = json.loads(cleaned["arguments"])["command"] if "arguments" in cleaned else cleaned["command"]
                 self.assertEqual(command, "X-Upstream: [redacted]\necho done")
+
+    def test_a_named_value_in_json_inside_a_json_string_is_redacted_at_any_depth_and_the_json_still_reads(self):
+        for name in ("token", "db_password", "clientSecret", "api-key", "Authorization"):
+            for value in ("plain-value-0123", 'with "quotes" and, commas}', "ends in a backslash\\", "it's\nof two lines", "[a] {b}: c", "é ü", ""):
+                inner = {"user": "sam", name: value, "port": 5432}
+                wanted = {"user": "sam", name: "[redacted]", "port": 5432}
+                for depth in range(1, 4):
+                    text = json.dumps(inner)
+                    for _ in range(depth):
+                        text = json.dumps({"body": text, "after": "stays"})
+                    read = clean(text, ())
+                    for _ in range(depth):
+                        outer = json.loads(read)
+                        self.assertEqual(outer["after"], "stays")
+                        read = outer["body"]
+                    self.assertEqual(json.loads(read), wanted, (name, value, depth))
+
+    def test_a_named_value_in_an_escaped_string_that_is_no_string_or_is_cut_off_is_redacted(self):
+        field = "pass" + "word"
+        text = json.dumps({"body": json.dumps({field: 123456789, "port": 1})})
+        self.assertEqual(json.loads(json.loads(clean(text, ()))["body"]), {field: "[redacted]", "port": 1})
+        whole = json.dumps({"body": json.dumps({field: "one two three four"})})
+        for end in range(whole.index("one") + 1, whole.index("four") + 4):
+            shown = clean(whole[:end], ())
+            for word in ("one", "two", "three", "four"):
+                self.assertNotIn(word[:3], shown)
+        # The string around the value ends right after its name, or in the middle of the value.
+        name = '"{\\"' + field + '\\": '
+        self.assertEqual(clean('{"body": ' + name + '", "after": "stays"}', ()), '{"body": ' + name + '", "after": "stays"}')
+        self.assertEqual(clean(name + '\\"abc", "after": "stays"', ()), name + '\\"[redacted]", "after": "stays"')
+
+    def test_ordinary_names_in_an_escaped_string_are_left_as_they_are(self):
+        for inner in ({"tokens": 12, "tokenizer": "bpe", "name": "token"}, {"secret": {"name": "x"}}, {"password": ["a"]}):
+            text = json.dumps({"body": json.dumps(inner)})
+            self.assertEqual(clean(text, ()), text)
+
+    def test_a_private_keys_lines_without_a_begin_line_are_redacted(self):
+        for name, lines in KEYS.items():
+            end = "-----END " + ("OPENSSH " if name == "openssh" else "") + "PRIVATE " + "KEY-----"
+            for layout, write in LAYOUTS.items():
+                for first in range(len(lines)):
+                    text = "earlier output\n" + write([*lines[first:], end]) + "\nthe rest stays.\n"
+                    cleaned = clean(text, ())
+                    self.assert_no_line(cleaned, lines, (name, layout, first))
+                    self.assertIn(end, cleaned)
+                    self.assertTrue(cleaned.startswith("earlier output\n") and cleaned.endswith("the rest stays.\n"), cleaned)
+                for last in range(1, len(lines) + 1):
+                    cleaned = clean("earlier output\n" + write(lines[:last]) + "\nthe rest stays.\n", ())
+                    self.assert_no_line(cleaned, lines, (name, layout, last))
+                    self.assertTrue(cleaned.startswith("earlier output\n") and cleaned.endswith("the rest stays.\n"), cleaned)
+            body = "\n".join([*lines, end])
+            for start in range(0, len(body) - len(end) - 1, 5):
+                self.assert_no_line(clean(body[start:], ()), lines, (name, start))
+
+    def assert_no_line(self, cleaned, lines, row):
+        flat = cleaned.replace("\\/", "/")
+        for line in lines:
+            for at in range(max(1, len(line) - 15)):
+                if len(line) >= 16:
+                    self.assertNotIn(line[at : at + 16], flat, row)
+
+    def test_what_is_no_private_key_is_left_as_it_is(self):
+        end = "-----END " + "PRIVATE " + "KEY-----"
+        certificate = wrapped(bytes.fromhex("308203733082025ba0030201020214") + os.urandom(700), 64)
+        public = wrapped(bytes.fromhex("30820122300d06092a864886f70d01010105000382010f003082010a0282010100") + os.urandom(261), 64)
+        for text in (
+            "\n".join(certificate),
+            "\n".join(["-----BEGIN CERTIFICATE-----", *certificate, "-----END CERTIFICATE-----"]),
+            "\n".join([*certificate[4:], "-----END CERTIFICATE-----"]),
+            "\n".join(public),
+            "\n".join(["-----BEGIN PUBLIC KEY-----", *public, "-----END PUBLIC KEY-----"]),
+            f"$ tail -n 1 key.pem\n{end}\n",
+            f'if "{end}" not in text:\n    return\n',
+            f"see the last line of /etc/ssl/private/server.pem:\n{end}\n",
+        ):
+            self.assertEqual(clean(text, ()), text)
+
+    def test_a_line_of_words_beside_a_private_keys_lines_is_left_as_it_is(self):
+        for name, lines in KEYS.items():
+            end = "-----END " + ("OPENSSH " if name == "openssh" else "") + "PRIVATE " + "KEY-----"
+            words = "internationalization enabled"
+            self.assertTrue(clean("\n".join([*lines, words, ""]), ()).endswith(f"\n{words}\n"), name)
+            for first in range(len(lines)):
+                cleaned = clean("\n".join(["Loading internationalization", *lines[first:], end]), ())
+                self.assertTrue(cleaned.startswith("Loading internationalization\n"), (name, first, cleaned))
+
+    def test_long_texts_of_key_lines_and_escaped_names_are_cleaned_in_linear_time(self):
+        end = "-----END " + "PRIVATE " + "KEY-----\n"
+        line = "Q2Fz/b3+Lm9pWx7R" * 4 + "\n"
+        for unit in (end, line, line + end, "b3BlbnNzaC1rZXktdjE", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n", "MI", "\\", '\\"token', '\\"token\\": ', '\\"token\\": \\"', "\\\\\"token=", "n-1" * 30 + "\n"):
+            for text in (unit * (160_000 // len(unit)), unit * (160_000 // len(unit)) + "\n" + end):
+                started = time.perf_counter()
+                clean(text, ())
+                self.assertLess(time.perf_counter() - started, 2.0, unit[:24])
 
     def test_a_link_with_a_port_and_an_at_sign_in_its_path_is_left_as_it_is(self):
         for link in ("http://localhost:3000/@scope/package", "https://example.com:8443/users/@alice/posts"):

@@ -74,6 +74,10 @@ export interface BarrierTimers {
   clearTimeout(timer: unknown): void;
 }
 
+export const BARRIER_MS = 10_000;
+// Let the CLI report its own stream idle timeout first (600 s by default in 2.1.355).
+const OPEN_MESSAGE_MS = 11 * 60_000;
+
 const SYSTEM_TIMERS: BarrierTimers = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
@@ -90,6 +94,8 @@ export interface JournalSessionStoreOptions {
    * batches. `barrier` and `flush` send them at once. Default 0.
    */
   coalesceMs?: number;
+  /** How long the CLI waits on a silent stream, when the host sets it. A wait on an open message outlasts it. */
+  streamIdleMs?: number;
   /**
    * The host's cut of every value it keeps secret (ModelPort.cutRequest):
    * each entry, its every string and name, is cut by it before it goes to the
@@ -107,6 +113,12 @@ export interface JournalSessionStoreOptions {
    * still stops the drive.
    */
   onFailure?: (error: Error) => void;
+  /**
+   * Told of each summary a sub-agent's transcript records as the CLI writes it (its `compact_boundary` line), with the
+   * sub-agent's id: the CLI says nothing else of one (its `compact_result` is of the main conversation alone). A line
+   * the log already held is not told again.
+   */
+  onChildSummary?: (child: string) => void;
 }
 
 /**
@@ -124,9 +136,8 @@ export interface JournalSessionStoreOptions {
  *   call is committed: before a `replay: 'never'` tool runs, the call that
  *   asked for it is in the log. The SDK mirrors a message's lines only once
  *   the message ends, while the CLI runs each call as its block ends, so the
- *   wait's clock restarts on each stream event of the message that made the
- *   call, up to its `message_stop` (`heard`): it runs out `timeoutMs` after
- *   that message's last event.
+ *   longer idle bound applies while that message streams. Its end starts
+ *   the short wait for the mirror.
  */
 export class JournalSessionStore {
   private readonly loaded = new Map<string, TranscriptLine[]>();
@@ -138,7 +149,7 @@ export class JournalSessionStore {
   private readonly resultWaiters = new Map<string, (() => void)[]>();
   private readonly notifications = new Set<string>();
   /** The message stream each call was made in (its `parent_tool_use_id`, `''` for the main thread), from the SDK's live
-   *  blocks, until its message's `message_stop`. */
+   *  blocks, until its message ends. */
   private readonly callScopes = new Map<string, string>();
   /** The clocks of the waits on each call, by its id: each one restarts its wait. */
   private readonly clocks = new Map<string, Set<() => void>>();
@@ -146,10 +157,14 @@ export class JournalSessionStore {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly coalesceMs: number;
   private readonly timers: BarrierTimers;
+  private readonly openMessageMs: number;
   private readonly cut: ((text: string) => string) | undefined;
   private readonly onFailure: ((error: Error) => void) | undefined;
   /** The cut's failure, once it threw: every later release fails with it, and nothing held is sent. */
   private failure: Error | undefined;
+  private readonly onChildSummary: ((child: string) => void) | undefined;
+  /** The summaries' lines the sub-agents' transcripts hold, by `uuid`. */
+  private readonly childSummaries = new Set<string>();
   /** Entries this drive appended (for tests and diagnostics). */
   appended = 0;
 
@@ -159,8 +174,10 @@ export class JournalSessionStore {
   ) {
     this.coalesceMs = options.coalesceMs ?? 0;
     this.timers = options.timers ?? SYSTEM_TIMERS;
+    this.openMessageMs = Math.max(OPEN_MESSAGE_MS, (options.streamIdleMs ?? 0) + 60_000);
     this.cut = options.cut;
     this.onFailure = options.onFailure;
+    this.onChildSummary = options.onChildSummary;
     for (const r of options.records) {
       if (r.stream !== CLAUDE_STREAM && !r.stream.startsWith(`${CLAUDE_STREAM}/`)) continue;
       const entry = r.data as TranscriptLine | undefined;
@@ -169,6 +186,7 @@ export class JournalSessionStore {
       const list = this.loaded.get(r.stream) ?? [];
       list.push(entry);
       this.loaded.set(r.stream, list);
+      if (entry.uuid && entry.subtype === 'compact_boundary') this.childSummaries.add(entry.uuid);
       this.note(entry);
     }
   }
@@ -220,9 +238,17 @@ export class JournalSessionStore {
       this.held.push({ stream, entry });
       this.appended++;
       this.note(entry);
+      this.childSummary(stream, entry);
     }
     if (this.coalesceMs <= 0) this.release();
     else this.timer ??= setTimeout(() => this.releaseLater(), this.coalesceMs);
+  }
+
+  private childSummary(stream: string, entry: TranscriptLine): void {
+    const child = stream.startsWith(subStream('subagents/agent-')) ? stream.slice(subStream('subagents/agent-').length) : undefined;
+    if (child === undefined || entry.type !== 'system' || entry.subtype !== 'compact_boundary' || !entry.uuid || this.childSummaries.has(entry.uuid)) return;
+    this.childSummaries.add(entry.uuid);
+    this.onChildSummary?.(child);
   }
 
   /** An entry of the normalized transcript, held and committed with the lines around it. */
@@ -305,45 +331,41 @@ export class JournalSessionStore {
   }
 
   /**
-   * Resolve once the assistant entry that made `toolUseId` is committed. The
-   * SDK delivers a message's entries once the CLI has written the whole
-   * message, and the tool runs once the CLI wrote its block, so this usually
-   * waits for the mirror first. Rejects after `timeoutMs` (the caller does
-   * not run the tool), counted from the last stream event of the message that
-   * made the call (`heard`), or from now if none is heard.
+   * Wait for the assistant line and commit it before the caller runs the tool.
+   * A missing line gets timeoutMs after the message ends or if no stream names it.
    */
-  async barrier(toolUseId: string, timeoutMs: number): Promise<void> {
-    if (!this.calls.has(toolUseId)) await this.wait(toolUseId, timeoutMs, this.waiters, () => new Error(`the transcript entry for tool call ${toolUseId} did not reach the log within ${timeoutMs} ms`));
+  async barrier(toolUseId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (!this.calls.has(toolUseId)) await this.wait(toolUseId, timeoutMs, this.waiters, signal);
     await this.flush();
   }
 
-  /**
-   * One message `query()` yielded. An `assistant` message names the calls its block made, in its stream (the main
-   * thread's, or a subagent's by its `parent_tool_use_id`); it and each `stream_event` of that stream restart the clock
-   * of every wait on a call made in it. A message's last event is its `message_stop`: it restarts those clocks one last
-   * time and unties the message's calls from the stream, whose next message reuses its `parent_tool_use_id`. So a call
-   * whose line never lands is refused `timeoutMs` after its message ended, whatever streams after it, and a stream that
-   * stalls, `timeoutMs` after its last event.
-   */
+  /** Each stream names its own calls. A new message also ends a predecessor cut off without a stop. */
   heard(m: { type: string; parent_tool_use_id?: string | null; message?: unknown; event?: unknown }): void {
     const scope = m.parent_tool_use_id ?? '';
     if (m.type === 'assistant') for (const id of toolUseIds(m as TranscriptLine)) this.callScopes.set(id, scope);
     else if (m.type !== 'stream_event') return;
-    for (const [id, restarts] of this.clocks) if (this.callScopes.get(id) === scope) for (const restart of [...restarts]) restart();
-    if ((m.event as { type?: unknown } | undefined)?.type === 'message_stop') for (const [id, of] of this.callScopes) if (of === scope) this.callScopes.delete(id);
+    const event = (m.event as { type?: unknown } | undefined)?.type;
+    for (const [id, parent] of this.callScopes) {
+      if (parent !== scope) continue;
+      // Detach first so the restarted wait uses the short mirror timeout.
+      if (event === 'message_stop' || event === 'message_start') this.callScopes.delete(id);
+      for (const restart of this.clocks.get(id) ?? []) restart();
+    }
   }
 
-  /** Wait for `note` to wake a waiter on `id` in `waiters`; reject with `error()` once the clock runs out (`heard` restarts it). */
-  private wait(id: string, timeoutMs: number, waiters: Map<string, (() => void)[]>, error: () => Error): Promise<void> {
+  private wait(id: string, timeoutMs: number, waiters: Map<string, (() => void)[]>, signal?: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const clock = this.timers;
+      const entry = waiters === this.waiters ? 'for' : 'answering';
       let timer: unknown;
       const restart = () => {
         clock.clearTimeout(timer);
-        timer = clock.setTimeout(expire, timeoutMs);
+        const ms = this.callScopes.has(id) ? this.openMessageMs : timeoutMs;
+        timer = clock.setTimeout(() => fail(new Error(`the transcript entry ${entry} tool call ${id} did not reach the log within ${ms} ms`)), ms);
       };
       const stop = () => {
         clock.clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         const restarts = this.clocks.get(id);
         restarts?.delete(restart);
         if (!restarts?.size) this.clocks.delete(id);
@@ -352,13 +374,16 @@ export class JournalSessionStore {
         stop();
         resolve();
       };
-      const expire = () => {
+      const fail = (error: Error) => {
         stop();
         const list = waiters.get(id)?.filter((w) => w !== done) ?? [];
         if (list.length) waiters.set(id, list);
         else waiters.delete(id);
-        reject(error());
+        reject(error);
       };
+      const abort = () => fail(new Error(`the turn ended before the transcript entry ${entry} tool call ${id} reached the log`));
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
       waiters.set(id, [...(waiters.get(id) ?? []), done]);
       this.clocks.set(id, (this.clocks.get(id) ?? new Set()).add(restart));
       restart();
@@ -392,11 +417,10 @@ export class JournalSessionStore {
 
   /**
    * Resolve once the user entry that answers `toolUseId` (its `tool_result`) is committed: a call the CLI answered
-   * itself (a refusal) is told to the host only once the log holds the answer. Rejects after `timeoutMs`, on the same
-   * clock as `barrier`: the answer is mirrored with the rest of its message, once that message ends.
+   * itself (a refusal) is told to the host only once the log holds the answer. Uses the same clock as `barrier`.
    */
-  async resultBarrier(toolUseId: string, timeoutMs: number): Promise<void> {
-    if (!this.results.has(toolUseId)) await this.wait(toolUseId, timeoutMs, this.resultWaiters, () => new Error(`the transcript entry answering tool call ${toolUseId} did not reach the log within ${timeoutMs} ms`));
+  async resultBarrier(toolUseId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (!this.results.has(toolUseId)) await this.wait(toolUseId, timeoutMs, this.resultWaiters, signal);
     await this.flush();
   }
 }

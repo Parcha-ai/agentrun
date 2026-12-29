@@ -3,14 +3,14 @@
 // line. The pin is exact: the session's records hold OpenCode's own event log, whose shape any release may change.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { lockedEntry, lockedVersions, readLock } from "../../../scripts/pnpm-lock.mjs";
 import { findOpenCode, openCodePackages } from "../dist/harness-opencode/binary.js";
-import { openCodePins, verifyOpenCode, verifyOpenCodeBinary } from "../dist/harness-opencode/verify.js";
+import { openCodePins, verifyOpenCode, verifyOpenCodeBinary, verifyOpenCodeBinaryAsync } from "../dist/harness-opencode/verify.js";
 import { OPENCODE_BINARY_SHA256, OPENCODE_INSTALL, OPENCODE_NPM_INTEGRITY, OPENCODE_VERSION, OpenCodeNotInstalled, OpenCodePinMismatch } from "../dist/harness-opencode/versions.js";
 
 const ROOT = mkdtempSync(join(tmpdir(), "agentrun-opencode-pins-"));
@@ -51,6 +51,24 @@ test("the repository's lockfile installs exactly the pinned launcher and platfor
   assert.equal(manifest.peerDependencies["opencode-ai"], OPENCODE_VERSION, "an exact peer of the server");
   assert.equal(manifest.peerDependenciesMeta["opencode-ai"].optional, true);
   assert.equal(manifest.devDependencies["opencode-ai"], OPENCODE_VERSION);
+});
+
+test("a check that may not start OpenCode rests on the pinned sha256 alone: it never runs the binary, and one with none pinned is refused", async () => {
+  const mark = join(ROOT, "started");
+  const { path } = cli("marks", `1.19.5"; echo run >> '${mark}'; echo "`);
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  const found = { path, pkg: "opencode-linux-x64" };
+  const pins = (value, version = "1.19.5") => ({ version, sha256: value ? { "opencode-linux-x64": value } : {} });
+  assert.deepEqual(verifyOpenCodeBinary(found, pins(sha256), { start: false }), { path });
+  // Another version, so not the pass just kept.
+  assert.deepEqual(await verifyOpenCodeBinaryAsync(found, pins(sha256, "0.0.1"), { start: false }), { path });
+  assert.ok(mismatch("binary_sha256", "f".repeat(64), sha256)(verifyOpenCodeBinary(found, pins("f".repeat(64)), { start: false })));
+  assert.ok(mismatch("binary_sha256", "a pinned sha256", "unpinned on this platform")(verifyOpenCodeBinary(found, pins(undefined), { start: false })));
+  assert.equal(existsSync(mark), false, "it never started");
+  assert.deepEqual(verifyOpenCodeBinary(found, pins(sha256)), { path });
+  assert.equal(existsSync(mark), true, "the check that may start it does, whatever the other one passed");
+  assert.deepEqual(verifyOpenCodeBinary(found, pins(undefined)), { path });
+  assert.ok(verifyOpenCodeBinary(found, pins(undefined), { start: false }) instanceof OpenCodePinMismatch, "nor does its pass stand for the other's");
 });
 
 test("a binary whose sha256 is not the pinned build's is refused, typed, with the pin, what was expected and what was found", () => {

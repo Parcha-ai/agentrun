@@ -1067,6 +1067,13 @@ export type Run = {
     reason: "host_login";
     message: string;
   };
+  revision_moves?: Array<{
+    from: string;
+    to: string;
+    after_turn: string;
+    message_id: string;
+    at: string;
+  }>;
   model_payer?: {
     now: "host_login" | "model_key";
     moved?: {
@@ -1559,6 +1566,8 @@ export type MessageCreate = {
     connection_id: string;
     generation: number;
   };
+  revision?: string;
+  effort?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1595,6 +1604,8 @@ export type QuestionAnswerCreate = {
     connection_id: string;
     generation: number;
   };
+  revision?: string;
+  effort?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1615,6 +1626,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  agent_version?: number;
   max_cost_usd?: number;
 };
 
@@ -1826,7 +1838,7 @@ export type TimelineRow = {
   source?: "user_shell";
   trigger?: {
     id: string;
-    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
+    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection";
     owner: boolean;
     name?: string;
   };
@@ -2147,6 +2159,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
     durable_answer?: boolean;
@@ -5532,7 +5545,7 @@ export type GetTriggerConversationResponse = {
 /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
 export type GetTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -6031,7 +6044,7 @@ export type PutWorkspaceArchilResponse = {
 export type ReceiveHookComposioResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -6055,7 +6068,7 @@ export type ReceiveHookComposioResponse = {
 } | {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -7074,6 +7087,26 @@ export interface CancelRunParams {
   "Idempotency-Key"?: string;
 }
 export type CancelRunResponse = CancelResult;
+
+/** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+export type GetRunChangesResponse = {
+  run_id: Id;
+  files: Array<{
+    path: string;
+    added: number | null;
+    removed: number | null;
+    steps: Array<{
+      tool_use_id: string;
+      added: number | null;
+      removed: number | null;
+      whole: boolean;
+      patch?: string;
+    }>;
+  }>;
+  partial: boolean;
+  more: number;
+  final: boolean;
+};
 
 /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
 export type CallRunComputerBody = {
@@ -8262,6 +8295,9 @@ export type GetTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8389,6 +8425,9 @@ export type ImportTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8509,6 +8548,9 @@ export type ListTemplatesResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -9016,6 +9058,13 @@ export type CreateTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -9080,7 +9129,7 @@ export type CreateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9124,7 +9173,7 @@ export interface FireTriggerParams {
 }
 export type FireTriggerResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -9146,7 +9195,7 @@ export type FireTriggerResponse = {
 export type ListTriggerFiringsResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9290,6 +9339,13 @@ export type GetTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -9354,7 +9410,7 @@ export type GetTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9507,6 +9563,13 @@ export type ListTriggersResponse = {
       metric: "temperature";
       unit: "F";
       above: number;
+    } | {
+      kind: "connection";
+      connection: {
+        name: string;
+        event: string;
+        thread?: string;
+      };
     };
     target: {
       kind: "start_run";
@@ -9571,7 +9634,7 @@ export type ListTriggersResponse = {
     updated_at: string;
     last_firing: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -9606,7 +9669,7 @@ export type ReleaseTriggerFiringBody = {
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -9912,6 +9975,13 @@ export type UpdateTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -9976,7 +10046,7 @@ export type UpdateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -10402,6 +10472,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunChanges: {"method":"GET","path":"/runs/{run_id}/changes","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10860,6 +10931,8 @@ export function resources(call: Call) {
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
       /** End the run (POST /runs/{run_id}/cancel). Its second argument may be the options, as it was before it took parameters. */
       cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      /** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+      changes: (runId: string, options?: RequestOptions): Promise<GetRunChangesResponse> => call("getRunChanges", [runId], undefined, undefined, options),
       /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
       computerCall: (runId: string, body: CallRunComputerBody, options?: RequestOptions): Promise<CallRunComputerResponse> => call("callRunComputer", [runId], body, undefined, options),
       /** Let a held run's computer go (POST /runs/{run_id}/computer/release). */

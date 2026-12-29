@@ -149,7 +149,7 @@ export function createTurnMessages(live: {
     followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
-  readonly specNow: { readonly attached?: unknown; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
+  readonly specNow: { readonly attached?: { held?(now?: number): boolean; readonly woken?: boolean }; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
   flush(): Promise<void>;
 }) {
   /** The messages a harness with no mid-turn steer (a CLI's: claude-agent, codex, opencode) took while its turn ran, in the
@@ -364,14 +364,21 @@ export function createTurnMessages(live: {
     await Promise.all(steeredIn.filter((id) => takenIds.has(id)).map((id) => cliSteers.get(id)?.recorded));
   };
 
-  /** How the claim's turn ended when its session opened idle: a person's message the run took as a turn of its own (a
-   *  wait's answer, a reopened run's follow-up, a parked question's answer: request ids commandRequest makes) that an
-   *  earlier claim placed, whose turn this claim resumed, ends as that submission ended, never read as completed when it
-   *  failed; with none such newest, completed, as before. */
+  const abortedCommand = (): TurnEnd["status"] => (live.specNow?.attached ? "interrupted" : "failed");
+
+  const abortedOther = (): TurnEnd["status"] => {
+    const attached = live.specNow?.attached;
+    if (!attached || attached.woken) return "completed";
+    return typeof attached.held === "function" ? (attached.held() ? "interrupted" : "completed") : "interrupted";
+  };
+
+  /** How the claim's turn ended when its session opened idle: the newest input's own submission, whatever its request id,
+   *  so a resumed turn ends as that submission ended rather than reading as completed when it failed; with no input found,
+   *  completed. */
   async function idleTurnOf(on: Harness, conversation: Conversation): Promise<TurnEnd> {
     const last = await lastTurnInput(conversation);
-    if (!last?.requestId?.startsWith(COMMAND_REQUEST_PREFIX)) return { status: "completed" };
-    return turnOfRequest(on, conversation, last.requestId);
+    if (!last) return { status: "completed" };
+    return turnOfSubmission(on, last, last.requestId?.startsWith(COMMAND_REQUEST_PREFIX) ? abortedCommand : abortedOther);
   }
 
   /** How the turn of the root's submission `requestId` ended (a steer of the idle session, which no session tracks). */
@@ -381,16 +388,29 @@ export function createTurnMessages(live: {
       await on.waitForIdle(live.context);
       return { status: "completed" };
     }
+    return turnOfSubmission(on, found, abortedCommand, requestId);
+  }
+
+  /** How a submission's turn ended, waiting for it to settle if it has not yet. */
+  async function turnOfSubmission(
+    on: Harness,
+    found: SubmissionRecord,
+    onAborted: () => TurnEnd["status"],
+    requestId = found.requestId,
+  ): Promise<TurnEnd> {
     const submission = await on.submission(found.id, live.context);
     // Never on the claim's signal (durableWait): an abort while it registers is this wait's rejection, never one unhandled.
     const record = submission ? await durableWait((at) => submission.wait(at), live.context) : undefined;
     if (!record || record.status === "done") {
-      piSteers.delete(requestId);
+      if (requestId !== undefined) piSteers.delete(requestId);
       return { status: "completed" };
     }
-    // Cut with clients attached: a client's stop, as the session's own turns end on one (PiSessionIO.attached). A person's stop
-    // ends the run before this is read.
-    return { status: live.specNow?.attached && record.status === "unanswered" && record.reason === "aborted" ? "interrupted" : "failed" };
+    if (record.status === "unanswered" && record.reason === "aborted") {
+      // Cut with clients attached: a client's stop, as the session's own turns end on one (PiSessionIO.attached). A person's
+      // stop ends the run before this is read.
+      return { status: onAborted() };
+    }
+    return { status: "failed" };
   }
 
   /** A message the turn in flight could not take (afterTurn), sent as a turn of its own. Its row is taken only once the

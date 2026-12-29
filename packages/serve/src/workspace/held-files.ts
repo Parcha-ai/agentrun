@@ -86,7 +86,8 @@ function textOf(data: Uint8Array): string | undefined {
  *  loop: a cut of that many takes a few ms. Past it, in the worker. */
 export const HELD_INLINE_BYTES = 64 * 1024;
 const MIB = 1024 * 1024;
-/** How long a write of `size` bytes waits for its cut in the worker, its wait behind another included: two minutes and
+/** How long a write of `size` bytes waits for its cut: in the worker its wait behind another included, in a process of its
+ *  own (checks-apart.ts) from that process's start, its wait for one having a limit of its own. Two minutes and
  *  a second a MiB (a 200 MiB video: 320 s), several times what a healthy runner takes (about 0.2 s a MiB). */
 export const heldCutMs = (size: number): number => 120_000 + Math.ceil(size / MIB) * 1_000;
 /** The deadline a check in the worker is held to: heldCutMs, which a test sets shorter. */
@@ -138,7 +139,7 @@ function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | 
  *  `owner`'s turn. */
 async function askedOff(owner: object, ask: HeldCutAsk, size: number): Promise<HeldCutAnswer> {
   if (size <= APART_BYTES) return poolOf().run(ask, heldCutTime.ms(size));
-  const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
+  const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, size, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
   if (got === undefined) throw new HeldCutUnserved("the secret check of a file gave no whole answer");
   if ("failed" in got) throw new HeldCutUnserved(`the secret check of a file failed (${got.failed})`);
   return got;
@@ -354,6 +355,9 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
   };
 }
 
+/** How long a folder's paths are read before the event loop is given back. */
+const PATHS_MS = 20;
+
 /** `store` with what a sync lands cut as heldFilesWorkspace cuts a write: a put of text cut, one of a file that is not
  *  text and holds a held value refused, a file streamed in pieces that holds one refused (the store's own putStream
  *  kept, so a large file is never held whole), a path or a link that holds one refused, each refusal a Result in words,
@@ -365,8 +369,31 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
   const pooled = pooledCuts(redact, cuts, owner, said);
   const refused = (): Result<void> => fail("refused", HELD_PATH_WORDS);
   const late = (): Result<void> => ({ ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } });
-  const metaHolds = (meta: FolderMeta): boolean =>
-    Object.keys(meta.modes).some(cuts.path) || Object.entries(meta.links).some(([path, target]) => cuts.path(path) || cuts.path(target));
+  /** The paths and link targets of the last list let through, and the values they were read for. */
+  let clear: { readonly values: readonly string[]; readonly paths: ReadonlySet<string> } | undefined;
+  /** Whether a path or a link's target of `meta` holds a held value: every one is read, PATHS_MS of them at a time with
+   *  the event loop given back between, but for those read before for the same values. A value held meanwhile may be in
+   *  one read already, so all are read again. A redactor that does not know its values can't say that: in one go. */
+  const metaHolds = async (meta: FolderMeta): Promise<boolean> => {
+    const paths = new Set([...Object.keys(meta.modes), ...Object.entries(meta.links).flat()]);
+    for (;;) {
+      const values = redact.heldValues?.();
+      const same = (others: readonly string[] | undefined): boolean => values !== undefined && others?.length === values.length && values.every((value, n) => value === others[n]);
+      const read = same(clear?.values) ? clear?.paths : undefined;
+      let from = performance.now();
+      for (const path of paths) {
+        if (read?.has(path)) continue;
+        if (cuts.path(path)) return true;
+        if (values === undefined || performance.now() - from < PATHS_MS) continue;
+        await new Promise((resolve) => setImmediate(resolve));
+        from = performance.now();
+      }
+      if (values === undefined) return false;
+      if (!same(redact.heldValues?.())) continue;
+      clear = { values, paths };
+      return false;
+    }
+  };
   const { putStream } = store;
   return {
     put: async (path, body) => {
@@ -409,7 +436,7 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
         }),
     mkdir: async (path) => (cuts.path(path) ? refused() : store.mkdir(path)),
     remove: (path, type) => store.remove(path, type),
-    meta: async (meta) => (metaHolds(meta) ? refused() : store.meta(meta)),
+    meta: async (meta) => ((await metaHolds(meta)) ? refused() : store.meta(meta)),
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),

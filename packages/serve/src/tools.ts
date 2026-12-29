@@ -12,7 +12,7 @@ import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
 import { RUN_WAKES_ENV, runWakes } from "./env-switch.js";
-import { WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
@@ -94,6 +94,9 @@ const askTool = (kinds: readonly DeviceKind[]) => defineTool({
     const input = args as Record<string, unknown>;
     const questions = questionsOf(input, undefined, kinds);
     if (!questions.length) throw new Error("question is required");
+    // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
+    // Where that can't be read just now, it is asked.
+    if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
     if (input.questions !== undefined) {
       fitQuestions(questions);
       const question = questionText(questions);

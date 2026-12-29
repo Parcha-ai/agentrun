@@ -197,13 +197,19 @@ function pageWords(status: number, who: string): string {
  *  characters taken out. */
 const textWords = (text: string, status: number) => (markup(text) ? pageWords(status, "monid's") : text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, 500));
 
+/** A refusal's status in words of our own, none of monid's. */
+const statusWords = (status: number): string =>
+  status === 402 ? "the monid wallet's balance is too low for this call (402)" : status === 401 ? "monid refused the key (401)" : `monid answered ${status}`;
+/** On a failed read's answer: why it failed, in words of our own. A symbol, as UNCHARGED. */
+const READ_FAILED = Symbol("monid.readFailed");
+/** Why the read that `answer` answers failed, without a word monid sent. */
+export const readFailedWords = (answer: MonidAnswer): string => (answer as { [READ_FAILED]?: string })[READ_FAILED] ?? "monid's answer held an error";
+
 /** Why a request got no answer to pass on, in words. A read never sent (`unsent`) is said as its reason alone. */
 function failure(status: number, body: Json, unsent?: true): MonidAnswer {
   const said = typeof body.message === "string" ? body.message : JSON.stringify(body).slice(0, 500);
   if (unsent) return { error: said };
-  if (status === 402) return { error: `the monid wallet's balance is too low for this call (402): ${said}`, status };
-  if (status === 401) return { error: `monid refused the key (401): ${said}`, status };
-  return status ? { error: `monid answered ${status}: ${said}`, status } : { error: `monid could not be reached: ${said}` };
+  return status ? { error: `${statusWords(status)}: ${said}`, status } : { error: `monid could not be reached: ${said}` };
 }
 
 /** The most characters of a provider's error the model reads in a refusal's words (providerWords). */
@@ -293,7 +299,11 @@ export function monidClient(options: MonidOptions) {
       return { status: 0, body: { message: signal?.aborted ? "stopped by the caller" : timedOut ? `no answer in ${ms / 1000} s` : String((error as Error)?.message ?? error) }, ...(timedOut ? { timedOut: true as const } : {}) };
     }
   };
-  const answer = (res: { status: number; body: Json; unsent?: true }): MonidAnswer => (res.status >= 200 && res.status < 300 ? res.body : failure(res.status, res.body, res.unsent));
+  const answer = (res: { status: number; body: Json; unsent?: true }): MonidAnswer => {
+    if (res.status >= 200 && res.status < 300) return res.body;
+    const failed = failure(res.status, res.body, res.unsent);
+    return Object.assign(failed, { [READ_FAILED]: res.status ? statusWords(res.status) : String(failed.error) });
+  };
   /** When this client's reads stop being sent (READ_BUDGET_MS after its first, unless given). */
   let readsEnd = options.readsEnd;
   /** A save's read, safe to repeat (READ_WAITS_MS, READ_BUDGET_MS); any other refusal (401, 403, 404), or monid out of

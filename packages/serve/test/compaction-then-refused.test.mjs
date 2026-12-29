@@ -56,6 +56,7 @@ function check(atCompaction, rows) {
   assert.deepEqual(answers(rows).filter((r) => /SUMMARY-(MARK|THOUGHT)/.test(JSON.stringify(r))).map((r) => r.kind), [], "no answer row holds the summary");
   assert.deepEqual(late.map((r) => `${r.id} ${r.kind} ${r.summary}`), [], "nothing is saved as an answer after the compaction, the next request refused");
   assert.ok(rows.some((r) => r.kind === "error"), "the refusal's error row");
+  assert.deepEqual(rows.filter((r) => /summariz/i.test(r.summary ?? "")).map((r) => [r.kind, r.summary, r.text ?? null]), [["phase", "Summarized older context", null]], "the summary is one step of the run, without its text");
 }
 
 test("claude: compaction in the middle of a tool loop, then refused", { timeout: 240_000, skip: noClaude }, async (t) => {

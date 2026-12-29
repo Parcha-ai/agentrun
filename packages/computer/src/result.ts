@@ -30,6 +30,9 @@ export type ComputerErrorCode =
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 
+/** How many lines nobody asked for, and how many bytes of them (client.ts). */
+export type UnaskedSent = { readonly lines: number; readonly bytes: number };
+
 export interface ComputerError {
 	code: ComputerErrorCode;
 	message: string;
@@ -43,6 +46,14 @@ export interface ComputerError {
 	 * all the same, and a new connection (or the machine's own next dial) may reach it.
 	 */
 	readonly goneReason?: "provider_deleted" | "not_connected";
+	/**
+	 * With code gone: the connection was ended here because the computer sent lines nobody asked for, past UNASKED_LINES or
+	 * UNASKED_BYTES (client.ts). A caller connects to it again once at most, and makes no computer in its place.
+	 */
+	readonly unasked?: true;
+	/** The lines nobody asked for that the connection brought before it ended, when it brought any: with code gone, and on
+	 *  what a connect says of a daemon that ended so before its hello. */
+	readonly unaskedSent?: UnaskedSent;
 	/**
 	 * What a connect or an attach that failed read of the machine, for a caller that decides whether to wait for it, give
 	 * it up, or leave it alone (never read from the words). failed: its vendor says it failed. stopped: it is there and
@@ -104,6 +115,11 @@ export interface ComputerError {
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
+/** Whether the connection `error` ended had brought a line nobody asked for. */
+export const broughtUnasked = (error: ComputerError): boolean => error.unasked === true || error.unaskedSent !== undefined;
+/** `failed`, a connect's own words for the end `error`, with the lines nobody asked for that the connection had brought. */
+export const withBrought = (failed: Result<never>, error: ComputerError): Result<never> =>
+	failed.ok || error.unaskedSent === undefined ? failed : { ok: false, error: { ...failed.error, unaskedSent: error.unaskedSent } };
 export const fail = (code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: { code, message } });
 /** A failure the vendor answered with: code vendor, the vendor named by its provider's id. */
 export const vendorFail = (vendor: string, message: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor, message } });
@@ -122,6 +138,8 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+		...(code === "gone" && error.code === "gone" && error.unasked === true ? { unasked: true as const } : {}),
+		...(error.unaskedSent !== undefined ? { unaskedSent: error.unaskedSent } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),

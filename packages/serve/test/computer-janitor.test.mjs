@@ -1466,3 +1466,33 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep reco
   await sweepServerComputers(deps, undefined, { state: 0, before: {} });
   assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
 });
+
+test("a sweep says a provider's prepaid credit in one line, a failed read in one of its own with no words of the vendor, and sweeps the same either way", async () => {
+  const reads = [
+    [async () => ({ ok: true, value: { cents: 1234 } }), "provider_credit provider=orgo cents=1234"],
+    [async () => ({ ok: true, value: { cents: -12 } }), "provider_credit provider=orgo cents=-12"],
+    [async () => ({ ok: false, error: { code: "denied", message: "the vendor's own words" } }), "provider_credit_unread provider=orgo code=denied"],
+    [async () => { throw new Error("the vendor's own words"); }, "provider_credit_unread provider=orgo code=unreachable"],
+    [undefined, undefined],
+  ];
+  for (const [credit, line] of reads) {
+    const orgo = provider("orgo", theThree());
+    if (credit) orgo.made.credit = credit;
+    const lines = [];
+    const swept = await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW, log: (said) => lines.push(said) });
+    assert.deepEqual(swept, [{ provider: "orgo", swept: { ok: true, value: { deleted: ["mine-late"], kept: 0 } } }]);
+    const said = lines.filter((one) => one.includes("credit"));
+    assert.equal(said.length, line === undefined ? 0 : 1, said.join());
+    if (line !== undefined) assert.ok(said[0].includes(line), said[0]);
+    assert.ok(!said.join().includes("own words"));
+  }
+});
+
+test("no credit is read where nobody reads the log, nor of a provider with no key here", async () => {
+  let asked = 0;
+  const orgo = provider("orgo", theThree());
+  orgo.made.credit = async () => { asked += 1; return { ok: true, value: { cents: 1 } }; };
+  await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW });
+  await sweepServerComputers({ store: store(), computers: computers([orgo], {}), now: () => NOW, log: () => {} });
+  assert.equal(asked, 0);
+});

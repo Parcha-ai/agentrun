@@ -83,8 +83,9 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a
+   *  person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, and
+   *  nothing was lost with one before it; `computer_kept`,
    *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
@@ -450,8 +451,9 @@ export type TimelineOptions = {
    *  `redact` stops at the head a row shows, so without `input`, `tool_input` reads the arguments as the rows show them,
    *  each string no longer than that head. Arguments `holds` withholds whole have no `tool_input` either way: it reads
    *  them as the call came. `held`: whether a number in the arguments shows a held value (a key that is all digits);
-   *  such a number is shown as "[redacted]". */
-  calls?: { result: number; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
+   *  such a number is shown as "[redacted]". `noOutput`: the arguments alone, for a reader of what the calls were asked:
+   *  no `tool_result_text`, whose cut is most of what such a read costs. */
+  calls?: { result: number; noOutput?: true; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
 };
 
 /** A tool's calls in a run, and how many failed. */
@@ -997,7 +999,7 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
 };
 
 /** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
- *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  reaches, where its files are, a command a person stopped, and a cap told before anything has a price are words for the model alone. A replaced
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
@@ -1005,7 +1007,7 @@ function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number]
     const some = (left: unknown) => Array.isArray(left) && left.length > 0;
     return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
   }
-  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true || data?.stopped !== undefined ? "model_note" : "computer_replaced_note";
   if (data?.nonePriced === true) return "model_note";
   return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
 }
@@ -1241,7 +1243,7 @@ function createProjector(options: TimelineOptions) {
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
       ...(lengths ? { tool_result_cut: lengths } : {}),
-      ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
+      ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };
 
@@ -1544,7 +1546,7 @@ function createProjector(options: TimelineOptions) {
           summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
           tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
           tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
-          ...(options.calls ? { tool_result_text: resultText("bash", output) } : {}),
+          ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText("bash", output) } : {}),
         }));
       }
     } else if (entry.kind === SECRET_AUDIT) {

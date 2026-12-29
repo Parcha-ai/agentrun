@@ -137,6 +137,10 @@ export const KINDS = {
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
    *  computerTurnedOff. Neither a call nor a message, and never on the Timeline. */
   computerOff: "agentrun.computer.off",
+  /** A person stopped a background command of the run's (`key`: which, background.ts BackgroundEnd; `ranMs`), written on
+   *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
+   *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
+  backgroundStopped: "agentrun.background.stopped",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
@@ -399,6 +403,12 @@ export interface TurnRecordData {
   /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
    *  `endsRead`), as keys. */
   readonly endsRead?: readonly string[];
+  /** The gateway's refusal of the run's model key that this turn ended on, as the run's end keeps it (EndData.modelKeySpent):
+   *  here too, for a claim that finds this end and no end of the run. */
+  readonly keySpent?: { readonly said: string; readonly at: string };
+  /** The run's usage could not be read afresh while this turn, which did not complete, ran: the run pauses at its end.
+   *  Here too, for a claim that finds this end and no pause. */
+  readonly usageStale?: true;
 }
 
 /** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */

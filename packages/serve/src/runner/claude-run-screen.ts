@@ -2,18 +2,20 @@
 // (codex-run-front.ts startRunFront, `screen: "claude"`). The session's hub (@parcha/agentrun-run-adapters-claude-agent
 // attach.ts) speaks the attach frames to each client; this screens them both ways, as Codex's screen does its JSON-RPC.
 //
-// Out, the hub's three frames alone (`history`, `message`, `ack`), built again from the fields each has, never sent as
+// Out, the hub's frames alone (`history`, `message`, `live`, `ack`), built again from the fields each has, never sent as
 // the hub's object: every message is redacted whole by the run's redactor, each one apart, before any is put beside
-// another, so a held value is never found, or made, across two. One the redactor leaves no longer JSON goes in its own
-// shape with its words withheld (withheldMessage), so a turn's end still reaches the client; one whose shape would carry
-// a held value is dropped. In, a client's `{event, ack}` alone, its event a turn (`user`) or a control request: anything
-// else is answered (its ack) or dropped, and never reaches the hub. Each ack is answered once before another under it,
-// and at most `askedMax` wait at once.
+// another, so a held value is never found, or made, across two. The text of an answer still being written (`live`) goes
+// by live-answer.ts, which holds back what may be the beginning of a value or a key. A message the redactor leaves no
+// longer JSON goes in its own shape with its words withheld (withheldMessage), so a turn's end still reaches the client;
+// one whose shape would carry a held value is dropped. In, a client's `{event, ack}` alone, its event a turn (`user`) or
+// a control request: anything else is answered (its ack) or dropped, and never reaches the hub. Each ack is answered
+// once before another under it, and at most `askedMax` wait at once.
 //
 // What a screen lets through is data (ScreenRules): Claude's here (CLAUDE_SCREEN), pi's in pi-run-screen.ts, each read
 // by this one code, so pi's terminal UI on a pi run (the same envelope, pi's shapes inside) is screened as Claude's is.
 import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
+import { liveAnswer } from "./live-answer.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 
 type Frame = Record<string, unknown>;
@@ -62,12 +64,33 @@ export interface ScreenRules {
   readonly answer?: string;
   /** A history says its conversation's model (pi's terminal UI shows it). */
   readonly model?: true;
+  /** A message that holds a file's lines, each a string of its own, without them where the redactor would cut something
+   *  that runs over more than one: string by string it is not found. */
+  readonly lines?: (message: Frame, redact: (text: string) => string) => Frame;
   /** A client's event (an object) as its hub takes it, its ack (a client's id) or none (frameIn's answer). */
   readonly take: (event: Frame, ack: string | undefined) => FrameIn;
   /** The events that are a client's turn: the run's idle bound counts from each. */
   readonly turns: ReadonlySet<string>;
   /** What a client is told of an event refused with no words of its own. */
   readonly refusal: string;
+}
+
+/** An edit's result, without its hunks (`agentrun/editHunks`: lines of the file, those around the edit too) where the
+ *  redactor would cut something that runs over more than one line of the file as it was, or as it is now. */
+function editLines(message: Frame, redact: (text: string) => string): Frame {
+  const result = isObject(message.tool_use_result) ? message.tool_use_result : undefined;
+  const hunks = isObject(result?._meta) ? result._meta["agentrun/editHunks"] : undefined;
+  if (!Array.isArray(hunks)) return message;
+  const whole = hunks.every((hunk) => {
+    const lines = (isObject(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []).map(String);
+    return ["-", "+"].every((side) => {
+      const text = lines.filter((line) => line[0] === " " || line[0] === side).map((line) => line.slice(1));
+      return redact(text.join("\n")) === text.map(redact).join("\n");
+    });
+  });
+  if (whole) return message;
+  const { _meta: _lines, ...rest } = result!;
+  return { ...message, tool_use_result: rest };
 }
 
 /** Claude Code's attach frames (the Agent SDK's messages): a history's user and assistant messages and the runner's notices;
@@ -82,6 +105,7 @@ export const CLAUDE_SCREEN: ScreenRules = {
     if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: one.task_type === "local_agent" ? "local_agent" : "local_bash", description: String(one.description) })) : [] };
     return LIVE.has(message.type as string) || isNotice(message) ? claudeCapWords(message) : undefined;
   },
+  lines: editLines,
   shape: (message) => (isBackground(message) ? { ...message, tasks: (message.tasks as Frame[]).map((one) => ({ ...one, description: "[redacted]" })) } : undefined),
   kept: KEPT,
   frameMax: CLAUDE_FRAME_MAX,
@@ -142,8 +166,9 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
  *  redactor left no longer JSON. */
 export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string): string | undefined {
+  const lined = (message: Frame): Frame => rules.lines?.(message, redact) ?? message;
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
-    const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(rules.words?.(one) ?? one, redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
+    const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
     const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
@@ -155,8 +180,9 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     return JSON.stringify({ history: [], open: frame.open, error: HISTORY_WITHHELD });
   }
   if (isObject(frame.message)) {
-    const message = rules.live(frame.message);
-    if (!message) return undefined;
+    const live = rules.live(frame.message);
+    if (!live) return undefined;
+    const message = lined(live);
     const text = redactedWhole({ message }, redact);
     if (text !== undefined && Buffer.byteLength(text) <= rules.frameMax) return text;
     const own = text === undefined ? rules.shape?.(message) : undefined;
@@ -199,11 +225,27 @@ export function frameIn(data: unknown, binary: boolean, rules: ScreenRules): Fra
  *  control request; `refused` with the ack to answer for an event the hub takes none of. */
 export const claudeFrameIn = (data: unknown, binary: boolean): FrameIn => frameIn(data, binary, CLAUDE_SCREEN);
 
+/** The pieces of the answer being written, as one client is sent them: each of its blocks of text is a text of its own
+ *  (liveAnswer), and what is held back at a block's end is dropped, as the whole message follows. */
+function pieces(redact: (text: string) => string, held: () => readonly string[]): (piece: unknown) => string | undefined {
+  let of = "";
+  let shown = liveAnswer(redact, held);
+  return (piece) => {
+    if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id) || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return undefined;
+    const { id, at } = piece;
+    if (of !== `${id} ${at}`) (of = `${id} ${at}`), (shown = liveAnswer(redact, held));
+    const text = shown(piece.text);
+    return text ? JSON.stringify({ live: { id, at, text } }) : undefined;
+  };
+}
+
 export interface ClaudeClientOptions {
   readonly session: AttachableSession;
   /** The run's door, bound to the person the server named at this client's attach (the front's). */
   readonly door: AttachDoor;
   readonly redact: (text: string) => string;
+  /** The values `redact` cuts, read as an answer's text comes. Absent: no answer is sent before it is whole. */
+  readonly held?: () => readonly string[];
   /** `redact`'s cut made off the event loop, for a large frame. Absent: every frame is cut here at once. */
   readonly ahead?: CutAhead;
   /** The most characters that may wait to be sent (run-front-queue.ts), past which `over` is called. */
@@ -233,9 +275,14 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
     opts.send(text);
   };
   const queue = frameQueue({ redact: opts.redact, ahead: opts.ahead, max: opts.sendMax, over: opts.over, log: opts.log });
+  const piece = opts.held ? pieces(opts.redact, opts.held) : undefined;
   const attached = opts.session.attach({
     send: (frame) => {
       const chars = JSON.stringify(frame).length;
+      if ("live" in frame) {
+        const live = () => { const text = piece?.(frame.live); if (text !== undefined) opts.send(text); };
+        return queue.waits(chars) ? queue.add(chars, async () => live()) : live();
+      }
       const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld);
       if (!queue.waits(chars)) return sent(frame, out(opts.redact));
       queue.add(chars, async () => sent(frame, await queue.cut(chars, out)));

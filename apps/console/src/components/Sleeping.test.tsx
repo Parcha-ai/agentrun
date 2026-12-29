@@ -37,7 +37,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Completed");
   });
   it("one that waits for its pull request names no time", () => {
-    expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until its pull request changes: Check that the old link is refused");
+    expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until something happens: Check that the old link is refused");
   });
   it("one that waits for its pull request says which one", () => {
     expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain("Until PR #12 of acme/shop changes: Check that the old link is refused");

@@ -20,6 +20,10 @@ export interface ToolImage {
   data: string;
 }
 
+/** One hunk of a file edit, numbered as a unified patch numbers it, each line starting " ", "-" or "+". For a person's
+ *  display alone: no model is told it. */
+export type EditHunk = { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] };
+
 /**
  * The most characters a host tool's result reaches a harness with: its text as the model reads it (`text.length`). The
  * kernel's tool bridge, which every host tool's result passes on its way to a harness, cuts every result past it: its
@@ -105,7 +109,7 @@ export interface HostTool {
    *  way, by the child's key. `model`: the calling session's model as its harness resolves it (pi's: a pi-ai Model, whose
    *  input and input limits a file read sizes an image by); `output`: where the call's output goes while it runs (the
    *  session's live view of the running tool). Each is absent where a harness has none to give. */
-  call(args: unknown, context: { callId: string; signal: AbortSignal; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
+  call(args: unknown, context: { callId: string; signal: AbortSignal; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; /** A file edit's changed lines, beside `text`, for a person's display (a joined Claude Code terminal draws them): kept with the call's recorded outcome, read by no model and no script. */ hunks?: EditHunk[]; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
   /** The tool only calls the session's other tools (tools_call, codemode), each as a call of its own nested in this one
    *  (`context.nested`): each nested call passes the gate as itself and is recorded under its own id, so this call writes
    *  no intent or outcome of its own. A harness runs it again after a crash, its recorded nested calls answered from their
@@ -220,6 +224,10 @@ export interface SessionSpec {
    *  system prompt of its own. Such a harness records these digests when it starts a thread, and starts a new thread
    *  (`withdrawnSince`) when one of them is missing from this list. */
   withdrawable?: readonly string[];
+  /** Names what the session's agent is told, once the host changed its instructions or tools for good (a run's move to
+   *  another version of its agent). Absent until then. A harness that keeps those in the thread records it when it starts
+   *  one, and starts a new thread (`startsOver`) once it differs. */
+  conversation?: string;
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";
@@ -536,6 +544,11 @@ export function withdrawnSince(started: readonly string[] | undefined, now: read
   if (now === undefined) return false;
   return started === undefined ? now.length === 0 : started.some((digest) => !now.includes(digest));
 }
+
+/** Whether a harness that keeps a thread's first instructions and tools starts a new one in place of the thread `started`
+ *  records: what it holds was withdrawn (`withdrawnSince`), or the session's agent was changed since. */
+export const startsOver = (started: Pick<SessionSpec, "withdrawable" | "conversation">, now: Pick<SessionSpec, "withdrawable" | "conversation">): boolean =>
+  started.conversation !== now.conversation || withdrawnSince(started.withdrawable, now.withdrawable);
 
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 

@@ -26,6 +26,8 @@ export interface ServedTool {
 export type ServedResult = {
   content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
   isError?: boolean;
+  /** For the SDK's reader alone, never the model: an edit's hunks. */
+  _meta?: Record<string, unknown>;
 }
 
 /** The CLI's tool_use id, in a call's `_meta`. */

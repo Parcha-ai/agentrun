@@ -86,7 +86,7 @@ test('a client that joins is sent the turn as the SDK\'s messages, read from the
   assert.ok(history[3].tool_use_result !== undefined, 'a tool result keeps the CLI\'s own result');
 });
 
-test('each message the CLI emits goes to every client; no stream event, no system message, no cost of the CLI\'s own', async () => {
+test('each message the CLI emits goes to every client, an answer\'s text in pieces ahead of it; no other stream event, no system message, no cost of the CLI\'s own', async () => {
   const hub = hubOn();
   const [a, b] = [client(), client()];
   hub.join(a, door());
@@ -94,8 +94,11 @@ test('each message the CLI emits goes to every client; no stream event, no syste
   await tick();
   for (const message of SDK) hub.message(message);
   for (const one of [a, b]) {
-    const live = one.frames.slice(1).map((f) => f.message);
-    assert.deepEqual(live.map((m) => m.type), ['assistant', 'assistant', 'user', 'assistant', 'result']);
+    assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [
+      { id: 'msg_fake_1', at: 0, text: 'I will run the tests in the box first.' }, 'assistant', 'assistant', 'user',
+      { id: 'msg_fake_2', at: 0, text: 'All 12 tests pass. Nothing else to do.' }, 'assistant', 'result',
+    ]);
+    const live = one.frames.slice(1).filter((f) => f.message).map((f) => f.message);
     const result = live.at(-1);
     assert.equal(result.total_cost_usd, 0);
     assert.equal(result.modelUsage, undefined);
@@ -104,6 +107,50 @@ test('each message the CLI emits goes to every client; no stream event, no syste
     assert.equal(result.subtype, 'success');
   }
   assert.ok(SDK.some((m) => m.type === 'stream_event') && SDK.some((m) => m.type === 'system'), 'the fixture has both');
+});
+
+/** One of the model's own events, as the CLI hands it on; `parent`: the call a sub-agent's works for. */
+const event = (value, parent = null) => ({ type: 'stream_event', uuid: 'e', session_id: 's', parent_tool_use_id: parent, event: value });
+const begins = (id, parent) => event({ type: 'message_start', message: { id } }, parent);
+const writes = (text, index = 0, parent) => event({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } }, parent);
+
+test('the answer being written goes in pieces to the clients that were there when it began; one that joins in its middle is sent it whole', async () => {
+  const hub = hubOn();
+  const [first, late, gone] = [client(), client(), client()];
+  hub.join(first, door());
+  const left = hub.join(gone, door());
+  await tick();
+  hub.message(begins('m-1'));
+  hub.message(writes('one '));
+  left.close();
+  hub.join(late, door());
+  await tick();
+  hub.message(writes('two', 2));
+  hub.message({ type: 'assistant', uuid: 'a-1', session_id: 's', parent_tool_use_id: null, message: { id: 'm-1', content: [{ type: 'text', text: 'one two' }] } });
+  hub.message(begins('m-2'));
+  hub.message(writes('three'));
+  const after = (one) => one.frames.slice(1).map((f) => f.live ?? f.message.uuid);
+  assert.deepEqual(after(first), [{ id: 'm-1', at: 0, text: 'one ' }, { id: 'm-1', at: 2, text: 'two' }, 'a-1', { id: 'm-2', at: 0, text: 'three' }]);
+  assert.deepEqual(after(late), ['a-1', { id: 'm-2', at: 0, text: 'three' }], 'never an answer from its middle');
+  assert.deepEqual(after(gone), [{ id: 'm-1', at: 0, text: 'one ' }], 'nothing once it left');
+});
+
+test('of the model\'s events only the main thread\'s text goes on as it is written: no thinking, no call\'s input, no sub-agent\'s words, and nothing after the turn\'s end', async () => {
+  const hub = hubOn();
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  hub.message(writes('of no answer'));
+  hub.message(begins('m-1'));
+  hub.message(event({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'thought' } }));
+  hub.message(event({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{' } }));
+  hub.message(begins('m-sub', 'toolu_1'));
+  hub.message(writes('a sub-agent\'s', 0, 'toolu_1'));
+  hub.message(writes('shown', 2));
+  hub.turnStarted();
+  hub.turnEnded();
+  hub.message(writes('after the stop', 2));
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [{ id: 'm-1', at: 2, text: 'shown' }, 'result']);
 });
 
 test('a message that comes while the history is read is sent after it, once, and one the history holds is not sent again', async () => {
@@ -1125,7 +1172,7 @@ const asked = (submission) => ({ type: 'user', message: { role: 'user', content:
 const send = (hub, submission, carried = [submission]) => hub.message(asked(submission), submission, carried);
 const lifecycle = (hub, state, submission) => hub.message({ type: 'command_lifecycle', state, command_uuid: uuidFrom(submission), uuid: `l-${state}-${submission}`, session_id: 's' });
 const answer = (hub, uuid, parent = null) => hub.message({ type: 'assistant', uuid, parent_tool_use_id: parent, session_id: 's', message: { role: 'assistant', content: [{ type: 'text', text: uuid }] }, user_message_uuid: PROGRAM, user_message_uuids: [PROGRAM] });
-const answers = (one) => one.frames.slice(1).map((f) => f.message).filter((m) => m.type === 'assistant').map((m) => [m.uuid, m.user_message_uuid, m.user_message_uuids]);
+const answers = (one) => one.frames.slice(1).map((f) => f.message).filter((m) => m?.type === 'assistant').map((m) => [m.uuid, m.user_message_uuid, m.user_message_uuids]);
 const unnamed = (uuid) => [uuid, undefined, undefined];
 const [A, B, C, D] = [1, 2, 3, 4].map((n) => `0d6a9a4e-1c1b-4c55-9a39-2f4b54b0b00${n}`);
 async function joined() {
@@ -1317,4 +1364,33 @@ for (const open of [false, true]) test(`stopped answers keep a fresh hub ${open 
   assert.equal(one.frames[0].open, open);
   hub.callsStopped(stoppedLines);
   assert.deepEqual(one.frames.slice(1).map(({ message }) => message.type), open ? ['user', 'user'] : ['user', 'user', 'result']);
+});
+
+const HUNKS = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }];
+/** The result line of a call, its MCP answer's `_meta` as the CLI writes it into the transcript. */
+const answered = (text, meta) => ({ ...resultLine(ASKED, CALL, { text, isError: false }), toolUseResult: [{ type: 'text', text }], mcpMeta: { _meta: meta, structuredContent: { kept: 'from the terminal' } } });
+const pastResult = async (line) => {
+  const hub = hubOn({ history: async () => ({ lines: [...ASKED, line], submissionOf: () => undefined }) });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  return one.frames[0].history.at(-1);
+};
+
+test('a history takes an edit\'s hunks from a line\'s mcpMeta, and nothing else of it: another server\'s _meta changes nothing', async () => {
+  const content = [{ type: 'text', text: 'edited' }];
+  assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': HUNKS, 'other/key': 'x' }))).tool_use_result, { content, _meta: { 'agentrun/editHunks': HUNKS } });
+  const other = await pastResult(answered('edited', { 'other/key': 'x' }));
+  assert.deepEqual(other.tool_use_result, content);
+  assert.equal(other.mcpMeta, undefined);
+  // A line written for a call settled from the record carries them the same way.
+  const settled = await pastResult(resultLine(ASKED, CALL, { text: 'edited', isError: false, hunks: HUNKS }));
+  assert.deepEqual(JSON.parse(JSON.stringify(settled.tool_use_result)), { _meta: { 'agentrun/editHunks': HUNKS } });
+});
+
+test('a history\'s bound on a result is its content\'s: hunks within their own bound stay, and go with a result too long to show', async () => {
+  const hunks = [{ ...HUNKS[0], lines: Array.from({ length: 500 }, (_, i) => `+line ${i}`) }];
+  assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
+  assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
+  assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
 });

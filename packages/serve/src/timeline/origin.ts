@@ -2,10 +2,10 @@ import type { EntryLike } from "./timeline.js";
 import { obj, str, type Obj } from "./util.js";
 
 /** What fired a trigger: its definition's kind, never what its payload says. */
-export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"] as const;
+export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device", "connection"] as const;
 export type TriggerSource = (typeof TRIGGER_SOURCES)[number];
 /** How a trigger's Timeline row names its source: "<label> <trigger>: <its first line>". */
-export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed", device: "Device" };
+export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed", device: "Device", connection: "Connection" };
 
 /** Who wrote a user-role message that the person did not type. The model reads the message as it reads any; only its
  *  attribution differs, so the Timeline never shows it as "You".
@@ -53,7 +53,8 @@ const textOf = (message: Obj | undefined): string => {
 };
 
 /** The run's model was told of its computer by the server: that this claim's stands in place of an earlier one, gone with
- *  what was on it; how far it reaches (`reach`); where the run's files are (`files`). `words`: what it was told after the
+ *  what was on it; how far it reaches (`reach`); where the run's files are (`files`); that a person stopped a background
+ *  command there (`stopped`, its key). `words`: what it was told after the
  *  label, as the wrap-up's. `placed`: the conversation holds it from there on (on pi this entry is that message). A row
  *  of its own, the server's, as the wrap-up's, never a person's message; no request, no cost. */
 export const COMPUTER_NOTE = "agentrun.computer_note";

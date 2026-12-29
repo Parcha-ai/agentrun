@@ -3,7 +3,7 @@ import { repoHref } from "./suggestions";
 import type { Run } from "./v2";
 
 /** What a completed run sleeps for (the run's `wake`): the trigger it set on itself, why in its own words, and the time
- *  it wakes, null while it waits for its pull request. `pull_requests`: those it waits for, beside a time too. */
+ *  it wakes, null while it waits for something to happen. `pull_requests`: those it waits for, beside a time too. */
 export type Wake = { trigger_id: string; why: string; at: string | null; pull_requests?: { repository: string; number: number }[] };
 
 /** A wake that ended without waking its run (the run's `wake_missed`): when it was due, and why in the server's words, or
@@ -38,7 +38,7 @@ export function sleepParts({ at, why, pull_requests: pulls = [] }: Wake): SleepP
   const late = at === null ? -1 : Date.now() - Date.parse(at);
   if (at !== null && late >= 0) return [`${late <= OVERDUE_MS ? "Waking now" : `Was due ${when(at)}, not woken yet`}: ${why}`];
   const until = at === null ? "Until " : `Until ${when(at)}`;
-  if (pulls.length === 0) return [`${until}${at === null ? "its pull request changes" : ""}: ${why}`];
+  if (pulls.length === 0) return [`${until}${at === null ? "something happens" : ""}: ${why}`];
   const named = pulls.flatMap(({ repository, number }, i): SleepPart[] => [...(i > 0 ? [" or "] : []), { label: `PR #${number} of ${repository}`, href: `${repoHref(repository)}/pull/${number}` }]);
   return [at === null ? until : `${until}, or until `, ...named, ` changes: ${why}`];
 }

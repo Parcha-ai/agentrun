@@ -1,5 +1,5 @@
 import { type BackgroundEnd, LOG_CAPPED } from "@parcha/agentrun-kernel/kernel";
-import { type MessageOrigin, originOf } from "../../timeline/index.js";
+import { COMPUTER_NOTE, type MessageOrigin, originOf } from "../../timeline/index.js";
 import { widestForm } from "../../held-form.js";
 import { type CallEndData, KINDS, toolCalls, type TurnRecordData } from "../journal-kinds.js";
 
@@ -32,6 +32,14 @@ export const withoutEndsRead = <R extends object>(result: R): R => {
 };
 
 type Row = { readonly kind: string; readonly data?: unknown; readonly model?: unknown };
+/** A command a person stopped (KINDS.backgroundStopped). */
+export type StoppedData = { readonly key: string; readonly ranMs: number };
+/** The run's number for the process a key names. */
+export const idOfKey = (key: string): string => key.split("@")[0]!;
+const stoppedNoteOf = (entry: Row): readonly string[] => {
+  const key = (entry.data as { stopped?: unknown } | undefined)?.stopped;
+  return typeof key === "string" ? [key] : [];
+};
 
 /** The keys of the ends a tool's answer gave the model. pi's result entry is what the model's context holds, so it counts
  *  as it stands; a CLI's count once the turn that asked for them completed. */
@@ -40,20 +48,28 @@ const endsReadIn = (entry: Row): readonly string[] => {
   return entry.kind === KINDS.turnEnd ? ((entry.data as TurnRecordData).endsRead ?? []) : [];
 };
 
-/** The keys of the processes the journal shows told (by the runner's own text, or by a tool's answer), whether it shows a
+/** The keys of the processes the journal shows told (by the runner's own text, or by a tool's answer), those a person
+ *  stopped (`stopped`, by key; one not in `told` is still to be said, computer-notes.ts), whether it shows a
  *  background start at all (a look is due), and whether a start's answer since the run's last end said that its end is told
  *  (TOLD_AT_END): a later claim holds the run for it too. An end stops the commands, and a message that opens the run again finds no promise to keep. */
 export function backgroundIn(entries: readonly Row[], replaced = false) {
   const pending = new Map<string, { id: string; command: string; startedAt: number }>();
   const { ran, args } = toolCalls(entries, "bash_background");
   const told = new Set<string>();
+  const stopped = new Map<string, StoppedData>();
   for (const entry of entries) {
+    if (entry.kind === KINDS.backgroundStopped) {
+      const data = entry.data as StoppedData;
+      stopped.set(data.key, data);
+      pending.delete(idOfKey(data.key));
+      continue;
+    }
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     // A replacement may reuse an id, so only an end after the start settles it.
-    const keys = originOf(data?.origin)?.kind === "server" ? backgroundKeys(data?.requestId) : endsReadIn(entry);
+    const keys = originOf(data?.origin)?.kind === "server" ? backgroundKeys(data?.requestId) : entry.kind === COMPUTER_NOTE ? stoppedNoteOf(entry) : endsReadIn(entry);
     for (const key of keys) {
       told.add(key);
-      pending.delete(key.split("@")[0]!);
+      pending.delete(idOfKey(key));
     }
     if (!replaced) continue;
     if (entry.kind === KINDS.end) pending.clear();
@@ -74,10 +90,10 @@ export function backgroundIn(entries: readonly Row[], replaced = false) {
     const end = entry.kind === KINDS.callEnd ? (entry.data as CallEndData) : undefined;
     return end !== undefined && ran.has(end.callId) && String(end.output).includes(PROMISE);
   });
-  return { told, started: ran.size > 0, promised, ...(replaced ? { lost: [...pending.values()] } : {}) };
+  return { told, stopped, started: ran.size > 0, promised, ...(replaced ? { lost: [...pending.values()] } : {}) };
 }
 
-const lasted = (ms: number): string => {
+export const lasted = (ms: number): string => {
   const s = Math.round(ms / 1000);
   return s < 1 ? "under a second" : s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 };
