@@ -26,11 +26,13 @@ describe("a run's team", () => {
     expect(teamCostWords([madeRun("a", { cost: cost(1.23) }), madeRun("b", { cost: cost(null) })])).toBe("at least $1.23");
     expect(teamCostWords([madeRun("a", { cost: cost(null) })])).toBe("Cost unknown");
   });
-  it("reads every page, the archived workers too, and drops a run that is not this lead's", async () => {
-    const w = (id: string, lead = "lead") => madeRun(id, { labels: { started_by: lead, worker: id } });
+  it("reads every page, or the archived workers, and only runs the server says are this lead's", async () => {
+    const w = (id: string, lead = "lead") => madeRun(id, { team: { lead, name: id } } as Partial<Run>);
+    const labelled = madeRun("labels-only", { labels: { started_by: "lead", worker: "one" } });
     const listRuns = vi.fn(async (_n: number, cursor: string | null, f: { archived?: boolean } = {}) =>
-      f.archived ? { runs: [w("old")], next_cursor: null } : cursor ? { runs: [w("two"), w("other", "someone")], next_cursor: null } : { runs: [w("one")], next_cursor: "p2" });
-    expect((await readTeam({ listRuns } as never, "lead")).map((r) => r.run_id).sort()).toEqual(["old", "one", "two"]);
+      f.archived ? { runs: [w("old")], next_cursor: null } : cursor ? { runs: [w("two"), w("other", "someone"), labelled], next_cursor: null } : { runs: [w("one")], next_cursor: "p2" });
+    expect((await readTeam({ listRuns } as never, "lead", false)).map((r) => r.run_id)).toEqual(["one", "two"]);
+    expect((await readTeam({ listRuns } as never, "lead", true)).map((r) => r.run_id)).toEqual(["old"]);
     expect(listRuns.mock.calls.every(([, , f]) => (f as { label?: string }).label === "started_by:lead")).toBe(true);
   });
   it("takes a run for a lead by the server's count or by its use of the tool, and never a worker", () => {
@@ -38,7 +40,8 @@ describe("a run's team", () => {
     expect(mayLead(run, [])).toBe(false);
     expect(mayLead(run, used)).toBe(true);
     expect(mayLead({ ...run, team: { workers: 2 } } as Run, [])).toBe(true);
-    expect(mayLead({ ...run, labels: { started_by: "x", worker: "y" } }, used)).toBe(false);
+    expect(mayLead({ ...run, team: { lead: "x", name: "y" } } as Run, used)).toBe(false);
+    expect(mayLead({ ...run, team: { workers: 1, lead: "x", name: "y" } } as Run, [])).toBe(true);
     expect(workersCount(run)).toBe(0);
   });
   it("finds the starts that never became a run, with what refused each, and none that did start", () => {

@@ -5,10 +5,11 @@ import { asksPerson } from "./needs";
 import type { Run, TimelineRow, Trigger } from "./v2";
 import { wakeOf } from "./wake";
 
-// A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. A worker's run
-// says whose it is in two labels the server writes: the lead's run, and the worker's name in its team.
+// A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. Who is whose
+// worker is the server's word alone, a run's `team`: the lead's run and the worker's name, only on a run it can prove that
+// lead started. The label below narrows a list to a lead's runs and proves nothing: a caller may have written it.
 const STARTED_BY = "started_by";
-const WORKER = "worker";
+const teamOf = (run: object): { workers?: unknown; lead?: unknown; name?: unknown } => (run as { team?: object | null }).team ?? {};
 
 export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped";
 /** The states in the order the wall shows them: what a person can act on first. */
@@ -16,22 +17,22 @@ export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_st
 export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Failed", not_started: "Did not start", working: "Working", starting: "Starting", asleep: "Asleep", done: "Done", stopped: "Stopped" };
 
 /** Whose worker a run is, and its name there; null for a run no run started. */
-export function workerOf(run: Pick<Run, "labels">): { lead: string; name: string } | null {
-  const lead = run.labels?.[STARTED_BY], name = run.labels?.[WORKER];
-  return lead && name ? { lead, name } : null;
+export function workerOf(run: object): { lead: string; name: string } | null {
+  const { lead, name } = teamOf(run);
+  return typeof lead === "string" && lead && typeof name === "string" && name ? { lead, name } : null;
 }
 export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;
 
 /** How many workers a run started, where the server says so (the run's `team`); 0 for a run that leads nobody. */
 export function workersCount(run: Run): number {
-  const n = (run as { team?: { workers?: unknown } }).team?.workers;
+  const n = teamOf(run).workers;
   return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
 }
 export const workersWords = (n: number) => `${n} ${n === 1 ? "worker" : "workers"}`;
 
 /** Whether a run may lead a team: the server counts its workers, or it has used the tool. Only then is its team read. */
 export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
-  !workerOf(run) && (workersCount(run) > 0 || rows.some((r) => r.tool_name != null && /(^|__)team$/.test(r.tool_name)));
+  workersCount(run) > 0 || (!workerOf(run) && rows.some((r) => r.tool_name != null && /(^|__)team$/.test(r.tool_name)));
 
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
@@ -118,20 +119,16 @@ export function teamCostWords(runs: readonly Run[]): string {
 }
 
 const PAGE = 50, MOST_PAGES = 20;
-/** Every worker of run `lead` this reader may read, the archived ones too: their cost is the team's. */
-export async function readTeam(v2: Pick<Client, "listRuns">, lead: string): Promise<Run[]> {
-  const all = async (archived: boolean) => {
-    let runs: Run[] = [], cursor: string | null = null;
-    for (let page = 0; page < MOST_PAGES; page++) {
-      const read = await v2.listRuns(PAGE, cursor, { label: `${STARTED_BY}:${lead}`, ...(archived ? { archived } : {}) });
-      runs = appendRuns(runs, read.runs);
-      cursor = read.next_cursor;
-      if (!cursor) break;
-    }
-    return runs;
-  };
-  const [shown, archived] = await Promise.all([all(false), all(true)]);
-  return appendRuns(shown, archived).filter((run) => workerOf(run)?.lead === lead);
+/** Every worker of run `lead` this reader may read: those on the runs list, or the `archived` ones. */
+export async function readTeam(v2: Pick<Client, "listRuns">, lead: string, archived: boolean): Promise<Run[]> {
+  let runs: Run[] = [], cursor: string | null = null;
+  for (let page = 0; page < MOST_PAGES; page++) {
+    const read = await v2.listRuns(PAGE, cursor, { label: `${STARTED_BY}:${lead}`, ...(archived ? { archived } : {}) });
+    runs = appendRuns(runs, read.runs);
+    cursor = read.next_cursor;
+    if (!cursor) break;
+  }
+  return runs.filter((run) => workerOf(run)?.lead === lead);
 }
 
 /** The newest words an agent wrote for a person: its answer, or what it said between two steps. A sub-agent's aren't its. */

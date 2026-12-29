@@ -25,7 +25,7 @@ export const Five: Story = { render: () => { const t = team(); return show(t.lea
 const MODULES = "cart orders refunds invoices shipping tracking returns stock search catalog reviews coupons gift-cards taxes currency address sign-in profile emails receipts exports imports webhooks alerts audit limits roles teams billing plans trials usage reports charts filters uploads media maps help footer".split(" ");
 export const Forty: Story = { render: () => {
   const t = team(), all = [t.working, t.done, t.working, t.done, t.asleep, t.done];
-  return show(t.lead, MODULES.map((name, i) => ({ ...(i === 17 ? t.asks : i === 9 ? t.failed : all[i % all.length]!), run_id: `run-${name}`, labels: { started_by: "lead", worker: name } })));
+  return show(t.lead, MODULES.map((name, i) => ({ ...(i === 17 ? t.asks : i === 9 ? t.failed : all[i % all.length]!), run_id: `run-${name}`, team: { lead: "lead", name } })));
 } };
 /** A worker's own page: the way back to its lead stands first. */
 export const Worker: Story = { render: () => {

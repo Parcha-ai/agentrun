@@ -14,7 +14,7 @@ export function madeRun(id: string, over: Partial<Run> = {}, now = NOW): Run {
   };
 }
 const usd = (n: number): Run["cost"] => ({ usd: n, basis: "reported", charge_state: null, cap_usd: null });
-const worker = (name: string, over: Partial<Run>, now = NOW): Run => madeRun(`run-${name}`, { labels: { started_by: "lead", worker: name }, ...over }, now);
+const worker = (name: string, over: Partial<Run>, now = NOW): Run => madeRun(`run-${name}`, { labels: { started_by: "lead", worker: name }, team: { lead: "lead", name }, ...over } as Partial<Run>, now);
 
 export const QUESTION = "Should the partial refund email name the items, or only the amount?";
 export function madeTeam(now = NOW) {

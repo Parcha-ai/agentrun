@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Client } from "./client";
 import { pollSettled } from "./needs";
+import { appendRuns } from "./idempotency";
 import { readTeam, type Start, startsOf, teamMoves, teamState, workerName } from "./team";
 import { applyPage } from "./timeline";
 import type { Run, TimelineRow } from "./v2";
@@ -10,11 +11,13 @@ const SOON_MS = 4_000, LATER_MS = 15_000, STEPS_MS = 3_000;
 export type Team = { workers: Run[]; /** Those that have no run (startsOf). */ starts: Start[]; failed: boolean; reload: () => void };
 
 /** The workers of run `lead`, read again on a clock: often while the lead or one of them is at work, else now and then (a
- *  sleeping one wakes by itself). The starts that have no run are read when the page opens and each time the lead ends a
- *  turn (`live` changes): a refused start is told to the lead, never on the clock. A read that failed keeps the last answer, and says so (`failed`). None is read while
+ *  sleeping one wakes by itself). The archived ones, whose cost is the team's too, and the starts that have no run are read
+ *  when the page opens and each time the lead starts or ends a turn (`live` changes), never on the clock. A read that failed keeps the last answer, and says so (`failed`). None is read while
  *  `on` is false: a run that leads nobody costs nothing. */
 export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): Team {
-  const [workers, setWorkers] = useState<Run[]>([]);
+  const [listed, setListed] = useState<Run[]>([]);
+  const [archived, setArchived] = useState<Run[]>([]);
+  const workers = appendRuns(listed, archived);
   const [failed, setFailed] = useState(false);
   const [again, setAgain] = useState(0);
   const soon = live || teamMoves(workers);
@@ -24,8 +27,8 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
     const stop = pollSettled(async () => {
       if (document.hidden) return;
       try {
-        const read = await readTeam(v2, lead);
-        if (mine) { setWorkers(read); setFailed(false); }
+        const read = await readTeam(v2, lead, false);
+        if (mine) { setListed(read); setFailed(false); }
       } catch { if (mine) setFailed(true); }
     }, soon ? SOON_MS : LATER_MS);
     return () => { mine = false; stop(); };
@@ -34,6 +37,7 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
   useEffect(() => {
     if (!on) return;
     let mine = true;
+    readTeam(v2, lead, true).then((read) => { if (mine) setArchived(read); }, () => {});
     v2.listTriggers().then((read) => { if (mine) setStarts(startsOf(read.triggers, lead)); }, () => {});
     return () => { mine = false; };
   }, [lead, on, live]); // eslint-disable-line react-hooks/exhaustive-deps

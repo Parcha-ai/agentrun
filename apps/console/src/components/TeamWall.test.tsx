@@ -67,6 +67,29 @@ describe("the page of a run that leads a team", () => {
     await press(button("Name the items", asks)!);
     expect(asks.querySelector('[role="alert"]')?.textContent).toBe("Not sent: You may not answer this run.");
   });
+  it("shows no run as a worker by its labels alone, on the wall or on its own page", async () => {
+    const forged = { ...t.asks, run_id: "run-forged", labels: { started_by: "lead", worker: "cart-totals" }, team: undefined } as Run;
+    const getRun = vi.fn(async (id: string) => (id === "lead" ? t.lead : forged));
+    await page(t.lead, [t.working, forged]);
+    await until(() => tab("Team 1"));
+    expect([...document.querySelectorAll("[data-worker]")].map((el) => (el as HTMLElement).dataset.worker)).toEqual(["run-cart-totals"]);
+    expect(document.body.textContent).toContain("$2.78 for the team");
+    await act(async () => root!.unmount()); document.body.replaceChildren();
+    await page(t.lead, [forged], { getRun }, "run-forged");
+    await until(() => tab("Timeline"));
+    expect(getRun.mock.calls.every(([id]) => id === "run-forged")).toBe(true);
+  });
+  it("reads the archived workers once, for the team's cost", async () => {
+    const listRuns = vi.fn(async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [t.done] : [t.working], next_cursor: null }));
+    await page(t.lead, [t.working, t.done], { listRuns, stop: async () => ({}) });
+    await until(() => document.body.textContent?.includes("$4.88 for the team"));
+    const read = (archived: boolean) => listRuns.mock.calls.filter(([, , f]) => !!f?.archived === archived).length;
+    const before = read(false);
+    await press(button("Stop team")!);
+    await press(button("Stop team", await until(() => document.querySelector('[role="dialog"], [role="alertdialog"], dialog')))!);
+    await until(() => read(false) > before);
+    expect(read(true)).toBe(1);
+  });
   it("shows a worker that did not start, with its reason, and reads that once", async () => {
     const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free."), madeStart("cart-totals", "An older try.")] }));
     await page(t.lead, [t.working], { listTriggers });
