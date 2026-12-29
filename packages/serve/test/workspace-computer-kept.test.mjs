@@ -2821,6 +2821,25 @@ test("a kept computer whose row holds a field this build does not know is still 
   }
 });
 
+test("a kept computer whose row reads ended by now is not deleted a second time by its keeper's end", async () => {
+  const key = keptKeyOf("run-1");
+  const kept = { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A };
+  for (const row of [{ ...kept, ended: true }, { ...kept, fromALaterBuild: [1], ended: true }]) {
+    const store = memoryStore();
+    await store.settings.put(key, row);
+    const deleted = [];
+    assert.equal(await endKept(store.settings, "run-1", kept, async () => void deleted.push("c1")), false);
+    assert.deepEqual(deleted, []);
+    assert.equal(JSON.stringify(await store.settings.get(key)), JSON.stringify(row), "its row stands as it was");
+  }
+  // One left ending is deleted again, whatever a later build wrote on it.
+  const store = memoryStore();
+  await store.settings.put(key, { ...kept, fromALaterBuild: [1], ending: true });
+  const deleted = [];
+  assert.equal(await endKept(store.settings, "run-1", kept, async () => void deleted.push("c1")), true);
+  assert.deepEqual(deleted, ["c1"]);
+});
+
 // A keep row written ahead of the park's timeline line (keepRow), for a park that never followed (the line's commit
 // refused: a lost claim), goes at the claim's release with its machine, only while it reads as written.
 test("a keep row written for a park that never followed is taken off at the claim's release, with its machine; a row changed since is left", async () => {

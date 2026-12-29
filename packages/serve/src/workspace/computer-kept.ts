@@ -513,8 +513,8 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
 /** Ends a kept computer at its time: its row marked ending, only while it still reads `kept`, or `kept` marked taking by
  *  a claim (one that is reaching it, or could not write what came of that: its time is over all the same, and the claim
  *  never uses it once the mark is gone, keptTaken), whatever a later build wrote on it that this one can't read, then
- *  `end` (its delete), then the row marked ended. A claim that took
- *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
+ *  `end` (its delete), then the row marked ended. A row that reads ended by now is done, and a claim that took it since
+ *  (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
  *  words. With `claim` (a claim letting the computer go before its time) every mark of the row as ending is made under
@@ -529,7 +529,7 @@ export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">,
     if (untouched) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
-    if (JSON.stringify(was) !== JSON.stringify(ending) && !(sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
+    if (JSON.stringify(was) !== JSON.stringify(ending) && !(!now?.ended && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
   }
   await end();
   return settings.replaceIf(key, ending, rowOf(kept, "ended"));
