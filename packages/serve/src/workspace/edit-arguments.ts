@@ -17,9 +17,21 @@ export function named(value: unknown): unknown {
   return { ...rest, oldText, newText };
 }
 
+/** `edits` as a model sent it as text: the JSON in it, when that is a list or one replacement; the text itself otherwise. */
+function unquoted(edits: unknown): unknown {
+  if (typeof edits !== "string") return edits;
+  try {
+    const parsed: unknown = JSON.parse(edits);
+    return Array.isArray(parsed) || isObject(parsed) ? parsed : edits;
+  } catch {
+    return edits;
+  }
+}
+
 /** An edit call's arguments with its replacements under pi's names, a copy: the call's own stay as the model sent them. */
 export function editArguments(args: unknown): unknown {
   const given = named(args);
   if (!isObject(given)) return given;
-  return Array.isArray(given.edits) ? { ...given, edits: given.edits.map(named) } : isObject(given.edits) ? { ...given, edits: named(given.edits) } : given;
+  const edits = unquoted(given.edits);
+  return Array.isArray(edits) ? { ...given, edits: edits.map(named) } : isObject(edits) ? { ...given, edits: named(edits) } : given;
 }

@@ -83,6 +83,7 @@ for (const [said, args] of [
   ["old_string and new_string in edits", { path: "a.txt", edits: [{ old_string: "two", new_string: "2" }] }],
   ["oldText and newText beside the path", { path: "a.txt", oldText: "two", newText: "2" }],
   ["edits as a JSON string", { path: "a.txt", edits: JSON.stringify([{ oldText: "two", newText: "2" }]) }],
+  ["old_string and new_string in edits as a JSON string", { path: "a.txt", edits: JSON.stringify([{ old_string: "two", new_string: "2" }]) }],
 ]) {
   test(`an edit's replacement is read by the names a model gives it: ${said}`, async () => {
     const root = scratch();
