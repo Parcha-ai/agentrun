@@ -79,6 +79,9 @@ export async function writePhoneCalls(settings: Pick<Settings, "get" | "put">, o
 /** The provider entries whose calls the server makes. */
 const callable = (entries: readonly Pick<ProviderEntry, "id" | "calls" | "keys" | "label">[] = PROVIDERS) => entries.filter((entry) => entry.calls !== undefined);
 
+/** The keys the server holds alone while it makes the calls: never asked of a runner (runner-check.ts). */
+export const phoneCallKeys = (): string[] => callable().flatMap((entry) => entry.keys.map((key) => key.name));
+
 /** Why the server cannot make the calls, in words, or undefined: it needs each such provider's key. */
 export async function phoneCallsKeyGap(keyOf: (name: string) => Promise<string | undefined>, entries?: readonly Pick<ProviderEntry, "id" | "calls" | "keys" | "label">[]): Promise<string | undefined> {
   for (const entry of callable(entries)) {

@@ -13,6 +13,7 @@ import { serve } from "./support.mjs";
 
 const { launchBody } = await import("../dist/run-launch.js");
 const { PHONE_CALLS_KEY, PHONE_KEY_PLACEHOLDER, phoneCallsOf, phoneFetchOf, readPhoneCalls, writePhoneCalls } = await import("../dist/phone-calls.js");
+const { serverRunEnv } = await import("../dist/runner/runner-check.js");
 const { startLearningRelay } = await import("../dist/learning-judge.js");
 const { storeLedger } = await import("../dist/workspace/computer-ledger.js");
 const { computerDepsFrom } = await import("../dist/workspace/computer-deps.js");
@@ -260,10 +261,12 @@ test("the server's start: with the switch and no key it stops in words; with the
   process.env.PHONE_HARNESS_API_KEY = KEY;
   const on = await serve(t, { runner: false, phoneCalls: true });
   assert.equal(await readPhoneCalls(on.store.settings), "on");
+  assert.ok(!(await serverRunEnv(on.store)).includes("PHONE_HARNESS_API_KEY"), "a runner without the key passes its check: the server alone holds it");
   const data = on.data;
   await on.close();
   const off = await serve(t, { runner: false, data });
   assert.equal(await readPhoneCalls(off.store.settings), "off");
+  assert.ok((await serverRunEnv(off.store)).includes("PHONE_HARNESS_API_KEY"), "with the switch off a runner makes the calls, so it is asked for the key");
   assert.equal(JSON.stringify(await off.store.settings.get(PHONE_CALLS_KEY)), '{"v":1,"on":false}');
 });
 

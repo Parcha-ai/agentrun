@@ -572,7 +572,7 @@ export function watchFloor(
 const storeFactories = new WeakSet<object>();
 /** A function of the store: startRunnerProcess gives it the store it opens, and its relay's dial and paired computers'
  *  relay where it has a relay. */
-type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
+type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => LoopFactory | RunnerParts;
 /** Marks `make` as a function of the store (StoreFactory). */
 export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made {
   storeFactories.add(make);

@@ -199,7 +199,7 @@ import { keyMoveOf, signInMoveOf } from "./model-access-move.js";
 import { revisionMoveOf } from "./run-revision-move.js";
 import { hostLoginAnswers, type HostLoginProvider, modelAccessBody, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { modelLoginCheck } from "./model-login-claim.js";
-import { phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
+import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
@@ -1651,7 +1651,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   // And what it holds of the host's model price map (how many models and a fingerprint, never a price): a runner compares
   // its own with it (runner-check.ts priceMapRow), as a run is priced, and its cap kept, by the runner's map; this one only decides whether it may start.
-  await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)), priceMapNote(base) ?? null);
+  // The key of a provider whose calls this server makes (AGENTRUN_PHONE_CALLS) is left out: its runners are to go without it.
+  const serversAlone = options.phoneCalls ? phoneCallKeys() : [];
+  await recordRunEnv(store, runFacingNames((name) => (serversAlone.includes(name) ? undefined : startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name]), Object.keys(base)), priceMapNote(base) ?? null);
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
   // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
   // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
