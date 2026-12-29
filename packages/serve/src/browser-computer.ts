@@ -8,7 +8,7 @@
 //
 // What the provider declares (capabilities().browser) says what a session is opened with (spec.browser): the viewport,
 // stealth where custody asks a Verified session and the provider offers it, headless where it offers it, and the run's
-// saved sign-in (`profile`, the vendor's object the agent's sign-in points to). Its CDP URL is the provider's connect,
+// saved sign-in (`profile`, the vendor's object the agent's sign-in points to). Its CDP target is the provider's connect,
 // read again at each attach and held in memory for the driver and the live view alone. Where the provider keeps a
 // session's downloads, the browser is told to save into the declared folder over one CDP socket per session, held open
 // until the session is released (the setting lasts as long as that socket), and the downloads are read through the
@@ -22,8 +22,8 @@
 // Errors carry the provider's own words, which name no key, URL or pointer; a refusal (denied) carries status 403, so
 // custody ends a create it refused at once.
 import type { AttachTarget, BrowserProvider, LeaseRef, ProviderCaps, RemoteFile, ResourceStatus, SessionSpec } from "@parcha/pi-browser";
-import { BrowserFailureError, browserFailure, cdpCall, type CdpSession } from "@parcha/pi-browser";
-import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
+import { BrowserFailureError, browserFailure, cdpCall, type CdpSession, placeholderUrl } from "@parcha/pi-browser";
+import { BROWSER_IMAGE, type BrowserSpec, type CdpTarget, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { providerFromEnv } from "./computer-keys.js";
 import type { Store } from "./store/store.js";
 import { type BrowserRecovery, claimBrowser, savedBrowserUsage } from "./workspace/computer-for-claim.js";
@@ -60,6 +60,14 @@ const goneCode = (error: unknown) => {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "gone" || code === "not_found";
 };
+
+/** Session `id`'s CDP target as pi-browser attaches to it. One that is a URL alone is dialled by that URL. One with headers
+ *  or a message limit is reached by its `dial` alone: the driver URL beside it is a placeholder no browser answers, so
+ *  nothing can dial the browser without them. */
+const attachTarget = (id: string, { url, headers, maxMessageBytes }: CdpTarget): AttachTarget =>
+  headers === undefined && maxMessageBytes === undefined
+    ? { sdkCdpUrl: url }
+    : { sdkCdpUrl: placeholderUrl(id), dial: { url, ...(headers === undefined ? {} : { headers }), ...(maxMessageBytes === undefined ? {} : { maxMessageBytes }) } };
 
 /** What a session holds in this process, by provider and session id: its download-behaviour socket. */
 const sockets = new Map<string, CdpSession>();
@@ -198,9 +206,9 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
 
     async attach(ref, signal): Promise<AttachTarget> {
       signal?.throwIfAborted();
-      // The provider's connect URL as a driver dials it: one behind a gateway that fronts its sockets (hostEnv) already
-      // gives the gateway's.
-      const url = await statused(computer.url(ref.id));
+      // The provider's connect target as a driver dials it: one behind a gateway that fronts its sockets (hostEnv) already
+      // gives the gateway's URL.
+      const target = attachTarget(ref.id, await statused(computer.cdp(ref.id)));
       // A provider that keeps a session's downloads keeps only what the browser was told to save into its folder, and
       // that lasts as long as the socket that told it: one per session, held until its release. A failure costs the
       // files, not the session.
@@ -209,7 +217,7 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
         let pending = opening.get(held(ref.id));
         if (!pending) {
           pending = (async () => {
-            const socket = await cdpCall(url, "Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads.path, eventsEnabled: true }).catch(() => undefined);
+            const socket = await cdpCall(target, "Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads.path, eventsEnabled: true }).catch(() => undefined);
             if (socket) {
               sockets.set(held(ref.id), socket);
               mine.add(held(ref.id));
@@ -219,7 +227,7 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
         }
         await pending;
       }
-      return { sdkCdpUrl: url };
+      return target;
     },
 
     // The protocol's release takes no signal: a release is never cut short, so no session is left billing.

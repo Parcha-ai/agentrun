@@ -101,8 +101,10 @@ export type Stream = {
   dialog(answer: DialogAnswer): Promise<void>;
   close(): void;
 };
-/** Starts a stream on the browser at `cdpUrl` (its browser-level DevTools WebSocket). It follows the active page. */
-export type StreamFactory = (cdpUrl: string, handlers: StreamHandlers) => Stream;
+/** Starts a stream on the browser at `cdpUrl` (its browser-level DevTools WebSocket). It follows the active page. `connect`
+ *  opens that socket, for a browser whose URL alone does not reach it (one dialled with headers, say): a factory given it
+ *  calls it in place of dialling `cdpUrl`, which may then be an address nothing answers. */
+export type StreamFactory = (cdpUrl: string, handlers: StreamHandlers, connect?: () => WebSocket) => Stream;
 
 
 /** Caps on what a viewer may send, so a token holder cannot make the server or the page do unbounded work. */

@@ -574,8 +574,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 					return started;
 				},
 				fetch: (url, init) => fetcher(url, { ...init, signal: init?.signal ?? caseSignal }),
-				async cdp(url) {
-					const socket = await dialer(url, { signal: caseSignal });
+				async cdp({ url, headers }) {
+					const socket = await dialer(url, { signal: caseSignal, ...(headers ? { headers } : {}) });
 					if (ended) socket.close();
 					else sockets.push(socket);
 					return socket;

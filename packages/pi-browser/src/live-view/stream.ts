@@ -35,8 +35,8 @@ const finite = (value: unknown, limit = 1e6): value is number => typeof value ==
 const modifiers = (value: unknown): number => (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 15 ? value : 0);
 const bad = (): never => { throw new StreamRefusal("bad_message"); };
 
-export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandlers): Stream => {
-  const socket = new WebSocket(cdpUrl);
+export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandlers, connect: () => WebSocket = () => new WebSocket(cdpUrl)): Stream => {
+  const socket = connect();
   let seq = 0;
   let closing = false;
   let current: { targetId: string; sessionId: string | null } | null = null;

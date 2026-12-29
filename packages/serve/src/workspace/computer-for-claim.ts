@@ -61,7 +61,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
-import type { ArchilTakeOver, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { ArchilTakeOver, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, CdpTarget, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, OWNER_LABEL, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
@@ -677,15 +677,15 @@ const goneOf = (provider: ComputerProvider, id: string, labels: Record<string, s
   return listed.ok && !listed.value.some((info) => info.ref.id === id && (kind === "desktop" || info.state === "running"));
 };
 
-/** The browser computer `ref`'s CDP URL now: the provider's connect (its signed URL), its words and code when the session
- *  has ended. The connection itself is let go once read. */
-async function cdpUrlOf(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }): Promise<string> {
+/** The browser computer `ref`'s CDP target now: the provider's connect (its signed URL, and what it is dialled with), its
+ *  words and code when the session has ended. The connection itself is let go once read. */
+async function cdpTargetOf(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }): Promise<CdpTarget> {
   const connected = await provider.connect(ref);
   if (!connected.ok) throw Object.assign(new Error(connected.error.message), { code: connected.error.code });
-  const url = connected.value.cdp?.url;
+  const { cdp } = connected.value;
   await connected.value.close().catch(() => undefined);
-  if (!url) throw new Error(`the ${provider.id} computer ${ref.id} gave no CDP connection`);
-  return url;
+  if (!cdp?.url) throw new Error(`the ${provider.id} computer ${ref.id} gave no CDP connection`);
+  return cdp;
 }
 
 /** The label a browser session's computer carries its browser tool's tag in. */
@@ -928,7 +928,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         }
         throw failed(found.error);
       },
-      url: (id) => withSession(id, () => cdpUrlOf(provider, { id, name: id })),
+      cdp: (id) => withSession(id, () => cdpTargetOf(provider, { id, name: id })),
       async close(id) {
         if ((closing.has(id) || await assigned(id)) && !closed) await release(id);
       },

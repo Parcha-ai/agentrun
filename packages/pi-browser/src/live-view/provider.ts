@@ -1,3 +1,4 @@
+import { openDial } from "../core/dial.js";
 import type { BrowserProvider } from "../core/host.js";
 import type { LiveViewHost } from "./server.js";
 
@@ -10,7 +11,11 @@ export function liveViewProvider(provider: BrowserProvider, host: LiveViewHost):
     const known = host.known(ref.tag);
     if (known) return known;
     // A browser that cannot be reached has no view to give; the session's row still reaches the host without one.
-    try { return await host.open(ref.tag, (await provider.attach(ref)).sdkCdpUrl); } catch { return null; }
+    // A target the process dials another way (its `dial`) is dialled that way here too: `sdkCdpUrl` need not reach it.
+    try {
+      const target = await provider.attach(ref);
+      return await (target.dial ? host.open(ref.tag, target.sdkCdpUrl, () => openDial(target)) : host.open(ref.tag, target.sdkCdpUrl));
+    } catch { return null; }
   };
   wrapped.release = async (ref, signal) => {
     await host.release(ref.tag);

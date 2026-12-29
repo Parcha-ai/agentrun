@@ -632,16 +632,28 @@ export interface ReleaseContext extends CallContext {
 	oneAttempt?: boolean;
 }
 
+/**
+ * Where a browser's CDP answers, and how it is dialled. The URL and the headers are secrets, bearers of the session: never
+ * logged, never in a result, a report or an error. With the URL alone, a driver dials it as any WebSocket.
+ */
+export interface CdpTarget {
+	url: string;
+	/** Sent with the socket's upgrade, for a browser its URL alone does not open. */
+	headers?: Readonly<Record<string, string>>;
+	/**
+	 * The longest message, in bytes, a driver takes from this browser: a longer one ends the socket before it is held in
+	 * memory. For a provider whose browser is not trusted to keep its messages small. Absent: the driver's own bound.
+	 */
+	maxMessageBytes?: number;
+}
+
 /** A live connection to a computer's daemon. */
 export interface ComputerConnection {
 	client: ComputerClient;
 	hello: HelloResult;
 	close(): Promise<void>;
-	/**
-	 * A browser computer's CDP target (group cdp). The URL is a secret, a bearer of the session: never logged, never in a
-	 * result, a report or an error.
-	 */
-	cdp?: { url: string };
+	/** A browser computer's CDP target (group cdp): a secret. */
+	cdp?: CdpTarget;
 	/**
 	 * From here the connection stays on the one socket it was made on: once the machine dials in on another, every call is
 	 * refused as never sent (goneReason not_connected), not the first alone, so nothing reaches the machine before its
