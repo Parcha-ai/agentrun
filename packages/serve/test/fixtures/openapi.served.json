@@ -24947,7 +24947,7 @@
           "local"
         ],
         "summary": "This machine, its Ollama, the free local model recommended for them, and the pull here",
-        "description": "What the console's Free local model card reads: the machine (platform, arch, memory, a GPU where it is cheap to read), whether the Ollama here answers and its version, the model recommended (inkling-2-mini on Apple silicon with Ollama 0.40.17 or later; else qwen3:8b, or a smaller qwen3 that fits in memory, or none, with why), and the pull here with its progress. The owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words.",
+        "description": "What the console's Free local model card reads: the machine (platform, arch, memory, a GPU where it is cheap to read), whether the Ollama here answers and its version, the model recommended (inkling-2-mini on Apple silicon with Ollama 0.40.18 or later; else qwen3:8b, or a smaller qwen3 that fits in memory, or none, with why), and the pull here with its progress. The owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words.",
         "x-agentrun-secret": true,
         "security": [
           {
@@ -25093,7 +25093,7 @@
                             "string",
                             "null"
                           ],
-                          "description": "The Ollama tag recommended here: inkling-2-mini on Apple silicon with Ollama 0.40.17 or later, else qwen3:8b or a smaller qwen3 that fits in memory (one of inkling-2-mini, qwen3:8b, qwen3:4b). Null where none fits or no Ollama answers."
+                          "description": "The Ollama tag recommended here: inkling-2-mini on Apple silicon with Ollama 0.40.18 or later, else qwen3:8b or a smaller qwen3 that fits in memory (one of inkling-2-mini, qwen3:8b, qwen3:4b). Null where none fits or no Ollama answers."
                         },
                         "why": {
                           "type": "string",
@@ -25367,7 +25367,7 @@
                             "string",
                             "null"
                           ],
-                          "description": "The Ollama tag recommended here: inkling-2-mini on Apple silicon with Ollama 0.40.17 or later, else qwen3:8b or a smaller qwen3 that fits in memory (one of inkling-2-mini, qwen3:8b, qwen3:4b). Null where none fits or no Ollama answers."
+                          "description": "The Ollama tag recommended here: inkling-2-mini on Apple silicon with Ollama 0.40.18 or later, else qwen3:8b or a smaller qwen3 that fits in memory (one of inkling-2-mini, qwen3:8b, qwen3:4b). Null where none fits or no Ollama answers."
                         },
                         "why": {
                           "type": "string",
