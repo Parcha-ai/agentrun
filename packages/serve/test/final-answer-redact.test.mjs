@@ -300,6 +300,18 @@ test("where a call's read stops inside a run cut at a quote, the rest of that ru
   assert.ok(!resultTextOf(text, [key]).includes("hunterTWO"));
 });
 
+test("a long text's preview counts its end as the matcher reads it, whitespace as nothing", () => {
+  const key = ["held", "0123456789abcdef", "ghijklmnop"].join("-");
+  for (const lead of [40, 1000, 1960]) for (const blanks of [100, 300, 1000, 5000, 100_000]) {
+    const text = "y ".repeat(lead / 2) + key.slice(0, 16) + " ".repeat(blanks) + key.slice(16) + " end".repeat(1000);
+    const shown = refusal.redacted(text, [key]);
+    assert.ok(!shown.includes(key.slice(0, 8)), `${lead}, ${blanks}: ${shown.slice(-40)}`);
+  }
+  // With no value there, the preview is as long as before.
+  const plain = `${"y ".repeat(500)}${" ".repeat(5000)}end`;
+  assert.equal(refusal.redacted(plain, [key]), `${plain.slice(0, 2000)}...`);
+});
+
 test("long runs of whitespace are read in bounded steps", () => {
   // The engine reads one long match on its stack once a process holds much regexp code; the flag puts a new process there.
   const run = `
