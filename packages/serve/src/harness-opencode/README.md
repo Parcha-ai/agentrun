@@ -95,4 +95,21 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
     the jail and OpenCode.
   - It holds the network alone. OpenCode reads what files its user may.
 
+- **An OpenCode Go plan as the payer.** With `provider.go` and an `origin` of Go's Responses API
+  (`https://opencode.ai/inference/go/openai`), the session's proxy sends OpenCode's requests to a person's
+  [OpenCode Go](https://opencode.ai/docs/console/go/) subscription (`host/go.ts`). OpenCode itself has the proxy's
+  address and its session key alone, as with any provider.
+  - Each request carries one `x-opencode-session` for the session, the same on every drive. The host sets the credential
+    and, in `headers`, the user agent.
+  - Its usage is booked with `billing: "plan"`.
+  - A 401 is the host's `refused` to answer: a new credential has the request sent again, once. A 403 ends the turn.
+  - A 429 or a 402 is read against Go's usage endpoint, on the same credential. Where a meter there says `rate-limited`,
+    or the answer was a 402, the turn ends, and its `turn_end` carries the limit (`planLimit`). Any other 429 is a limit
+    on the rate, and OpenCode asks again.
+  - An answer whose usage says the person's balance paid (`usage.opencode.billing_source: "balance"`) ends the turn at
+    that answer: no other request is sent, and the answer is booked.
+  - Go's docs do not say which status or body a request past a limit gets. The rules above are what the adapter assumes.
+
+  AgentRun Server has the route (`src/opencode-go.ts`) and nothing that selects it: no run is on a Go plan yet.
+
 OpenCode is MIT-licensed (https://github.com/anomalyco/opencode). The server ships none of it.

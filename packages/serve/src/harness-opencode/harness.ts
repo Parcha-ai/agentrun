@@ -85,7 +85,7 @@ export interface OpenCodeHarnessOptions {
   egress?: OpenCodeEgress;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
-  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm" };
+  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; go?: boolean; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"] };
   hooks: ModelProxyHooks;
   price?: ModelProxyOptions["price"];
   maxOutputTokens?: number;
@@ -427,7 +427,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     };
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy({
-      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), onCall: (call) => calls.add(call) }),
+      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), ...(options.provider.go ? { go: true } : {}), onCall: (call) => calls.add(call) }),
       hooks,
       // The turn budget the bridge's calls share: the proxy opens it with each answer's facts.
       ...(options.resultBudget?.turn ? { turn: options.resultBudget.turn } : {}),
@@ -436,12 +436,15 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
+      ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+      ...(options.provider.planRefused ? { planRefused: options.provider.planRefused } : {}),
       ...(options.price ? { price: options.price } : {}),
       log,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
       onFiltered: (message) => ctx.halt?.(new Error(message)),
-      // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
+      // The proxy stopped a request the provider sent nothing on for its stall bound, or the person's plan refused
+      // one or stopped paying for its answers: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
       // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Enforced,
       // unless the host's environment asks for log only or off (PEER_CHECK_ENV).

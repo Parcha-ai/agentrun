@@ -267,3 +267,29 @@ test("twenty follow-ups on the pinned OpenCode, every drive's process on the SAM
   assert.deepEqual(reopened, [], "every drive's stream opened at the first try");
   assert.equal(seen.length, 20, "one request per turn");
 });
+
+test("on the pinned OpenCode, on an OpenCode Go plan: a turn runs its tool and answers, and waits out a limit on the rate; one that meets a limit of the plan, and one the person's balance paid for, end after that request, with none sent again", { skip, timeout: 120_000 }, async () => {
+  const paid = (step, i, source) => new Response(answer(step, i).replace(/"total_tokens":\d+/, (total) => `${total},"cost":0.1,"opencode":{"billing_source":"${source}"}`), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const call = (callId) => ({ call: "hands_lookup", callId, args: { q: "x" } });
+  const refused = () => new Response("{}", { status: 429 });
+  const answers = [(i) => paid(call("call_a"), i, "go"), (i) => paid({ text: "Found it." }, i, "go"), refused, refused, (i) => paid({ text: "At last." }, i, "go"), (i) => paid(call("call_b"), i, "balance")];
+  let asked = 0;
+  const fetch = async (url) => {
+    if (String(url).endsWith("/v1/usage")) return new Response(JSON.stringify({ usage: { weekly: { status: asked === 3 ? "rate-limited" : "ok", percent: 100 } } }));
+    return (answers[asked] ?? refused)(asked++);
+  };
+  const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, replay: "safe", call: async () => ({ content: [{ type: "text", text: "found: x" }] }) };
+  const a = openCodeAdapter({ model: "glm-5.3", provider: { origin: "https://provider.invalid/openai", credential: () => "provider-secret", go: true }, price: () => null, sessionsDir: join(ROOT, "go"), fetch, contextWindow: 1_000_000, maxOutputTokens: 64_000 });
+  const store = memorySessionStore();
+  const ends = [];
+  const booked = [];
+  const session = await a.open({ key: "go", label: "task", system: ["You look things up."], tools: [lookup], context: "fresh", effort: "medium" }, { writer: await store.open("go"), models: { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.billing) }, signal: new AbortController().signal, cwd: mkdtempSync(join(ROOT, "go-work-")), onEvent: (e) => { if (e.type === "turn_end") ends.push([e.status, e.planLimit, asked]); } });
+  for (const text of ["Look up x.", "And now?", "Once more.", "And again."]) {
+    await session.send(text);
+    await session.turnEnd();
+  }
+  await session.close();
+  assert.deepEqual(ends, [["completed", undefined, 2], ["failed", { limit: "weekly", status: "rejected", usedPercent: 100 }, 3], ["completed", undefined, 5], ["failed", { status: "rejected", paidFrom: "balance" }, 6]]);
+  assert.equal(asked, 6, "nothing was asked again after a turn ended");
+  assert.equal(booked.filter((billing) => billing === "plan").length, 4, "each answer is booked as the plan's");
+});
