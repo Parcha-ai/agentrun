@@ -108,6 +108,20 @@ class CleanRedactsShippedShapesTest(TestCase):
                 cleaned = json.loads(clean(serialized, ()))["command"]
                 self.assertEqual(cleaned, f"export X=1{separator}[redacted]{separator}echo done")
 
+    def test_every_key_prefix_starts_where_the_shipped_shapes_start(self):
+        body = "A1b2C3d4" * 3
+        for prefix in ("a" + "rc_", "ag" + "k_", "s" + "k_", "s" + "k-", "gh" + "p_", "github" + "_pat_", "xo" + "xb-"):
+            for before in ("\n", "\t", "\r\n", "\b", "\f", "\u2028", "\x1b[32m", "\x1b[01;31m\x1b[K"):
+                text = f"one{before}{prefix}{body}{before}two"
+                wanted = f"one{before}[redacted]{before}two"
+                self.assertEqual(clean(text, ()), wanted)
+                self.assertEqual(json.loads(clean(json.dumps(text), ())), wanted)
+                self.assertEqual(json.loads(json.loads(clean(json.dumps(json.dumps(text)), ()))), wanted)
+        aws = "AK" + "IA" + "A1B2C3D4" * 2
+        self.assertEqual(json.loads(clean(json.dumps(f"one\n{aws}\ntwo"), ())), "one\n[redacted]\ntwo")
+        for word in ("task-list-of-the-day", "disk_usage_by_folder", "monarc_h_and_others"):
+            self.assertEqual(clean(json.dumps(f"one\n{word}"), ()), json.dumps(f"one\n{word}"))
+
     def test_a_token_after_a_terminals_colour_code_is_redacted_in_plain_and_serialized_text(self):
         token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
         for code in ("\x1b[32m", "\x1b[m", "\x1b[1;38;2;255;100;0;48;2;10;20;30m", "\x1b[01;31m\x1b[K"):
