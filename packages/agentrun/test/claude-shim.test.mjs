@@ -288,6 +288,8 @@ test("a failed background start stays an error without a task id", () => {
   showCommand(tools, "bash_background", { command: "sleep 5" });
   const answer = commandAnswer(tools, "Could not start the command", true);
   assert.equal(answer.message.content[0].is_error, true);
+  const limit = commandAnswer(tools, "End one with bash_signal (bash_list shows them)", true);
+  assert.doesNotMatch(JSON.stringify(limit), /bash_/);
   assert.deepEqual(answer.tool_use_result, { stdout: "", stderr: "Could not start the command", interrupted: false });
 });
 
