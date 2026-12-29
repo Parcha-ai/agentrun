@@ -204,7 +204,7 @@ Verification questions assess the evidence given to them. They are not an indepe
 
 ### Numeric limits
 
-These are engine rules, not provider capacity guarantees. The validator sets lower bounds on iterations and attempts. Concurrency and request limits must be safe integers. Hosts can still impose tighter budgets as defaults.
+These are engine rules, not provider capacity guarantees. `loop.maxIters`, `call.deadline_s`, `call.retry.attempts`, `call.retry.backoff_s`, `call.poll.interval_s`, `call.poll.deadline_s`, `map.maxConcurrency` and `verify.maxDrives` carry no upper ceiling: the author picks the number and a host may set a default, but the validator never caps how high it goes. Decision `timeoutMs` is the exception, with a ceiling. The validator sets lower bounds on iterations and attempts. Concurrency and request limits must be safe integers. Hosts can still impose tighter budgets as defaults.
 
 | Setting | Bound / default |
 | --- | --- |
