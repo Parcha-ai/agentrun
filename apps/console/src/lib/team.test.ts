@@ -60,6 +60,7 @@ describe("a run's team", () => {
   });
   it("reads an agent's Markdown as plain words", () => {
     expect(plainWords("## Done\n- **Changed:** `split` gives *all* cents, see [the notes](https://example.com/x).\n```sh\nrun it\n```")).toBe("Done\n• Changed: split gives all cents, see the notes.\nrun it");
+    expect(plainWords("Two are ready.\n\n| Fault | Result |\n|---|:--:|\n| slugs | `done` |\n\na | b")).toBe("Two are ready.\n\nFault · Result\nslugs · done\n\na | b");
     expect(plainWords("snake_case_name and 2 * 3 * 4")).toBe("snake_case_name and 2 * 3 * 4");
   });
   it("cleans no more of an answer than a tile can show, so odd text of any length costs nothing", () => {

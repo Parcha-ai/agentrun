@@ -156,6 +156,8 @@ const cut = (text: string) => (text.length > MOST_SIGNS ? `${text.slice(0, MOST_
 export const plainWords = (text: string): string => cut(text.trim())
   .replace(/^\s*```.*$\n?/gm, "")
   .replace(/^#{1,6}\s+/gm, "")
+  .replace(/^\|[\s:|-]+\|[ \t]*$\n?/gm, "")
+  .replace(/^\|(.+)\|[ \t]*$/gm, (_, cells: string) => cells.split("|").map((cell) => cell.trim()).filter(Boolean).join(" · "))
   .replace(/^(\s*)[-*]\s+/gm, "$1• ")
   .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
   .replace(/\*\*(\S(?:.*?\S)?)\*\*/g, "$1")

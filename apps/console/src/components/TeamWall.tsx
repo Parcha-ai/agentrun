@@ -152,7 +152,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
       <div className="min-w-0">
         {/* The name opens the worker, and its press reaches over the whole tile; what is answered on the tile lies above it. */}
         <button type="button" data-open-worker={run.run_id} aria-expanded={open} onClick={onOpen} className={cn("block max-w-full truncate text-left font-mono font-semibold after:absolute after:inset-0", size === "small" ? "text-label md:text-small" : "text-lead")} title={name}>{name}</button>
-        {size === "large" && <p className={cn("mt-1 line-clamp-2 break-words text-body", !needs && "text-muted-foreground")} title={task}>{plainWords(task)}</p>}
+        {size === "large" && <p className={cn("mt-1 line-clamp-3 break-words text-body", !needs && "text-muted-foreground")} title={task}>{plainWords(task)}</p>}
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
         : size === "large" ? <Large run={run} task={task} state={state} rows={rows} files={files} />
