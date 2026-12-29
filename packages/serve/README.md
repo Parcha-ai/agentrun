@@ -7522,6 +7522,17 @@ A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messag
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
+A question can ask for a file instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=file,photo,scan` (any of
+the three, and `AGENTRUN_MESSAGE_FILES=1`) the agent's question tool takes `wants` on a question without options, and
+`features.device_answers` lists the kinds. The question's row and the run's `pending` carry `wants`; the answer names
+one ready upload, `answers: [{"question": 0, "given": {"file": "<upload id>"}}]` with `question_asked_at`. The server
+refuses `given` where the question did not ask for it, a file of the wrong type, one that another caller uploaded, and
+one that already answered another question. The file is copied as a message's files are, and the agent is told which one
+it is. Words alone still answer such a question. A run's share leaves the given file out. What the agent wrote or printed
+of it stays. Open: a server whose backend names no caller does not know who uploaded a file, so there the sender is not
+checked yet; and an upload that no answer used is not cleared yet. Unset, the tool, the routes and the served document
+are as without it.
+
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
 folders kept, before the run's process starts, whatever its harness; a name already taken gets a suffix (`notes-2.txt`,

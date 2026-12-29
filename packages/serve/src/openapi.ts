@@ -1,4 +1,5 @@
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
+import type { DeviceKind } from "./questions.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -5644,6 +5645,31 @@ const ANSWERS = {
   }),
 };
 
+/** `schemas` with what a question may want from the person's device and what an answer gives (device-answers.ts), and the
+ *  fields that says. */
+function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly DeviceKind[]): string[] {
+  const wants = { type: "string", enum: [...kinds], description: "What the person can hand over from their device as the answer; never beside options. A client shows a control for it only for a kind features.device_answers lists, and any other question of this kind as a question in words: words always answer it.", "x-agentrun-serve": "deviceanswers/1" };
+  const given = { ...closed({ file: ref("schemas/Id") }), description: "The file the person gives, for a question that `wants` one and never beside `picked`; `text` may stand beside it. Upload it first (POST /files) and send the id that gives. It must be ready and sent by the same caller who answers, with a content_type that starts with image/ for `photo`, and that or application/pdf for `scan`, and it answers one question for good: 422 at `answers[i].given.file` otherwise, nothing written. It goes in with the message's files, after its `file_ids`.", "x-agentrun-serve": "deviceanswers/1" };
+  const add = (list: unknown, name: string, schema: Json): Json => {
+    const copy = structuredClone(list) as { items: { properties: Json } };
+    copy.items.properties[name] = schema;
+    return copy as unknown as Json;
+  };
+  const fields: string[] = [];
+  const put = (name: string, at: Record<string, Json>, field: "answers" | "questions") => {
+    if (!at[field]) return;
+    at[field] = field === "answers" ? add(at[field], "given", given) : add(at[field], "wants", wants);
+    fields.push(`${name}.${field}.${field === "answers" ? "given" : "wants"}`);
+  };
+  for (const name of ["MessageCreate", "TimelineRow"]) for (const field of ["answers", "questions"] as const) put(name, (schemas[name] as { properties: Record<string, Json> }).properties, field);
+  const run = (schemas.Run as { properties: Record<string, Json> }).properties;
+  const pending = structuredClone(run.pending) as { oneOf: { properties: Record<string, Json> }[] };
+  put("Run.pending", pending.oneOf[0]!.properties, "questions");
+  run.pending = pending as unknown as Json;
+  (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`). Empty while files on a message are not taken (features.messages.files).", "x-agentrun-serve": "deviceanswers/1" };
+  return [...fields, "Features.device_answers"];
+}
+
 const QUESTIONS = {
   type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
   description: "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
@@ -7248,7 +7274,7 @@ function editableField(properties: Record<string, Json>, key: string) {
   return copy;
 }
 
-export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS): Json {
+export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly DeviceKind[] = []): Json {
   const doc = structuredClone(contract()) as Json & { info: Json; paths: Record<string, Record<string, Json>> };
   const notServed: string[] = [];
   for (const [path, item] of Object.entries(doc.paths)) {
@@ -7305,6 +7331,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       fields.push([name, ...down, field].join("."));
     }
   }
+  // deviceanswers/1: only on a server whose operator turned some on; any other serves the document without a word of it.
+  if (deviceAnswers.length) fields.push(...withDeviceAnswers(schemas, deviceAnswers));
   // pane-ceiling/1 is nested inside the budgets capability.
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.

@@ -4,6 +4,7 @@
 // (`agentrun-serve scrub`, scrub-command.ts) read a run the same way, so the count is the export's own.
 
 import type { Context } from "@earendil-works/chord/context";
+import { INPUTS_DIR } from "./inputs-dir.js";
 import { getAgent } from "./agents-store.js";
 import type { ExportReads } from "./run-export.js";
 import { runCutValues } from "./run-cut.js";
@@ -36,6 +37,13 @@ export function exportReadsOverStore(store: Store, runId: string, deps: ExportSt
       const workspace = listed.files.length ? await unlessPurged(store, runId, deps.runReads, () => deps.runReads.runWorkspace(store, runId)) : null;
       const files = workspace ? listed.files.map((file) => ({ path: file.path, size: file.size_bytes, ...(file.unreadable ? { unreadable: true } : {}), read: (limit: number) => workspace.read(file.path, { offset: 0, length: limit }) })) : [];
       return { files, truncated: listed.truncated };
+    },
+    // From the messages as they were written: the row a person reads may be cut short, or show no answers at all.
+    given: async () => {
+      const bodies = (await store.commands(runId, 0)).map((command) => command.body as { answers?: unknown; message_id?: unknown } | null);
+      const ids = bodies.filter((body) => Array.isArray(body?.answers) && body.answers.some((one) => one?.given)).map((body) => body!.message_id);
+      const known = ids.filter((id): id is string => typeof id === "string" && id !== "");
+      return { folders: known.map((id) => `${INPUTS_DIR}/${id}`), unknown: known.length < ids.length };
     },
     agentName: async (agentId) => (await getAgent(store, agentId))?.agent.name,
     // Read last, after everything above was served under it: the cut only grows.
