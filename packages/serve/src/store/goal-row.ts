@@ -55,7 +55,8 @@ export async function writeGoalRow(tx: Tx, runId: string, wake: ServerWake, now:
   const stopped = row && wakeOf(JSON.parse(row.target))?.stopped;
   const target = JSON.stringify({ ...wake.set.target, wake: { ...wake.set.target.wake, ...(stopped ? { stopped } : {}), ...(opens === undefined ? {} : { opens }) } });
   if (!row) {
-    await tx.run(`INSERT INTO triggers (id, agent_id, name, enabled, source, target, next_at, catchup_window_s, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, 3600, ?, ?)`,
+    // Another trigger of its agent may have the name: then there is no wake, and what it is written with stands.
+    await tx.run(`INSERT INTO triggers (id, agent_id, name, enabled, source, target, next_at, catchup_window_s, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, 3600, ?, ?) ON CONFLICT (agent_id, name) DO NOTHING`,
       id, run.agent_id, `wake ${id.slice(4, 16)}`, source, target, at, now, now);
     return;
   }

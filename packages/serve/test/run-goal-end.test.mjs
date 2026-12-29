@@ -149,6 +149,13 @@ test("a completed end carries none, and an end whose run's wakes a person remove
   assert.deepEqual([await state(), (await kept()).enabled], ["failed", false]);
 });
 
+test("another trigger of the agent has the wake's name: the run ends as it would, with no wake", async (t) => {
+  const { store, row, end, state } = await turnOver(t);
+  await store.triggers.create({ id: "trg_other", agentId: "agent-1", name: `wake ${goalRowId(RUN).slice(4, 16)}`, enabled: true, source: { kind: "schedule", at: new Date(T0 + 9_000).toISOString() }, target: wake().target, nextAt: T0 + 9_000, catchupWindowS: 3600 });
+  await end(FAILED);
+  assert.deepEqual([await state(), await row(), (await store.triggers.get("trg_other")).nextAt], ["failed", undefined, T0 + 9_000]);
+});
+
 test("of the wake a run's process hands over with an end, the server takes a time soon enough and a reason, for its own run alone; the end is written whatever it asks", async (t) => {
   const own = wake(Date.now() + 1_000);
   for (const [what, asks, may, taken] of [
