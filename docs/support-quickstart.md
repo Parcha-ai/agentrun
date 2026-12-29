@@ -1,6 +1,6 @@
 # Connect the support workflow to Jev and your agent
 
-Start with the [support example](examples.md#run-the-support-example). The same [workflow document](../examples/support-answer.mjs) runs with scripted adapters or with live Jev and your configured host.
+Follow the [support example](examples.md#run-the-support-example) to set up pnpm and build the checkout. Run the commands below from its root. The same [workflow document](../examples/support-answer.mjs) runs with scripted adapters or with live Jev and your configured host.
 
 ## 1. Check the scripted baseline
 
@@ -65,6 +65,7 @@ Expected call order:
 - Answer accepted immediately: `tool → judge`.
 - Investigation required: `tool → judge → agent → judge`.
 - Still insufficient or uncertain: escalate after that second check.
+- If Jev refuses to answer either check, the workflow escalates immediately with `decision_refused`. A refusal on the first check skips the agent.
 
 Real decisions may differ from the scripted fixtures. A typed `yes` and a source reference are not proof of factual correctness. Evaluate the question and threshold against independently labeled cases from your task before relying on them.
 

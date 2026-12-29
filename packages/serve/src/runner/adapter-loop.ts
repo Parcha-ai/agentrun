@@ -429,6 +429,10 @@ export interface AdapterRunSpec {
     used(): void;
     /** The hold is over for the idle bound alone (idle-pause.ts): the run may park. */
     idle?(): boolean;
+    /** False for a run that never parks under its clients: its release would lose what they edited (idlePauseOf). */
+    readonly pauses?: boolean;
+    /** Something of a client's still runs (its command, or a background one): the run does not park under it. */
+    busy?(): boolean;
     /** The run is parking idle: its clients are told so as its front closes. */
     pausing?(): void;
     /** This claim woke the run from an idle pause. */
@@ -1635,6 +1639,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const [journal, rootOf] = [harness, root];
       told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
     };
+    // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
+    // that keeps the idle bound from parking keeps the run.
+    const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
@@ -1650,7 +1657,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
       for (;;) {
         ended = await holdWhile(() => {
-          const go = attached.held() && waiting();
+          const go = attached.held() && waiting() && !leftToClaim();
           if (go && markHold) {
             markHold();
             markHold = undefined;
@@ -1658,7 +1665,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (go) tell();
           return go;
         }, [stopping, shut]);
-        if (ended || !waiting() || !attached.idle?.()) break;
+        if (ended || !waiting() || !((leftToClaim() && attached.held()) || attached.idle?.())) break;
         // Nothing to do, unless a person holds the computer. A background command that still runs is the hold's own (`held`).
         if (heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined) {
           holdIdle = true;
@@ -3449,6 +3456,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.outputMost ? { outputMost: port.outputMost.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
           ...(port.keySpent ? { keySpent: port.keySpent.bind(port) } : {}),
+          ...(port.spentUsd ? { spentUsd: port.spentUsd.bind(port) } : {}),
         };
         // What the request that just answered cost, once the session's requests are booked (bookingOfAnswer): its own
         // booking's figure, null when unknown; a side request's is given and never read. A refused request's record is its $0.
@@ -5353,7 +5361,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function parkIdle(on: Harness, conversation: Conversation, theGate: Gate): Promise<LoopEnd> {
     const ended = await openEndedBeforePark(on, conversation, theGate);
     if (ended) return ended;
-    specNow?.attached?.pausing?.();
+    // Parked for a message left for the next claim, its clients are not told it paused: they would wait for a person.
+    if (!leftForNextTurn) specNow?.attached?.pausing?.();
     const summary = IDLE_PAUSED_WORDS;
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
@@ -5696,6 +5705,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         signal.throwIfAborted();
       } catch { projectCheckpoint = project.uncertain(); }
     }
+    const written = async (record: CliRecord) => {
+      const { race, timer } = settleRace(Promise.race([record.written(), on.closed.catch(() => undefined)]), specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+      await race;
+      clearTimeout(timer);
+    };
     // The pull request's checkout goes before the end is committed: a run that reads final never still holds its code.
     await specNow?.endCheckout?.();
     // A CLI's own session goes before the end is committed, as its checkout does: the end lets the claim go (an ending
@@ -5706,9 +5720,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await closeCliSession();
       // The last words of a turn a stop cut may still wait behind an earlier write of the record: the end goes after them.
       // Bounded as a stop's settle is, and over with the Session: past that the end is asked for without them.
-      const { race, timer } = settleRace(Promise.race([cliRecord.written(), on.closed.catch(() => undefined)]), specNow?.stopSettleMs ?? STOP_SETTLE_MS);
-      await race;
-      clearTimeout(timer);
+      await written(cliRecord);
     }
     // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
     // before the end's patch reads the cost (releaseHost's `end` left it owed).
@@ -5802,6 +5814,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // `exec`) ends after the rows of its calls (their withdrawals above it in this commit); its own end on its way is
     // written first. Marked `withRun`: a park or a stop failed nothing, so its row reads interrupted, never failed.
     while (ownWrites.size > 0) await Promise.allSettled([...ownWrites]);
+    // So is a sub-agent's word on its way: one that has just said it rests is not among those still working.
+    await written(ends);
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];

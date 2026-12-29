@@ -90,6 +90,7 @@ export function chatTraced(port: ModelPort, trace: () => RunTrace | undefined, n
     ...(port.noteReturned ? { noteReturned: (note: string) => port.noteReturned!(note) } : {}),
     ...(port.outputMost ? { outputMost: (model: string, of: Parameters<NonNullable<ModelPort["outputMost"]>>[1]) => port.outputMost!(model, of) } : {}),
     ...(port.cutRequest ? { cutRequest: (text: string) => port.cutRequest!(text) } : {}),
+    ...(port.spentUsd ? { spentUsd: () => port.spentUsd!() } : {}),
   };
 }
 

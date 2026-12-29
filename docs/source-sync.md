@@ -3,18 +3,18 @@
 New source connections keep setup sync on by default. Sync copies the selected project's instructions, authored
 skills and their assets, supported settings, tool requirements, project files and bounded Git history. It does not
 copy native sign-in credentials or import past conversations. The connection command describes the scope before
-export; `--no-sync` connects without exporting setup.
+export; `--no-sync` connects without exporting setup. On the server's own machine, sync runs on Linux only: elsewhere, such as on
+macOS, `native connect` and `learning connect` are refused without `--no-sync`.
 
 Git transfer covers the checked-out commit and its ancestry, its branch name and the working files. Other branch
 and tag references, remotes and Git configuration are not migrated.
 
-The source and server must use matching development builds. This feature does not change the published
-observation-only connector.
+The source and server must use matching builds.
 
 ## Connect once
 
-On the same machine as a loopback AgentRun server, `agentrun-serve native connect` and
-`agentrun-serve learning connect` enable setup sync. The source proves the selected machine, user and project/profile
+On the same machine as a loopback AgentRun server, `npx @parcha/agentrun native connect` and
+`npx @parcha/agentrun learning connect` enable setup sync. The source proves the selected machine, user and project/profile
 folders match the server's context; a forwarded loopback port alone does not prove this. The server keeps publishing
 complete snapshots while it runs. Existing API enrollments that do not include source consent retain their old scope.
 

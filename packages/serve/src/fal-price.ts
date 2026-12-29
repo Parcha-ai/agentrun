@@ -22,7 +22,8 @@
 // request: a server at fal's own host scopes each key to the run before it leaves (falKeys).
 import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
+import type { JobCharge, McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
+import { UNSTATED } from "./paid-calls.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalSizeDefault, type FalWorst } from "./fal-length-rule.js";
 import { jsonKey, shownJson } from "./fal-shown.js";
@@ -318,11 +319,15 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
   return { n: given as number, from: `${each.field} ${given}` };
 }
 
-// https://fal.ai/models/kling/v4.5-preview/image-to-video (2026-12-16). The page lists the
-// 1080p price per second and a separate Draft rate. Its OpenAPI defaults to 1080p and 10 s.
-// Passing null asks the model to choose the duration from the prompt.
-const KLING_PREVIEW = "kling/v4.5-preview/image-to-video";
-const KLING_PREVIEW_BASE = 0.197;
+// Kling 4.5 Preview: https://fal.ai/models/kling/v4.5-preview/text-to-video, and image-to-video and reference-to-video
+// beside it (each page and OpenAPI read 2026-12-28). Each page lists the 1080p price per second and a separate Draft
+// (480p) rate, and each OpenAPI takes a whole duration of 3 to 45 s, 10 by default, at 1080p by default. Passing null
+// asks the model to choose the duration from the prompt. A price fal states is the 1080p one, and Draft is taken from it
+// by these two rates' ratio, so they change together. draft-to-video is not here: its input names only a draft, not its
+// length.
+const KLING_PREVIEW: readonly string[] = ["kling/v4.5-preview/text-to-video", "kling/v4.5-preview/image-to-video", "kling/v4.5-preview/reference-to-video"];
+const KLING_PREVIEW_BASE = 0.246;
+const KLING_PREVIEW_DRAFT = 0.066;
 const MUSIC_V25 = "elevenlabs/music/v2.5";
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
@@ -335,7 +340,7 @@ const MUSIC_V25 = "elevenlabs/music/v2.5";
 // Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
 // like any other audio model and a per-second price for it is refused, never held at seconds_total.
 const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
-  [KLING_PREVIEW, "duration"],
+  ...KLING_PREVIEW.map((endpoint) => [endpoint, "duration"] as const),
   ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
   [MUSIC_V25, "music_length_ms"],
@@ -969,7 +974,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ...["", "/image-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31] as const),
   ["fal-ai/veo3.1/fast", VEO31_FAST],
   ["fal-ai/veo3/fast", veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15) })],
-  [KLING_PREVIEW, byOne("seconds", "resolution", KLING_PREVIEW_BASE, new Map([["480p", 0.049], ["1080p", KLING_PREVIEW_BASE]]), "1080p")],
+  ...KLING_PREVIEW.map((endpoint) => [endpoint, byOne("seconds", "resolution", KLING_PREVIEW_BASE, new Map([["480p", KLING_PREVIEW_DRAFT], ["1080p", KLING_PREVIEW_BASE]]), "1080p")] as const),
   ["fal-ai/kling-video/v3/pro/image-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/pro/text-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/standard/image-to-video", KLING_STANDARD],
@@ -990,7 +995,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
  *  them, stay unpriced. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
-const TIERED_FAMILIES: readonly string[] = [KLING_PREVIEW, "fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
+const TIERED_FAMILIES: readonly string[] = [...KLING_PREVIEW, "fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  motion-control pro
  *  ($0.168) and standard ($0.126); Ideogram v3 layerize-text ($0.09 an image, the rate get_pricing states too, read
@@ -1340,7 +1345,7 @@ const VIDU_TEMPLATE: Bound = {
 const FLUX_PRO_LEGACY_MEGAPIXEL_USD = 0.05;
 export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map<string, { unit: string; unitPrice: number }>([
   ...["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
-  [KLING_PREVIEW, { unit: "seconds", unitPrice: KLING_PREVIEW_BASE }] as const,
+  ...KLING_PREVIEW.map((endpoint) => [endpoint, { unit: "seconds", unitPrice: KLING_PREVIEW_BASE }] as const),
   ["fal-ai/flux-pro", { unit: "megapixels", unitPrice: FLUX_PRO_LEGACY_MEGAPIXEL_USD }] as const,
 ]);
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
@@ -2857,7 +2862,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
       const media = mediaOf(input);
       return media.length ? { media } : { unknown: `${bills} of the media it is given, and this job's input has no audio_url or video_url` };
     }
-    if (endpoint === KLING_PREVIEW) {
+    if (KLING_PREVIEW.includes(endpoint)) {
       const { duration } = input;
       if (duration === undefined) return { units: 10, from: "duration, the model's default" };
       if (duration === null) return { unknown: `${bills}, and a null duration leaves the length to the prompt` };
@@ -3110,16 +3115,31 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
   return reportedFalCost(item.result, units, unitUsd);
 }
 
+/** Whether a finished job's `result` states no price evidence at all, on either route: it is the result itself (an
+ *  object, any `status` in it "COMPLETED") and carries no `billable_units` (of any value) and no `usage` but an object
+ *  with no `cost`. Its cost is then unknown, and the cap counts it at $0. */
+export function statesNoPrice(result: unknown): boolean {
+  if (!isObject(result)) return false;
+  if (Object.hasOwn(result, "status") && result.status !== "COMPLETED") return false;
+  if (Object.hasOwn(result, "usage") && (!isObject(result.usage) || "cost" in result.usage)) return false;
+  return !Object.hasOwn(result, "billable_units");
+}
+
+/** A completed entry of fal's connection that states no price, beside its result or in it (statesNoPrice). */
+const unstatedEntry = (item: Record<string, unknown>): boolean =>
+  item.status === "completed" && statesNoPrice(item.result) && !["billable_units", "cost", "usage"].some((field) => Object.hasOwn(item, field));
+
 /** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
  *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
  *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
  *  states no units after); a completed job's stated units at its unit price (its settings' rate, RATE_TIERS; in whole
- *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
- *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
+ *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). For a job with no
+ *  price: UNSTATED when it completed and states none (unstatedEntry), else null. A talking head whose output states no
+ *  length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. One held at an estimated length
  *  (Priced.estimated) is booked by estimatedJobCharge, before any fractional-units judgment. `onKept`: told why a job's
  *  fractional units left it at its charge. `unpriced`: told why an estimated job's units priced nothing. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): number | null {
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): JobCharge {
   if ("holdUsd" in quote && quote.estimated) return estimatedJobCharge(quote, item, unpriced);
   const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
@@ -3148,9 +3168,10 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: 
   // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
   if (!("holdUsd" in quote) || quote.admissionOnly) {
     if (item.status !== "completed") return null;
-    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
+    const unknown = unstatedEntry(item) ? UNSTATED : null;
+    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return unknown;
     const units = unitsAfter(quote.unit, item.result);
-    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : unknown;
   }
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
@@ -4171,7 +4192,9 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
             const charge = chargeOfJob(quote, items[at], kept, unpricedUnits);
-            if (charge === null) return null;
+            // One job's answer alone says it states no price; a sum with such a job is unknown.
+            if (charge === UNSTATED && quotes.length === 1) return UNSTATED;
+            if (charge === null || charge === UNSTATED) return null;
             total += charge;
           }
           return micro(total);

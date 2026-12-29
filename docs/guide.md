@@ -8,7 +8,7 @@ This guide covers the workflow language you can embed in your own application.
 <a id="quickstart"></a>
 ## Start with an example
 
-Use Node 24.22.3 or newer and npm. Follow the [support example](examples.md#run-the-support-example) to install, build and run the support example without credentials. It searches for an answer, checks it, and calls an agent only when investigation is needed. [Connect your own tools and models](support-quickstart.md) after the scripted example works.
+Use Node 24.22.3 or newer and npm. Follow the [support example](examples.md#run-the-support-example) to set up pnpm 12.22.0, build the checkout and run the example without credentials. It searches for an answer, checks it, and calls an agent only when investigation is needed. [Connect your own tools and models](support-quickstart.md) after the scripted example works.
 
 For TypeScript authoring and reusable child workflows, follow the [research tutorial](authoring.md). The [standalone starter](../examples/starter/README.md) runs outside this checkout. See [all examples](examples.md) for their commands and failure paths.
 
@@ -25,7 +25,7 @@ npx @parcha/agentrun-dsl@latest validate workflow.json --trusted
 npx @parcha/agentrun-dsl@latest dry-run workflow.json --trusted
 ```
 
-`example` refuses to overwrite a file. `--trusted` acknowledges that JavaScript in a workflow may execute during validation. Dry-run synthesizes the declared input schema; a workflow without one starts from `{}`. Supply your own JSON object when needed:
+`example` refuses to overwrite a file. `--trusted` acknowledges that JavaScript in a workflow may execute during validation. Dry-run synthesizes the declared input schema; a workflow without one starts from `{}`. For this example, a synthetic judgment escalates, so dry-run reports `status: "not_run"` and exits 0. To supply your own input, save `{"ticket":"billing"}` as `input.json` and run:
 
 ```sh
 npx @parcha/agentrun-dsl@latest validate workflow.json input.json --trusted
@@ -95,7 +95,7 @@ The `input` contract, when supplied, is checked before execution. A completed wo
 <a id="jev"></a>
 ## Add live Jev system one decisions
 
-Jev is the optional TypeSafe model adapter for typed judgments. This section makes a live model request, unlike the offline demo. Install `@parcha/agentrun-jev@latest` alongside the core and obtain authorized TypeSafe access through your provider or organization. Configure `TYPESAFE_API_KEY` in the server environment using your existing secret-management process. If your organization uses a gateway, also use its configured `TYPESAFE_BASE_URL`. Do not put credentials in browser code or commit them to this source tree.
+Jev is the optional TypeSafe model adapter for typed judgments. This section makes a live model request, unlike the offline demo. Run `npm install @parcha/agentrun-jev@latest` alongside the core and obtain authorized TypeSafe access through your provider or organization. Configure `TYPESAFE_API_KEY` in the server environment using your existing secret-management process. If your organization uses a gateway, also use its configured `TYPESAFE_BASE_URL`. Do not put credentials in browser code or commit them to this source tree.
 
 In your project after configuring access, save this as `live-triage.mjs` and run `node live-triage.mjs`. A live model can return a different answer from the scripted fixture:
 
@@ -111,9 +111,9 @@ const demo = await runTriageDemo('billing', runJudge);
 console.log(demo.result);
 ```
 
-`TYPESAFE_BASE_URL` or `baseURL` can select a configured gateway. The adapter uses the official TypeSafe SDK, bounds retries and total duration, and retains raw answers, reported usage, and the request hash. Cost is `null` unless explicit pricing and usage are both available. Reported estimates do not include unknown failed-attempt costs.
+`TYPESAFE_BASE_URL` or `baseURL` can select a configured gateway. The adapter uses the official TypeSafe SDK, bounds retries and total duration, and retains raw answers, reported usage, and the request hash. The adapter uses the cost the provider reports. If none is reported, it estimates the cost from configured prices and token counts, or returns `null` when either is missing. Reported estimates do not include unknown failed-attempt costs.
 
-A `judge` schema is a flat object. Boolean properties become Noul questions (a probability from 0 to 1 that the answer is yes), string enums become Choice questions, and appropriately declared integer levels become Score questions. Descriptions carry the questions; criteria carry the meaning of choices. The typed result lands at `as`, and the raw answers and confidence at `<as>$answers`.
+A `judge` schema is a flat object. Boolean properties become Noul questions (a probability from 0 to 1 that the answer is yes), string enums become Choice questions, and integer properties with 2 to 10 level descriptions in `criteria` become Score questions. Descriptions carry the questions; criteria carry the meaning of choices. The typed result lands at `as`, and the raw answers and confidence at `<as>$answers`.
 
 Confidence is a model output, not an empirically calibrated accuracy guarantee. The demo's 70% threshold is illustrative. Test thresholds on your own fixed cases before using them for consequential decisions.
 
@@ -171,7 +171,7 @@ Without `state`, the node receives accumulated state, with legacy `context.refer
 
 | Field | Placeholder behavior |
 | --- | --- |
-| Node/verification/question `state`, child `input`, effect `args`/`input`/`env` | `{ticket}` reads state; a whole placeholder preserves type; missing paths throw. |
+| Node/verification/question `state`, child `input`, effect `args`/`input`/`env` | `{ticket}` reads state; a whole placeholder preserves type; missing paths throw unless the whole placeholder is optional (`{ticket?}` gives `null` when absent). |
 | `pick.describe`, `sift.describe`, `escalate.summary` | Text rendering; missing paths appear as `(path unset)`. Item descriptions also see `item` and `item_index`. |
 | LLM or question `instructions`, shell `command`, executor `code` | Literal text/source; no placeholder substitution. |
 
@@ -194,7 +194,7 @@ Verification questions assess the evidence given to them. They are not an indepe
 - **State ownership.** Input and seeded state must be structured-cloneable. The runtime copies caller input and each map item or parallel branch. Parallel branches that change the same top-level field conflict, including nested mutations; unchanged copies are not writes.
 - **Admission.** Required adapters and all named SOP sections are checked before any node runs, including untaken branches and child workflows. Invalid input contracts are reported as `WorkflowInputInvalidError`.
 - **Cancellation.** Core adapters receive signals; effect deadlines and caller cancellation bound the core's wait for an injected effect, while the Jev adapter bounds its own calls. An uncooperative tool can continue its effect after cancellation. Synchronous JavaScript can block the process. There is no general hard-kill sandbox here.
-- **Effects.** The host implements `runEffect`, enforces tools and file access, verifies promised files, and handles custody. Idempotency keys help a host deduplicate; they do not confer exactly-once delivery. Inspect uncertain outcomes before retrying. An admitted effect still pending at cutoff throws `EffectOutcomeUnknownError` (`effect_outcome_unknown`) and is never retried automatically. Its `settlement` promise retains any eventual fulfillment or rejection, and `effect.late_settled` reports that evidence to the host. Late settled results are not memoized, committed, or delivered. A result already known to be late throws `EffectDeadlineExceededError` with `lateResult`. Concurrent failures can return an `AggregateError`; inspect its `errors` recursively for every uncertain effect, with the original failure retained as `cause`.
+- **Effects.** The host implements `runEffect`, enforces tools and file access, verifies promised files, and handles custody. Idempotency keys help a host deduplicate; they do not confer exactly-once delivery. Inspect uncertain outcomes before retrying. For a tool the host [marks as a read](host-integration.md#cancellation-and-effects), a deadline can trigger a timeout retry. Otherwise an admitted effect still pending at cutoff throws `EffectOutcomeUnknownError` (`effect_outcome_unknown`) and is never retried automatically. Its `settlement` promise retains any eventual fulfillment or rejection, and `effect.late_settled` reports that evidence to the host. Late settled results are not memoized, committed, or delivered. A result already known to be late throws `EffectDeadlineExceededError` with `lateResult`. Concurrent failures can return an `AggregateError`; inspect its `errors` recursively for every uncertain effect, with the original failure retained as `cause`.
 - **Escalation in collections.** Pure map escalation emits `map.escalated`, keeps the triggering item's local state, and does not call the failure persistence hook. Completed sibling state is not promoted as a completed map. If cancellation leaves uncertain effects, the run rejects with an `AggregateError`; inspect its `errors` and `cause` for public `EscalationSignal` and `EffectOutcomeUnknownError` instances. Reconcile effects before retrying. No escalation evidence is discarded.
 - **Failures in collections.** Under recovery a collected failure is committed with its item before the map goes on, and every later process ends the item on it without running its body; a store without `recovery.failItem` and `recovery.itemFailure` cannot hold such a map, and it is refused before any step runs. An item whose call the driver left with an unknown outcome is refused as `FROZEN_EFFECT_UNKNOWN`, never collected. A failed item's spend still counts. Run a collecting workflow only once every process that can open the run is on a release that knows `onItemFailure`: an earlier release refuses the workflow at its open, which fails its task and ends the agent nodes in flight, and they start again in new conversations at the cost of those turns (in the reference kill storm, 4.27 to 4.30 model requests per committed turn with old processes against 3.04 and 3.40 without (the medians of four 50-seed storms), about 33% more).
 - **Loop exits.** `loop.exited` reports `condition_met` or `bound_reached` and the iteration count. Reaching the bound keeps the current state; use a following gate if it should escalate.
@@ -204,7 +204,7 @@ Verification questions assess the evidence given to them. They are not an indepe
 
 ### Numeric limits
 
-These are engine rules, not provider capacity guarantees. The numeric knobs below carry no upper ceiling: the author picks the number and a host may set a default, but the validator never caps how high it goes. What the validator keeps are lower bounds (a floor a value must sit at or above), structural requirements (a field that must be present), the System-One question shape (a bounded multiple choice), and the parser's own safety guards. Hosts can still impose tighter budgets as defaults.
+These are engine rules, not provider capacity guarantees. `loop.maxIters`, `call.deadline_s`, `call.retry.attempts`, `call.retry.backoff_s`, `call.poll.interval_s`, `call.poll.deadline_s`, `map.maxConcurrency` and `verify.maxDrives` carry no upper ceiling: the author picks the number and a host may set a default, but the validator never caps how high it goes. Decision `timeoutMs` is the exception, with a ceiling. The validator sets lower bounds on iterations and attempts. Concurrency and request limits must be safe integers. Hosts can still impose tighter budgets as defaults.
 
 | Setting | Bound / default |
 | --- | --- |
@@ -220,13 +220,16 @@ These are engine rules, not provider capacity guarantees. The numeric knobs belo
 | `call.poll.interval_s` | Finite, at least 0.1 seconds (busy-loop guard) |
 | `call.poll.deadline_s` | Finite, at least `call.deadline_s` |
 | `verify.maxDrives` | Integer >= 1; default 2 |
-| Choice options (`pick`, `route`, question enums) | At most 240 (System-One question shape) |
+| Choice options (`pick`, Jev `route`, question enums) | At most 240. With `allowNone: true`, `pick` takes at most 239 items |
+| Decision `timeoutMs` (`judge`, `pick`, `sift`, Jev `route`, `ask`) | Integer from 1 to 120,000 milliseconds when set. Requires a host with decision providers |
 | `deps.maxQuestionsPerRequest` | Positive safe integer; default 256 |
 | `deps.maxStateBytesPerRequest` | Positive safe integer UTF-8 bytes of JSON judge state; no default |
 
 The question guard applies before an adapter request. Static judge/verifier question sets are checked during admission. A `sift` asks items × questions, so when that exceeds `maxQuestionsPerRequest`, or the judge state would exceed `maxStateBytesPerRequest`, it splits the items in order into several requests that each fit. It runs up to four at a time and joins the answers onto the original items. The first failed request cancels the others. Each request carries the sift's `state` and only its own items, so ask questions about one item at a time. A sift that fits one request sends the same request as before. An item that cannot fit a request alone is refused before any request. Set `maxStateBytesPerRequest` from the provider's context limit, and at or below the Jev adapter's `maxStateBytes`, which measures the same bytes. The Jev adapter has no default byte ceiling; its host may explicitly set `maxStateBytes`. Provider token context limits still apply to the assembled state and questions; bytes are not a tokenizer. See the [current model contract](https://docs.typesafe.ai/models). “System One” names the TypeSafe family of typed judgments; Noul means the probability of yes.
 
 ## Check your changes
+
+For changes to AgentRun itself, return to the root of the [built checkout](examples.md#run-the-support-example). See [Contributing](../CONTRIBUTING.md) for the npm version and the smaller test selection for a pull request.
 
 ```sh
 pnpm run check

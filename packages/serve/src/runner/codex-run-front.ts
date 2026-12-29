@@ -112,6 +112,8 @@ export interface RunFront {
   /** Whether the hold is over for the idle bound alone: the run's clients would hold it still, and nothing of theirs has
    *  run for that long (idle-pause.ts). */
   idle(now?: number): boolean;
+  /** A client's command, or a background command, still runs. */
+  busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
   close(end?: SessionEnd): Promise<void>;
@@ -641,6 +643,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A person's command still running holds the run whatever the time; a background command, past the idle bound too.
     held: (now = Date.now()) => shells.size > 0 || ((working() || now - usedAt < idleMs) && (present(now) || waited(now))),
     used: (now = Date.now()) => void (usedAt = now),
+    busy: () => shells.size > 0 || working(),
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,

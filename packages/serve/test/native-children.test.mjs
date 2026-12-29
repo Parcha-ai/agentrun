@@ -5,6 +5,7 @@
 // and runs nothing of theirs twice.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -95,18 +96,25 @@ function toolWithChildren(seen, late, searches, asks, own) {
 
 /** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record.
  *  `ending(server)`: called once in the run's end, at its read of what a stop left unanswered, or (one that ends by
- *  itself reads none) at its patch. */
+ *  itself reads none) at its patch. The store answers each write made meanwhile 300 ms after it is on the record. */
 async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options, ending } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
   const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }, { signal }) => (ran.push(q), await working?.(opened.server, q, signal), { text: `found ${q}` }) };
   let reading = false;
-  const atEnd = async () => { reading = false; await ending(opened.server); };
+  let answersLate = false;
+  const atEnd = async () => { reading = false; answersLate = true; try { await ending(opened.server); } finally { answersLate = false; } };
   const store = observed(opened.runners[0], recorder());
   const heard = !ending ? store : new Proxy(store, { get: (target, key) => key !== "journal" ? Reflect.get(target, key) : (...args) => new Proxy(target.journal(...args), { get: (journal, name) => {
     const value = Reflect.get(journal, name);
     if (typeof value !== "function") return value;
+    if (name === "commit") return async (...asked) => {
+      const late = answersLate;
+      const result = await value.apply(journal, asked);
+      if (late) await sleep(300);
+      return result;
+    };
     return name !== "scanConversations" ? value.bind(journal) : async (...asked) => (reading && (await atEnd()), value.apply(journal, asked));
   } }) });
   const createLoop = createAdapterLoop(() => ({

@@ -5,6 +5,8 @@
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
 /** Several servers on one Postgres store (shared-store.ts). */
 export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
+/** The phone calls (phone-calls.ts), read by the CLI's start alone: 1 on; unset, empty or 0 off. */
+export const PHONE_CALLS_ENV = "AGENTRUN_PHONE_CALLS";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */

@@ -28,6 +28,11 @@ export type ToolDef = {
   readonly shell?: { readonly family: "bash"; readonly watcher: boolean };
 };
 
+/** The parameters of every tool whose long output keeps its end (bash's: its last lines, then where the whole is saved). */
+const END_KEPT = new WeakSet<object>();
+/** Whether a result of the tool with these `parameters` is cut at its start, so its end stays. */
+export const keepsEnd = (parameters: object): boolean => END_KEPT.has(parameters);
+
 const READ_WORDS = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 /** read's sentence on a computer: it opens an image anywhere in the computer. */
 const READ_IMAGE_SENTENCE = " It also opens an image (png, jpg, gif, webp) at any path in the run's box, such as one rendered to /tmp, and returns it as an image; any other file only inside work/.";
@@ -168,6 +173,7 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
     },
     required: ["command"],
   };
+  END_KEPT.add(bashParameters);
   defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
   if (shell === "local") return defs;
   for (const tool of BACKGROUND_DEFS) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));

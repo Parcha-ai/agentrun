@@ -88,7 +88,7 @@ type Open = { readonly meteredMcp?: true; readonly fal?: true; readonly unpriced
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { fal?: true; turnId: string; micros: number; by?: string; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
+type Charges = Record<string, { fal?: true; /** Finished with no price stated: its $0 is the whole reservation. */ unstated?: true; turnId: string; micros: number; by?: string; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
 type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
@@ -120,12 +120,13 @@ function hostBooked(at: Row): ReadonlySet<string> {
   return ids;
 }
 
-/** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
+/** Only durable charges from this turn can cover unknowns: a positive one, or one that finished with no price stated
+ *  ($0). Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const result = new Map<string, number>();
   for (const [id, charge] of Object.entries(row?.charges ?? {})) {
-    if (charge.turnId === turnId && Number.isSafeInteger(charge.micros) && charge.micros > 0) result.set(id, charge.micros);
+    if (charge.turnId === turnId && Number.isSafeInteger(charge.micros) && (charge.micros > 0 || charge.unstated)) result.set(id, charge.micros);
   }
   return result;
 }
@@ -761,7 +762,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (step.unpriced && (usd === null || !Number.isFinite(usd) || usd < 0)) return;
     // Provider actuals cannot reconstruct floors or sponsorship. Keep the
     // registered rating until the host supplies an exact correction.
-    const charge = options?.givenBack ? 0
+    const unstated = usd === null && options?.unstated === true;
+    const charge = options?.givenBack || unstated ? 0
       : step.admittedUsd !== undefined ? ratedMicros ?? step.usd
       : usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
       : ratedMicros ?? reservationMicros(usd, step.rate);
@@ -776,8 +778,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const next: Row = { ...at, settled: at.settled + charge, open, ...(booked && { booked }),
       ...(by && { by: { ...at.by, [by]: (at.by?.[by] ?? 0) + charge } }),
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
-      ...(step.ledgerId && at.turn && (charge > 0 || amendable) && {
-        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
+      ...(step.ledgerId && at.turn && (charge > 0 || amendable || unstated) && {
+        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge, ...(unstated && { unstated: true as const }),
           ...(amendable && step.meter && { amendRate: step.rate, ...(by && { by }) }) } },
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
