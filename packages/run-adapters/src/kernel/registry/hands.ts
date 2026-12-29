@@ -76,6 +76,9 @@ export type Handoff = {
 export type Hands = {
   /** The longest one exec may run, in seconds: 600 locally and on a computer, 295 on Archil's exec. */
   readonly maxExecS: number;
+  /** The absolute folder of the run's own files (its background logs), as the model names it, where the shell starts in
+   *  another one: a run on a machine's own disk. Absent: one folder, which the tools call work/. */
+  readonly filesAt?: string;
   stat(path: string): Promise<{ kind: "file" | "dir" | "link"; size: number; mtimeMs: number } | undefined>;
   read(path: string, range?: { offset?: number; length?: number }): Promise<Uint8Array>;
   /** Durable when it returns. */
