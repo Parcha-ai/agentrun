@@ -224,6 +224,8 @@ test("a pi client's turn goes through the run's door as the person its attach na
   assert.equal(turns[0].text, "from the tui");
   assert.deepEqual(turns[0].caller, { caller, proof }, "as the person it named, with the proof the runner checks");
   assert.equal(front.held(), true);
+  // Its turn runs: an Esc before that is the message's own (stop-right-after-a-message.test.mjs).
+  front.begun(turns[0].id);
   client.send({ event: { type: "abort" }, ack: "a2" });
   await until(() => client.answer("a2"), "the stop answered");
   assert.equal(stops(), 1);

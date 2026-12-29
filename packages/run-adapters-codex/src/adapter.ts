@@ -16,7 +16,7 @@ import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, 
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -702,6 +702,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
+        get turning() { return session.phase === 'turning'; },
         send(text, sent) {
           // The next message is on its way: a client's request waits for its turn's drive.
           stopped = false;
@@ -796,7 +797,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
           await ready();
-          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec));
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          await answerStoppedCalls(drive, rollout);
+          const folded = drive.state();
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
+          if (!(await settleUnread(drive, unsent))) return;
+          session.settled();
+          // As settleOpenTurn: no client's turn starts under the carried message's id.
+          hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

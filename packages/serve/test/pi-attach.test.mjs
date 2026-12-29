@@ -531,6 +531,24 @@ test("a client that joins while messages wait for the turn is sent them after it
   assert.deepEqual(two.frames, [{ history: [], open: true }]);
 });
 
+test("a stop whose door answers that it found what it stops goes once, also with a turn the door still holds back", async (t) => {
+  const hub = await piAttachHub(fakeRoot(), ctx);
+  t.after(() => hub.close());
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const own = door({ submit: (text) => (text === "typed" ? taking : undefined), interrupt: () => true });
+  const one = client();
+  const attached = hub.attach(one, own);
+  await until(() => one.frames.length === 1, "the history");
+  attached.receive({ event: { type: "prompt", message: "typed" }, ack: "p1" });
+  attached.receive({ event: { type: "abort" }, ack: "s1" });
+  attached.receive({ event: { type: "prompt", message: "after" }, ack: "p2" });
+  await until(() => one.acks().some((frame) => frame.ack === "s1"), "the stop's answer");
+  take();
+  await until(() => one.acks().length === 3, "every answer");
+  assert.deepEqual(own.calls.map((call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt")), ["submit typed", "interrupt", "submit after"]);
+});
+
 test("a stop also stops the turns its client sent before it that the door takes after it, once taken, never one the door refused; the turns sent after it wait for it", async (t) => {
   const hub = await piAttachHub(fakeRoot(), ctx);
   t.after(() => hub.close());

@@ -364,9 +364,10 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const member: Member = { client, kept: [], keptBytes: 0, overflowed: false, gone: false };
       void onLine(() => join(member));
       // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: it must reach
-      // the turn running now. The turns it sent before the stop that the door has not taken yet are stopped too, once
-      // taken: it stops what it typed, as Claude's hub does. If the door refuses them all, no second stop is sent: the
-      // turn running then may be another client's. The turns it sends after the stop wait for it.
+      // the turn running now. One stop stops one thing: with no answer from the door that it found it, the turns sent
+      // before the stop that the door has not taken yet are stopped too, once taken, as Claude's hub does. If the door
+      // refuses them all, no second stop is sent: the turn running then may be another client's. The turns it sends after
+      // the stop wait for it.
       let turns: Promise<void> = Promise.resolve();
       let waiting = 0;
       let taken = 0;
@@ -395,8 +396,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           }
           if (type === "abort") {
             const before = taken;
-            const stopped = Promise.resolve().then(() => door.interrupt()).then(() => answer(), refused);
-            const held = waiting > 0 ? turns.then(() => (taken > before ? door.interrupt() : undefined)).catch(() => undefined) : turns;
+            let found = false;
+            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), refused);
+            const held = waiting > 0 ? Promise.all([turns, stopped]).then(() => (taken > before && !found ? door.interrupt() : undefined)).catch(() => undefined) : turns;
             turns = Promise.all([held, stopped]).then(() => undefined);
             return;
           }

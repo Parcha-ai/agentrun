@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
@@ -833,6 +833,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       if (io.signal.aborted) await closeHost();
       return {
         get state() { return session.state; },
+        get turning() { return session.phase === 'turning'; },
         ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
@@ -920,7 +921,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
           await ready();
-          await answerStopped(new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() }));
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          await answerStopped(transcript);
+          const folded = drive.state();
+          if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
         },
         async turnEnd() {
           if (session.running) return session.running;
