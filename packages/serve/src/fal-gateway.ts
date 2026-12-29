@@ -1295,11 +1295,12 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     const upTo = typeof now === "number" ? { ...limits, countUpToUsd: Math.min(now, limits?.countUpToUsd ?? now) } : limits;
     if (unstated !== undefined) return upTo?.countUpToUsd ?? unstated;
     const cost = report(...asked);
-    // Billed units with no rate to price them by: the job counts at the amount, the most the gateway charges for it.
-    if (cost === undefined) return ceilingUsd === undefined && whole !== undefined ? upTo?.countUpToUsd : undefined;
+    // A result whose cost or billed units can't be priced (no rate, a fraction, a figure that can't be read): the job counts
+    // at the amount, the most the gateway charges for it.
+    if (cost === undefined) return ceilingUsd === undefined && answered.status === 200 ? upTo?.countUpToUsd : undefined;
     return countedReport(cost, upTo);
   };
-  if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
+  if (usd === undefined ? billable_units !== null || answered.unitsSaid || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);
     if (usd === undefined || amended !== undefined) usd = amended;
   }

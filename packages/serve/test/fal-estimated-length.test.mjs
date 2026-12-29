@@ -222,7 +222,7 @@ for (const [what, audio] of JOBS) {
 
 // The result states fal's billed units and no cost: priced at the endpoint's rate where its units are verified, else the
 // job counts at the amount, never at the estimate it was held at.
-for (const [what, verified, units, counted] of [["verified, under the amount", [H3], 10, 0.5], ["verified, over it", [H3], 900, 1.5], ["with no rate", [], 10, 1.5]]) {
+for (const [what, verified, units, counted] of [["verified, under the amount", [H3], 10, 0.5], ["verified, over it", [H3], 900, 1.5], ["with no rate", [], 10, 1.5], ["with no rate, a fraction", [], 0.034, 1.5], ["that can't be read", [], "+3", 1.5]]) {
   test(`the gateway charges $0 and says 1.5, an audio unread, ${units} billed units ${what}: counts at ${as$(counted)}`, async () => {
     const store = memorySessionStore();
     const base = baseOf();
