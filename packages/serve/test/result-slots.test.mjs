@@ -116,13 +116,14 @@ test("an MCP check does not wait behind a backlog of web windows", { timeout: 20
   const mcp = check(question("mcp:example/list", "MCP"));
   const hostGot = () => asked.findIndex(one => one.sent.result_text === "MCP");
   await new Promise(resolve => setTimeout(resolve, 100));
-  // One slot at a time is freed, and each web check that takes one keeps it.
-  for (let i = 0; i < RESULT_SLOTS && hostGot() < 0; i++) {
+  // One slot at a time is freed, and each web check that takes one keeps it. The web line and the MCP line race for it,
+  // so MCP may lose several in a row; in one shared line it would get none until every web check had one.
+  for (let i = 0; i < web.length && hostGot() < 0; i++) {
     answer(asked[i].res);
     const seen = i + RESULT_SLOTS + 1;
     await until(() => asked.length >= seen, 5000, "the freed slot was taken");
   }
-  assert.ok(hostGot() >= 0, "the MCP check got one of the first slots freed");
+  assert.ok(hostGot() >= 0, "the MCP check got a slot before the web backlog was through");
   release();
   const drain = setInterval(() => { for (const { res } of asked) if (!res.writableEnded) answer(res); }, 20);
   t.after(() => clearInterval(drain));
