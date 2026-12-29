@@ -17,7 +17,7 @@ import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { teamGoals } from "./goes-on-support.mjs";
+import { runEntries, teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -177,6 +177,23 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   await until(async () => (await one.tick(), (await told(run)) > 0), 60_000, "the lead hears of it");
   for (let n = 0; n < 2; n++) await one.tick();
   assert.equal(await told(run), 1);
+  assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
+test("a worker its own wakes opened three times with no answer waits for its person: its lead hears of it once, at that end", { timeout: 280_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
+  for (let over = false; !over; await one.tick()) {
+    const heard = await told();
+    over = (await ends()).length > 3;
+    if (!over) assert.equal(heard, 0);
+  }
+  await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });
 
