@@ -1069,3 +1069,76 @@ for (const model of [CLASSIC, CODE]) for (const replay of ['never', 'safe']) for
     assert.equal(ends.length, model === CODE ? 1 : 2, 'each call is answered once');
   });
 }
+
+for (const model of [CODE, CLASSIC]) {
+  for (const when of ['resting', 'resting after the result', 'waiting in wait_agent']) {
+    test(`${model}: reopened without sub-agents while ${when}, the main thread hears the call outcome once`, { skip, timeout: 60_000 }, async (t) => {
+      const answered = when === 'resting after the result';
+      const waiting = when === 'waiting in wait_agent';
+      const w = world(t, model, async (who, k) => {
+        if (who !== ROOT) return k === 0 ? [lookupBy(model, 'private argument')] : new Promise(() => {});
+        if (k === 0) return [spawn('child_a')];
+        return waiting ? [agent('wait_agent', { timeout_ms: 60_000 })] : [words('main rests')];
+      }, { call: async (_, { signal }) => answered ? 'private result' : new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+      const stop = new AbortController();
+      const a = await w.open_(stop.signal);
+      await a.send('go');
+      await until(async () => {
+        const lines = await kept(w);
+        return w.ran.length && lines.some((p) => waiting ? p.name === 'wait_agent' : p.type === 'task_complete')
+          && (!answered || lines.some((p) => /_call_output$/.test(p.type) && JSON.stringify(p.output).includes('private result')));
+      });
+      stop.abort();
+      await a.turnEnd().catch(() => undefined);
+      await a.close();
+
+      const off = world(t, model, async () => [words('done')], { subagents: false });
+      off.store = w.store;
+      const b = await off.open_();
+      await b.recover();
+      assert.equal((await b.turnEnd()).status, 'completed');
+      await b.close();
+      assert.deepEqual(off.bodies.map(({ who }) => who), [ROOT]);
+      const notices = (body) => body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+      const { body } = off.bodies[0];
+      const notes = notices(body);
+      assert.equal(notes.length, 1);
+      const text = notes[0].content[0].text;
+      assert.match(text, /interrupted.*\/root\/child_a/);
+      assert.match(text, /cannot be continued here/);
+      assert.match(text, answered ? /lookup: completed/ : /lookup: interrupted.*may have taken effect/);
+      assert.match(text, /Check the actual state before repeating/);
+      assert.doesNotMatch(text, /private argument|private result|followup_task|spawn_agent/);
+      assert.doesNotMatch(JSON.stringify(body.tools), /spawn_agent|followup_task|wait_agent/);
+      if (waiting) assert.match(outputs(body).join(), /Interrupted/);
+
+      const c = await off.open_();
+      await c.send('next');
+      assert.equal((await c.turnEnd()).status, 'completed');
+      await c.close();
+      assert.equal(off.bodies.length, 2);
+      assert.equal(notices(off.bodies[1].body).length, 1, 'only the original note remains');
+      assert.deepEqual([...w.ran, ...off.ran], ['private argument']);
+    });
+  }
+
+  test(`${model}: reopened without sub-agents and with no earlier sub-agent, no extra request or note`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, model, async () => [words('done')], { subagents: false });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await a.close();
+    const { records } = await cutWhere(w, (lines) => lines.some((line) => line.includes('"task_complete"')));
+    const off = world(t, model, async () => [words('done')], { subagents: false });
+    await (await off.store.open('s1')).append(records);
+    const b = await off.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.equal(off.bodies.length, 0);
+    await b.send('next');
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.equal(off.bodies.length, 1);
+    assert.doesNotMatch(JSON.stringify(off.bodies[0].body.input), /These sub-agents/);
+    await b.close();
+  });
+}
