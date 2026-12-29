@@ -9,6 +9,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import xterm from "@xterm/headless";
@@ -596,6 +597,22 @@ test("a turn that ends before the terminal rejoins shows its final answer", { ti
   run.term.type("\r");
   await until(async () => run.over() || (await run.term.screen()).includes("Done before you rejoined."), "the final answer shown");
   assert.equal(run.over(), false, run.err());
+});
+
+test("pi --run shows the review once above the prompt even when the reply is empty", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-review");
+  const { base, run, seen } = await standIn(t, { status: "completed", answers: [404] });
+  run.review = { reason: "Choose a port." };
+  const stdin = Object.assign(new PassThrough(), { isTTY: true });
+  const stderr = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+  let said = "";
+  stderr.on("data", (text) => (said += text));
+  stdin.end("\r");
+  const code = await runLocal(PI, ["pi", "--run", "run-7", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, { stdin, stderr, stdout: { isTTY: true, write: () => true } });
+  assert.equal(code, 1, said);
+  assert.equal(seen.messages.length, 0);
+  assert.equal(said.split("Choose a port.").length - 1, 1, said);
+  assert.ok(said.includes("agentrun pi: Choose a port.\nagentrun pi: run run-7 has ended (completed). Your next message goes on with it:\n"), said);
 });
 
 test("a run opened on the question it asks, with no session, is the one --continue opens", { timeout: 60_000 }, async (t) => {
