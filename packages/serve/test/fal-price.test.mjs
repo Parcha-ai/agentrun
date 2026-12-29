@@ -309,7 +309,7 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
   }
   // Kling v3 pro image-to-video: $0.112 a second with audio off, $0.168 with audio on (the default), $0.196 with voice
   // control (an element with a voice_id); get_pricing states $0.14, a rate the page names for no setting. fal
-  // bills audio off at the page's rate; with audio a job is held at the higher of the two.
+  // bills audio off at the page's rate, and each job is priced at the page's.
   const kling3 = "fal-ai/kling-video/v3/pro/image-to-video";
   const start = { start_image_url: "https://m.example/i.png", duration: "5" };
   near(ratio(kling3, "seconds", start), 1.2, "audio on, the default");
@@ -325,9 +325,9 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
   near(ratio("fal-ai/kling-video/v3/pro/text-to-video", "seconds", { prompt: "x", duration: "5" }), 1.2, "pro text-to-video, audio on");
   near(ratio("fal-ai/kling-video/v3/pro/text-to-video", "seconds", { prompt: "x", duration: "5", generate_audio: false }), 0.8, "pro text-to-video, audio off at $0.112");
   // Kling v3 standard image-to-video and text-to-video: the page states $0.084 audio off, $0.126 on and $0.154 with voice
-  // control, get_pricing $0.14: $0.084 audio off, and with audio the higher of the two, $0.14 and $0.154.
+  // control, get_pricing $0.14. Each job is priced at the page's rate.
   for (const endpoint of ["fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video"]) {
-    near(ratio(endpoint, "seconds", { ...start, prompt: "x" }), 1, `${endpoint} audio on, the default`);
+    near(ratio(endpoint, "seconds", { ...start, prompt: "x" }), 0.9, `${endpoint} audio on, the default`);
     near(ratio(endpoint, "seconds", { ...start, prompt: "x", generate_audio: false }), 0.6, `${endpoint} audio off`);
   }
   near(ratio("fal-ai/kling-video/v3/standard/image-to-video", "seconds", { ...start, elements: [{ voice_id: "v1" }] }), 0.154 / 0.14, "standard voice control");

@@ -643,11 +643,9 @@ const veo = (base: number, rates: Readonly<Record<string, { off: number; on: num
 });
 const VEO31 = veo(0.4, { "720p": audio(0.2, 0.4), "1080p": audio(0.2, 0.4), "4k": audio(0.4, 0.6) });
 const VEO31_FAST = veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15), "4k": audio(0.3, 0.35) });
-/** Kling v3's rate: audio off, on (the default) or with voice control (any element naming a voice_id). With audio it is
- *  held at no less than `floor` (get_pricing's rate where the page disagrees with it); without, fal bills the page's rate,
- *  read from its bills. `voice` is undefined where the page names
- *  no rate for voice control. */
-const kling = (base: number, page: { off: number; on: number; voice?: number }, floor = 0): Tiers => ({
+/** Kling v3's rate, the model page's: audio off (as fal's bills show), on (the default) or with voice control (any element
+ *  naming a voice_id). `voice` is undefined where the page names no rate for voice control. */
+const kling = (base: number, page: { off: number; on: number; voice?: number }): Tiers => ({
   base,
   highest: { generate_audio: true, elements: [{ voice_id: true }] },
   unit: "seconds",
@@ -658,11 +656,10 @@ const kling = (base: number, page: { off: number; on: number; voice?: number }, 
     if (elements !== undefined && elements !== null && !Array.isArray(elements)) return { why: "voice control sets (an element's voice_id), and this job's elements are not a list" };
     // Any element naming a voice_id, whatever its value: the page names no rate for one that turns out not to be a voice.
     const voiced = Array.isArray(elements) && elements.some((element) => isObject(element) && element.voice_id !== undefined && element.voice_id !== null);
-    const held = (rate: number) => Math.max(rate, floor);
     if (voiced && page.voice === undefined) return { why: "voice control sets (an element's voice_id), and fal's model page names no rate for voice control" };
     if (voiced && !sound.value) return { why: "its generate_audio and voice control set, and fal's model page names no rate for voice control with generate_audio false" };
-    if (voiced) return { rate: held(page.voice!), words: `${sound.words}, with voice control (an element's voice_id)` };
-    return { rate: sound.value ? held(page.on) : page.off, words: sound.words };
+    if (voiced) return { rate: page.voice!, words: `${sound.words}, with voice control (an element's voice_id)` };
+    return { rate: sound.value ? page.on : page.off, words: sound.words };
   },
 });
 const IDEOGRAM_V3 = byOne("images", "rendering_speed", 0.03, new Map([["TURBO", 0.03], ["BALANCED", 0.06], ["QUALITY", 0.09]]), "BALANCED");
@@ -685,8 +682,8 @@ const NANO_BANANA_2: Tiers = {
     return added.length ? { usd: micro(added.reduce((sum, one) => sum + one.usd, 0)), words: added.map((one) => one.words).join(" and ") } : undefined;
   },
 };
-const KLING_PRO = kling(0.14, { off: 0.112, on: 0.168, voice: 0.196 }, 0.14);
-const KLING_STANDARD = kling(0.14, { off: 0.084, on: 0.126, voice: 0.154 }, 0.14);
+const KLING_PRO = kling(0.14, { off: 0.112, on: 0.168, voice: 0.196 });
+const KLING_STANDARD = kling(0.14, { off: 0.084, on: 0.126, voice: 0.154 });
 const FABRIC = byOne("seconds", "resolution", 0.08, new Map([["480p", 0.08], ["720p", 0.15]]));
 /** The unit fal's get_pricing states a token-billed model in: "units" at $1 each, a dollar of the token usage fal bills
  *  the job, known only after it runs (TOKEN_BILLED). */
