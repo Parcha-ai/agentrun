@@ -166,6 +166,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         helpers,
         // The host's gate: asked by the kernel's tool bridge for our tools, and by the harness for the agent's own.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       }, (c) => void (control = c));
 

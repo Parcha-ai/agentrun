@@ -521,7 +521,14 @@ export interface SessionIO {
   /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
    *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
   hostNotes?: HostNotes;
+  /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
+   *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
+  crosses?: CutSpan;
 }
+
+/** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
+ *  does, or 'unread' when the host could not read there. */
+export type CutSpan = (text: string, at: number) => readonly [number, number] | undefined | 'unread';
 
 /** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
 export interface HostNotes {

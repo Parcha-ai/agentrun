@@ -18,7 +18,7 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, withdrawnSince } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type CutSpan, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { Drive, DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, clip, contextNote, HOST_NOTE, hostNoteEntry, hostNoteText, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 export { contextNote, NOTE_BYTES, NOTE_CUT, NOTE_INPUT_CHARS, NOTE_RESULT_CHARS, NOTE_UNFINISHED } from "@parcha/agentrun-kernel/process";
@@ -218,6 +218,8 @@ export interface AcpHarnessOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** The host's gate (SessionIO.gate). Absent: every call runs. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -1493,6 +1495,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       ...(gate ? { gate: async (call: GateCall) => (await journal.flush(), gate(call)) } : {}),
       beforeNever: () => journal.flush(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      ...(options.crosses ? { crosses: options.crosses } : {}),
     });
     const cur: Current = { ctx, journal, bridge, signal: ctx.signal, inflight: new Set() };
 
