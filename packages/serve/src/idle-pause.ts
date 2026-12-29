@@ -1,8 +1,9 @@
 // A run held for its clients (runner/codex-run-front.ts) with nothing to do for IDLE_PAUSE_MS. On Codex, Claude Code and
 // pi it ends, as once its last client left: their terminals stay open, and the next message goes on with it. On Grok Build
-// and Muse Code, whose terminals close at a run's end, it parks, as a run waiting on a person does: its claim is released, so it holds no runner's slot, and its
-// computer is kept as any park keeps one (workspace/computer-kept.ts). The row's summary says so, and is how every reader
-// tells this park from the others: a message wakes it, and so does an attach that asks to (WAKE_HEADER).
+// and Muse Code, whose terminals close at a run's end, it parks, as a run waiting on a person does: its claim is released,
+// so it holds no runner's slot, and its computer is kept as any park keeps one (workspace/computer-kept.ts). The row's
+// summary says so, and is how every reader tells this park from the others: a message wakes it, and so does an attach that
+// asks to (WAKE_HEADER). A run of any of the five that an earlier version parked so is woken the same way.
 
 /** How long a held run with nothing to do stays claimed. */
 export const IDLE_PAUSE_MS = 10 * 60_000;

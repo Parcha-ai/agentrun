@@ -8,6 +8,10 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { idlePauseOf } from "../dist/runner/run-front-open.js";
+import { CLAUDE_CLI, CODEX_CLI, GROK_CLI, MUSE_CLI, PI_CLI } from "../dist/attach-clis.js";
+import { IDLE_END_WORDS, IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { HOST_PHASE } from "../dist/timeline/index.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
@@ -607,4 +611,147 @@ test("a hold entry whose write fails costs only that entry: the run goes on and 
   assert.equal(refused >= 2, true, "the second turn's hold wrote its entry");
   assert.deepEqual(unhandled, []);
   assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN], "the first turn's entry was lost, the second's written");
+});
+
+/** A run held for its client on a claim that left the server `gw` out of its tools (ClaimMcp.leftOut). `connected`: a
+ *  message is read as one that hands gw's credential (`fresh` no longer names it). `more` is the spec's and `clientMore`
+ *  its client's. Sends one message once held, unless `send` is false. */
+async function leftOutHold(t, { connected = true, send = true, more = {}, clientMore = {} } = {}) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const holding = Promise.withResolvers();
+  let release = false;
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "text", delta: "Answer." });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const mcp = { tools: [], unconnected: ["gw"], leftOut: ["gw"], catalogOf: () => undefined, argumentsOf: () => undefined, priceOf: () => undefined, effectOf: () => undefined, fresh: async () => (connected ? [] : ["gw"]), release: () => {} };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1", mcp,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    attached: { held: () => (holding.resolve(), !release && !clientMore.idle?.()), used: () => {}, ...clientMore },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...more,
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  let over = false;
+  const ended = loop.start(claim).finally(() => (over = true));
+  await holding.promise;
+  const row = send ? await store.command("run-1", { kind: "steer", body: { text: "with a sign-in", answers: false } }) : undefined;
+  const outcome = row && (await loop.command(row));
+  const taken = async () => (await store.commands("run-1", 0)).find((one) => one.id === row.id).takenAt !== null;
+  // A hold left open by a failed row would keep the process from ending.
+  t.after(() => void (release = true));
+  const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const lines = async () => {
+    const row = await store.runs.get("run-1");
+    const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+    return entries.filter((one) => one.kind === HOST_PHASE).map((one) => one.data.summary);
+  };
+  return { ended, sends, outcome, taken, after, lines, over: () => over, letGo: () => ((release = true), ended) };
+}
+
+test("a message that hands the credential of a server the claim left out ends a hold for clients: the run parks, the message untaken and not sent on the old session", { timeout: 30_000 }, async (t) => {
+  const run = await leftOutHold(t);
+  assert.ok("later" in run.outcome, JSON.stringify(run.outcome));
+  const ended = await Promise.race([run.ended, run.after(2_000).then(() => "still held")]);
+  assert.equal(ended === "still held" ? ended : ended.state, "parked");
+  assert.equal(await run.taken(), false);
+  assert.deepEqual(run.sends, ["Job"]);
+});
+
+test("a message that hands no credential goes into the held session at once", { timeout: 30_000 }, async (t) => {
+  const run = await leftOutHold(t, { connected: false });
+  for (let tries = 0; run.sends.length < 2 && tries < 40; tries++) await run.after(50);
+  assert.deepEqual(run.sends, ["Job", "with a sign-in"]);
+  await run.letGo();
+});
+
+for (const [name, options] of [
+  ["a held run with no message stays held", { send: false }],
+  ["a person who holds the run's computer keeps it held", { more: { computer: { kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: () => "agent", finish: () => {} } } } }],
+  ["a run that never waits stays held", { more: { neverWaits: "Nothing waits here." } }],
+  ["a command still running for the client keeps the run held", { clientMore: { busy: () => true } }],
+  ["a run whose release would lose its checkout stays held", { clientMore: { pauses: false } }],
+]) {
+  test(`${name}, a sign-in's message or not`, { timeout: 30_000 }, async (t) => {
+    const run = await leftOutHold(t, options);
+    await run.after(1_000);
+    assert.equal(run.over(), false);
+    assert.deepEqual(run.sends, ["Job"]);
+    await run.letGo();
+  });
+}
+
+/** A front whose idle bound the test lets lapse. */
+const idleFront = (more = {}) => {
+  let idle = false;
+  return { idle: () => idle, used: () => void (idle = false), lapse: () => void (idle = true), ...more };
+};
+/** A desktop whose control the test moves: "agent", or the person's. */
+const desktopOf = (holder) => ({ kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: holder, finish: () => {} } });
+
+for (const [name, more, clientMore, state] of [
+  ["a run whose terminals go on with an ended run ends", {}, { endsIdle: true }, "ended"],
+  ["one that never waits ends too", { neverWaits: "Nothing waits here." }, { endsIdle: true }, "ended"],
+  ["one whose agent has a desktop nobody took ends too", { computer: desktopOf(() => "agent") }, { endsIdle: true }, "ended"],
+  ["a run whose terminals close at a run's end parks, for a message to wake", {}, { endsIdle: false }, "parked"],
+]) {
+  test(`with nothing to do for the idle bound, a client still there: ${name}`, { timeout: 30_000 }, async (t) => {
+    const front = idleFront(clientMore);
+    const run = await leftOutHold(t, { send: false, more, clientMore: front });
+    front.lapse();
+    const ended = await Promise.race([run.ended, run.after(5_000).then(() => "still held")]);
+    assert.equal(ended === "still held" ? ended : ended.state, state);
+    assert.deepEqual((await run.lines()).filter((line) => [IDLE_END_WORDS, IDLE_PAUSED_WORDS].includes(line)), [state === "ended" ? IDLE_END_WORDS : IDLE_PAUSED_WORDS]);
+    assert.deepEqual(run.sends, ["Job"]);
+  });
+}
+
+test("a person who has the run's desktop keeps an idle run open, and it ends one idle bound after they gave it back", { timeout: 30_000 }, async (t) => {
+  let holder = "person";
+  const front = idleFront({ endsIdle: true });
+  const run = await leftOutHold(t, { send: false, more: { computer: desktopOf(() => holder) }, clientMore: front });
+  front.lapse();
+  await run.after(1_000);
+  assert.equal(run.over(), false);
+  assert.equal(front.idle(), false, "the idle bound starts again");
+  holder = "agent";
+  await run.after(500);
+  assert.equal(run.over(), false);
+  front.lapse();
+  assert.equal((await run.ended).state, "ended");
+});
+
+test("a message left for the run's next claim ends the hold of a run that ends idle: untaken, not sent on the old session, no idle line", { timeout: 30_000 }, async (t) => {
+  const run = await leftOutHold(t, { clientMore: { endsIdle: true } });
+  const ended = await Promise.race([run.ended, run.after(5_000).then(() => "still held")]);
+  assert.equal(ended === "still held" ? ended : ended.state, "ended");
+  assert.equal(await run.taken(), false);
+  assert.deepEqual(run.sends, ["Job"]);
+  assert.equal((await run.lines()).includes(IDLE_END_WORDS), false);
+});
+
+test("the runs that end idle: Codex's, Claude Code's and pi's; Grok Build's and Muse Code's pause", async () => {
+  const endsIdle = async (cli) => (await idlePauseOf({}, { epoch: 1 }, {}, cli)).endsIdle;
+  for (const cli of [CODEX_CLI, CLAUDE_CLI, PI_CLI]) assert.equal(await endsIdle(cli), true, cli);
+  for (const cli of [GROK_CLI, MUSE_CLI]) assert.equal(await endsIdle(cli), false, cli);
 });

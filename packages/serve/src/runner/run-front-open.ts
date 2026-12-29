@@ -117,14 +117,15 @@ export const heldSince = (entries: readonly { readonly kind: string; readonly da
 };
 
 /** The idle bound of a run whose session takes `cli`'s terminal (idle-pause.ts), a CLI's and pi's alike. `endsIdle`: at it
- *  the run ends, else it pauses. `woken`: this claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
+ *  the run ends, else it pauses. `woken`: this claim woke a paused run. `pausedOnce`: it was paused since its last end.
+ *  `options`: its front's bounds for both. */
 export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, cli: AttachCli | undefined) {
-  // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
-  // in it: such a run stays held (idle-pause.ts).
+  // A pull request's checkout is removed at every claim's release and fetched anew, so an idle end or a pause would
+  // lose what was edited in it: such a run stays held (idle-pause.ts), for a message left for its next claim too.
   const pauses = run.checkout !== "pull_request";
   const woken = run.summary === IDLE_PAUSED_WORDS;
   // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
-  // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
+  // entry of the pause: its front still waits for a client as a woken run's does.
   // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
   // A message can reopen an ended run. Neither a hold nor a pause before that end carries over.
   let pausedOnce = woken;
@@ -142,6 +143,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
   }
   return {
     endsIdle: !followsRecord(cli),
+    pauses,
     woken,
     pausedOnce,
     options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({

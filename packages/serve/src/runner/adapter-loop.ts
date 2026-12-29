@@ -420,6 +420,10 @@ export interface AdapterRunSpec {
     idle?(): boolean;
     /** Idle, the run ends, as once its last client left: its clients go on with an ended run. */
     readonly endsIdle?: boolean;
+    /** False for a run its clients hold on: its release would lose what they edited (idlePauseOf). */
+    readonly pauses?: boolean;
+    /** Something of a client's still runs (its command, or a background one): the run is not let go under it. */
+    busy?(): boolean;
     /** The run is parking idle: its clients are told so as its front closes. */
     pausing?(): void;
     /** This claim woke the run from an idle pause. */
@@ -1619,6 +1623,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const [journal, rootOf] = [harness, root];
       told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
     };
+    // Whether the run may be let go with its clients still there: one that ends unless a person has its desktop or phone,
+    // one that parks unless it has any, or never waits.
+    const mayLeave = (): boolean =>
+      attached.endsIdle
+        ? (specNow?.computer?.hold?.state() ?? "agent") === "agent" && (heldNow?.state() ?? "released") === "released"
+        : heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined;
+    // A message left for the run's next claim (steer): no turn here takes it, so the run is let go for it, unless something
+    // that keeps the idle bound from that keeps the run.
+    const leftToClaim = (): boolean => leftForNextTurn && mayLeave() && attached.pauses !== false && !attached.busy?.();
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
@@ -1634,7 +1647,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
       for (;;) {
         ended = await holdWhile(() => {
-          const go = attached.held() && waiting();
+          const go = attached.held() && waiting() && !leftToClaim();
           if (go && markHold) {
             markHold();
             markHold = undefined;
@@ -1642,15 +1655,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (go) tell();
           return go;
         }, [stopping, shut]);
-        if (ended || !waiting() || !attached.idle?.()) break;
+        if (ended || !waiting() || !((leftToClaim() && attached.held()) || attached.idle?.())) break;
         // Nothing to do, unless a person holds the computer. A background command that still runs is the hold's own (`held`).
-        if (attached.endsIdle) {
-          idleEnd = (specNow?.computer?.hold?.state() ?? "agent") === "agent" && (heldNow?.state() ?? "released") === "released";
-          if (idleEnd) break;
-        } else if (heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined) {
-          holdIdle = true;
-          // From here to the seal no message is placed: its row stays untaken, and wakes the parked run.
-          parkingOnAsk();
+        if (mayLeave()) {
+          if (attached.endsIdle) idleEnd = true;
+          else {
+            holdIdle = true;
+            // From here to the seal no message is placed: its row stays untaken, and wakes the parked run.
+            parkingOnAsk();
+          }
           break;
         }
         attached.used();
@@ -5246,7 +5259,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function parkIdle(on: Harness, conversation: Conversation, theGate: Gate): Promise<LoopEnd> {
     const ended = await openEndedBeforePark(on, conversation, theGate);
     if (ended) return ended;
-    specNow?.attached?.pausing?.();
+    // Parked for a message left for the next claim, its clients are not told it paused: they would wait for a person.
+    if (!leftForNextTurn) specNow?.attached?.pausing?.();
     const summary = IDLE_PAUSED_WORDS;
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
