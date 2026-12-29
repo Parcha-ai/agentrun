@@ -29,7 +29,7 @@ import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runGoesOn, runWakes } from "../env-switch.js";
-import { markPlace } from "../given-place.js";
+import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -433,8 +433,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
-        if (givesWhatStays(kept)) await markPlace(store, run.id);
-        return message(store, now, content, {
+        const sent = () => message(store, now, content, {
           env,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
@@ -447,6 +446,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
           ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
+        return givesWhatStays(kept) ? givePlace(store, run.id, sent) : sent();
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);

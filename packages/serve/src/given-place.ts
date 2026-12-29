@@ -38,9 +38,28 @@ export async function holdsPlace(store: Places, runId: string): Promise<boolean>
   return false;
 }
 
-/** Marks run `runId` and its whole team: before a place given to it is written. */
-export async function markPlace(store: Places, runId: string): Promise<void> {
-  for await (const id of teamOf(store, runId)) await store.settings.put(markOf(id), true);
+/** Marks run `runId` and its whole team, and says which had no mark yet. */
+async function markPlace(store: Places, runId: string, made: string[] = []): Promise<void> {
+  for await (const id of teamOf(store, runId)) {
+    if ((await store.settings.get(markOf(id))) !== undefined) continue;
+    made.push(id);
+    await store.settings.put(markOf(id), true);
+  }
+}
+
+/** Writes with `write` the message that gives run `runId` a place, its team marked before it. A message that is refused
+ *  gave nothing, and the marks made for it go again. */
+export async function givePlace<T>(store: Places, runId: string, write: () => Promise<T>): Promise<T> {
+  const made: string[] = [];
+  try {
+    await markPlace(store, runId, made);
+    return await write();
+  } catch (error) {
+    // Written after all, or not to be told: they stay. Another run of the team given one meanwhile holds it in its own message.
+    const given = await store.commands(runId, 0).then(holdsWhatStays, () => true);
+    if (!given) for (const id of made) await forgetPlace(store, id).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Before run `runId` is deleted: a run its lead started since the place was given is marked too. */
