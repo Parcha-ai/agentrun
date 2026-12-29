@@ -13,7 +13,7 @@ You need:
 - [`gh`](https://cli.github.com), signed in with `gh auth login --scopes workflow`
 - Docker, running
 - Rex 1.1.0-preview.2 or newer, both the app and the `rex` command
-- Node 24.22.3 or newer, git 2.38 or newer, and `curl`
+- Node 24.24.0 or newer, git 2.38 or newer, and `curl`
 - `ffmpeg`, if you want to see the films the agents make
 
 Then, with your GitHub name for `you`:

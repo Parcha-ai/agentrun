@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=24.22.3"
+    "node": ">=24.24.0"
   },
   "scripts": {
     "build": "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console",

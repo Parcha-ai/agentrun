@@ -20,7 +20,7 @@
     "agentrun-import": "./dist/cli.js"
   },
   "engines": {
-    "node": ">=24.22.3"
+    "node": ">=24.24.0"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

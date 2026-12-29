@@ -41,7 +41,7 @@ for paid runs, a model gateway) live outside the repository: in the file `SHIP_P
 |---|---|
 | Protection | ruleset `main`: pull request, 1 approval, stale approvals dismissed on push, threads resolved, linear history; merge queue, HEADGREEN, up to 5 entries, squash |
 | Required checks | `verify` and `lean`; `gh api repos/{owner}/{repo}/rulesets` is the authority. `verify` needs every other job in `ci.yml` but `lean`: a red one fails it. A job that says skipped on a pull request was left to the merge queue, where it must pass |
-| Toolchain | Node 24.22.3 or later (`.nvmrc`); pnpm 12.22.0 (`packageManager`) installs, npm 11 is the package checks' consumer. Change `pnpm-lock.yaml` only through pnpm, never by hand |
+| Toolchain | Node 24.24.0 or later (`.nvmrc`); pnpm 12.22.0 (`packageManager`) installs, npm 11 is the package checks' consumer. Change `pnpm-lock.yaml` only through pnpm, never by hand |
 | Changelog | a fragment in `changes/` per pull request with a user-visible change; no pull request edits an `Unreleased` section (`changes/README.md`) |
 | Identity | the machine identity authors, pushes, replies, resolves and arms auto-merge; only the maintainer approves |
 

@@ -14,7 +14,7 @@ package's row in [docs/repository-layout.md](docs/repository-layout.md) and its 
 
 ## Setup and checks
 
-Node 24.22.3 or newer and pnpm 12.22.0.
+Node 24.24.0 or newer and pnpm 12.22.0.
 
 ```sh
 pnpm install --frozen-lockfile

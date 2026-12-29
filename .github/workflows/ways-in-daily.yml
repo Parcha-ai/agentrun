@@ -77,7 +77,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Walk
         run: REPORT="$RUNNER_TEMP/npx-walk.md" sh packages/agentrun/test/npx-walk.sh
       - name: Keep the report
@@ -106,7 +106,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: ./.github/actions/walk-image
         with:
           artifact: ways-in-image
@@ -132,7 +132,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: ./.github/actions/walk-image
         with:
           artifact: ways-in-image
@@ -209,7 +209,7 @@ jobs:
       - if: steps.secrets.outputs.skip == ''
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Walk
         if: steps.secrets.outputs.skip == ''
         env:
@@ -264,7 +264,7 @@ jobs:
       - if: steps.secrets.outputs.skip == ''
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # walk.mjs's yaml, for render.yaml.
       - if: steps.secrets.outputs.skip == ''
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -302,7 +302,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: walk-report-*

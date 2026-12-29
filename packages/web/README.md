@@ -10,7 +10,7 @@ it cost.
 npm install @parcha/agentrun-web @parcha/pi-browser
 ```
 
-It needs Node 24.22.3 or later. `@parcha/pi-browser` provides the guard that keeps fetches on public hosts
+It needs Node 24.24.0 or later. `@parcha/pi-browser` provides the guard that keeps fetches on public hosts
 ([the guard](#the-guard-public-hosts-only)).
 
 ## A first search

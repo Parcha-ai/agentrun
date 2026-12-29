@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: node scripts/model-freshness.mjs --catalog-out "$RUNNER_TEMP/latest-catalog.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -56,7 +56,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # The gateway's models are priced by serve's own lookup (catalogPrice), so serve is built.

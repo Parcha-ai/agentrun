@@ -30,7 +30,7 @@ Read https://agentrun.ai/SKILL.md and follow it to set up AgentRun for me. Ask m
 It asks where AgentRun should run before it installs anything, and you save keys and passwords in the console, never
 in the chat.
 
-To start it yourself instead, you need macOS or Linux with Node 24.22.3 or newer:
+To start it yourself instead, you need macOS or Linux with Node 24.24.0 or newer:
 
 ```sh
 npx @parcha/agentrun

@@ -37,15 +37,15 @@ RUN sed -i -E 's#^URIs: http://deb\.debian\.org/(debian|debian-security)$#URIs: 
     chromium ffmpeg fontconfig fonts-dejavu-core fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/*
 
-# Node 24.22.3 from nodejs.org, checked against its sha256 for this machine's architecture before it is unpacked.
+# Node 24.24.0 from nodejs.org, checked against its sha256 for this machine's architecture before it is unpacked.
 RUN set -eu; \
     case "$(dpkg --print-architecture)" in \
-      amd64) arch=x64; sum=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;; \
-      arm64) arch=arm64; sum=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;; \
+      amd64) arch=x64; sum=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+      arm64) arch=arm64; sum=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
       *) echo "no Node build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
-    file="node-v24.22.3-linux-$arch.tar.xz"; \
-    curl -fsSLo "/tmp/$file" "https://nodejs.org/dist/v24.22.3/$file"; \
+    file="node-v24.24.0-linux-$arch.tar.xz"; \
+    curl -fsSLo "/tmp/$file" "https://nodejs.org/dist/v24.24.0/$file"; \
     echo "$sum  /tmp/$file" | sha256sum -c -; \
     tar -xJf "/tmp/$file" -C /usr/local --strip-components=1 --no-same-owner --exclude='*/CHANGELOG.md' --exclude='*/README.md'; \
     rm "/tmp/$file"; \

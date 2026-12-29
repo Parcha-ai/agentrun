@@ -13,7 +13,7 @@ AgentRun checks schemas and data paths **before the first tool call**. Dry-run t
 
 ## Try it in 60 seconds
 
-**Node.js 24.22.3+** · No API key. Once npm fetches the package, the demo runs offline with scripted judgments.
+**Node.js 24.24.0+** · No API key. Once npm fetches the package, the demo runs offline with scripted judgments.
 
 ```sh
 npx @parcha/agentrun-dsl@latest demo

@@ -113,7 +113,7 @@ AgentRun console, never in the chat. The link is [the setup skill](docs/SKILL.md
 <details>
 <summary>Or run it locally yourself, in three steps</summary>
 
-You need Node 24.22.3 or newer, on macOS or Linux.
+You need Node 24.24.0 or newer, on macOS or Linux.
 
 Already use Claude Code or Codex? [Connect your existing agent](#connect-your-existing-agent) with its current
 configuration and sign-in. You do not need to add a model key to AgentRun for that connection. The steps below

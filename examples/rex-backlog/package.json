@@ -2,7 +2,7 @@
   "name": "rex-backlog",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.22.3" },
+  "engines": { "node": ">=24.24.0" },
   "scripts": {
     "start": "node start.mjs",
     "seed": "node seed.mjs"

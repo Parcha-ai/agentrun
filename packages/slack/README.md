@@ -9,7 +9,7 @@ adapter, and it reaches AgentRun through its public API only: each Slack message
 made with `conversation: true`, which keeps one run per Slack thread (on the server, so a restarted bridge finds the
 thread's run again), and the run's timeline is followed back into the thread.
 
-It needs Node.js 24.22.3 or newer.
+It needs Node.js 24.24.0 or newer.
 
 ## Set it up
 

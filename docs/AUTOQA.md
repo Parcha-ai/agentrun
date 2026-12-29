@@ -20,7 +20,7 @@ When this runs from a pipeline or a periodic QA job, the scope is fixed here and
 
 ## How to run
 
-Node 24.22.3 or later (`.nvmrc` pins 24.22.3); anything older is refused. pnpm 12.22.0
+Node 24.24.0 or later (`.nvmrc` pins 24.24.0); anything older is refused. pnpm 12.22.0
 (package.json's `packageManager`) installs the checkout.
 
 ```sh

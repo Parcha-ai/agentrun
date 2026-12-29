@@ -770,11 +770,13 @@ test("on a Node below the package's engines floor the bin says, in one line, the
   // The floor the line names is the package's engines.node, never a number of its own (it once said 22.19 and 24.2).
   const engines = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).engines.node;
   const [, needMajor, needMinor, needPatch] = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(engines).map(Number);
-  assert.deepEqual([needMajor, needMinor, needPatch], [24, 22, 3], "the floor this test was written at: Node's November 2026 security release");
+  assert.deepEqual([needMajor, needMinor, needPatch], [24, 24, 0], "the floor this test was written at: Node's December 2026 security release");
   const floor = `${needMajor}.${needMinor}.${needPatch}`;
   const fakeNode = (node) => `data:text/javascript,${encodeURIComponent(`Object.defineProperty(process, "versions", { value: { ...process.versions, node: "${node}" } });`)}`;
-  // The patch counts: a Node on the floor's minor below its patch lacks the security fixes, and is refused too.
-  for (const node of ["20.20.0", "22.23.5", "23.11.0", "24.2.0", "24.11.0", "24.21.0", `${needMajor}.${needMinor - 1}.9`, `${needMajor}.${needMinor}.0`, `${needMajor}.${needMinor}.${needPatch - 1}`]) {
+  // Every 24 before the floor lacks its security fixes, the previous floor (24.22.3, November 2026's security release)
+  // included, and is refused. The patch counts: on a floor whose patch is above 0, its minor's earlier patches are too.
+  const samePatchBelow = needPatch > 0 ? [`${needMajor}.${needMinor}.0`, `${needMajor}.${needMinor}.${needPatch - 1}`] : [];
+  for (const node of ["20.20.0", "22.23.5", "22.24.0", "23.11.0", "24.2.0", "24.11.0", "24.21.0", "24.22.3", "24.23.0", `${needMajor}.${needMinor - 1}.9`, ...samePatchBelow]) {
     const run = spawnSync(process.execPath, ["--import", fakeNode(node), BIN, "--help"], { encoding: "utf8" });
     assert.deepEqual([run.status, run.stdout, run.stderr], [1, "", `AgentRun needs Node.js ${floor} or newer; you have v${node}. To install AgentRun with a Node.js of its own, run: curl -fsSL https://agentrun.ai/install | sh\n`], node);
   }

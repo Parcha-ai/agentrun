@@ -6,7 +6,7 @@ sends: you press send in your mail app.
 
 You need:
 
-- macOS or Linux with Node 24.22.3 or newer;
+- macOS or Linux with Node 24.24.0 or newer;
 - a ChatGPT plan;
 - a mail account that allows IMAP with an app password: Gmail, Fastmail, iCloud, or any other IMAP server.
 

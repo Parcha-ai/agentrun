@@ -2,7 +2,7 @@
 
 Mount the AgentRun eve extension in your existing eve project. Continue invoking eve normally: it keeps the model, tools, credentials, approvals, channels and durable execution. AgentRun records each supported turn, compiles repeated tool procedures, checks a draft against an independent native answer, and supplies promoted workflows to later turns.
 
-This integration targets **eve 1.0.0**, **Node 24.22.3 or newer**, and an AgentRun server supporting the `eve` SDK runtime. The client, extension and server must come from the matching reviewed candidate or release. `@parcha/agentrun-eve` is currently held from npm publication; a built candidate can be installed without an AgentRun checkout.
+This integration targets **eve 1.0.0**, **Node 24.24.0 or newer**, and an AgentRun server supporting the `eve` SDK runtime. The client, extension and server must come from the matching reviewed candidate or release. `@parcha/agentrun-eve` is currently held from npm publication; a built candidate can be installed without an AgentRun checkout.
 
 ## Install and mount
 
