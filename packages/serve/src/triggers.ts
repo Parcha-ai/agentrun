@@ -2364,6 +2364,8 @@ export class Triggers {
       throw firingRefused("not_allowed", "The device or its target is no longer available.");
     }
     if (own && trigger.disabled !== null) throw notDue("trigger_firing.firing_id", `${what}, and its wake is over: nothing is delivered for it.`);
+    // Left as it is for a server that wakes runs (TriggerDeps.wakes): the same firing goes in there.
+    if (own && !this.deps.wakes) throw new ApiError("not_continuable", "This server wakes no run.", { details: { reason: "wakes_off" } });
     // A stop of the lead turns its team's rows off, this one with the host or not (team-stop.ts endWorker).
     const team = teamOf(trigger.target);
     const stopped = () => notDue("trigger_firing.firing_id", `${what}, and its team was stopped: nothing is delivered for it.`);
