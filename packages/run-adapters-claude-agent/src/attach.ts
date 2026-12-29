@@ -58,6 +58,9 @@ export interface AttachTap {
   message(message: Frame, submission?: string, carried?: readonly string[]): void;
   /** The turn goes on past a result of the CLI's: its sub-agents still work. */
   turnGoesOn(): void;
+  /** Whether the turn may go on past the result just sent: a sub-agent works, or the CLI has the answer of one still to
+   *  hand on. The harness says so with the result, and takes it back once it knows. */
+  mayGoOn?: boolean;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
   /** Words of the harness's own for the person (a summary that failed): every client is sent them as a notice. */
@@ -307,6 +310,7 @@ export class ClaudeAttachHub implements AttachTap {
   /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
    *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
   private last: 'none' | 'turn' | 'result' = 'none';
+  mayGoOn = false;
   /** Whether the clients have been sent something of the turn that runs which their terminals draw as work: its start, or
    *  words of its answer. */
   private atWork = false;
@@ -329,9 +333,10 @@ export class ClaudeAttachHub implements AttachTap {
 
   constructor(private readonly source: AttachSource) {}
 
-  /** The turn's end is sent and nothing of a next one: for the clients none runs, though the drive may not be done with it. */
+  /** The end of the session's turn is sent and nothing of a next one: for the clients none runs, though the drive may not be
+   *  done with it. Never while the turn may go on with its sub-agents. */
   get rested(): boolean {
-    return this.last === 'result';
+    return this.last === 'result' && !this.mayGoOn;
   }
 
   /** How many clients are attached. */

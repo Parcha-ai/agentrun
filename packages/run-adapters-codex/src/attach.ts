@@ -67,8 +67,11 @@ export interface AttachPoint {
   link(link: AttachLink): void;
   /** `drive`: the drive's signal, which says why one that was halted was. */
   unlink(link: AttachLink, drive?: AbortSignal): void;
-  /** app-server's notification, for every client. `child`: a sub-agent's, whose turns are not the run's. */
-  notify(notification: { method: string; params?: unknown }, child?: boolean): void;
+  /** app-server's notification, for every client. `child`: a sub-agent's, whose turns are not the run's. `goesOn`: the
+   *  session's turn goes on past this end of the main thread's, whose sub-agents still work. */
+  notify(notification: { method: string; params?: unknown }, child?: boolean, goesOn?: boolean): void;
+  /** The session's turn, which went on past the main thread's end, is over. */
+  turnOver(): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
 }
@@ -190,8 +193,9 @@ export class CodexAttachHub implements AttachPoint {
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
   private turnId: string | undefined;
-  /** Whether a turn's end is sent and no next one has begun: for the clients none runs, though the drive may not be done
-   *  with it. */
+  /** Whether the end of the session's turn is sent and no next one has begun: for the clients none runs, though the drive may
+   *  not be done with it. Never while its sub-agents work on past the main thread's end. True too between a Codex turn and
+   *  the one more that takes a message it refused: what is sent then is the next turn's, and a stop reaches the session. */
   private over = false;
   /** Each client request waiting for a link: what refuses it alone (refuseRequests). */
   private readonly asking = new Set<(error: Error) => void>();
@@ -231,6 +235,10 @@ export class CodexAttachHub implements AttachPoint {
     this.over = false;
   }
 
+  turnOver(): void {
+    this.over = true;
+  }
+
   /** How many clients are attached. */
   get size(): number {
     return this.clients.size;
@@ -263,8 +271,10 @@ export class CodexAttachHub implements AttachPoint {
     if (turn !== undefined) {
       const halted = drive?.aborted ? abortedOutcome(drive, this.options.host) : undefined;
       const error = halted?.error === undefined ? null : { message: halted.error, codexErrorInfo: null, additionalDetails: null };
-      this.notify({ method: 'turn/completed', params: { threadId: link.threadId, turn: { id: turn, status: error ? 'failed' : 'interrupted', error, items: [] } } });
+      // One whose app-server died goes on in the next drive.
+      this.notify({ method: 'turn/completed', params: { threadId: link.threadId, turn: { id: turn, status: error ? 'failed' : 'interrupted', error, items: [] } } }, false, !drive?.aborted);
     }
+    if (drive?.aborted) this.over = true;
     this.linked = this.waiting();
     // Clients still here: the next drive is wanted now, not at their next request.
     if (this.clients.size) this.options.wake?.();
@@ -299,7 +309,7 @@ export class CodexAttachHub implements AttachPoint {
     return { method: 'warning', params: { threadId: params?.threadId, message: content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n') } };
   }
 
-  notify(sent: { method: string; params?: unknown }, child = false): void {
+  notify(sent: { method: string; params?: unknown }, child = false, goesOn = false): void {
     const notification = this.shown(sent);
     if (!notification) return;
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
@@ -310,7 +320,7 @@ export class CodexAttachHub implements AttachPoint {
       this.over = false;
     } else if (notification.method === 'turn/completed') {
       if (turn === this.turnId) this.turnId = undefined;
-      this.over = this.turnId === undefined;
+      this.over = this.turnId === undefined && !goesOn;
     }
     const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
     for (const resume of this.resuming.values()) resume.kept.push(message);
