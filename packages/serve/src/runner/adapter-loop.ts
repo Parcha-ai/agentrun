@@ -417,6 +417,8 @@ export interface AdapterRunSpec {
     used(): void;
     /** The hold is over for the idle bound alone (idle-pause.ts): the run may park. */
     idle?(): boolean;
+    /** False for a run that never parks under its clients: its release would lose what they edited (idlePauseOf). */
+    readonly pauses?: boolean;
     /** Something of a client's still runs (its command, or a background one): the run does not park under it. */
     busy?(): boolean;
     /** The run is parking idle: its clients are told so as its front closes. */
@@ -1614,7 +1616,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
     // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
     // that keeps the idle bound from parking keeps the run.
-    const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && !attached.busy?.();
+    const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;

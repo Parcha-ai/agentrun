@@ -249,7 +249,8 @@ async function attachPi(t, url, token, runId) {
   }
 }
 
-test("pi: a message that hands a per_run server's credential to a run open in a terminal is answered with the server's tool, once, with the terminal never closed by its person", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+/** A pi run (its agent with `more`) open in a terminal, its first turn answered, and then sent a message that hands gw's credential. */
+async function sentInTerminal(t, more = {}) {
   const dir = await scratch(t);
   withEnv(t, { [OFFERED_ENV]: join(dir, "offered.jsonl"), AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) });
   let data;
@@ -257,7 +258,7 @@ test("pi: a message that hands a per_run server's credential to a run open in a 
   const { api, url, token, store } = served;
   data = served.data;
   const fake = await addGw(t, api);
-  const save = await retried(api)("POST", "/agents", agent("reader", { tools: ["mcp:gw/add"], tool_settings: ALLOW, computer: { kind: "sandbox", provider: "docker" } }));
+  const save = await retried(api)("POST", "/agents", agent("reader", { tools: ["mcp:gw/add"], tool_settings: ALLOW, computer: { kind: "sandbox", provider: "docker" }, ...more }));
   assert.equal(save.status, 201, JSON.stringify(save.body));
   const started = await retried(api)("POST", "/agents/reader/runs", { input: { content: "" } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -269,7 +270,12 @@ test("pi: a message that hands a per_run server's credential to a run open in a 
   await follow(api, runId, ["working"], { after: 0, deadlineMs: 60_000, done: (rows) => rows.some((row) => row.kind === "final_answer") });
   const sent = await api("POST", `/runs/${runId}/messages`, { content: 'Call mcp__gw__add with {"a":2,"b":3}', mcp_auth: handed });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  return { api, url, token, store, fake, runId, terminal };
+}
 
+const NO_SETPRIV = !existsSync("/usr/bin/setpriv") && "no setpriv here";
+test("pi: a message that hands a per_run server's credential to a run open in a terminal is answered with the server's tool, once, with the terminal never closed by its person", { timeout: 180_000, skip: NO_SETPRIV }, async (t) => {
+  const { api, url, token, fake, runId, terminal } = await sentInTerminal(t);
   // The run parks for the message; its terminal is told the session stopped, and joins the next claim by itself.
   assert.deepEqual(await terminal.closed, [1001, "the session stopped"]);
   const again = await attachPi(t, url, token, runId);
@@ -277,4 +283,11 @@ test("pi: a message that hands a per_run server's credential to a run open in a 
   assert.deepEqual(callsOf(fake), ["add"], "its call reached the server, once");
   assert.equal(rows.filter((row) => row.kind === "user_message" && row.text.startsWith("Call mcp__gw__add")).length, 1, "the message once");
   for (const end = Date.now() + 10_000; !JSON.stringify(again.got).includes("The tool said: 5"); await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, `the terminal was never shown the answer: ${JSON.stringify(again.got)}`);
+});
+
+test("pi: a run that checks out its pull request stays held for its terminal, a message that hands a credential waiting: its checkout is not taken from the person", { timeout: 180_000, skip: NO_SETPRIV }, async (t) => {
+  const { store, fake, runId, terminal } = await sentInTerminal(t, { checkout: "pull_request" });
+  assert.equal(await Promise.race([terminal.closed.then(() => "closed"), new Promise((resolve) => setTimeout(resolve, 5_000, "open"))]), "open");
+  assert.equal((await store.runs.get(runId)).state, "running");
+  assert.deepEqual(callsOf(fake), []);
 });

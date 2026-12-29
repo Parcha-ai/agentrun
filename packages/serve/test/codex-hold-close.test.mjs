@@ -681,6 +681,7 @@ for (const [name, options] of [
   ["a person who holds the run's computer keeps it held", { more: { computer: { kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: () => "agent", finish: () => {} } } } }],
   ["a run that never waits stays held", { more: { neverWaits: "Nothing waits here." } }],
   ["a command still running for the client keeps the run held", { clientMore: { busy: () => true } }],
+  ["a run whose release would lose its checkout stays held", { clientMore: { pauses: false } }],
 ]) {
   test(`${name}, a sign-in's message or not`, { timeout: 30_000 }, async (t) => {
     const run = await leftOutHold(t, options);
