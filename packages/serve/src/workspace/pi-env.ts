@@ -277,7 +277,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         keep(data);
       },
     });
-    const line = typeof command === "string" ? `${options.prelude ?? ""}${command}` : undefined;
+    // Merge at the shell so writes stay ordered. Keep the prefix on the same line for shell diagnostics.
+    const line = typeof command === "string" ? `${options.prelude ?? ""}exec 2>&1; ${command}` : undefined;
     const argvs = line !== undefined ? [["bash", "-c", line], ["sh", "-c", line]] : [[...command]];
     let ran: Awaited<ReturnType<typeof run>> | undefined;
     try {
