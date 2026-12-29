@@ -195,14 +195,17 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		for (const bridge of m?.bridges ?? []) bridge.exit(255);
 		if (m) m.bridges = [];
 	};
-	/** A pause's or a stop's: every connection open to the sandbox ends, and no handle that had one opens it again. */
+	/** A pause's or a stop's: every connection open to the sandbox ends, and no handle that had one opens it again. What ran
+	 *  over one runs on, and no exit of it is read. */
 	const endSession = (rec) => {
 		rec.sessions = (rec.sessions ?? 0) + 1;
-		closeConnections(fake.machines.get(rec.machine));
+		for (const lose of rec.connections ?? []) lose();
+		rec.connections = new Set();
 	};
 	const endProcesses = (rec) => {
 		const m = fake.machines.get(rec.machine);
 		endSession(rec);
+		closeConnections(m);
 		if (m) {
 			m.init = undefined;
 			m.processes = [];
@@ -245,6 +248,24 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const exit = deferred();
 		let killed = false;
 		let attached = true;
+		/** Its connection, which a pause or a stop of the sandbox ends (endSession) while it runs on. */
+		let connected = true;
+		const lost = deferred();
+		const lose = () => {
+			connected = false;
+			lost.resolve();
+		};
+		(rec.connections ??= new Set()).add(lose);
+		let exited = false;
+		void exit.promise.then(() => {
+			exited = true;
+			connected = false;
+			rec.connections.delete(lose);
+		});
+		const gone = lost.promise.then(() => {
+			throw new Error("Process connection closed before exit");
+		});
+		gone.catch(() => {});
 		const markOf = (code, stream) => ({ stream, offset: 0, data: new Uint8Array(Buffer.from(`\0${mark} ${code}\n`, "latin1")) });
 		const settled = inner.code.then((code) => {
 			if (killed || code === undefined) {
@@ -268,7 +289,10 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const output = {
 			async *[Symbol.asyncIterator]() {
 				let held;
-				for await (const chunk of inner.output) {
+				const inside = inner.output[Symbol.asyncIterator]();
+				for (;;) {
+					const { done, value: chunk } = await Promise.race([inside.next(), gone]);
+					if (done) break;
 					if (killed) return;
 					if (marks === "glued" && chunk.stream === "stdout") {
 						if (held) yield held;
@@ -277,7 +301,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					}
 					yield chunk;
 				}
-				const code = await settled;
+				const code = await Promise.race([settled, gone]);
 				if (killed || code === undefined) {
 					if (held) yield held;
 					return;
@@ -299,7 +323,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					yield piece;
 				}
 				// The shell's grace: the stream stays open until it exits, or the host detaches.
-				await Promise.race([exit.promise, detach.promise]);
+				await Promise.race([exit.promise, detach.promise, gone]);
 			},
 		};
 		return {
@@ -307,7 +331,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			output,
 			sendInput: (data) => inner.sendInput(typeof data === "string" ? Buffer.from(data) : data),
 			closeStdin: () => inner.closeStdin(),
+			get connected() {
+				return connected;
+			},
 			kill: async () => {
+				if (!exited && attached && !connected) {
+					// The SDK opens a connection of its own for the kill then, and Archil wakes a paused sandbox for one (live, 12-29).
+					calls.push(["connect", rec.id]);
+					if (rec.status === "paused") rec.status = "running";
+				}
 				killed = true;
 				calls.push(["kill", rec.id, id]);
 				await inner.kill();
@@ -316,10 +348,11 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			disconnect: async () => {
 				calls.push(["disconnect", rec.id, id]);
 				attached = false;
+				connected = false;
 				detach.resolve();
 			},
 			wait: async () => {
-				const code = await exit.promise;
+				const code = await Promise.race([exit.promise, gone]);
 				return killed || code === undefined ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
 			},
 		};

@@ -489,15 +489,15 @@ export const deadlineOf = (machine: Pick<Machine, "labels">): Date | undefined =
 
 /** A computer's own name as it was made here (computerNameFor), with what a vendor's adapter puts after it. */
 const NAMED_HERE = /^computer-[0-9a-f]{12}(?:-|$)/;
-/** What an existing machine that does not run is, for ComputerError.standing. */
-const EXISTING_STANDING: Readonly<Record<Exclude<LastingState, "running" | "deleting">, NonNullable<ComputerError["standing"]>>> = {
+/** What an existing machine that does not run is, for ComputerError.standing; one in a state its vendor has no known word
+ *  for has none. */
+const EXISTING_STANDING: Readonly<Partial<Record<LastingState, NonNullable<ComputerError["standing"]>>>> = {
 	starting: "starting",
 	pausing: "paused",
 	paused: "paused",
 	stopping: "stopped",
 	stopped: "stopped",
 	failed: "failed",
-	unknown: "other",
 };
 
 /** Only a machine this adapter made counts: its label, a name of its making, and the name asked for when one is. */

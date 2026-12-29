@@ -12,8 +12,11 @@ export interface SdkOutput {
 /** A process run() started (T SandboxProcess), as far as exec calls it. */
 export interface SdkProcess {
 	output: AsyncIterable<SdkOutput>;
+	/** Whether its connection is open. A pause or a stop of the sandbox closes it, and the process of a paused one lives on. */
+	readonly connected: boolean;
 	sendInput(data: Uint8Array): Promise<void>;
 	closeStdin(): Promise<void>;
+	/** Where its connection is not open, it opens another (S), and Archil wakes a paused sandbox for one (live, 12-29). */
 	kill(): Promise<void>;
 	/** Lets go of the process without ending it: what it runs keeps running. */
 	disconnect(): Promise<void>;

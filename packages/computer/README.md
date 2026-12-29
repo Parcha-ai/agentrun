@@ -4195,26 +4195,28 @@ for one caller at a time. It makes, starts, wakes, pauses, stops, limits and del
 const opened = await archil.openExisting(id, { holder: 7, folder: "/work/repo" });
 if (opened.ok) {
 	const { connection } = opened.value; // yours alone
-	await connection.client.call("exec.run", { argv: ["git", "status"], cwd: "/work/repo" });
+	await connection.client.call("exec.run", { argv: ["git", "status"], cwd: "/work/repo", timeoutMs: 10_000 });
 	await connection.close(); // lets go of the sandbox; what you started there runs on
 }
 ```
 
 1. It reads the sandbox's state and its outbound rule. Neither read wakes a sandbox. One that does not run is `refused`
-   with its state as the error's `standing` (`paused`, `stopped`, `starting`, `failed`), and one whose rule is not "deny
-   everything" is `invalid`. Nothing is sent to either.
+   with its state as the error's `standing` (`paused`, `stopped`, `starting`, `failed`; none for a state not known here),
+   and one whose rule is not "deny everything" is `invalid`. Nothing is sent to either.
 2. It makes the checks of `admit`, above, which puts this release's computerd there if none runs.
 3. It takes the sandbox for `holder`, your number. A higher number takes it over: the programs an earlier caller left
    running end first, and that caller's calls are `refused` from then on. A lower one is `refused` with the standing
-   `other`. The same number again is the same caller's, whose programs run on. A computerd of a release before holders is
+   `other`, which means this alone. The same number again is the same caller's, whose programs run on. A computerd of a release before holders is
    `unsupported` until the owner stops the sandbox and starts it again.
 4. It checks that the folder is there and that the programs' user, 2510 unless the provider's options say another, may write in it. If not, it is `invalid`.
 
 A sandbox with a name or labels of this adapter's own making is `invalid`, and no error gives the sandbox's id. After its
 owner paused and woke it, open it again: the old connection is gone.
 
-Archil wakes a paused sandbox for any command. So an owner that pauses one while a caller has it open, or is opening it,
-may find it woken. Pause it between callers.
+A sandbox its owner pauses while a caller has it open stays paused. Archil ends the connection, the caller's calls answer
+`gone`, and its `close` reads the state first and sends nothing to a sandbox that does not run. Archil does wake a paused
+sandbox for any new command, so two moments are left in which a pause may be undone: while a caller is opening the sandbox,
+and the instant between that read of a `close` and what it then sends. Pause it between callers.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).

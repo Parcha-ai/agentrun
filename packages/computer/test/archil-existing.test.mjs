@@ -48,7 +48,7 @@ const refusedAs = (result, { code, standing, words }, id) => {
 	assert.match(result.error.message, words);
 	assert.equal(result.error.message.includes(id), false, result.error.message);
 };
-const ask = (connection) => connection.client.call("exec.run", { argv: ["hostname"] });
+const ask = (connection) => connection.client.call("exec.run", { argv: ["hostname"], timeoutMs: 1_000 });
 
 test("a machine that runs and may reach nothing is given the daemon, checked, taken and its folder read, in that order", async () => {
 	const { vendor, id, machine, open, changes, closed, asked } = theirs();
@@ -60,14 +60,16 @@ test("a machine that runs and may reach nothing is given the daemon, checked, ta
 	assert.deepEqual(order, ["checked", "holder.take", "folder"]);
 	assert.equal((await ask(first.value.connection)).ok, true);
 	assert.equal(closed(), 0, "the connection is the caller's to close");
+	const reads = vendor.named("get").length;
 	await first.value.connection.close();
 	assert.equal(closed(), 1);
+	assert.equal(vendor.named("get").length, reads, "over a connection that is open, a close asks the vendor nothing more");
 	assert.deepEqual(changes(), []);
 	assert.equal(vendor.records.get(id).status, "running");
 });
 
 test("a machine that does not run is refused by its state, and nothing at all is sent to it", async () => {
-	for (const [status, standing] of [["paused", "paused"], ["pausing", "paused"], ["stopped", "stopped"], ["stopping", "stopped"], ["pending", "starting"], ["exited", "failed"], ["failed", "failed"], ["a new word", "other"]]) {
+	for (const [status, standing] of [["paused", "paused"], ["pausing", "paused"], ["stopped", "stopped"], ["stopping", "stopped"], ["pending", "starting"], ["exited", "failed"], ["failed", "failed"], ["a new word", undefined]]) {
 		const { vendor, id, open, changes } = theirs({ status });
 		refusedAs(await open(), { code: "refused", standing, words: /does not run.*Nothing was sent to it/ }, id);
 		assert.deepEqual([vendor.named("run"), changes(), vendor.records.get(id).status], [[], [], status]);
@@ -167,6 +169,33 @@ test("a machine its owner paused and woke between two callers is opened again, a
 	assert.equal((await ask(second.value.connection)).ok, true);
 	assert.equal(machine.init, init);
 	assert.deepEqual([vendor.named("resume").length, vendor.named("pause").length], [1, 1], "both are the owner's");
+});
+
+test("a machine its owner pauses while a caller has it open stays paused, through the caller's next call and its close", async () => {
+	const { vendor, id, open } = theirs();
+	const first = await open(1);
+	const owner = await new vendor.Archil({ apiKey: KEY, region: REGION }).sandboxes.get(id);
+	await owner.pause({ wait: false });
+	const late = await ask(first.value.connection);
+	assert.deepEqual([late.ok, late.error?.code], [false, "gone"]);
+	assert.equal(vendor.records.get(id).status, "paused");
+	await first.value.connection.close();
+	assert.equal(vendor.records.get(id).status, "paused");
+	assert.deepEqual(vendor.named("connect"), []);
+});
+
+test("a close over a connection that is gone ends the bridge of a machine that runs, and sends nothing where that can't be read", async () => {
+	for (const unread of [false, true]) {
+		const { vendor, id, open } = theirs();
+		const first = await open(1);
+		const owner = await new vendor.Archil({ apiKey: KEY, region: REGION }).sandboxes.get(id);
+		await owner.pause({ wait: false });
+		await owner.resume({ wait: false });
+		if (unread) vendor.fail("get");
+		const before = vendor.named("kill").length;
+		await first.value.connection.close();
+		assert.equal(vendor.named("kill").length - before, unread ? 0 : 1);
+	}
 });
 
 test("what is asked with is held to first, with nothing read; an abort is an abort", async () => {

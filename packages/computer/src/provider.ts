@@ -761,10 +761,13 @@ export interface ComputerProvider {
 	 * machine: its state, and the outbound rule its vendor holds. Only one that runs and may reach nothing outside is sent
 	 * anything at all: this release's daemon where none runs, the checks of a computer with network none, then the
 	 * caller's number, which ends what every earlier caller left running. So an owner that pauses its machine between two of
-	 * its callers finds it paused still; one that pauses it in the middle of this call, or of a caller's use, may find it
-	 * woken, since a vendor wakes a machine for any command.
+	 * its callers finds it paused still, and so does one that pauses it while a caller has it: the caller's calls answer
+	 * gone, and its close sends nothing to a machine that does not run. One that pauses it in the middle of this call may
+	 * find it woken, since a vendor wakes a machine for any new command, as may one whose pause lands in the instant
+	 * between a close's read of the state and what it then sends.
 	 *
-	 * Refused with a standing: it does not run (paused, stopped, starting, failed), or a later caller has it (other). Code
+	 * Refused with a standing: it does not run (paused, stopped, starting, failed), or a later caller has it (other, which
+	 * says nothing else here). Refused with none: its vendor reads it in a state not known here. Code
 	 * not_found or gone: there is no such machine now. Code invalid: it can't be opened as it is, whoever asks: it is a
 	 * computer made here for a run or an agent, its rule lets something out, it starts programs of its vendor's, or the
 	 * folder is not there to work in. Code unsupported: the vendor can't, or the machine's daemon knows no holders. No error
