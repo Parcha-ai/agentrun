@@ -883,6 +883,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           }
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (turning() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.effectOrder.some((e) => e.name === "place" && e.placed.includes(id))) return false;
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          return lostPrompts(folded, [id], transcript).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;

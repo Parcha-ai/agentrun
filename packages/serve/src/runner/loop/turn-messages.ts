@@ -133,7 +133,7 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
 /** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
  *  stop took it out of pi's queue unread, and what comes after it waits behind it. `answersNothing`: a trigger's, never a
  *  person's answer. No `commandId`: the runner's own text, with no row. */
-type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true };
+type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true; takeExpected?: true };
 
 type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
 
@@ -172,7 +172,7 @@ export function createTurnMessages(live: {
   /** A CLI's steers (a harness whose record the loop keeps, and whose session steers: claude-agent), by steer id: the
    *  model took it (its adapter's message_taken, `takenIds`), then its record entry, the commit its row is taken in
    *  (`recorded`). The record says where the model read it, after the tool calls in flight, never where it was queued. */
-  const cliSteers = new Map<string, { commandId?: number; text: string; origin?: MessageOrigin; recorded: Promise<void> }>();
+  const cliSteers = new Map<string, { commandId?: number; text: string; requestId: string; origin?: MessageOrigin; recorded: Promise<void> }>();
   /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
   const takenIds = new Set<string>();
   const takenWaiters = new Map<string, (() => void)[]>();
@@ -217,7 +217,7 @@ export function createTurnMessages(live: {
       await live.specNow?.hooks?.afterSteerPlaced?.();
       const recorded = took.then(() => theRecord.steered(text, requestId, origin));
       recorded.catch(() => undefined);
-      cliSteers.set(steerId, { ...(commandId === undefined ? {} : { commandId }), text, ...(origin ? { origin } : {}), recorded });
+      cliSteers.set(steerId, { ...(commandId === undefined ? {} : { commandId }), text, requestId, ...(origin ? { origin } : {}), recorded });
       // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
       steeredIn.push(steerId);
       return { taken: true };
@@ -229,11 +229,17 @@ export function createTurnMessages(live: {
    *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
    *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
    *  recovery; another stop before the model read it stops that turn, not the message, which is the next turn again. A
-   *  turn that ends without the model taking it is that end: its row stays untaken. */
+   *  turn that ends without the model taking it is that end: its row stays untaken. A person's that its session lost
+   *  (AdapterSession.lost: its turn failed before the program wrote it) is sent as a turn of its own. */
   const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
     if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
+    if (steer.commandId !== undefined && !live.stopped && !takenIds.has(steerId) && (await theSession.lost?.(steerId))) {
+      cliSteers.delete(steerId);
+      // Its row's take is expected already (steerCli), in the commit that writes its record entry.
+      return sendAfterTurn(live.gate!, { commandId: steer.commandId, text: steer.text, requestId: steer.requestId, sendId: steerId, ...(steer.origin ? { origin: steer.origin } : {}), takeExpected: true });
+    }
     // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then. So does one
     // whose run was stopped while it was placed.
     const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
@@ -356,6 +362,22 @@ export function createTurnMessages(live: {
   /** The person's messages steered into a CLI's turn that its model is not known to have. */
   const unreadSteers = (): string[] => steeredIn.filter((id) => !takenIds.has(id) && cliSteers.get(id)?.commandId !== undefined);
 
+  /** A CLI's turn failed: the person's messages handed to it that its model is not known to have. Each is said to its
+   *  session again under its own id, which writes nothing twice: one the model has after all is recorded, its row taken,
+   *  and waits for no turn. One the session still holds or lost stays in steeredIn, the run's next turn
+   *  (cliSteerAnswered). */
+  const settleUnread = async (theSession: AdapterSession): Promise<void> => {
+    for (const id of unreadSteers()) {
+      const steer = cliSteers.get(id)!;
+      // One it cannot take now stays unread: cliSteerAnswered says it again.
+      await theSession.steer!(steer.text, id, "steer", steer.origin ? { origin: steer.origin } : undefined).catch(() => undefined);
+      if (!takenIds.has(id)) continue;
+      await steer.recorded;
+      cliSteers.delete(id);
+      steeredIn.splice(steeredIn.indexOf(id), 1);
+    }
+  };
+
   /** Waits, at most `ms`, for a CLI to say it took each of them. Those it took are on the record then. */
   const steersTaken = async (ms: number): Promise<void> => {
     const { race, timer } = settleRace(Promise.all(unreadSteers().map(modelTook)), ms);
@@ -429,7 +451,7 @@ export function createTurnMessages(live: {
     // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
     const match = live.cliRecord ? writesCliMessage(next.origin, next.requestId) : writesSubmission(next.sendId ?? next.requestId);
     if (next.commandId === undefined) await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
-    else theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
+    else if (!next.takeExpected) theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
@@ -437,5 +459,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, settleUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }
