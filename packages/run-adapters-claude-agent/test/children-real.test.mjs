@@ -534,6 +534,7 @@ for (const helper of ['works', 'is done, its answer not yet read']) for (const a
     let finish, release;
     const work = new Promise((resolve) => (finish = resolve));
     const held = new Promise((resolve) => (release = resolve));
+    t.after(() => (release(), finish()));
     const goesOn = Children.prototype.goesOn;
     let asked = 0;
     t.mock.method(Children.prototype, 'goesOn', async function () { asked += 1; await held; return goesOn.call(this); });
