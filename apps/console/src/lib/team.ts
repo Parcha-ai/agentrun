@@ -1,8 +1,10 @@
 import type { Client } from "./client";
-import { soFar } from "./format";
+import { runTitle, soFar } from "./format";
 import { appendRuns } from "./idempotency";
 import { asksPerson } from "./needs";
-import type { Run, TimelineRow, Trigger } from "./v2";
+import { type Step, steps } from "./timeline";
+import type { Run, RunFile, TimelineRow, Trigger } from "./v2";
+import { hiddenFile } from "./viewing";
 import { wakeOf } from "./wake";
 
 // A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. Who is whose
@@ -131,8 +133,44 @@ export async function readTeam(v2: Pick<Client, "listRuns">, lead: string, archi
   return runs.filter((run) => workerOf(run)?.lead === lead);
 }
 
+/** What run `lead` asked each of its workers to do, by the worker's name, out of the rows of its starts (startsOf). A
+ *  worker's run has a title that says nothing of its task, and the runs list doesn't carry the task. */
+export function tasksOf(triggers: readonly Trigger[], lead: string): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  for (const { target } of triggers) {
+    const { kind, team, input } = target as { kind: string; input?: { content?: unknown }; team?: { lead?: unknown; name?: unknown } };
+    if (kind === "start_run" && team?.lead === lead && typeof team.name === "string" && typeof input?.content === "string" && input.content.trim()) out.set(team.name, input.content.trim());
+  }
+  return out;
+}
+/** Whether the rows of `lead`'s starts hold one for the worker `name`. */
+export const hasStart = (triggers: readonly Trigger[], lead: string, name: string): boolean =>
+  triggers.some(({ target }) => { const { team } = target as { team?: { lead?: unknown; name?: unknown } }; return team?.lead === lead && team.name === name; });
+export const taskOf = (run: Run, tasks: ReadonlyMap<string, string>): string => tasks.get(workerName(run)) ?? runTitle(run);
+
+/** An agent's Markdown as the words alone, for a place that shows text: marks go, a link keeps its words. */
+export const plainWords = (text: string): string => text
+  .replace(/^\s*```.*$\n?/gm, "")
+  .replace(/^#{1,6}\s+/gm, "")
+  .replace(/^(\s*)[-*]\s+/gm, "$1• ")
+  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+  .replace(/\*\*(\S(?:.*?\S)?)\*\*/g, "$1")
+  .replace(/(^|[^*\w])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![*\w])/g, "$1$2")
+  .replace(/`([^`\n]+)`/g, "$1")
+  .trim();
+
+const MACHINERY = new Set<TimelineRow["kind"]>(["phase", "usage", "user_message"]);
+/** A worker's own steps, as its page folds them: what it did and what it said, without its computer's and its cost's. */
+export const stepsOf = (rows: readonly TimelineRow[]): Step[] => steps(rows).filter(({ row }) => !MACHINERY.has(row.kind) && !row.parent_tool_use_id && !!(row.summary || row.text));
+
+/** The names of the files a worker hands in: those in its out folder and those at the top of its workspace. Another
+ *  folder holds what it was given (inputs) or what it worked on, a repository say. */
+export function handedIn(files: readonly RunFile[]): string[] {
+  return files.map((f) => f.path).filter((path) => !hiddenFile(path) && (path.startsWith("out/") || !path.includes("/")));
+}
+
 /** The newest words an agent wrote for a person: its answer, or what it said between two steps. A sub-agent's aren't its. */
 export function lastWords(rows: readonly TimelineRow[], run?: Pick<Run, "result">): string | null {
   const row = rows.findLast((r) => (r.kind === "final_answer" || r.kind === "text_block") && !r.parent_tool_use_id && !!r.text?.trim());
-  return (row?.text ?? run?.result?.final_answer)?.trim() || null;
+  return plainWords(row?.text ?? run?.result?.final_answer ?? "") || null;
 }

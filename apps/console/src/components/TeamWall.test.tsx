@@ -90,6 +90,56 @@ describe("the page of a run that leads a team", () => {
     await until(() => read(false) > before);
     expect(read(true)).toBe(1);
   });
+  it("shows the task of a worker started while the page was open", async () => {
+    let started = false;
+    const row = (w: Run, content: string) => madeStart(w.labels!.worker!, null, { last_run_id: w.run_id, target: { kind: "start_run", input: { content }, team: { lead: "lead", name: w.labels!.worker! } } });
+    const listRuns = vi.fn(async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [] : started ? [t.working, t.done] : [t.working], next_cursor: null }));
+    const listTriggers = vi.fn(async () => ({ triggers: started ? [row(t.working, "Mend the **total**."), row(t.done, "Mend the form.")] : [row(t.working, "Mend the **total**.")] }));
+    await page(t.lead, [t.working, t.done], { listRuns, listTriggers, stop: async () => ({}) });
+    await says("cart-totals", "Mend the total.");
+    started = true;
+    await press(button("Stop team")!);
+    await press(button("Stop team", await until(() => document.querySelector('[role="dialog"], [role="alertdialog"], dialog')))!);
+    await says("address-form", "Mend the form.");
+    expect(listTriggers).toHaveBeenCalledTimes(2);
+  });
+  it("has two of its tiles' reads under way at most, however many workers there are", async () => {
+    let now = 0, most = 0;
+    const workers = Array.from({ length: 5 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run);
+    const plain = madeClient(t.lead, workers);
+    const seen = new Set<string>();
+    const getTimeline = async (id: string, opts: object) => {
+      if (id === "lead") return plain.getTimeline(id, opts);
+      most = Math.max(most, ++now); seen.add(id);
+      await new Promise((r) => setTimeout(r, 15));
+      now--;
+      return plain.getTimeline(id, opts);
+    };
+    await page(t.lead, workers, { getTimeline });
+    await until(() => seen.size === 5);
+    expect(most).toBe(2);
+  });
+  it("reads again what a busy server refused, so a tile read once never stays empty", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const good = madeClient(t.lead, [t.done]);
+      const busy = <A extends unknown[], R>(read: (...args: A) => Promise<R>, only: (...args: A) => boolean = () => true) => {
+        let refused = false;
+        return async (...args: A) => { if (!refused && only(...args)) { refused = true; throw new ClientError(429, "rate_limited", "busy", true); } return read(...args); };
+      };
+      await page(t.lead, [t.done], {
+        listTriggers: busy(async () => ({ triggers: [madeStart("stock", "No computer was free.")] })),
+        listRuns: busy(good.listRuns, (_n, _c, f) => f?.archived === true),
+        getTimeline: busy(good.getTimeline, (id) => id === "run-address-form"),
+        listFiles: busy(good.listFiles, (id) => id === "run-address-form"),
+      });
+      for (let i = 0; i < 12; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const words = document.body.textContent ?? "";
+      expect(words).toContain("Pull request 209 is merged.");
+      expect(words).toContain("out/change.patch");
+      expect(words).toContain("No computer was free.");
+    } finally { vi.useRealTimers(); }
+  });
   it("shows a worker that did not start, with its reason, and reads that once", async () => {
     const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free."), madeStart("cart-totals", "An older try.")] }));
     await page(t.lead, [t.working], { listTriggers });

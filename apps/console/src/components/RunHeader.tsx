@@ -147,7 +147,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
           {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)}{!archived && " You can still write to it."}</p>}
         </div>
         {(view.canStop || stopsTeam || view.canCancel || actions.onArchive || raisable) && (
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
             {raisable && (
               <Button size="sm" onClick={raiseBelow ?? (() => setRaising((r) => !r))} aria-expanded={raiseBelow ? undefined : raising} title={`Raise its ${capWords(cap!)} spend cap.`}>
                 <CircleDollarSign aria-hidden /> Raise the cap

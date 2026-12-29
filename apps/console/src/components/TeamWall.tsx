@@ -3,17 +3,16 @@ import { type FocusEvent, type ReactNode, useEffect, useRef, useState } from "re
 import { Face } from "@/components/Face";
 import { FactorySession } from "@/components/FactorySession";
 import { NeedsAnswer } from "@/components/NeedsTile";
-import { listedFiles } from "@/components/RunFiles";
 import { RowTitle } from "@/components/Timeline";
 import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import type { Client } from "@/lib/client";
-import { cost, runEnded, runTitle, when } from "@/lib/format";
+import { cost, runEnded, when } from "@/lib/format";
 import type { MessageCaps } from "@/lib/liveRun";
 import { ago } from "@/lib/needs";
-import { inOrder, keepPlace, lastWords, type Start, STATE_WORDS, TEAM_STATES, teamCostWords, teamState, type TeamState, type TileSize, tileSize, withStarts, workerName, workersWords } from "@/lib/team";
-import { rowFailed, steps } from "@/lib/timeline";
-import { type Team, useSteps } from "@/lib/useTeam";
+import { handedIn, inOrder, keepPlace, lastWords, plainWords, type Start, STATE_WORDS, stepsOf, taskOf, TEAM_STATES, teamCostWords, teamState, type TeamState, type TileSize, tileSize, withStarts, workerName, workersWords } from "@/lib/team";
+import { rowFailed } from "@/lib/timeline";
+import { inTurn, readOnce, type Team, useSteps } from "@/lib/useTeam";
 import { cn } from "@/lib/utils";
 import type { Run, TimelineRow } from "@/lib/v2";
 import { sleepWords, wakeOf } from "@/lib/wake";
@@ -42,7 +41,7 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
   /** Something done here moved the lead's own run. */
   onChanged: () => void;
 }) {
-  const { workers, starts, failed, reload } = team;
+  const { workers, starts, tasks, failed, reload } = team;
   const [only, setOnly] = useState<TeamState | null>(null);
   const [writing, setWriting] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
@@ -96,7 +95,7 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
             {shown.map((id, i) => {
               const run = byId.get(id);
               if (!run) { const start = startOf.get(id)!; return <StartTile key={id} start={start} size={size} agent={agentName(start.agent_id)} />; }
-              return <Tile key={id} v2={v2} run={run} size={size} agent={agentName(run.agent_id)} open={run.run_id === open} now={now} mayAnswer={mayAnswer}
+              return <Tile key={id} v2={v2} run={run} task={taskOf(run, tasks)} size={size} agent={agentName(run.agent_id)} open={run.run_id === open} now={now} mayAnswer={mayAnswer}
                 wide={teamState(run) === "needs_you" && !(size === "large" && (shown.length !== 3 || i > 0 || !!opened))} onOpen={() => onOpen(run.run_id)} onAnswered={reload} />;
             })}
           </ul>
@@ -134,7 +133,7 @@ function StartTile({ start, size, agent }: { start: Start; size: TileSize; agent
   );
 }
 
-function Tile({ v2, run, size, agent, open, wide, now, mayAnswer, onOpen, onAnswered }: { v2: Client; run: Run; size: TileSize; agent: string; open: boolean; wide: boolean; now: number; mayAnswer: boolean; onOpen: () => void; onAnswered: () => void }) {
+function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, onAnswered }: { v2: Client; run: Run; task: string; size: TileSize; agent: string; open: boolean; wide: boolean; now: number; mayAnswer: boolean; onOpen: () => void; onAnswered: () => void }) {
   const state = teamState(run), name = workerName(run), needs = state === "needs_you";
   const box = useRef<HTMLLIElement>(null);
   const seen = useSeen(box);
@@ -153,38 +152,38 @@ function Tile({ v2, run, size, agent, open, wide, now, mayAnswer, onOpen, onAnsw
       <div className="min-w-0">
         {/* The name opens the worker, and its press reaches over the whole tile; what is answered on the tile lies above it. */}
         <button type="button" data-open-worker={run.run_id} aria-expanded={open} onClick={onOpen} className={cn("block max-w-full truncate text-left font-mono font-semibold after:absolute after:inset-0", size === "small" ? "text-label md:text-small" : "text-lead")} title={name}>{name}</button>
-        {size === "large" && <p className={cn("mt-1 line-clamp-2 break-words text-body", !needs && "text-muted-foreground")} title={runTitle(run)}>{runTitle(run)}</p>}
+        {size === "large" && <p className={cn("mt-1 line-clamp-2 break-words text-body", !needs && "text-muted-foreground")} title={task}>{plainWords(task)}</p>}
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
-        : size === "large" ? <Large run={run} state={state} rows={rows} files={files} />
-        : <p className={cn("break-words text-body text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, state, rows)}</p>}
+        : size === "large" ? <Large run={run} task={task} state={state} rows={rows} files={files} />
+        : <p className={cn("break-words text-body text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, task, state, rows)}</p>}
       {size !== "small" && <p className={cn("mt-auto truncate font-mono text-small", !needs && "text-muted-foreground")} title={`Started ${when(run.created_at)}`}>{about}</p>}
     </li>
   );
 }
 
-const newest = (rows: readonly TimelineRow[]) => steps(rows).filter(({ row }) => !row.parent_tool_use_id && row.kind !== "user_message" && (row.summary || row.text)).slice(-LAST_STEPS);
+const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS);
 const failure = (run: Run) => run.error?.message?.trim() || "It failed, and gave no reason.";
 const stopped = (run: Run) => (run.pending?.kind === "stopped" && run.pending.by_team ? "Stopped by its lead" : run.status === "cancelled" ? "Cancelled" : "Stopped");
 
 /** A tile's one sentence: why it stands as it does, what it does now, or what it said last. */
-function line(run: Run, state: TeamState, rows: readonly TimelineRow[]): ReactNode {
+function line(run: Run, task: string, state: TeamState, rows: readonly TimelineRow[]): ReactNode {
   if (state === "failed") return failure(run);
   if (state === "asleep") return sleepWords(wakeOf(run)!);
   if (state === "stopped") return stopped(run);
-  if (state === "done") return lastWords(rows, run) ?? runTitle(run);
+  if (state === "done") return lastWords(rows, run) ?? plainWords(task);
   const last = newest(rows).at(-1);
-  return last ? <RowTitle row={last.row} /> : runTitle(run);
+  return last ? <RowTitle row={last.row} /> : plainWords(task);
 }
 
 /** What a large tile has room for: a worker at work shows its last steps, one asleep until when and why over its last
  *  words, one that is done its last words and the files it wrote. All of it is text: no picture and no page is loaded. */
-function Large({ run, state, rows, files }: { run: Run; state: TeamState; rows: readonly TimelineRow[]; files: readonly string[] }) {
-  if (state === "failed" || state === "stopped") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, state, rows)}</p>;
+function Large({ run, task, state, rows, files }: { run: Run; task: string; state: TeamState; rows: readonly TimelineRow[]; files: readonly string[] }) {
+  if (state === "failed" || state === "stopped") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, task, state, rows)}</p>;
   if (state === "asleep" || state === "done") {
     const said = lastWords(rows, run);
     return <>
-      {state === "asleep" && <p className="flex gap-2 break-words text-lead"><Moon className="mt-0.5 size-4 shrink-0" aria-hidden />{line(run, state, rows)}</p>}
+      {state === "asleep" && <p className="flex gap-2 break-words text-lead"><Moon className="mt-0.5 size-4 shrink-0" aria-hidden />{line(run, task, state, rows)}</p>}
       {said && <div className="relative min-h-24 flex-1 overflow-hidden"><p className={cn("absolute inset-0 overflow-hidden whitespace-pre-line break-words text-lead leading-relaxed", state === "asleep" && "text-muted-foreground")}>{said}</p></div>}
       {files.length > 0 && <p className="truncate font-mono text-small" title={files.join("\n")}>{files.slice(0, 3).join(" · ")}{files.length > 3 && ` · ${files.length - 3} more`}</p>}
     </>;
@@ -222,8 +221,8 @@ function useHandedIn(v2: Client, run: Run, on: boolean): readonly string[] {
   useEffect(() => {
     if (!on) return;
     let mine = true;
-    v2.listFiles(run.run_id).then((read) => { if (mine) setFiles(listedFiles(read.files, false).map((f) => f.path)); }, () => {});
-    return () => { mine = false; };
+    const stop = readOnce(async () => { const read = await inTurn(() => v2.listFiles(run.run_id)); if (mine) setFiles(handedIn(read.files)); });
+    return () => { mine = false; stop(); };
   }, [run.run_id, run.ended_at, on]); // eslint-disable-line react-hooks/exhaustive-deps
   return files;
 }

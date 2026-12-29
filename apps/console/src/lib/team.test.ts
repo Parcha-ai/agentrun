@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { faceCells } from "@/components/Face";
-import { inOrder, keepPlace, mayLead, readTeam, startsOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
+import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
 import { madeRow, madeRun, madeStart, madeTeam } from "./team.fixture";
 import type { Run } from "./v2";
 
@@ -51,6 +51,26 @@ describe("a run's team", () => {
       ["refused", "not_started", "No computer was free."], ["soon", "starting", null], ["again", "starting", null], ["removed", "not_started", "It was stopped before it started."]]);
     const t = madeTeam(), states = new Map([t.failed, t.working].map((r) => [r.run_id, teamState(r)]));
     expect(withStarts([...states.keys()], states, startsOf(rows.slice(0, 2), "lead"))).toEqual(["run-tax-rounding", "start-refused", "run-cart-totals", "start-soon"]);
+  });
+  it("says a worker's task in the words its lead gave it, not the title its start gave the run", () => {
+    const run = madeRun("r", { title: "Schedule worker 9b74", team: { lead: "lead", name: "slug" } } as Partial<Run>);
+    const row = madeStart("slug", null, { target: { kind: "start_run", input: { content: " Mend the slugs. " }, team: { lead: "lead", name: "slug" } } });
+    expect(taskOf(run, tasksOf([row], "lead"))).toBe("Mend the slugs.");
+    expect(taskOf(run, tasksOf([row], "another"))).toBe("Schedule worker 9b74");
+  });
+  it("reads an agent's Markdown as plain words", () => {
+    expect(plainWords("## Done\n- **Changed:** `split` gives *all* cents, see [the notes](https://example.com/x).\n```sh\nrun it\n```")).toBe("Done\n• Changed: split gives all cents, see the notes.\nrun it");
+    expect(plainWords("snake_case_name and 2 * 3 * 4")).toBe("snake_case_name and 2 * 3 * 4");
+  });
+  it("shows what a worker did and said, and none of the machinery around it", () => {
+    const rows = [madeRow("phase", "Starting a sandbox"), madeRow("tool_use", "Read a.ts"), madeRow("text_block", "Found it", { text: "Found it" }), madeRow("usage", "Cost so far: $0.10")];
+    expect(stepsOf(rows).map(({ row }) => row.summary)).toEqual(["Read a.ts", "Found it"]);
+  });
+  it("names the files a worker made, never the ones it was given", () => {
+    const f = (path: string) => ({ path, size_bytes: 1 }) as never;
+    expect(handedIn([f("inputs/message.md"), f("shop/a.ts"), f("out/change.patch"), f(".git/x")])).toEqual(["out/change.patch"]);
+    expect(handedIn([f("inputs/message.md"), f("shop/a.ts"), f("shop/README.md")]), "a repository it read").toEqual([]);
+    expect(handedIn([f("inputs/message.md"), f("report.md")])).toEqual(["report.md"]);
   });
   it("draws the same mirrored face for the same name, and another for another", () => {
     const cells = faceCells("cart-totals").map(String);

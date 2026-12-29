@@ -65,6 +65,8 @@ function restartWait(tries: number, res: Response, retryAfterMs: number | undefi
   const named = /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - Date.now() : 0;
   return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, restartDelayMs(tries));
 }
+/** How long a read goes on asking a server that has too many reads under way (429, retryable), before it is refused. */
+const BUSY_BUDGET_MS = 15_000;
 /** Resolves after `ms`, or rejects with the signal's reason once it aborts. */
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -106,13 +108,15 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       });
       if (res.ok) break;
       e = ((await res.json().catch(() => null)) as { error?: typeof e } | null)?.error;
-      if (!restartable || !isServerRestart(res.status, e)) break;
+      const busy = !json && res.status === 429 && e?.retryable === true;
+      if (!busy && (!restartable || !isServerRestart(res.status, e))) break;
+      const budget = busy ? BUSY_BUDGET_MS : RESTART_BUDGET_MS;
       since ??= Date.now();
       const wait = restartWait(++restarts, res, e?.retry_after_ms);
-      if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
+      if (Date.now() + wait - since > budget) break;
       await sleep(wait, signal);
       // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
-      if (Date.now() - since > RESTART_BUDGET_MS) break;
+      if (Date.now() - since > budget) break;
     }
     if (!res.ok) {
       if (res.status === 401 && !SIGNING_IN.has(path)) onSignedOut?.();
