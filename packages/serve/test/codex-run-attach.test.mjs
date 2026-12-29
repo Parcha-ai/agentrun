@@ -20,7 +20,7 @@ import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { IDLE_END_WORDS } from "../dist/idle-pause.js";
 import { launchBody } from "../dist/run-launch.js";
-import { RunFinal } from "../dist/store/index.js";
+import { RunFinal, sealRunLaunch } from "../dist/store/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { armed, fakeClock, LOOK_MS } from "./trigger-support.mjs";
 import { WAKE_BEHIND_TURN, WAKE_WORDS } from "../dist/run-wakes.js";
@@ -1917,7 +1917,7 @@ test("a codex run with a background command running does not pause until it ends
   const server = await codexServe(t, { data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, { attachIdleMs: IDLE }, (body) => (start(body) ? { name: "bash_background", arguments: JSON.stringify({ command: "sleep 12" }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
   await server.store.agents.create({ id: "watcher", name: "watcher" }, { id: "rev-watcher", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash", "bash_background"] } });
   const id = "run-watcher";
-  await server.store.runs.create({ id, agentId: "watcher", revisionId: "rev-watcher" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" }, caller: "token:default" }) });
+  await server.store.runs.create({ id, agentId: "watcher", revisionId: "rev-watcher" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" }, caller: "token:default" }), sealed: sealRunLaunch(Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64"), id, { keys: { HELD_TOOL_KEY: HANDED.model_key } }) });
   await talked(t, server, "start the watcher", id);
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
   assert.equal((await server.store.runs.get(id)).state, "running", "held while the command runs");
