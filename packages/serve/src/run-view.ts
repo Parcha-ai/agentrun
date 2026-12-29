@@ -1010,7 +1010,7 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
  *  without the computer calls the call made, which are its own result row's alone, as a call that never waited has
  *  them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */

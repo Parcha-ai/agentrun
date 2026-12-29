@@ -509,6 +509,7 @@
         "TimelineRow.origin",
         "TimelineRow.source",
         "TimelineRow.trigger",
+        "TimelineRow.wake",
         "TimelineRow.learned_nodes",
         "TimelineRow.computer_calls",
         "TimelineRow.media_job",
@@ -78195,6 +78196,47 @@
             },
             "description": "On a trigger's row (`origin` `trigger`) alone: the trigger whose input the row is, so a client labels it by its source without reading its summary. Absent on every other row.",
             "x-agentrun-serve": "origin/1"
+          },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "why",
+              "at"
+            ],
+            "properties": {
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "pull_request": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "repository",
+                  "number"
+                ],
+                "properties": {
+                  "repository": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                    "description": "owner/name"
+                  },
+                  "number": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "description": "On a successful wake set's tool_result row with a visible preview, the reason after redaction and the next time as set, null while waiting for an event. A pull request wake also names the repository and number. The details remain after the run wakes.",
+            "x-agentrun-serve": "timelinewake/1"
           },
           "learned_nodes": {
             "type": "array",

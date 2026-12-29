@@ -1717,6 +1717,8 @@ __all__ = [
     "TimelineRowSandbox",
     "TimelineRowToolResultCut",
     "TimelineRowTrigger",
+    "TimelineRowWake",
+    "TimelineRowWakePullRequest",
     "TimelineUsage",
     "Timestamp",
     "ToolKeysResource",
@@ -11894,6 +11896,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
+    wake: TimelineRowWake
     learned_nodes: list[TimelineRowLearnedNodesItem]
     computer_calls: list[TimelineRowComputerCallsItem]
     media_job: TimelineRowMediaJob
@@ -11986,6 +11989,20 @@ class _TimelineRowTriggerRequired(TypedDict):
 
 class TimelineRowTrigger(_TimelineRowTriggerRequired, total=False):
     name: str
+
+
+class _TimelineRowWakeRequired(TypedDict):
+    why: str
+    at: str | None
+
+
+class TimelineRowWake(_TimelineRowWakeRequired, total=False):
+    pull_request: TimelineRowWakePullRequest
+
+
+class TimelineRowWakePullRequest(TypedDict):
+    repository: str
+    number: int
 
 
 class _TimelineRowLearnedNodesItemRequired(TypedDict):

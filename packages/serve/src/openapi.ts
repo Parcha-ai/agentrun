@@ -6477,6 +6477,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On a trigger's row (`origin` `trigger`) alone: the trigger whose input the row is, so a client labels it by its source without reading its summary. Absent on every other row.",
       "x-agentrun-serve": "origin/1",
     },
+    wake: {
+      ...closedWith({ why: { type: "string" }, at: { type: ["string", "null"], format: "date-time" } }, { pull_request: WATCHED_PULL }),
+      description: "On a successful wake set's tool_result row with a visible preview, the reason after redaction and the next time as set, null while waiting for an event. A pull request wake also names the repository and number. The details remain after the run wakes.",
+      "x-agentrun-serve": "timelinewake/1",
+    },
     learned_nodes: {
       type: "array",
       items: { type: "object", additionalProperties: false, required: ["label", "kind", "status", "duration_ms"], properties: { label: { type: "string" }, kind: { type: "string", description: "The node's kind, as the workflow DSL names it (`extract`, `agent`, `call`, ...)." }, status: { type: "string", description: "How the node ended: `ok`, `failed` or `escalated`. Why a node failed is never shown: its text may hold part of a secret." }, duration_ms: { type: "number" }, model: { type: "string", description: "A model node's (agent, decide, extract, report): the model it ran on, as the run's model route names it. Absent on a call node." }, tier: { type: "string", description: "The tier the model node named (`fast`, `strong`); absent for none, which runs on the run's own model." } } },

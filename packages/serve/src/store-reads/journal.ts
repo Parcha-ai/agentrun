@@ -589,7 +589,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
     // it did not make, and never silence about why nothing ran.
     if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
-    const { tool_result_cut: _cut, ...last } = kept[kept.length - 1]!;
+    const { tool_result_cut: _cut, wake: _wake, ...last } = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }
   // Its model requests' and paid tool calls' parts, joined by the kernel's one rule (costWordsOf): a cut request at its
@@ -625,6 +625,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     delete base.origin;
     delete base.trigger;
     delete base.tool_result_cut;
+    delete base.wake;
   }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];

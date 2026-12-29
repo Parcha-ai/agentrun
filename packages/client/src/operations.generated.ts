@@ -1867,6 +1867,14 @@ export type TimelineRow = {
     owner: boolean;
     name?: string;
   };
+  wake?: {
+    why: string;
+    at: string | null;
+    pull_request?: {
+      repository: string;
+      number: number;
+    };
+  };
   learned_nodes?: Array<{
     label: string;
     kind: string;
