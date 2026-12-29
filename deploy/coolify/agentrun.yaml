@@ -8,7 +8,8 @@
 # AgentRun Server on Coolify. Steps and variables: deploy/README.md#coolify.
 services:
   agentrun:
-    image: ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.83
+    # The newest published release. The version on main is an old one: a release moves it on its tag alone.
+    image: ghcr.io/parcha-ai/agentrun-server:beta
     environment:
       - SERVICE_URL_AGENTRUN_7340
       - AGENTRUN_PUBLIC_URL=${SERVICE_URL_AGENTRUN}
