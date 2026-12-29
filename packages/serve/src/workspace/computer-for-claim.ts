@@ -586,9 +586,11 @@ async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity,
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
   const labels = { [RUN_SERVER_LABEL]: claim.server, [RUN_START_LABEL]: String(claim.startedAt) };
-  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, leaveParking: true, ...(signal ? { signal } : {}) });
+  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, leaveParking: true, leaveStarting: true, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
   for (const ref of older.value.parking ?? []) stderrLog(`run ${claim.runId}'s computer ${ref.name} is still being paused, so this claim goes on without it and leaves it for the janitor`);
+  // One that never ran holds nothing up: its delete is asked again beside this claim's work.
+  for (const ref of older.value.starting ?? []) void letGoUnstarted(given, ref, { runId: claim.runId, entry: ending?.entry ?? provider.id, pauseMs: CLEAR_PAUSE_MS, forMs: LET_GO_MS, log: stderrLog });
   return older.value.released;
 }
 
@@ -1111,11 +1113,34 @@ function attachMarks(runId: string, log: (line: string) => void): AttachMarks {
 /** How a launch whose provider could not be reached is tried again (providerLaunch): the pause before each new try (one
  *  try more for each), the budget of the whole launch from the first try's start (`totalMs`), which cuts a later try's
  *  create where it runs past it, how much of that budget must be left, after the pause, for a new try to begin
- *  (`leastMs`), and the pause between two deletes of what a failed try left (`clearPauseMs`, default 5 s). */
-export type LaunchRetry = { readonly pausesMs: readonly number[]; readonly leastMs: number; readonly totalMs: number; readonly clearPauseMs?: number };
+ *  (`leastMs`), and the pause between two deletes of what a failed try left (`clearPauseMs`, default 5 s).
+ *  `secondAfterMs`: how long a run's first sandbox may take to start, from its create's send, before it is given up and one
+ *  second is made beside it (absent: never); `letGoMs`: how long the delete of the one given up is asked again (default
+ *  LET_GO_MS). */
+export type LaunchRetry = { readonly pausesMs: readonly number[]; readonly leastMs: number; readonly totalMs: number; readonly clearPauseMs?: number; readonly secondAfterMs?: number; readonly letGoMs?: number };
 
 /** The pause between two deletes of what a failed try left, while the launch's budget has room (providerLaunch). */
 const CLEAR_PAUSE_MS = 5_000;
+
+/** How long a run's first sandbox may take to start, from its create's send, before a second is made (LaunchRetry.secondAfterMs). */
+const SECOND_AFTER_MS = 60_000;
+
+/** How long the delete of a sandbox given up before it started is asked again (letGoUnstarted). */
+const LET_GO_MS = 600_000;
+
+/** Deletes `ref`, a machine given up before it started (ComputerError.unstarted), beside the run's work: asked again until
+ *  its provider answers that it is gone, a refusal (a vendor's 409 while the machine changes state) being no such answer.
+ *  One still there after `forMs` is one line on `log`, with its id. What this process does not live to see through, the
+ *  run's next claim or its end deletes by the run's labels. Never throws. */
+async function letGoUnstarted(provider: ComputerProvider, ref: ComputerRef, { runId, entry, pauseMs, forMs, log }: { readonly runId: string; readonly entry: string; readonly pauseMs: number; readonly forMs: number; readonly log: (line: string) => void }): Promise<void> {
+  const until = Date.now() + forMs;
+  for (;;) {
+    const code = await provider.release(ref, "delete").then((gone) => (gone.ok ? "gone" : gone.error.code), () => "vendor");
+    if (code === "gone" || code === "not_found") return;
+    if (Date.now() + pauseMs >= until) return log(logLine("first_computer_left", { run: runId, provider: entry, computer: ref.id, asked_ms: forMs, code, level: "warn" }));
+    await new Promise<void>((resolve) => void setTimeout(resolve, pauseMs).unref());
+  }
+}
 
 /** Two tries more, 3 s and then 10 s after a failed one; the whole launch held to 240 s, and no try begun with less than
  *  30 s of it left. A provider down for a few seconds (a 5xx, a connection reset) gets all three tries in about 15 s. One
@@ -1123,7 +1148,7 @@ const CLEAR_PAUSE_MS = 5_000;
  *  its delete's wait on top gets one more, cut where the launch reaches 4 min: a vendor's slow start is often one
  *  sandbox's, and the next one starts in seconds. Never more than 4 min, since the run's first tool call waits on it and
  *  a person past that is better told to try again. */
-export const LAUNCH_RETRY: LaunchRetry = { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000 };
+export const LAUNCH_RETRY: LaunchRetry = { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000, secondAfterMs: SECOND_AFTER_MS };
 const NO_LAUNCH_RETRY: LaunchRetry = { pausesMs: [], leastMs: 0, totalMs: 0 };
 
 /** The create request of a claim's launch, tried again for the `times`th time after its provider was not reached: the
@@ -1180,6 +1205,10 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  a listing or delete still unanswered when no new try could begin ends them too, never waited on past the budget. A create it never answered that lands later is deleted by the provider as it lands. A
  *  computer that was made but did not connect is tried again only once its delete answered ok. A later try's create is
  *  cut where the launch's budget (`retry.totalMs`) ends, and none begins with less than `retry.leastMs` of it left. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
+ *  A run's first sandbox that has not started `retry.secondAfterMs` after its create was sent, and that its provider says
+ *  nothing was put in (ComputerError.unstarted), is given up for good and one second is made at once, a request of its
+ *  own, while the first is deleted beside it (letGoUnstarted): the one case where a machine of the claim's may be up
+ *  beside another. No third is made, whatever the second comes to. Only the one that came up is metered.
  *  `request`: the first create's request, the claim's own unless given (pushRequestId). `heal`: a create refused, the
  *  image it answers started from instead, once (ImageHeal), under the launch's whole budget again. `look`: how the
  *  screen of the phone made is looked at before its connection counts (screenShown); one that shows none is deleted, never
@@ -1200,6 +1229,8 @@ async function providerLaunch(
   let healed = false;
   // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
   let machineRetried = false;
+  // The second sandbox, asked for beside a first that never started: from when, and how long the first was waited for.
+  let second: { readonly at: number; readonly waitedMs: number } | undefined;
   // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a run
   // with room for one stretch has that room again for the next try.
   let givingBack: Promise<void> | undefined;
@@ -1251,7 +1282,7 @@ async function providerLaunch(
     };
     try {
       for (;;) {
-        const listed = await inTime(provider.list(claimLabels(claim), signal ? { signal } : {}));
+        const listed = await inTime(provider.list(claimLabels(claim), { starting: true, ...(signal ? { signal } : {}) }));
         if (listed === TOO_LATE || !listed.ok) return "kept";
         let left = false;
         for (const one of listed.value) {
@@ -1278,7 +1309,7 @@ async function providerLaunch(
       // The budget read before the cleanup and again after it and the pause, so no try begins with less than leastMs left.
       const roomMs = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
       const inBounds = (wait: number): boolean => roomMs(wait) >= 0;
-      if (pauseMs === undefined || !launchUnreached(error) || aborted() || !inBounds(pauseMs)) return false;
+      if (second !== undefined || pauseMs === undefined || !launchUnreached(error) || aborted() || !inBounds(pauseMs)) return false;
       if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
@@ -1331,7 +1362,9 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await byProvider(() => provider.create(creating, { ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}), ...(attachAhead ? { attachAhead } : {}) }));
+    const sentAt = Date.now();
+    const startWithinMs = times === 0 && interval.kind === "sandbox" ? retry.secondAfterMs : undefined;
+    const created = await byProvider(() => provider.create(creating, { ...(startWithinMs !== undefined ? { startWithinMs } : {}), ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}), ...(attachAhead ? { attachAhead } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
       const back = ahead?.drop();
@@ -1339,6 +1372,18 @@ async function providerLaunch(
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
       givingBack = back;
       lastFailure = error;
+      if (error.unstarted !== undefined) void letGoUnstarted(provider, error.unstarted, { runId: claim.runId, entry, pauseMs: retry.clearPauseMs ?? CLEAR_PAUSE_MS, forMs: retry.letGoMs ?? LET_GO_MS, log });
+      // Never a third computer: the second's failure is the start's.
+      if (second !== undefined) {
+        log(logLine("second_computer", { run: claim.runId, provider: entry, first_waited_ms: second.waitedMs, second_took_ms: Date.now() - second.at, up: "none", code: error.code }));
+        throw refusal(error);
+      }
+      if (error.unstarted !== undefined) {
+        if (aborted() || budgetLeft() < retry.leastMs) throw refusal(error);
+        second = { at: Date.now(), waitedMs: Date.now() - sentAt };
+        log(logLine("second_computer_asked", { run: claim.runId, provider: entry, first: error.unstarted.id, first_waited_ms: second.waitedMs }));
+        continue;
+      }
       if (await again(error, cleared)) continue;
       // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.
@@ -1385,6 +1430,7 @@ async function providerLaunch(
     at = stepNow();
     const connected = await byProvider(() => provider.connect(ref));
     mark("computer.connect", at, vendor);
+    if (second !== undefined) log(logLine("second_computer", { run: claim.runId, provider: entry, first_waited_ms: second.waitedMs, second_took_ms: Date.now() - second.at, up: connected.ok ? ref.id : "none", ...(connected.ok ? {} : { code: connected.error.code }) }));
     if (!connected.ok) {
       const { released, refused } = await unconnectedLetGo(provider, ref, ended, tripwire);
       if (released) await interval.meter?.stop(entry, ref.id);

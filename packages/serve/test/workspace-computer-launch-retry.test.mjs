@@ -116,8 +116,8 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   return { answer, made, record, lines };
 }
 
-test("the default: two tries more, 3 s then 10 s, the whole launch held to 240 s, none begun with less than 30 s of it left", () => {
-  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000 });
+test("the default: two tries more, 3 s then 10 s, the whole launch held to 240 s, none begun with less than 30 s of it left; a sandbox not started 60 s after its create is given up for a second", () => {
+  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000, secondAfterMs: 60_000 });
   assert.equal(retryRequestId({ runId: "run-1", epoch: 3, server: HERE, startedAt: STARTED }, 1), `${REQUEST}#retry-1`);
 });
 
