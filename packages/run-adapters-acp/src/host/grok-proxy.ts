@@ -662,6 +662,8 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
     // Of a follow-up's input in a new process, the share xAI reads from its cache: measured over the first requests of
     // later turns within the cache's time, those that missed it counted in.
     cachedAcrossTurns: 0.79,
+    // A follow-up that finds the cache reads nearly all the answer before it read, more than that share.
+    cachedAsReported: true,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),

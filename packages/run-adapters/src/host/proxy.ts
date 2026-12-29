@@ -241,6 +241,9 @@ export interface ProviderPolicy {
   /** The share of a follow-up's input its provider reads from its cache, above 0 and at most 1: what a stopped request's
    *  own cost counts as cached when its conversation's last bill is recent (runner.ts). No hold reads it. Absent: none. */
   cachedAcrossTurns?: number;
+  /** With `cachedAcrossTurns`: that stop counts as cached what the conversation's last answer reported read from and
+   *  written to the cache, where that is more than the share. Absent: the share alone. */
+  cachedAsReported?: true;
   /** The least output the body may be limited to and still answer: 1,024 tokens for the answer, plus the least thinking
    *  its provider takes when it thinks. Absent: 1,024. `seen`: what the session's model has reasoned in this run, given for
    *  a request on it (ReasoningSeen.most). */
@@ -802,6 +805,8 @@ export interface ProxyRequest {
   thread?: string;
   /** The policy's `cachedAcrossTurns`. */
   cachedAcrossTurns?: number;
+  /** The policy's `cachedAsReported`. */
+  cachedAsReported?: true;
   /** When that cache is no longer expected warm, in ms since the epoch: CACHE_WARM_MS after the earlier answer was read,
    *  told on the wall clock (Date.now) so a host that admits the request later reads it against its own. */
   inputTokensCachedUntil?: number;
@@ -2937,6 +2942,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),
         ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }),
         ...(policy.cachedAcrossTurns === undefined ? {} : { cachedAcrossTurns: policy.cachedAcrossTurns }),
+        ...(policy.cachedAsReported === true ? { cachedAsReported: true as const } : {}),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
