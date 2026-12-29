@@ -5311,9 +5311,8 @@ auto_paused}`, its `webhook-id` made from the firing's key, so a restart never s
 the trigger runs as, which every trigger has: a `start_run` target's agent, or the agent of the run a `message_run`
 target names; `agent_name` is that agent's name as the message is built, or its id when it has none. Five failed firings in a row turn the
 trigger off (`disabled: {reason: "auto_paused"}`); a firing tried again (a busy server) counts once, when it fails,
-however many tries it took. A firing that starts its run resets the count, and so does turning
-it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing: one that
-starts its run resets it, one that fails adds to it. A trigger whose cron line or zone no longer reads here (after an
+however many tries it took. A firing its host was too busy to take is not counted. A firing that starts its run resets the count, and so does turning
+it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing. A trigger whose cron line or zone no longer reads here (after an
 upgrade of the cron library or of the time zone data), or whose `every_s` a hand edit of its row put out of range, is
 turned off alone, at a start or when it comes due
 (`disabled: {reason: "source_unreadable", detail}`), and every other schedule goes on firing; turning it on again takes a
@@ -6300,7 +6299,8 @@ serves these routes alone:
   (`GET /triggers/{id}`), its firings (`GET /triggers/{id}/firings`), and its turn on or off
   (`PATCH /triggers/{id}` with `{"enabled": true}` or `{"enabled": false}`; from the CLI,
   `agentrun triggers update <id> --enabled` or `--no-enabled`). A trigger whose firings failed 5 times in
-  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. With this
+  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in.
+  A firing its host was too busy to take is not counted. With this
   token and no workspace, the PATCH takes `enabled` alone (any other field is `422 not_allowed`; a request in a
   workspace changes any field, [below](#workspaces)), and turns on only a schedule, a feed or a
   webhook (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start
@@ -6910,7 +6910,8 @@ then. The firing's `error.code` is `hook_failed`, and its `reason` names the cau
 firing due with `retry_at`, tried again on the trigger's backoff under the same `webhook-id`; any other answer, a
 redirect included (it is not followed), fails it at once. A firing counts once toward the trigger's failure streak,
 when it fails, however many tries it took: 5 failed firings in a row turn the trigger off, and a firing that fails
-sends `trigger.failed`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
+sends `trigger.failed`. A firing its host was too busy to take is not counted. If the launch hook answers 429 on
+the last try, the streak stays unchanged and the notice has `auto_paused: false`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
@@ -6919,7 +6920,7 @@ A host that took a firing and will start no run for it releases it, so the trigg
 and optionally `reason`, what ended its job.
 
 - `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
-  streak and sends `trigger.failed`, as any failed firing does.
+  streak and sends `trigger.failed`.
 - `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
   `trigger.failed` goes out, and the streak is neither added to nor reset.
 
