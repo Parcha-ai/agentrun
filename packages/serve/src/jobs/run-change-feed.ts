@@ -13,7 +13,7 @@ type FeedDeps = {
   webhooks: Pick<Webhooks, "catchUp">;
   slack: Pick<SlackPosts, "catchUp">;
   notices: Pick<ReturnType<typeof createRunNotices>,
-    "final" | "stopRow" | "endOf" | "endNotice" | "tellEnd" | "tellWait" | "letGo" | "tellLetGo" | "waits" | "sayUnread">;
+    "final" | "stopRow" | "endOf" | "endNotice" | "tellEnd" | "tellStarter" | "tellWait" | "letGo" | "tellLetGo" | "waits" | "sayUnread">;
   watchStartedProcesses(rows: readonly RunRow[]): Promise<void>;
   closing(): boolean;
   log: ((line: string) => void) | undefined;
@@ -49,10 +49,16 @@ export function createRunChangeFeed(deps: FeedDeps) {
    *  the start. Each read tries them first, until each is done. */
   const endsLeft = new Set<string>();
   const waitsLeft = new Set<string>();
+  /** The ends found at the start that the run which waits for them is not told yet (tellStarter). */
+  const startersLeft = new Set<string>();
   const readChanges = async (): Promise<void> => {
     for (const id of [...endsLeft]) {
       if (closing()) return;
       if (await notices.tellEnd(id)) endsLeft.delete(id);
+    }
+    for (const id of [...startersLeft]) {
+      if (closing()) return;
+      if (await notices.tellStarter(id)) startersLeft.delete(id);
     }
     for (const id of [...waitsLeft]) {
       if (closing()) return;
@@ -102,6 +108,7 @@ export function createRunChangeFeed(deps: FeedDeps) {
     const unsaved = await webhooks.catchUp(ends, (id) => notices.endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
     for (const id of unsaved) endsLeft.add(id);
     for (const id of await slack.catchUp(ends, (id) => notices.endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
+    for (const row of rows) if (!closing() && notices.final(row) && !(await notices.tellStarter(row.id))) startersLeft.add(row.id);
     await watchStartedProcesses(rows);
     // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
     for (const row of rows) if (!closing() && (notices.letGo(row) || notices.stopRow(row)) && !(await notices.tellWait(row).catch((error: Error) => (notices.sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);

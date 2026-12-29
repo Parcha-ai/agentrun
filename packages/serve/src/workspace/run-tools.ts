@@ -17,7 +17,9 @@
 // config locked down, and a prelude that runs git only where git holds the whole lock-down (policyPrelude). On Archil's
 // serverless exec (Mode 2, no computer) each command requires no network (ExecOptions.network "deny"). If Archil
 // refuses the network policy, the command fails (archil.ts). This applies only to the shell's
-// commands: the server's own execs on the folder (a checkout's fetch) keep theirs. TMPDIR is .agentrun/tmp in
+// commands: the server's own execs on the folder (a checkout's fetch) keep theirs. On a computer that mounts the folder,
+// each command and background process first links the folder's other names (`aliases`) to it, where nothing stands yet
+// (folder-link.ts). TMPDIR is .agentrun/tmp in
 // the run's folder, and bash's full output goes to .agentrun/output/<id> there; the run's end sweeps both.
 // A run started with `github: "operator"` (`commandEnv`, runner/operator-github.ts) adds the run's GitHub token to each
 // command as it starts: bash's, the kernel's exec, a background process's, a computer's shell op. Never under a bash
@@ -62,9 +64,11 @@ import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, Behind, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
+import { within } from "./computer-reconnect.js";
 import { withoutRunToken } from "../onepassword/run-token.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
+import { linkScript } from "./folder-link.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { narrowing } from "./local.js";
@@ -75,7 +79,7 @@ import { type ClaimBrowser, grepOn, noPrograms, type ShellPlace, shellPlaceOf } 
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
 import { type StepMarks, stepEpoch, stepNow } from "../step-marks.js";
-import { type Workspace, WorkspaceError } from "./workspace.js";
+import { abortError, type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
  * The run's computer, as runTools takes it, by its kind:
@@ -304,7 +308,14 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
       // Even attached, grep goes to the underlying folder (attach.ts). A search never needs to start the sandbox.
       grep: (pattern, options) => workspace.grep(pattern, options),
       remove: async (path, options) => (await at()).remove(path, options),
-      exec: async (argv, options) => (await at()).exec(argv, options),
+      // A stopped command leaves a lazy start behind rather than waiting out the create; the start itself goes on for
+      // any later call, and `within`'s race handles its rejection if it later fails.
+      exec: async (argv, options) => {
+        if (options?.signal?.aborted) throw abortError(options.signal);
+        const ready = await within(at(), [options?.signal]);
+        if (ready === undefined || options?.signal?.aborted) throw abortError(options?.signal);
+        return ready.exec(argv, options);
+      },
       process: processes,
       mountSpec: () => workspace.mountSpec(),
       attach: (computer, check) => workspace.attach(computer, check),
@@ -497,8 +508,11 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   }
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
   const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
+  // The folder's other names, on a computer that mounts it: a shell command that takes one in full finds the folder there,
+  // as a file tool given one does.
+  const link = mounted === undefined ? "" : (options.aliases ?? []).map(linkScript).join("");
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
-  const prelude = policyPrelude(options.bashPolicy);
+  const prelude = `${link}${policyPrelude(options.bashPolicy)}`;
   // Each command's own additions, asked as it starts (a run's GitHub token from its operator, runner/operator-github.ts):
   // none under a bash policy, whose git has no transport at all (protocol.allow never), so a stricter policy stays strict.
   const commandEnv = options.bashPolicy === undefined ? options.commandEnv : undefined;
@@ -526,7 +540,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     filed,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
-    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perFolderCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
+    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...(link ? { link } : {}), ...network, ...perFolderCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
     computerImages: mounted !== undefined,
     kinds,
@@ -627,7 +641,7 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
         options.results?.set(callId, answer);
         // A computer tool's value beside its words: what a script's nested call reads (Codex's code mode), and an MCP
         // client's structuredContent.
-        return { ...answer, ...(!isError && given.endsRead?.length ? { endsRead: given.endsRead } : {}), ...(given.images?.length ? { images: given.images } : {}), ...(given.structured !== undefined && !isError ? { structured: given.structured } : {}) };
+        return { ...answer, ...(!isError && given.endsRead?.length ? { endsRead: given.endsRead } : {}), ...(given.images?.length ? { images: given.images } : {}), ...(given.structured !== undefined && !isError ? { structured: given.structured } : {}), ...(given.hunks && !isError ? { hunks: given.hunks } : {}) };
       },
     }];
   });

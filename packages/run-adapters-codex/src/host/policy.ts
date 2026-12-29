@@ -32,11 +32,12 @@
 // or the kernel's local o200k_base count with its margin when that is lower (`responsesLocalInputTokens`), on every
 // route: nothing is asked of OpenAI before a request. A later request of the session that only appends items to the last
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
+import { withoutOthers } from "../payer.js";
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
-import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, type PlanLimit } from "@parcha/agentrun-kernel";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesInputAfterMark, responsesInputMark, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -164,6 +165,9 @@ export interface CodexPolicyOptions {
    *  keys it does not take are dropped (PLAN_DROPPED_KEYS), a system-role message is refused in words, each request names
    *  its originator (`agentrun`), and its usage is booked as the plan's (`billing: "plan"`). */
   plan?: boolean;
+  /** The hashes of the reasoning made under another payer than the one the session's requests go on now, which each of
+   *  them leaves out (../payer.ts); read at each request. */
+  sealedByOthers?: ReadonlySet<string>;
 }
 
 /** What a ChatGPT plan's Responses API does not take: dropped from a request on it. */
@@ -603,12 +607,21 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
 
 export { ANSWER_TOKENS_LEAST, REASONING_TOKENS_ALLOWED, addResponsesNote, limitResponsesOutput, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden } from "@parcha/agentrun-kernel/host";
 
-/** The error codes OpenAI's Responses API gives a ChatGPT plan's request past its limit, with status 429. */
-const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded"]);
+/** The error codes OpenAI gives a request on a ChatGPT plan past its limit, with status 429: its Responses API's, and the one
+ *  Codex itself reads as the plan's limit (`usage_limit_reached`). */
+const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "usage_limit_reached", "subscription_sharing_usage_limit_exceeded"]);
+
+/** The end of an answer's stream in the host's words, in place of the provider's own error (ProviderPolicy.finalEvent), with
+ *  the run's code as its type. `invalid_prompt`: a code Codex ends its turn on in the error's message as it is
+ *  (codex-api sse/responses_error.rs); on one it does not know, it asks again. */
+const failedEvent = ({ message, code }: { message: string; code: string }): string =>
+  `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { object: "response", status: "failed", error: { type: code, code: "invalid_prompt", message } } })}\n\n`;
 
 /** A ChatGPT plan's 429 past its limit (PLAN_LIMIT_ERRORS, as the error's `code` or `type`): final, in PLAN_LIMIT_WORDS.
- *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). */
-export function planLimitOf(status: number, body: string): { message: string; code: string } | undefined {
+ *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). `planLimit`:
+ *  the limit, by OpenAI's code for it, and when it resets only where the error says so (`resets_at`, Unix seconds): the
+ *  code alone names no time, and may be a limit on this app's use, not the whole plan's. */
+export function planLimitOf(status: number, body: string): { message: string; code: string; planLimit: PlanLimit } | undefined {
   if (status !== 429) return undefined;
   let parsed: unknown;
   try {
@@ -617,8 +630,13 @@ export function planLimitOf(status: number, body: string): { message: string; co
     return undefined;
   }
   const error = isPlain(parsed) && isPlain(parsed.error) ? parsed.error : isPlain(parsed) ? parsed : undefined;
-  const named = [error?.code, error?.type].some((value) => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
-  return named ? { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE } : undefined;
+  const limit = [error?.code, error?.type].find((value): value is string => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
+  if (limit === undefined) return undefined;
+  const resetsAt = error?.resets_at;
+  return {
+    message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE,
+    planLimit: { limit, status: "rejected", ...(typeof resetsAt === "number" && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e11 ? { resetsAt: resetsAt * 1_000 } : {}) },
+  };
 }
 
 /**
@@ -686,7 +704,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     // Codex sends a call's arguments back as the model sent them. A script (its exec) is plain text: never counted.
     brokenCalls: (body) => responsesBrokenRow(body),
     taskOf: turnOf,
-    ...(plan ? { finalError: planLimitOf } : {}),
+    ...(plan ? { finalError: planLimitOf, finalEvent: failedEvent } : {}),
     filtered,
     cut,
     ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => childThread(context) } : {}),
@@ -722,6 +740,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       ...(o200kModel(options.model) ? { prepare: o200kLoad } : {}),
       // A later request of the session, bounded by the earlier one its provider billed and the items it appends.
       inputAfter: responsesInputAfter,
+      inputMark: responsesInputMark,
+      inputAfterMark: responsesInputAfterMark,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
       // A follow-up's earlier input is read back from the cache almost whole, in a new process too.
@@ -794,7 +814,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (child && Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => !subagentTool(tool));
     if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own, searchNow);
     if (Array.isArray(out.input)) {
-      out.input = out.input.map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
+      if (options.sealedByOthers) out.input = withoutOthers(out.input, options.sealedByOthers);
+      out.input = (out.input as unknown[]).map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
         ? { ...item, tools: item.tools.map(catalogOffer) } : item);
     }
     if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input, lost);

@@ -21,12 +21,12 @@ const CUSTOMER = [
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
   "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
-  "getRunLearningDiff", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
+  "getRunLearningDiff", "getRunChanges", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
   "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
-  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
+  "listRunFiles", "listRunRecordings", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
   "readRunFile", "readWorkspaceDiskFile", "registerPushDevice", "unregisterPushDevice", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
   "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
@@ -63,7 +63,7 @@ const OWNER = [
 const MACHINE = [
   "attachComputer", "attachEmbeddedDevice", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
   "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
-  "handPullRequestEvent", "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
+  "handPullRequestEvent", "handWakeEvent", "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];

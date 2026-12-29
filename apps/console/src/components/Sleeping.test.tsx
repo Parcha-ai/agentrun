@@ -37,7 +37,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Completed");
   });
   it("one that waits for its pull request names no time", () => {
-    expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until its pull request changes: Check that the old link is refused");
+    expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until something happens: Check that the old link is refused");
   });
   it("one that waits for its pull request says which one", () => {
     expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain("Until PR #12 of acme/shop changes: Check that the old link is refused");
@@ -113,6 +113,12 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
 
 it("the run page says that a person can still write to a run whose wake didn't run", () => {
   expect(header(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. You can still write to it.");
+});
+
+it("a run whose agent was archived says that its wake is off, and offers no message: it takes none", () => {
+  const text = header(run({ archived_at: MISSED, wake_missed: { at: AT, reason: "Its agent was archived, so this wake was turned off." } }));
+  expect(text).toContain(`Its wake at ${when(AT)}: Its agent was archived, so this wake was turned off.`);
+  expect(text).not.toContain("You can still write to it");
 });
 
 describe("a sleeping run's page", () => {

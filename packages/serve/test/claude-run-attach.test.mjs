@@ -17,12 +17,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
@@ -30,6 +32,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -78,12 +81,40 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
 });
 
-/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. */
-function screened(redact, ahead) {
+test("out: an edit's changed lines go with a held value in one of them cut; they stay behind where one runs over more than one line, live and in a history", () => {
+  // Two lines held as one value: line by line it is not found.
+  const held = (text) => redact(text).replaceAll("left-half\nright-half", "[redacted]");
+  const edit = (...lines) => ({ type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [{ type: "text", text: "ok" }], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines }] } } });
+  const both = (message) => [JSON.parse(claudeFrameOut({ message }, held, WITHHELD_ANSWER)).message, ...JSON.parse(claudeFrameOut({ history: [message], open: false }, held, WITHHELD_ANSWER)).history];
+  for (const { tool_use_result: result } of both(edit(" a hold-me", "-left-half", "+right-half"))) assert.deepEqual(result._meta["agentrun/editHunks"][0].lines, [" a [redacted]", "-left-half", "+right-half"]);
+  for (const [lines, row] of [[["-a", "+b", " left-half", " right-half"], "beside the edit"], [[" left-half", "-right-half", "+b"], "in the file as it was"], [[" left-half", "-a", "+right-half"], "in the file as it is"], [[" left-half", "+b", " right-half"], "parted by the edit"]]) {
+    const out = both(edit(...lines));
+    assert.equal(out.length, 2, row);
+    for (const { message, tool_use_result: result } of out) assert.deepEqual([message.content[0].content, result], ["ok", { content: [{ type: "text", text: "ok" }] }], row);
+  }
+});
+
+test("out: a private key whose BEGIN line stands before the edit and whose body is in its changed lines sends none of them, in the old text and the new, live and in a history", () => {
+  // Known by its shape alone, and made up at each run.
+  const cut = (text) => redactSecrets(text, [], 1 << 20);
+  const body = () => Array.from({ length: 3 }, () => randomBytes(48).toString("base64"));
+  const line = (word) => `${"-".repeat(5)}${word} ${"PRIVATE"} KEY${"-".repeat(5)}`;
+  for (const [row, lines] of [["old", (at) => at.map((one) => `-${one}`)], ["new", (at) => ["-none", ...at.map((one) => `+${one}`)]], ["both", (at, more) => [...at.map((one) => `-${one}`), ...more.map((one) => `+${one}`)]]]) {
+    const [first, second] = [body(), body()];
+    const message = { type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: [" name: a", ` ${line("BEGIN")}`, ...lines(first, second)] }] } } };
+    const live = claudeFrameOut({ message }, cut, WITHHELD_ANSWER);
+    const past = claudeFrameOut({ history: [message], open: false }, cut, WITHHELD_ANSWER);
+    assert.deepEqual([JSON.parse(live).message.message.content[0].content, JSON.parse(past).history[0].message.content[0].content], ["ok", "ok"], row);
+    for (const one of [...first, ...second]) assert.ok(!live.includes(one) && !past.includes(one), row);
+  }
+});
+
+/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. `held`: the values `redact` cuts. */
+function screened(redact, ahead, held) {
   const sent = [];
   const dropped = { count: 0 };
   let hub;
-  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
+  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, ...(held ? { held: () => held } : {}), sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
   return { sent, hub, client, dropped };
 }
 const line = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -127,6 +158,51 @@ test("out: a frame whose cut fails is withheld, never sent uncut, and its ack is
   assert.deepEqual([asked, sent.length, dropped.count], [3, 3, 0]);
 });
 
+test("out: an answer's text goes ahead of it as it is written, without a held value or any part of one; its end is held back, and never sent once the turn is over", () => {
+  const value = secret();
+  const redact = secretRedactor([value]);
+  const { sent, hub } = screened(redact, undefined, [value]);
+  const words = "some words of an answer ".repeat(60);
+  const text = `${words}${value} ${words}the last words`;
+  for (let at = 0; at < text.length; at += 7) hub.send({ live: { id: "m-1", at: 0, text: text.slice(at, at + 7), more: value } });
+  const pieces = sent.map((one) => JSON.parse(one));
+  for (const one of pieces) assert.deepEqual([Object.keys(one), Object.keys(one.live), one.live.id, one.live.at], [["live"], ["id", "at", "text"], "m-1", 0]);
+  const shown = pieces.map((one) => one.live.text).join("");
+  assert.ok(redact(text).startsWith(shown) && shown.length > words.length * 1.8, `${shown.length} of ${text.length}`);
+  assert.ok(shown.includes("[redacted]") && !shown.includes(value.slice(0, 8)));
+  assert.ok(!shown.includes("last"), "its end waits for the whole message");
+  // The turn is stopped or refused: nothing of the rest comes, then or with the next answer.
+  hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "u-1" } });
+  hub.send({ live: { id: "m-2", at: 0, text: "a new answer " } });
+  assert.deepEqual(sent.slice(pieces.length).map((one) => JSON.parse(one).message?.type), ["result"]);
+});
+
+test("out: each block of an answer is a text of its own; a piece in another form is dropped, and with no word of the held values there are no pieces", () => {
+  const words = "some words of an answer ".repeat(20);
+  const { sent, hub } = screened(redact, undefined, ["hold-me"]);
+  hub.send({ live: { id: "m-1", at: 0, text: `${words}hold-` } });
+  hub.send({ live: { id: "m-1", at: 2, text: `me ${words}` } });
+  assert.deepEqual(sent.map((one) => JSON.parse(one).live).map(({ at, text }) => [at, words.startsWith(text) || `me ${words}`.startsWith(text)]), [[0, true], [2, true]]);
+  sent.length = 0;
+  for (const live of [null, words, { id: "m 1", at: 0, text: words }, { id: 1, at: 0, text: words }, { id: "m-3", at: "0", text: words }, { id: "m-3", at: 0.5, text: words }, { id: "m-3", at: 0, text: [words] }]) hub.send({ live });
+  assert.deepEqual(sent, []);
+  const plain = screened(redact);
+  plain.hub.send({ live: { id: "m-1", at: 0, text: words } });
+  assert.deepEqual(plain.sent, []);
+});
+
+test("out: a piece that comes while a long frame before it is cut waits its turn", async () => {
+  let cut;
+  const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))), ["hold-me"]);
+  hub.send({ message: line("x ".repeat(20_000)) });
+  hub.send({ live: { id: "m-1", at: 0, text: "some words of an answer ".repeat(20) } });
+  await until(() => cut, "the long one's cut");
+  assert.equal(sent.length, 0);
+  cut();
+  await until(() => sent.length === 2, "both");
+  assert.deepEqual(sent.map((one) => Object.keys(JSON.parse(one))), [["message"], ["live"]]);
+});
+
 test("out: a client with more waiting than one may leave unread is dropped", async () => {
   const { hub, dropped } = screened((text) => text, () => new Promise(() => {}));
   for (let at = 0; at < 4; at += 1) hub.send({ message: line("x".repeat(60_000)) });
@@ -157,21 +233,24 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 
 // The front, with Claude's screen, on the hub as the harness makes it.
 
-async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs } = {}) {
+async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs, held } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
+  const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: { attach: (client, door) => hub.join(client, door) },
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact,
+    ...(held ? { held: () => held } : {}),
     screen: "claude",
     ...(liveness ? { liveness } : {}),
     ...(graceMs !== undefined ? { graceMs } : {}),
   });
   t.after(() => front.close());
-  return { hub, front, turns, stops: () => stops };
+  return { hub, front, turns, order, stops: () => stops };
 }
 
 async function dialClaude(t, front, headers = {}) {
@@ -202,7 +281,7 @@ test("an Esc while the door holds a Claude client's turn goes again once the doo
 });
 
 test("a Claude client's turn goes through the run's door as the person its attach named, answered under its ack; the run's messages reach it redacted; Esc is the run's stop; any other request is refused in words", async (t) => {
-  const { hub, front, turns, stops } = await claudeFront(t);
+  const { hub, front, turns, order, stops } = await claudeFront(t);
   const caller = "token:t1/user:alice";
   const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
   const client = await dialClaude(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
@@ -218,12 +297,29 @@ test("a Claude client's turn goes through the run's door as the person its attac
   client.send({ event: { type: "control_request", request_id: "r2", request: { subtype: "set_model", model: "other" } } });
   await until(() => client.got.filter((f) => f.message?.type === "control_response").length === 2, "both answered");
   assert.equal(stops(), 1);
+  assert.deepEqual(order, ["pressed", "stopped"], "the run's record hears of the Esc first");
   const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
   assert.equal(answers.r1.subtype, "success");
   assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", "agentrun: this run keeps the model it was started with. For another one, start another run"]);
   client.send({ event: { type: "control_response", response: {} }, ack: "a2" });
   await until(() => client.got.some((f) => f.ack === "a2"), "refused under its ack");
   assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);
+});
+
+test("an answer reaches a Claude client of the run's front as it is written, redacted, and then whole", async (t) => {
+  const { hub, front } = await claudeFront(t, { held: ["hold-me"] });
+  const { got } = await dialClaude(t, front);
+  const text = `the key is hold-me ${"some words of an answer ".repeat(20)}`;
+  const event = (event) => hub.message({ type: "stream_event", uuid: randomUUID(), session_id: "s", parent_tool_use_id: null, event });
+  event({ type: "message_start", message: { id: "m-1" } });
+  for (const word of text.split(/(?<= )/)) event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: word } });
+  hub.message({ type: "assistant", uuid: "u-1", session_id: "s", parent_tool_use_id: null, message: { id: "m-1", role: "assistant", content: [{ type: "text", text }] } });
+  await until(() => got.some((frame) => frame.message?.uuid === "u-1"), "the whole answer");
+  const at = got.findIndex((frame) => frame.live);
+  assert.ok(at > 0 && at < got.findIndex((frame) => frame.message?.uuid === "u-1"), "pieces first");
+  const shown = got.flatMap((frame) => frame.live?.text ?? []).join("");
+  assert.ok(shown.startsWith("the key is [redacted] some words") && redact(text).startsWith(shown), shown);
+  assert.equal(got.find((frame) => frame.message?.uuid === "u-1").message.message.content[0].text, redact(text));
 });
 
 test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused; an id still waiting, sent again, is dropped, never a second turn nor a second answer; one answered frees its place", async (t) => {
@@ -912,6 +1008,17 @@ test("a request the run's cap refused is shown to a Claude terminal as a pause w
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
 
+test("a request refused because the run parked is shown to a Claude terminal as a pause that names no reason, live and in the history; the model's own text is left alone", () => {
+  const redact = (text) => text;
+  const words = "API Error: 400 refused before it was sent: the run parked before the request could be sent";
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: words }] } };
+  const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
+  assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
+  assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
+  assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
@@ -942,9 +1049,9 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}, more = {}) {
+async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
-  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
+  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
   const hung = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({ reply: (request) => {
@@ -971,7 +1078,7 @@ async function idleClaude(t, launch = {}, more = {}) {
     return box;
   } });
   await releasedRunners(server);
-  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
+  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background", ...tools] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
   await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ ...launch, input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
@@ -982,7 +1089,7 @@ async function idleClaude(t, launch = {}, more = {}) {
   }, "the run paused and released", 90_000);
   const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
   const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
-  return { ...server, id, fake, boxes, row, paused, send, askedWith, lose: () => lose(), folder: runFolder(data, "claude", id) };
+  return { ...server, id, fake, boxes, row, paused, send, askedWith, release: () => release(), lose: () => lose(), folder: runFolder(data, "claude", id) };
 }
 
 test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -1022,11 +1129,12 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
 });
 
 /** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
-async function claudePausedAfterEsc(t, launch) {
-  const run = await idleClaude(t, launch);
+async function claudePausedAfterEsc(t, launch, more, before) {
+  const run = await idleClaude(t, launch, more);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
+  await before?.(run);
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   const { epoch } = await run.row();
@@ -1048,6 +1156,22 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   // one, said to be stopped. Never as a turn of their own.
   const sent = JSON.stringify(run.fake.messages().at(-1).body.messages.findLast((message) => message.role === "user").content);
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
+});
+
+// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
+test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
+  const wakes = [];
+  let standing;
+  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
+    const close = store.closeToMessages.bind(store);
+    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
+  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
+  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
+  // a wake still standing then would bring back a run its person has just stopped.
+  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
+  assert.equal(run.fake.messages().length, requests);
+  await standing.gone();
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -1125,6 +1249,47 @@ test("a claude-agent run whose TUI closed on a running background command stays 
   assert.ok(existsSync(join(run.folder, "watcher-done")), "the command ran to its end");
   assert.equal(run.askedWith("Background process 1 ended"), 1);
 });
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: the TUI's stop of a background command the run started stops it, and the turn in flight ends as it would have; a person who may not attach stops nothing`, { timeout: 150_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // A launch hook's host fronts this server: a member it has not let in attaches to nothing (message-check.ts memberAttach).
+    const run = await idleClaude(t, {}, { ...more, launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, "start the sleeper");
+    await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    const listed = () => tui.got.findLast((f) => f.message?.subtype === "background_tasks_changed").message.tasks.map((one) => one.task_id);
+    await until(() => listed().join() === "1", "the command listed", 10_000);
+    run.send(tui, "hang here");
+    await until(() => run.askedWith("hang here") === 1, "a turn in flight", 60_000);
+    const member = new WebSocket(`${run.url.replace(/^http/, "ws")}/v2/runs/${run.id}/attach/claude`, { headers: { authorization: `Bearer ${run.token}`, "AgentRun-Caller": "person-1" } });
+    t.after(() => member.terminate());
+    member.on("error", () => {});
+    const status = await new Promise((resolve) => (member.once("unexpected-response", (_req, res) => resolve(res.statusCode)), member.once("open", () => resolve(101))));
+    assert.equal(status, 403, "no socket to send a stop_task on");
+    const stop = async (request_id, task_id) => {
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "stop_task", task_id } } });
+      await until(() => tui.got.some((f) => f.message?.response?.request_id === request_id), `${request_id} answered`, 20_000);
+      return tui.got.find((f) => f.message?.response?.request_id === request_id).message.response;
+    };
+    assert.deepEqual(await stop("s0", "7"), { subtype: "error", request_id: "s0", error: "agentrun: this run has no such background command" });
+    assert.deepEqual(await stop("s1", "1"), { subtype: "success", request_id: "s1" });
+    await until(() => listed().length === 0, "the list without it", 10_000);
+    assert.equal(results(tui), 1, "the turn in flight goes on");
+    run.release();
+    await until(() => results(tui) >= 2 && said(tui, "assistant", "Late."), "the turn in flight ends as it would have", 60_000);
+    const requests = run.fake.messages().length;
+    await run.paused();
+    assert.equal(run.fake.messages().length, requests, "no request for the stop");
+    // The run paused in between, so another claim says it, from the run's record.
+    assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "and now", expect_mode: "steer" })).status, 202);
+    await until(() => run.askedWith("and now") === 1, "the next message on the model", 120_000);
+    const STOPPED = "background process 1 was stopped by the person at the terminal.";
+    assert.ok(tui.got.every((f) => f.message?.type !== "result" || f.message.is_error !== true), "no turn was stopped");
+    const last = JSON.stringify(run.fake.messages().at(-1).body.messages);
+    assert.equal(last.split(STOPPED).length - 1, 1, "told once");
+    assert.ok(!last.includes("its computer was lost"), "nothing else is said of it");
+  });
+}
 
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

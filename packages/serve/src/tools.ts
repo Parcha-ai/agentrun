@@ -11,9 +11,11 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
-import { RUN_WAKES_ENV, runWakes } from "./env-switch.js";
-import { WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import { RUN_WAKES_ENV, runTeams, runWakes } from "./env-switch.js";
+import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
+import "./team-label.js";
+import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL } from "./team.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
@@ -94,6 +96,9 @@ export const askPerson = defineTool({
     const input = args as Record<string, unknown>;
     const questions = questionsOf(input);
     if (!questions.length) throw new Error("question is required");
+    // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
+    // Where that can't be read just now, it is asked.
+    if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
     if (input.questions !== undefined) {
       fitQuestions(questions);
       const question = questionText(questions);
@@ -1115,6 +1120,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     off: (env) => (runWakes(env) ? undefined : `Needs ${RUN_WAKES_ENV}=1 on the server`),
     nodes: false,
     bind: async (host) => (await import("./wake-tool.js")).bindWake(host),
+  },
+  // A lead's workers, and a worker's half (team-tool.ts); offered where AGENTRUN_RUN_TEAMS is on.
+  [TEAM_TOOL]: {
+    summary: TEAM_SUMMARY,
+    needs: [],
+    off: (env) => (runTeams(env) ? undefined : `Needs ${RUN_TEAMS_ENV}=1 and ${RUN_WAKES_ENV}=1 on the server`),
+    nodes: false,
+    bind: async (host) => (await import("./team-tool.js")).bindTeam(host),
   },
   browser: browserTool,
   // A pi run's subagent (runner/subagent.ts): a native tool of the run's root agent, bound by the runner's pi spec

@@ -73,7 +73,7 @@ test("strict command grants withhold both tokens from the CLI shell and backgrou
   await firstToolCall(spec);
   await spec.hands.exec(command, { timeoutS: 10, onOutput: () => {} });
   await spec.hands.processes.start({ argv: ["sh", "-c", command], cwd: "", log: "background.log", waitGroup: true, orphans: "keep" });
-  const starts = run.computer.calls.filter(([method, params]) => method === "process.start" && params.argv.includes(command));
+  const starts = run.computer.calls.filter(([method, params]) => method === "process.start" && params.argv.some((word) => word.endsWith(command)));
   assert.equal(starts.length, 2);
   for (const [, params] of starts) {
     assert.equal(params.env?.OP_SERVICE_ACCOUNT_TOKEN, undefined);

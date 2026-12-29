@@ -11,25 +11,33 @@ task dialogue into standing instructions.
 
 ## Connect a project
 
-Use the CLI from the same build as the server, on the machine where your coding agent runs. The
-initial integration requires a local server: verify its loopback address and actual data directory.
+Use the CLI from the same build as the server, on the machine where your coding agent runs. Codex
+or Claude Code must be installed and signed in there, and on the server's `PATH`. If `connect` is
+refused with HTTP 409, install the coding agent, sign in to it, and check that the server's `PATH`
+finds it. The initial integration requires a local server: verify its loopback address and actual data
+directory.
 Keep the server data directory outside the source project; it contains private connection credentials.
 This source-hook connection does not make extra model calls to your native CLI. Its hooks do not
 provide the executable tool bridge needed for AgentRun's checked workflow learning.
 
 ```sh
-agentrun-serve learning connect --project /absolute/project --runtime codex \
+npx @parcha/agentrun learning connect --project /absolute/project --runtime codex \
   --url http://127.0.0.1:7340 --data /absolute/server-data
 
-agentrun-serve learning connect --project /absolute/project --runtime claude-code \
+npx @parcha/agentrun learning connect --project /absolute/project --runtime claude-code \
   --url http://127.0.0.1:7340 --data /absolute/server-data
 ```
 
-Choose one runtime, or run both commands to connect both. The public `npx @parcha/agentrun learning`
-command forwards to the same implementation. Keep credentials in local configuration; never paste
+Choose one runtime, or run both commands to connect both. A server started with `npx @parcha/agentrun`
+keeps its data in `~/.agentrun` unless you gave it `--data`. Keep credentials in local configuration; never paste
 a key into a prompt or pass one as a command argument. Enrollment uses the local owner's credential;
 installed hooks read a private credential scoped to this learning connection from server data.
 Neither the project hook file nor the install receipt contains the credential.
+
+`connect` also turns on [setup sync](../source-sync.md): it copies the project's instructions, skills,
+supported settings, files and bounded Git history to your server, and keeps copying changes. Add
+`--no-sync` to connect the hooks alone. Setup sync runs on Linux only, so elsewhere, such as on macOS, `connect` is
+refused without `--no-sync`.
 
 Installation merges hooks with your existing configuration. It does not replace your other hooks,
 instructions, skills, MCP servers, model choices, permissions or sign-in.
@@ -103,10 +111,10 @@ claiming its policy was captured completely.
 ## Inspect or disconnect
 
 ```sh
-agentrun-serve learning status --project /absolute/project --runtime codex \
+npx @parcha/agentrun learning status --project /absolute/project --runtime codex \
   --url http://127.0.0.1:7340 --data /absolute/server-data
 
-agentrun-serve learning disconnect --project /absolute/project --runtime codex \
+npx @parcha/agentrun learning disconnect --project /absolute/project --runtime codex \
   --url http://127.0.0.1:7340 --data /absolute/server-data
 ```
 
@@ -120,7 +128,7 @@ is pending; run disconnect again when the server is available to finish revoking
 Completed windows retained during an outage can be retried without duplicating runs:
 
 ```sh
-agentrun-serve learning retry --project /absolute/project --runtime codex \
+npx @parcha/agentrun learning retry --project /absolute/project --runtime codex \
   --url http://127.0.0.1:7340 --data /absolute/server-data
 ```
 

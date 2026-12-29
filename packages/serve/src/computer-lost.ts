@@ -56,6 +56,10 @@ export const RESTARTED_WORDS = "its connection was cut, and when it came back th
 /** Why a computer that is not this run's any more was left alone. */
 export const FOREIGN_WORDS = "its connection was cut, and the computer is no longer this run's, so it was left as it is. Try again, and a new one starts.";
 
+/** Why a computer that sent lines nobody asked for was given up: its connection was made again once, and none starts in
+ *  its place, which would hold the same folder and the same programs. */
+export const UNASKED_LOSS_WORDS = "it kept sending lines nobody asked for, so its connection was ended for good. No new one starts in this run.";
+
 /** `why`, a loss, of a desktop: this claim starts no new one, which would have none of its windows or logins. */
 export const noNewOneWords = (why: string): string => `${why.replace(/ Try again, and a new one starts\.$/, "")} ${NO_NEW_ONE}`;
 /** What follows a cut call on a desktop: a click or typing may have landed, and what the screen shows may have changed. */

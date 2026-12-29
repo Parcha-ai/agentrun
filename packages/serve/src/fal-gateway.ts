@@ -38,7 +38,7 @@
 // refused it; its hold when its answer was lost: it is never sent again), and marked as sent on the run's own model key
 // (`onModelKey`): its usage line says so and `tools_usd` leaves it out (run-usage.ts withoutModelKeyed), as the gateway
 // bills the key for it.
-import type { ChargeEvidence, ReceiptLimits } from "@parcha/agentrun-kernel";
+import { countedReport, type ChargeEvidence, type ReceiptLimits, type ReportedPrice } from "@parcha/agentrun-kernel";
 import { setTimeout as sleep } from "node:timers/promises";
 import { extname } from "node:path";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, finishedResult, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -78,6 +78,15 @@ export const FAL_QUEUE_PATH = "/fal-queue";
 export const FAL_PRICING_PATH = "/fal-pricing";
 /** The header a model gateway's answer states what it charged the key for the request in, in USD (LiteLLM's). */
 export const FAL_COST_HEADER = "x-litellm-response-cost";
+/** The answer header by which the model gateway limits what a job counts at (ReceiptLimits.countUpToUsd). On its submit's
+ *  answer: FAL_COUNT_AT_HOLD, exactly, is at most its hold; an amount in USD (countLimitOf) is at most that. On its
+ *  result's answer: an amount alone, which lowers the submit's and never raises it. Read off the gateway's route alone
+ *  (never fal's own queue), beside a stated cost of 0; any other value says nothing, and the job counts whole. */
+export const FAL_COUNT_LIMIT_HEADER = "x-fal-count-limit";
+export const FAL_COUNT_AT_HOLD = "hold";
+/** What FAL_COUNT_LIMIT_HEADER says: FAL_COUNT_AT_HOLD, or an amount written in plain digits; none for anything else. */
+const countLimitOf = (said: string | null): typeof FAL_COUNT_AT_HOLD | number | undefined =>
+  said === FAL_COUNT_AT_HOLD ? FAL_COUNT_AT_HOLD : said !== null && /^\d{1,9}(\.\d{1,12})?$/.test(said) ? Number(said) : undefined;
 /** The header fal states the units it billed a request in (its "billable units"), set by the model's app on its answer
  *  and replayed on the queue's result read: read there, on the gateway (which passes it on) and direct. A record of fal's
  *  own figure. It can settle an unknown charge when the receipt carries a matching unit rate. */
@@ -562,7 +571,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -573,6 +582,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   });
   const callId = callIdOf(response);
   const cost = costOf(response);
+  const countUpTo = deps.route !== "direct" && cost === 0 ? countLimitOf(response.headers.get(FAL_COUNT_LIMIT_HEADER)) : undefined;
   const billableUnits = billableUnitsOf(response);
   const wholeUnits = wholeUnitsOf(response);
   const fractionUnits = falFractionSaid(response.headers.get(FAL_BILLABLE_UNITS_HEADER));
@@ -583,9 +593,9 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   } catch (error) {
     // The answer's head arrived (its status, any charge it states and a 429's Retry-After) and its body was cut: all are
     // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
-    throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS);
+    throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS, countUpTo);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), ...(countUpTo === undefined ? {} : { countUpTo }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
 /** `read`'s answer, or none once `signal` stops: the read itself is not stopped. */
@@ -615,7 +625,7 @@ export function retryAfterOf(said: string | null, now: number): number | undefin
  *  `status`, the charge it states (`cost`, FAL_COST_HEADER) and the units fal says it billed (`billableUnits`,
  *  FAL_BILLABLE_UNITS_HEADER), as a whole answer's are read. */
 class AnswerCut extends Error {
-  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null, readonly retryAfterS?: number) {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null, readonly retryAfterS?: number, readonly countUpTo?: typeof FAL_COUNT_AT_HOLD | number) {
     super(String((cause as Error)?.message ?? cause));
   }
 }
@@ -943,13 +953,22 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // charge the gateway states ($0 included), else at $0, as the gateway bills the run's key for it and this line is no
   // second charge. An unpriced job on the gateway, at a charge above $0 it states (a gateway states 0 for a model it
   // can't price: no price), else unknown with its receipt: the cost or units its result states are booked into it once
-  // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway).
-  const takenAt = (result: { cost?: number }): number | null => {
+  // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway), or at the
+  // gateway's limit for it where it names one. A job the
+  // gateway says an amount above 0 for, beside its $0 (amountSaid), is unknown the same way, priced here or not: its cost
+  // comes with its result and counts up to that amount. Where its answer names no request id (lost, cut or unread), no
+  // result can say it later: it counts at that amount, the most it can cost.
+  const amountSaid = (result: { countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): number | undefined => (typeof result.countUpTo === "number" && result.countUpTo > 0 ? result.countUpTo : undefined);
+  const takenAt = (result: { cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; text?: string }): number | null => {
+    const amount = amountSaid(result);
+    if (amount !== undefined) return result.text !== undefined && requestOf(result.text) !== undefined ? null : amount;
     const stated = deps.route === "direct" ? undefined : result.cost;
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
     return unpriced ? stated || null : stated ?? settleUsd;
   };
-  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes; gate?: FalGateRefusal };
+  /** What the job was held at once admitted: its price, or what the cap had left for it. */
+  let heldAtUsd: number | undefined;
+  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; routes: GatewayRoutes; gate?: FalGateRefusal };
   try {
     const stepped = await paidStep(
       trackOverage(ledger.paid),
@@ -964,7 +983,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           // An estimated job on fal's own queue, charged its estimate: its receipt lowers it once, to the cost fal reports or
           // its billed units priced within its limits (ReceiptLimits), never above it (ceilingUsd).
           if (estimatedLength && deps.route === "direct" && charge !== null && charge > 0) return { key: falChargeKey(model, id, step), ceilingUsd: charge, ...receiptRates(estimatedLength, unitUsd) };
-          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(estimatedLength, unitUsd) };
+          // One the gateway limits, to its hold or to an amount: its report counts at most that.
+          const limitUsd = result.countUpTo === FAL_COUNT_AT_HOLD ? heldAtUsd : result.countUpTo;
+          const upTo = limitUsd === undefined ? {} : { countUpToUsd: limitUsd };
+          // An amount takes the place of an estimate's own limits, which would leave a cost above the estimate unread; the
+          // estimate's rate for a unit stays, as its billed units are still priced by it.
+          if (charge === null) return { key: falChargeKey(model, id, step), ...(amountSaid(result) !== undefined ? receiptRates(undefined, unitUsd ?? estimatedLength?.unitUsd) : receiptRates(estimatedLength, unitUsd)), ...upTo };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
           // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
@@ -976,7 +1000,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       },
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
-      async () => {
+      async (heldUsd: number) => {
+        heldAtUsd = heldUsd;
         if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", [{ model, reason: gap ?? "input_not_countable" }]);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
         const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
@@ -1011,7 +1036,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     submitted = stepped.result;
   } catch (error) {
     const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
-    const booked = stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
+    const amount = stated !== undefined && error instanceof AnswerCut ? amountSaid(error) : undefined;
+    const booked = amount !== undefined ? `it counts at ${money(amount)}, the most the gateway's answer said it can cost`
+      : stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
       : estimatedLength ? (deps.route === "direct" ? "its charge is unknown until fal states one" : "it is booked at $0 here, as the model gateway bills the run's key for it")
       : unpriced ? "its charge is unknown" : "it is booked at its price";
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
@@ -1042,8 +1069,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (step !== undefined) {
     const pending: FalAnswer = { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
     // This submit's own job, unpriced here and stated no charge by the gateway (takenAt: unknown): its receipt is the one
-    // a completed result with no price evidence books at $0 (receiptUnpriced). Not an estimated job, whose limits price it.
-    if (unpriced && charge === null && !estimatedLength) UNPRICED_SUBMITS.add(pending);
+    // a completed result with no price evidence books at $0 (receiptUnpriced), as is one the gateway says an amount for.
+    // Not any other estimated job, whose limits price it.
+    if (charge === null && (amountSaid(submitted) !== undefined || (unpriced && !estimatedLength))) UNPRICED_SUBMITS.add(pending);
     return pending;
   }
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
@@ -1067,12 +1095,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
 function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
   if (deps.route === "direct" || (deps.receiptStep !== undefined && deps.receiptUnpriced !== true) || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
-  if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
-  const { usage, status } = result as { usage?: unknown; status?: unknown };
-  if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
-  if (Object.hasOwn(result, "usage") && (usage === null || typeof usage !== "object" || Array.isArray(usage) || "cost" in usage)) return undefined;
-  if (Object.hasOwn(result, "billable_units")) return undefined;
-  return 0;
+  return statesNoPrice(result) ? 0 : undefined;
 }
 
 /** fal's queue states of a job not yet done, as a result read's envelope may name them. */
@@ -1193,7 +1216,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       return cut("stopped while it waited");
     }
   }
-  let answered: { status: number; text: string; over?: true; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; fractionUnits?: string };
+  let answered: { status: number; text: string; over?: true; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; fractionUnits?: string; countUpTo?: typeof FAL_COUNT_AT_HOLD | number };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
@@ -1251,7 +1274,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // them, lower its charge; nothing else does. Read before any fractional-units
   // judgment, which a priced receipt's evidence alone takes.
   const report = (unitUsd?: number, _receipt?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => {
-    if (limits) return estimatedEntryCost({ status: "completed", result, billable_units }, unitUsd, limits, (why) => logEstimateKept(deps.runId, deps.route ?? "gateway", why));
+    if (limits?.limitUsd !== undefined || limits?.unitLimit !== undefined) return estimatedEntryCost({ status: "completed", result, billable_units }, unitUsd, limits, (why) => logEstimateKept(deps.runId, deps.route ?? "gateway", why));
     if (ceilingUsd === undefined) return reportedFalCost(result, billable_units, unitUsd);
     const judged = fractionalFalCost(model, fraction, ceilingUsd, evidence);
     if (judged && "kept" in judged) logFalFractionKept(deps.runId, deps.route ?? "gateway", judged.kept);
@@ -1261,11 +1284,23 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // A collection by its id alone holds no quote: a length its output states is reported too, for a receipt whose
   // LengthBook prices it (an estimated job's); any other receipt prices nothing from a length.
   const lengthSaid = usd === undefined && unitsAfter("seconds", result) !== undefined;
-  // An unknown charge on the model gateway whose result states no price evidence at all is booked at $0 (unstatedOnGateway);
+  // An unknown charge on the model gateway whose result states no price evidence at all is booked at $0 (unstatedOnGateway),
+  // or, where the gateway limits it (countUpToUsd), at that limit: the gateway says the job can still cost that much;
   // its receipt is still the one that takes it, and a collection that matches no unknown receipt books nothing.
-  const booked: typeof report = (unitUsd, receipt, ceilingUsd, evidence, limits) =>
-    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered, result) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
-  if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
+  const booked = (...asked: Parameters<typeof report>): ReportedPrice | undefined => {
+    const [, , ceilingUsd, , limits] = asked;
+    const unstated = ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered, result) : undefined;
+    // An amount the gateway says beside the result lowers the one it said at submit, which the receipt keeps.
+    const now = answered.countUpTo;
+    const upTo = typeof now === "number" ? { ...limits, countUpToUsd: Math.min(now, limits?.countUpToUsd ?? now) } : limits;
+    if (unstated !== undefined) return upTo?.countUpToUsd ?? unstated;
+    const cost = report(...asked);
+    // A finished result whose cost or billed units can't be priced (no rate, a fraction, a figure that can't be read): the
+    // job counts at the amount, the most the gateway charges for it. Any other answer leaves it for a later collection.
+    if (cost === undefined) return ceilingUsd === undefined && answered.status === 200 && finishedResult(result) ? upTo?.countUpToUsd : undefined;
+    return countedReport(cost, upTo);
+  };
+  if (usd === undefined ? billable_units !== null || answered.unitsSaid || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);
     if (usd === undefined || amended !== undefined) usd = amended;
   }

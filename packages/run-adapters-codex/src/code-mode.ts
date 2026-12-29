@@ -177,8 +177,8 @@ function factOf(state: SessionState, rolled: ReturnType<typeof completedNested>,
   const status = told.get(tie.callId);
   // The bridge's record of the cut it handed Codex, if it cut the result: what settle compares the two records on.
   const cut = state.effects.get(boundKey(tie.callId));
-  const bound = cut?.status === "completed" ? (cut.output as { kept?: unknown; whole?: unknown } | null) : undefined;
-  const lengths = bound && typeof bound.kept === "number" && typeof bound.whole === "number" ? { bound: { kept: bound.kept, whole: bound.whole } } : {};
+  const bound = cut?.status === "completed" ? (cut.output as { kept?: unknown; whole?: unknown; end?: unknown } | null) : undefined;
+  const lengths = bound && typeof bound.kept === "number" && typeof bound.whole === "number" ? { bound: { kept: bound.kept, whole: bound.whole, ...(bound.end === true ? { end: true as const } : {}) } } : {};
   return {
     callId: tie.callId,
     tool: e ? e.name.replace(/^tool\./, "") : (rolled.get(tie.callId)?.tool ?? tie.tool ?? "a tool"),
@@ -304,6 +304,7 @@ export function codeMode(deps: CodeModeDeps) {
   const recovered = new Map<string, { tool: string; text: string; sent?: string }[]>();
   /** Each `exec` whose row this drive opened on the host's record (SessionIO.ownCalls): its end waits for that write. */
   const rows = new Map<string, Promise<void>>();
+  const pendingEnds = new Set<Promise<void>>();
   /** The host's record of `exec`'s end, once its row is written: `output`, failed as a recovery recorded it (RECOVERED_END_STREAM)
    *  or else as its status header says (`failed`). A crash leaves an exec open on the record (its start is marked as one its
    *  harness answers), so its end is always one of these. A recovered exec that ended ok shows its calls' outcomes without
@@ -311,13 +312,15 @@ export function codeMode(deps: CodeModeDeps) {
   const endRow = (exec: string, output: string, failed: boolean): void => {
     const own = deps.ownCalls;
     if (!own) return;
-    void (rows.get(exec) ?? Promise.resolve())
+    const write = (rows.get(exec) ?? Promise.resolve())
       .then(() => journal.read<{ exec: string; failed: boolean }>(RECOVERED_END_STREAM))
       .then((kept) => {
         const recovered = kept.findLast((r) => r.data.exec === exec)?.data;
         return recovered ? own.ended(exec, recoveredRowText(output, recovered.failed), recovered.failed) : own.ended(exec, output, failed);
       })
-      .catch((error) => deps.log("codex: an exec's end was not written", { exec, error: String(error) }));
+      .catch((error) => deps.log("codex: an exec's end was not written", { exec, error: String(error) }))
+      .finally(() => pendingEnds.delete(write));
+    pendingEnds.add(write);
   };
   // An `exec` of the log restored that Codex finished before the session stopped: its end, which a crash may have kept off
   // the host's record (a call ended there already says nothing).
@@ -495,6 +498,9 @@ export function codeMode(deps: CodeModeDeps) {
     /** `never` calls the interrupted turn completed answer their re-issue from the log until the turn ends (a sub-agent's
      *  thread, whose turn no recovery note resumes: children.ts). */
     arm,
+    async waitForEnds(): Promise<void> {
+      await Promise.all(pendingEnds);
+    },
     /** A line of the rollout written here, that no tail of it reads (a sub-agent's repair: children.ts). */
     readLine,
     /** A notification of the thread's: an `exec`'s row waits for the words before it (openRow). Codex tells of its messages in

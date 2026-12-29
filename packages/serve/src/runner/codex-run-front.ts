@@ -55,10 +55,12 @@ export interface AttachableSession {
  *  named at its attach, `caller` with its proof, when it named one: taken as theirs only where the proof holds,
  *  attachMessage) and its stop of the turn; and `check`, a person's `!command` held to the checks a turn of theirs is
  *  (attachCheck) before it runs, as the same person: it resolves with the text to run and record (the text the checks
- *  read, cut once), and a rejection is its refusal, in words: it never runs. */
+ *  read, cut once), and a rejection is its refusal, in words: it never runs. `stopTask` stops one background command
+ *  (a Claude Code terminal's list): whoever may stop the turn here may, and nobody else. */
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   interrupt(): Promise<void>;
+  stopTask?(id: string): Promise<void>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
 }
 
@@ -110,6 +112,8 @@ export interface RunFront {
   /** Whether the hold is over for the idle bound alone: the run's clients would hold it still, and nothing of theirs has
    *  run for that long (idle-pause.ts). */
   idle(now?: number): boolean;
+  /** A client's command, or a background command, still runs. */
+  busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
   close(end?: SessionEnd): Promise<void>;
@@ -154,6 +158,8 @@ export interface RunFrontOptions {
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
   readonly backgroundMs?: number;
+  /** Called as a client asks for a stop of the run's turn, before the turn is stopped. */
+  readonly pressed?: () => Promise<void>;
   /** The hold ends that long after a turn, clients attached or not, and reads `idle`. None: no bound. */
   readonly idleMs?: number;
   /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
@@ -259,7 +265,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest();
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
-  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: () => stopTold(() => given.interrupt()), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: async () => (await opts.pressed?.(), stopTold(() => given.interrupt())), ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -455,6 +461,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         }
         const stopping = request && method === "turn/interrupt" ? shells.get(String(((message as RpcMessage).params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
         if (stopping) return void (stopping.abort(), toClient({ id, result: {} }));
+        // One that stops the main thread alone while sub-agents work reaches no door (codex attach.ts AttachLink.interrupt).
+        if (request && method === "turn/interrupt") void opts.pressed?.();
         // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
         const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });
@@ -573,8 +581,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again) => unsure(again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
+      door: { submit: (text, id, _, again) => unsure(again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}) },
       redact: opts.redact,
+      ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
       sendMax,
       over: () => drop(ws, `with over ${sendMax} characters waiting`),
@@ -634,6 +643,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A person's command still running holds the run whatever the time; a background command, past the idle bound too.
     held: (now = Date.now()) => shells.size > 0 || ((working() || now - usedAt < idleMs) && (present(now) || waited(now))),
     used: (now = Date.now()) => void (usedAt = now),
+    busy: () => shells.size > 0 || working(),
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,

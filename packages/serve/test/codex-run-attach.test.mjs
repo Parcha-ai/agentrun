@@ -13,6 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -285,6 +286,20 @@ test("the front holds the run while a client is attached, with no cap; then the 
   assert.equal(waiting.held(), true, "a run with no input waits for its first client");
   assert.equal(waiting.held(Date.now() + 5_001), false, "and no longer than that");
 });
+
+// The run's record hears of a client's stop before the turn does (a runner may be lost in between), by either road: the
+// run's own stop, and Codex's of its main thread alone while sub-agents work, which reaches no door.
+for (const [road, method, order] of [["the run's turn", "stop", ["pressed", "stopped"]], ["Codex's main thread alone", "turn/interrupt", ["pressed", "sent on"]]]) {
+  test(`a client's stop of ${road} is told as it is pressed, before the turn is stopped`, async (t) => {
+    const heard = [];
+    const session = { attach: (_client, door) => ({ receive: (m) => (m.method === "stop" ? void door.interrupt() : heard.push("sent on")), close: () => {} }) };
+    const { front } = await echoFront(t, { session, pressed: async () => { heard.push("pressed"); await new Promise((resolve) => setTimeout(resolve, 20)); }, door: { submit: async () => {}, interrupt: async () => void heard.push("stopped") } });
+    const { ws } = await dialFront(t, front, front.token);
+    ws.send(JSON.stringify({ id: 1, method, params: { threadId: "t", turnId: "u" } }));
+    await until(() => heard.length === 2, "both");
+    assert.deepEqual(heard, order);
+  });
+}
 
 test("the front drops a client it no longer hears from, and keeps one that answers its pings", async (t) => {
   const { front } = await echoFront(t, { graceMs: 200, liveness: { heartbeatMs: 50, silentMs: 300 } });
@@ -1295,6 +1310,46 @@ async function heldBetweenTurns(t, server) {
   return { id, tui };
 }
 
+test("a joined terminal retries a late steer as a new turn under the same message id, once", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t, { childRuns: {} });
+  const { id, tui } = await heldBetweenTurns(t, server);
+  const ended = tui.got.find((m) => m.method === "turn/completed").params;
+  const text = "follow up after the turn";
+  const message = { threadId: ended.threadId, clientUserMessageId: "tui-late", input: [{ type: "text", text }] };
+  const before = tui.got.length;
+  const late = await tui.ask("turn/steer", { ...message, expectedTurnId: ended.turn.id });
+  assert.deepEqual(late.error, { code: -32600, message: "no active turn to steer" });
+  assert.deepEqual(tui.got.slice(before), [late]);
+  assert.equal(server.gw.seen.length, 1);
+  const started = await tui.ask("turn/start", message);
+  assert.ok(started.result?.turn?.id);
+  await until(() => completed(tui) >= 2, "the retried turn ends", 60_000);
+  const { rows } = await follow(server.api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => now.some((row) => row.kind === "user_message" && row.text === text) });
+  assert.equal(rows.filter((row) => row.kind === "user_message" && row.text === text).length, 1);
+  assert.equal(askedWith(server.gw, text), 1);
+  assert.equal(server.gw.seen.length, 2);
+  assert.equal(completed(tui), 2);
+});
+
+test("a joined terminal sees the message limit before the refusal and can send a shorter message once", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t, { childRuns: {} });
+  const { tui } = await heldBetweenTurns(t, server);
+  const send = (text) => tui.ask("turn/start", { threadId: "any", input: [{ type: "text", text }] });
+  const before = tui.got.length;
+  const refused = await send("some words ".repeat(2_000));
+  assert.ok(refused.error, JSON.stringify(refused).slice(0, 300));
+  assert.match(refused.error.message, /^agentrun: a message is at most 20000 characters$/);
+  assert.equal(server.gw.seen.length, 1, "only the initial turn reached the model");
+  assert.deepEqual(tui.got.slice(before).map((m) => m.method ?? m.id), ["warning", refused.id]);
+  assert.equal(tui.got[before].params.message, refused.error.message);
+  assert.ok((await send("shorter message")).result?.turn?.id);
+  await until(() => completed(tui) >= 2, "the shorter turn ends", 60_000);
+  assert.equal(server.gw.seen.length, 2);
+  assert.equal(askedWith(server.gw, "shorter message"), 1);
+  assert.equal(completed(tui), 2);
+  assert.equal(tui.got.slice(before).filter((m) => m.method === "warning").length, 1);
+});
+
 test("a steer (expect_mode steer) to a run held live between turns for its attached TUI is taken as the run's next turn in the same run, and the TUI hears it", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t);
   const { api, gw } = server;
@@ -1627,6 +1682,20 @@ test("a request the run's cap refused is shown to a Codex terminal as a pause wi
   assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: "Paused at the run's cap." } }]);
 });
 
+test("a request refused because the run parked is shown to a Codex terminal as a pause that names no reason, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = "refused before it was sent: the run parked before the request could be sent";
+  const said = "The run paused before this request was sent.";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: said, codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }, { id: "u", error: { message: "something else" } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), [said, "something else"]);
+  // A tool's own error holding the same words stays.
+  const read = { type: "mcpToolCall", error: { message: words }, result: { structuredContent: { error: { message: words } } } };
+  assert.deepEqual(codexCapWords({ method: "item/completed", params: { item: read } }).params.item, read);
+  assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: said } }]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
 // it. IDLE: the bound these rows shorten it to.
 const IDLE = 3_000;
@@ -1817,11 +1886,22 @@ async function pausedAfterEsc(t, server, extra, agentId, before) {
   const { id, tui } = await opened(t, server, extra, agentId);
   const turnId = (await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
   await until(() => server.gw.seen.length >= 1, "the turn's model request", 60_000);
-  await before?.(tui);
+  await before?.(tui, id);
   await tui.ask("turn/interrupt", { threadId: "any", turnId });
   await pausedSoon(server, id);
   return id;
 }
+
+// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
+test("a codex run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000 }, async (t) => {
+  goingOn(t);
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
+  let standing;
+  const id = await pausedAfterEsc(t, server, {}, "goer", async (_, run) => { standing = await wakesStanding(server, "goer", run); });
+  await standing.gone();
+  assert.equal(server.gw.seen.length, 1, "nothing was asked of a model after it");
+});
 
 /** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
  *  sent twice goes out on a later claim. */

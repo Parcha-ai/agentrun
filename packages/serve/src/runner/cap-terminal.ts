@@ -1,19 +1,25 @@
 import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { BUDGET_PAUSED } from "../run-view.js";
 
-/** What an attached terminal is shown for a model request the run's cap refused, or undefined when `text` is no such
- *  refusal. The engine's figures are not always the cap its person set (a host may give the run a share of it), so none is
- *  shown: a refusal for room says the run paused, in the timeline's words; one no raise fixes says only that the cap
- *  stopped it. The journal, the run's read and the model keep the engine's words. */
+/** The words a park refuses the request about to leave with (adapter-loop.ts). */
+export const PARKED_BEFORE_SEND = "the run parked before the request could be sent";
+
+/** What an attached terminal is shown for a model request a park or the run's cap refused, or undefined when `text` is no
+ *  such refusal. A park may be for a cap, a question, an approval or a wait, so its words name no reason. For the cap, the
+ *  engine's figures are not always the cap its person set (a host may give the run a share of it), so none is shown: a
+ *  refusal for room says the run paused, in the timeline's words; one no raise fixes says only that the cap stopped it.
+ *  The journal, the run's read and the model keep the engine's words. */
 export const capSaid = (text: unknown): string | undefined =>
-  typeof text !== "string" || !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
+  typeof text !== "string" ? undefined
+    : text.includes(PARKED_BEFORE_SEND) ? "The run paused before this request was sent."
+    : !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
 
 type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null;
 
-/** `value` as a Codex terminal is sent it: an error (`error.message`) that is a cap's refusal in capSaid's words. Walks
- *  live messages and a resume's turns alike, never their items: a tool's own error is no refusal of the run's cap. The
- *  input is not changed. */
+/** `value` as a Codex terminal is sent it: an error (`error.message`) that is a park's or a cap's refusal in capSaid's
+ *  words. Walks live messages and a resume's turns alike, never their items: a tool's own error is no refusal of the run's.
+ *  The input is not changed. */
 export function codexCapWords<T>(value: T): T {
   if (Array.isArray(value)) return value.map(codexCapWords) as T;
   if (!isObject(value)) return value;

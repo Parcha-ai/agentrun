@@ -127,11 +127,12 @@ const ask = async (t, store, harness, body, stop) => (await open(t, store, harne
  *  share the harness's policy names, never past the one before. */
 const readOf = (harness, before, tokens) => Math.min(before, Math.floor(harness.share * tokens));
 
-// `usd`, `bookedUsd` and the holds as the parent commit writes them for these bytes.
+// `usd`, `bookedUsd` and the holds for these bytes, and the follow-up's input: its bound beside what it bills. Codex's
+// follow-up carries the request before it whole, so its bound is what that one billed and what it adds.
 const FIGURES = {
-  codex: { first: [0.005488, 0.005488], stop: [null, 0.035446], holds: [0.339302, 0.345156] },
-  grok: { first: [0.0065, 0.0065], stop: [null, 0.037314], holds: [1.299198, 1.307024] },
-  muse: { first: [0.004916, 0.004916], stop: [null, 0.03298], holds: [1.296836, 1.30269] },
+  codex: { first: [0.005488, 0.005488], stop: [null, 0.021178], holds: [0.339302, 0.330888], input: { bound: 5_444, billed: 2_925 } },
+  grok: { first: [0.0065, 0.0065], stop: [null, 0.037314], holds: [1.299198, 1.307024], input: { bound: 13_512, billed: 3_660 } },
+  muse: { first: [0.004916, 0.004916], stop: [null, 0.03298], holds: [1.296836, 1.30269], input: { bound: 11_345, billed: 2_638 } },
 };
 
 for (const [name, harness] of Object.entries(HARNESSES)) {
@@ -145,10 +146,33 @@ for (const [name, harness] of Object.entries(HARNESSES)) {
     const written = 2;
     const finished = price(harness.model, { input: two.billed.tokens - cached, cacheRead: cached, output: written });
     t.diagnostic(`${name}: billed ${one.billed.tokens} then ${two.billed.tokens}; stop cost ${two.turn.stoppedCostUsd} against ${finished}; bound ${two.turn.bookedUsd}; sizes ${JSON.stringify(two.requests.map((r) => r.inputSize))}`);
-    const figures = { first: [one.turn.usd, one.turn.bookedUsd], stop: [two.turn.usd, two.turn.bookedUsd], holds: two.requests.map((r) => r.heldUsd) };
+    const figures = { first: [one.turn.usd, one.turn.bookedUsd], stop: [two.turn.usd, two.turn.bookedUsd], holds: two.requests.map((r) => r.heldUsd), input: { bound: two.requests.at(-1).inputTokensMax, billed: two.billed.tokens } };
     t.diagnostic(`FIGURES ${name} ${JSON.stringify(figures)}`);
     assert.deepEqual(figures, FIGURES[name]);
+    assert.ok(figures.input.bound >= figures.input.billed, 'its bound is never under what it bills');
     assert.ok(Math.abs(two.turn.stoppedCostUsd - finished) / finished <= 0.05, `${two.turn.stoppedCostUsd} against ${finished}`);
+  });
+}
+
+for (const [name, harness] of Object.entries(HARNESSES)) {
+  test(`${name}: a stopped follow-up after an answer read nearly whole from the cache ${name === "grok" ? "counts what that answer reported" : "costs what it does after any other answer"}`, async (t) => {
+    const small = harness.wire === messages
+      ? { ...harness.first, messages: [...harness.first.messages, { role: "user", content: [{ type: "text", text: "Go on." }] }] }
+      : { ...harness.first, input: [...harness.first.input, asItem("Go on.")] };
+    /** The stop of `small` in a new process, after a first answer that reported `cached` tokens from the cache. */
+    const after = async (cached) => {
+      const store = memorySessionStore();
+      const one = await (await open(t, store, harness))(harness.first, undefined, harness.headers, cached);
+      assert.equal(one.turn.usage.cacheRead, cached);
+      return { first: one.billed.tokens, two: await ask(t, store, harness, small, {}) };
+    };
+    const { first, two: plain } = await after(0);
+    const { two: hit } = await after(first - 8);
+    if (name !== "grok") return assert.equal(hit.turn.stoppedCostUsd, plain.turn.stoppedCostUsd);
+    const own = price(harness.model, { input: hit.billed.tokens - (first - 8), cacheRead: first - 8, output: 2 });
+    t.diagnostic(`${hit.turn.stoppedCostUsd} after a hit, ${plain.turn.stoppedCostUsd} after none, ${own} by its own bill`);
+    assert.ok(hit.turn.stoppedCostUsd < plain.turn.stoppedCostUsd && Math.abs(hit.turn.stoppedCostUsd - own) / own <= 0.05, `${hit.turn.stoppedCostUsd} against ${own}`);
+    assert.deepEqual([hit.turn.usd, hit.turn.bookedUsd], [plain.turn.usd, plain.turn.bookedUsd], "no cap figure moves");
   });
 }
 
@@ -287,6 +311,8 @@ test("Codex, Grok and Muse give a cached share across processes, each its own; n
   // Each is right only while a run's harness keeps one folder name for its messages (cli-run-spec.ts).
   assert.equal(grokPolicy({ ...options, server: "agentrun" }).cachedAcrossTurns, 0.79);
   assert.equal(musePolicy(options).cachedAcrossTurns, 0.68);
+  // Grok's alone goes by what the last answer reported.
+  assert.deepEqual([codexPolicy(options), grokPolicy({ ...options, server: "agentrun" }), musePolicy(options)].map((policy) => policy.cachedAsReported), [undefined, true, undefined]);
   for (const policy of [codexPolicy({ ...options, plan: true }), openCodePolicy(options), goosePolicy(options)]) {
     assert.equal(policy.cachedAcrossTurns, undefined, policy.id);
   }

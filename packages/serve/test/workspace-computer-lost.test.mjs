@@ -117,10 +117,11 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // The image pins the store holds before the claim (image-builds.ts), by key.
   for (const [key, pin] of Object.entries(pins)) await store.settings.put(key, pin);
-  // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
+  // `gate`: a promise each create waits on before it answers (a create held open), or, given the create's signal, what it
+  // answers. `sent`: each call with its params.
   // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
   // build of a spec, which answers img-<n>.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, releaseGate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -141,7 +142,8 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     hasImage: async (image) => ({ ok: true, value: !record.gone.has(image) }),
     async create(spec, context) {
       record.requests.push(context.requestId);
-      await record.gate;
+      const refused = await (typeof record.gate === "function" ? record.gate(context.signal) : record.gate);
+      if (refused) return { ok: false, error: refused };
       if (record.gone.has(spec.image)) return { ok: false, error: { code: "invalid", message: `Snapshot ${spec.image} not found` } };
       if (record.refuse > 0) {
         record.refuse -= 1;
@@ -154,11 +156,11 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async connect(ref) {
       const client = {
-        async call(method, params) {
+        async call(method, params, options) {
           record.calls.push(method);
           record.sent.push([method, params]);
           if (!held.has(ref.id)) return record.lostAnswer(ref.id);
-          const failed = await record.fail(ref.id, method);
+          const failed = await record.fail(ref.id, method, options?.signal);
           if (failed) return { ok: false, error: failed };
           if (record.lose(ref.id, method)) {
             held.delete(ref.id);
@@ -179,6 +181,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async release(ref, how) {
       record.released.push([ref.id, how]);
+      await record.releaseGate;
       if (record.releaseFails) return { ok: false, error: { code: "vendor", message: "the delete failed" } };
       held.delete(ref.id);
       return { ok: true, value: undefined };
@@ -779,6 +782,265 @@ test("a Mode 2 filing made while the run's first start is underway waits for it 
   assert.equal(record.created.length, 1, "the one start");
   hands.ending();
   await answer.release();
+});
+
+/** Rejects with `promise`'s error within `ms`, or fails the test if `promise` does not settle in time. */
+async function rejectsWithin(promise, ms, message) {
+  let timer;
+  const outcome = await Promise.race([
+    promise.then(() => ({ settled: "resolved" }), (error) => ({ settled: "rejected", error })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ settled: "timed_out" }), ms); }),
+  ]).finally(() => clearTimeout(timer));
+  assert.equal(outcome.settled, "rejected", `${message} (${outcome.settled})`);
+  return outcome.error;
+}
+
+/** Minimal ExecOptions for a command on a Workspace. */
+const EXEC = { env: {}, timeoutMs: 10_000 };
+
+test("a stopped command does not wait for a sandbox still being made: it rejects with its signal's reason at once, sends no process.start when the create finishes, and the next command uses that same sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("turn stopped");
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo stopped-cmd"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    const t0 = Date.now();
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.ok(Date.now() - t0 < 1_000, "rejected within a second");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const second = await inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo second-cmd"], EXEC));
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    assert.equal(second.code, 0);
+    assert.equal(Buffer.from(second.stdout).toString("utf8"), "out");
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("stopped-cmd")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("second-cmd")), true, "the second command ran in that sandbox");
+  } finally {
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("two commands wait for the same sandbox start and one is stopped: the stopped one rejects at once and the other runs in that sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("first command stopped");
+  let second;
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-one"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    second = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-two"], EXEC));
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const ran = await second;
+    assert.equal(ran.code, 0);
+    assert.equal(Buffer.from(ran.stdout).toString("utf8"), "out");
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-one")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-two")), true, "the other command ran in that sandbox");
+  } finally {
+    second?.catch(() => {});
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a command called with a signal already aborted rejects with its reason and starts no sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  const stop = new AbortController();
+  const reason = new Error("already aborted");
+  stop.abort(reason);
+  try {
+    const error = await rejectsWithin(inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal })), 1_000, "aborted beforehand");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.deepEqual(record.requests, [], "no create asked for");
+    assert.equal(await answer.computer.lazy.made(), false);
+  } finally {
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a sandbox create that fails after its command was stopped ends the run in the start's words once, with no unhandled rejection", async () => {
+  const { record, answer, inTool, paused, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  record.refuse = 3;
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("stopped before create failed");
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    open();
+    await until(() => paused.length > 0);
+    await answer.computer.lazy.starting();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(paused.length, 1, "the run was stopped once");
+    assert.match(paused[0].refuse, /Modal couldn't be reached/, paused[0].refuse);
+    assert.equal(paused[0].forGood, true, "stopped for good");
+    assert.deepEqual(unhandled, [], "no unhandled rejection");
+  } finally {
+    open?.();
+    process.off("unhandledRejection", onUnhandled);
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a run that ends while its sandbox is being made lets that sandbox go once the create answers", async () => {
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], EXEC)).then(() => undefined, (error) => error);
+    await until(() => record.requests.length === 1);
+    hands.ending();
+    const released = answer.release();
+    open();
+    await released;
+    await first;
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was released");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its time ended");
+  } finally {
+    open?.();
+  }
+});
+
+test("releasing a claim while a lazy sandbox start's clean-up is underway waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Hang the sandbox's set-up on its scratch mkdir until its call signal aborts, as a real daemon call cut by claimCutClient does.
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: claimStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    claimStop.abort(new Error("runner closing"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on close");
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval has not ended before the gate opens");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
+  }
+});
+
+test("a person's stop leaves a hung lazy start at once, and a claim release right after still waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const reason = new Error("person stopped the turn");
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    // Person stops first: the command leaves immediately while the claim is still open.
+    personStop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    assert.equal(error, reason, "rejected with the person's stop reason");
+    // Runner closes right after: claim aborts and release must wait until clean-up ends the interval.
+    claimStop.abort(new Error("runner closing"));
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
+  }
+});
+
+for (const step of ["create", "set-up"]) test(`a claim released while a stopped command's sandbox start hangs in its ${step} cuts that start, and stops no run`, async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const { record, answer, inTool, paused, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Never answered: only its signal ends it.
+  const hung = (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: "aborted", message: "aborted" }), { once: true }));
+  let begun = false;
+  if (step === "create") record.gate = (signal) => ((begun = true), hung(signal));
+  else record.fail = (_id, method, signal) => (method === "files.mkdir" ? ((begun = true), hung(signal)) : undefined);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => begun);
+    personStop.abort(new Error("person stopped the turn"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    hands.ending();
+    const late = new Promise((resolve) => setTimeout(() => resolve("late"), 5_000).unref());
+    assert.equal(await Promise.race([answer.release().then(() => "released"), late]), "released", "the claim's own signal was never cut");
+    assert.deepEqual(record.released, step === "create" ? [] : [["c1", "delete"]], "a sandbox that was made is let go");
+    assert.deepEqual(await intervalsOf(store), step === "create" ? [] : [["c1", true]], "its interval ended");
+    assert.deepEqual([paused, record.notes], [[], []], "no run is stopped and nothing is said of it");
+  } finally {
+    claimStop.abort(new Error("the test ended"));
+  }
 });
 
 /** A lazy synced claim's first start, its first sandbox answering `error` to a push's write, as `options` set the claim. */

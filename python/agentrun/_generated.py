@@ -228,6 +228,9 @@ __all__ = [
     "CreateTriggerResponseLastFiringError",
     "CreateTriggerResponseSource1",
     "CreateTriggerResponseSource10",
+    "CreateTriggerResponseSource11",
+    "CreateTriggerResponseSource11Connection",
+    "CreateTriggerResponseSource12",
     "CreateTriggerResponseSource2",
     "CreateTriggerResponseSource3",
     "CreateTriggerResponseSource4",
@@ -306,6 +309,7 @@ __all__ = [
     "DefinitionInputToolSettingsPhone",
     "DefinitionInputToolSettingsRead",
     "DefinitionInputToolSettingsSubagent",
+    "DefinitionInputToolSettingsTeam",
     "DefinitionInputToolSettingsWake",
     "DefinitionInputToolSettingsWebFetch",
     "DefinitionInputToolSettingsWebSave",
@@ -345,6 +349,7 @@ __all__ = [
     "DefinitionToolSettingsPhone",
     "DefinitionToolSettingsRead",
     "DefinitionToolSettingsSubagent",
+    "DefinitionToolSettingsTeam",
     "DefinitionToolSettingsWake",
     "DefinitionToolSettingsWebFetch",
     "DefinitionToolSettingsWebSave",
@@ -604,6 +609,9 @@ __all__ = [
     "GetRunBrowserResponseObject1",
     "GetRunBrowserResponseObject2",
     "GetRunBrowserResponseObject3",
+    "GetRunChangesResponse",
+    "GetRunChangesResponseFilesItem",
+    "GetRunChangesResponseFilesItemStepsItem",
     "GetRunComputerResponse",
     "GetRunComputerResponseObject1",
     "GetRunComputerResponseObject2",
@@ -741,6 +749,9 @@ __all__ = [
     "GetTriggerResponseLastFiringError",
     "GetTriggerResponseSource1",
     "GetTriggerResponseSource10",
+    "GetTriggerResponseSource11",
+    "GetTriggerResponseSource11Connection",
+    "GetTriggerResponseSource12",
     "GetTriggerResponseSource2",
     "GetTriggerResponseSource3",
     "GetTriggerResponseSource4",
@@ -1031,6 +1042,9 @@ __all__ = [
     "ListRolloutsResponse",
     "ListRolloutsResponseRunsItem",
     "ListRunFilesResponse",
+    "ListRunRecordingsResponse",
+    "ListRunRecordingsResponseComputer",
+    "ListRunRecordingsResponseRecordingsItem",
     "ListRunRolloutsResponse",
     "ListRunRolloutsResponseRolloutsItem",
     "ListRunningComputersResponse",
@@ -1096,6 +1110,9 @@ __all__ = [
     "ListTriggersResponseTriggersItemLastFiringError",
     "ListTriggersResponseTriggersItemSource1",
     "ListTriggersResponseTriggersItemSource10",
+    "ListTriggersResponseTriggersItemSource11",
+    "ListTriggersResponseTriggersItemSource11Connection",
+    "ListTriggersResponseTriggersItemSource12",
     "ListTriggersResponseTriggersItemSource2",
     "ListTriggersResponseTriggersItemSource3",
     "ListTriggersResponseTriggersItemSource4",
@@ -1138,6 +1155,7 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
+    "MessageCreateGoal",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1212,6 +1230,7 @@ __all__ = [
     "PutToolSettingsBodyPhone",
     "PutToolSettingsBodyRead",
     "PutToolSettingsBodySubagent",
+    "PutToolSettingsBodyTeam",
     "PutToolSettingsBodyWake",
     "PutToolSettingsBodyWebFetch",
     "PutToolSettingsBodyWebSave",
@@ -1227,6 +1246,7 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
+    "QuestionAnswerCreateGoal",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
@@ -1326,9 +1346,11 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -1397,6 +1419,7 @@ __all__ = [
     "RunListWorkingItemSpendToolsLinesItem",
     "RunModelPayer",
     "RunModelPayerMoved",
+    "RunModelPayerMovesItem",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -1425,6 +1448,7 @@ __all__ = [
     "RunResultArtifactProblem",
     "RunResultCut",
     "RunReview",
+    "RunRevisionMovesItem",
     "RunSdk",
     "RunSdk2",
     "RunSdk2Usage",
@@ -1691,6 +1715,7 @@ __all__ = [
     "TimelineRowQuestionsItem",
     "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
+    "TimelineRowToolResultCut",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -1760,6 +1785,9 @@ __all__ = [
     "UpdateTriggerResponseLastFiringError",
     "UpdateTriggerResponseSource1",
     "UpdateTriggerResponseSource10",
+    "UpdateTriggerResponseSource11",
+    "UpdateTriggerResponseSource11Connection",
+    "UpdateTriggerResponseSource12",
     "UpdateTriggerResponseSource2",
     "UpdateTriggerResponseSource3",
     "UpdateTriggerResponseSource4",
@@ -2119,6 +2147,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     email_file: DefinitionToolSettingsEmailFile
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
+    team: DefinitionToolSettingsTeam
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2203,6 +2232,11 @@ class DefinitionToolSettingsCalendarEvents(TypedDict, total=False):
 
 class DefinitionToolSettingsWake(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionToolSettingsTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    agents: list[str]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2429,6 +2463,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     reason: str
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -2809,6 +2844,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     email_file: DefinitionInputToolSettingsEmailFile
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
+    team: DefinitionInputToolSettingsTeam
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2893,6 +2929,11 @@ class DefinitionInputToolSettingsCalendarEvents(TypedDict, total=False):
 
 class DefinitionInputToolSettingsWake(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionInputToolSettingsTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    agents: list[str]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -3247,6 +3288,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     reason: str
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -4313,8 +4355,10 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
+    goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -4790,6 +4834,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     reason: str
     message: str
     plan_limit: RunSummaryPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -7917,7 +7962,7 @@ class GetTriggerConversationResponse(TypedDict):
 
 class _GetTriggerFiringResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -8339,6 +8384,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
+    revision_moves: list[RunRevisionMovesItem]
     model_payer: RunModelPayer
     plan_limit: RunPlanLimit
     github: Literal["operator"]
@@ -8348,6 +8394,7 @@ class Run(_RunRequired, total=False):
     raises: Literal["never"]
     idle_paused: Literal[True]
     wake: RunWake
+    goes_on: Literal[True]
     wake_missed: RunWakeMissed
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -8575,15 +8622,26 @@ class RunWebRanking(TypedDict):
     message: str
 
 
+RunRevisionMovesItem = TypedDict("RunRevisionMovesItem", {"from": "str", "to": "str", "after_turn": "str", "message_id": "str", "at": "str"})
+
+
 class _RunModelPayerRequired(TypedDict):
     now: Literal["host_login", "model_key"]
 
 
 class RunModelPayer(_RunModelPayerRequired, total=False):
     moved: RunModelPayerMoved
+    moves: list[RunModelPayerMovesItem]
 
 
 class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
+
+
+class RunModelPayerMovesItem(TypedDict):
+    to: Literal["model_key", "host_login"]
     after_turn: str
     message_id: str
     at: str
@@ -8827,6 +8885,7 @@ class RunPending6(_RunPending6Required, total=False):
     reason: str
     message: str
     plan_limit: RunPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -9294,7 +9353,7 @@ class ReceiveHookComposioResponseObject11(TypedDict):
 
 class _ReceiveHookComposioResponseObject11FiringsItem1Required(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -9331,7 +9390,7 @@ class ReceiveHookComposioResponseObject2(TypedDict):
 
 class _ReceiveHookComposioResponseObject2FiringsItem1Required(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -10714,6 +10773,32 @@ class CancelResult(TypedDict):
     status: RunStatus
 
 
+class GetRunChangesResponse(TypedDict):
+    run_id: Id
+    files: list[GetRunChangesResponseFilesItem]
+    partial: bool
+    more: int
+    final: bool
+
+
+class GetRunChangesResponseFilesItem(TypedDict):
+    path: str
+    added: int | None
+    removed: int | None
+    steps: list[GetRunChangesResponseFilesItemStepsItem]
+
+
+class _GetRunChangesResponseFilesItemStepsItemRequired(TypedDict):
+    tool_use_id: str
+    added: int | None
+    removed: int | None
+    whole: bool
+
+
+class GetRunChangesResponseFilesItemStepsItem(_GetRunChangesResponseFilesItemStepsItemRequired, total=False):
+    patch: str
+
+
 class _CallRunComputerBodyRequired(TypedDict):
     method: Literal["apps.install", "apps.launch", "apps.list", "apps.terminate", "deadline.extend", "exec.run", "files.list", "files.mkdir", "files.move", "files.read", "files.remove", "files.stat", "files.write", "hello", "input.actions", "mount.sync", "ping", "process.list", "process.read", "process.resize", "process.signal", "process.start", "process.wait", "process.write", "screen.read", "screen.shot", "screen.watch", "tar.pull.begin", "tar.pull.end", "tar.pull.read", "tar.push.begin", "tar.push.end", "tar.push.write", "ui.act", "ui.observe"]
 
@@ -10777,6 +10862,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     model_access: RunCreateInlineModelAccess
+    goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -10842,9 +10928,14 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
+
+
+class RunCreateInlineGoal(TypedDict, total=False):
+    host_key: bool
+    by_host: bool
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11348,6 +11439,7 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
+    goal: MessageCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11355,10 +11447,17 @@ class MessageCreate(_MessageCreateRequired, total=False):
     learn: bool
     model_key: str
     model_access: MessageCreateModelAccess1 | MessageCreateModelAccess2
+    revision: str
+    effort: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
+
+
+class MessageCreateGoal(TypedDict, total=False):
+    host_key: bool
+    by_host: bool
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11367,7 +11466,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11390,12 +11489,15 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
+    goal: QuestionAnswerCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
     learn: bool
     model_key: str
     model_access: QuestionAnswerCreateModelAccess1 | QuestionAnswerCreateModelAccess2
+    revision: str
+    effort: str
     mcp_auth: dict[str, QuestionAnswerCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: QuestionAnswerCreateTriggerFiring
     onepassword_token: str
@@ -11412,13 +11514,18 @@ class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, 
     note: str
 
 
+class QuestionAnswerCreateGoal(TypedDict, total=False):
+    host_key: bool
+    by_host: bool
+
+
 class QuestionAnswerCreateModelAccess1(TypedDict):
     kind: Literal["model_key"]
 
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11445,6 +11552,7 @@ class _MessageResultRequired(TypedDict):
 
 
 class MessageResult(_MessageResultRequired, total=False):
+    agent_version: int
     max_cost_usd: float
 
 
@@ -11501,6 +11609,24 @@ class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     usd: float
 
 
+class ListRunRecordingsResponse(TypedDict):
+    run_id: str
+    computer: ListRunRecordingsResponseComputer | None
+    recordings: list[ListRunRecordingsResponseRecordingsItem]
+
+
+class ListRunRecordingsResponseComputer(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
+
+
+class ListRunRecordingsResponseRecordingsItem(TypedDict):
+    path: str
+    computer: str
+    seconds: float
+    bytes: int
+    finished: bool
+
+
 class ResumeRunResponse(TypedDict):
     run_id: str
     paused: bool
@@ -11543,6 +11669,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     model_access: RunCreateModelAccess
+    goal: RunCreateGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -11603,9 +11730,14 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
+
+
+class RunCreateGoal(TypedDict, total=False):
+    host_key: bool
+    by_host: bool
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -11767,6 +11899,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
 
@@ -11847,7 +11980,7 @@ class TimelineRowSandbox(_TimelineRowSandboxRequired, total=False):
 
 class _TimelineRowTriggerRequired(TypedDict):
     id: str
-    source: Literal["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"]
+    source: Literal["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device", "connection", "run"]
     owner: bool
 
 
@@ -11913,6 +12046,11 @@ class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
     reason: str
     outputs: int
     runner_metered_usd: float | None
+
+
+class TimelineRowToolResultCut(TypedDict):
+    kept: int
+    whole: int
 
 
 class TimelineRowLearning(TypedDict):
@@ -12358,6 +12496,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    run_goes_on: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
@@ -12370,6 +12509,7 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
+    model_login_providers: list[Literal["claude", "chatgpt"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool
@@ -12413,7 +12553,7 @@ FeaturesHome = TypedDict("FeaturesHome", {"export": "bool", "import": "bool", "c
 
 
 _FeaturesRunsRequired = TypedDict("_FeaturesRunsRequired", {"stop": "bool", "cancel": "bool", "kill": "bool"})
-_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
+_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "recordings": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
 
 
 class FeaturesRuns(_FeaturesRunsRequired, _FeaturesRunsOptional):
@@ -12428,6 +12568,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    revision: bool
     files: bool
     durable_after_message: bool
     durable_answer: bool
@@ -13424,6 +13565,9 @@ class GetTemplateResponseTemplateModelChoicesItem(TypedDict):
 class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: GetTemplateResponseTemplateToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _GetTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
@@ -13611,6 +13755,9 @@ class ImportTemplateResponseTemplateModelChoicesItem(TypedDict):
 class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: ImportTemplateResponseTemplateToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _ImportTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
@@ -13778,6 +13925,9 @@ class ListTemplatesResponseTemplatesItemModelChoicesItem(TypedDict):
 class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: ListTemplatesResponseTemplatesItemToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _ListTemplatesResponseTemplatesItemToolPolicyFalRequired(TypedDict):
@@ -13971,6 +14121,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     email_file: PutToolSettingsBodyEmailFile
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
+    team: PutToolSettingsBodyTeam
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14046,6 +14197,10 @@ class PutToolSettingsBodyCalendarEvents(TypedDict, total=False):
 
 
 class PutToolSettingsBodyWake(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -14376,7 +14531,7 @@ class _CreateTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: CreateTriggerResponseSource1 | CreateTriggerResponseSource2 | CreateTriggerResponseSource3 | CreateTriggerResponseSource4 | CreateTriggerResponseSource5 | CreateTriggerResponseSource6 | CreateTriggerResponseSource7 | CreateTriggerResponseSource8 | CreateTriggerResponseSource9 | CreateTriggerResponseSource10
+    source: CreateTriggerResponseSource1 | CreateTriggerResponseSource2 | CreateTriggerResponseSource3 | CreateTriggerResponseSource4 | CreateTriggerResponseSource5 | CreateTriggerResponseSource6 | CreateTriggerResponseSource7 | CreateTriggerResponseSource8 | CreateTriggerResponseSource9 | CreateTriggerResponseSource10 | CreateTriggerResponseSource11 | CreateTriggerResponseSource12
     target: CreateTriggerResponseTarget1 | CreateTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -14595,6 +14750,25 @@ class CreateTriggerResponseSource10(TypedDict):
     above: float
 
 
+class CreateTriggerResponseSource11(TypedDict):
+    kind: Literal["connection"]
+    connection: CreateTriggerResponseSource11Connection
+
+
+class _CreateTriggerResponseSource11ConnectionRequired(TypedDict):
+    name: str
+    event: str
+
+
+class CreateTriggerResponseSource11Connection(_CreateTriggerResponseSource11ConnectionRequired, total=False):
+    thread: str
+
+
+class CreateTriggerResponseSource12(TypedDict):
+    kind: Literal["run"]
+    run: str
+
+
 class _CreateTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -14687,7 +14861,7 @@ class CreateTriggerResponseDisabled7(TypedDict):
 
 class _CreateTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14728,7 +14902,7 @@ class DeleteTriggerResponseComposio(TypedDict):
 
 class _FireTriggerResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14757,7 +14931,7 @@ class ListTriggerFiringsResponse(TypedDict):
 
 class _ListTriggerFiringsResponseFiringsItemRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14784,7 +14958,7 @@ class _GetTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: GetTriggerResponseSource1 | GetTriggerResponseSource2 | GetTriggerResponseSource3 | GetTriggerResponseSource4 | GetTriggerResponseSource5 | GetTriggerResponseSource6 | GetTriggerResponseSource7 | GetTriggerResponseSource8 | GetTriggerResponseSource9 | GetTriggerResponseSource10
+    source: GetTriggerResponseSource1 | GetTriggerResponseSource2 | GetTriggerResponseSource3 | GetTriggerResponseSource4 | GetTriggerResponseSource5 | GetTriggerResponseSource6 | GetTriggerResponseSource7 | GetTriggerResponseSource8 | GetTriggerResponseSource9 | GetTriggerResponseSource10 | GetTriggerResponseSource11 | GetTriggerResponseSource12
     target: GetTriggerResponseTarget1 | GetTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -15001,6 +15175,25 @@ class GetTriggerResponseSource10(TypedDict):
     above: float
 
 
+class GetTriggerResponseSource11(TypedDict):
+    kind: Literal["connection"]
+    connection: GetTriggerResponseSource11Connection
+
+
+class _GetTriggerResponseSource11ConnectionRequired(TypedDict):
+    name: str
+    event: str
+
+
+class GetTriggerResponseSource11Connection(_GetTriggerResponseSource11ConnectionRequired, total=False):
+    thread: str
+
+
+class GetTriggerResponseSource12(TypedDict):
+    kind: Literal["run"]
+    run: str
+
+
 class _GetTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -15093,7 +15286,7 @@ class GetTriggerResponseDisabled7(TypedDict):
 
 class _GetTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -15130,7 +15323,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: ListTriggersResponseTriggersItemSource1 | ListTriggersResponseTriggersItemSource2 | ListTriggersResponseTriggersItemSource3 | ListTriggersResponseTriggersItemSource4 | ListTriggersResponseTriggersItemSource5 | ListTriggersResponseTriggersItemSource6 | ListTriggersResponseTriggersItemSource7 | ListTriggersResponseTriggersItemSource8 | ListTriggersResponseTriggersItemSource9 | ListTriggersResponseTriggersItemSource10
+    source: ListTriggersResponseTriggersItemSource1 | ListTriggersResponseTriggersItemSource2 | ListTriggersResponseTriggersItemSource3 | ListTriggersResponseTriggersItemSource4 | ListTriggersResponseTriggersItemSource5 | ListTriggersResponseTriggersItemSource6 | ListTriggersResponseTriggersItemSource7 | ListTriggersResponseTriggersItemSource8 | ListTriggersResponseTriggersItemSource9 | ListTriggersResponseTriggersItemSource10 | ListTriggersResponseTriggersItemSource11 | ListTriggersResponseTriggersItemSource12
     target: ListTriggersResponseTriggersItemTarget1 | ListTriggersResponseTriggersItemTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -15347,6 +15540,25 @@ class ListTriggersResponseTriggersItemSource10(TypedDict):
     above: float
 
 
+class ListTriggersResponseTriggersItemSource11(TypedDict):
+    kind: Literal["connection"]
+    connection: ListTriggersResponseTriggersItemSource11Connection
+
+
+class _ListTriggersResponseTriggersItemSource11ConnectionRequired(TypedDict):
+    name: str
+    event: str
+
+
+class ListTriggersResponseTriggersItemSource11Connection(_ListTriggersResponseTriggersItemSource11ConnectionRequired, total=False):
+    thread: str
+
+
+class ListTriggersResponseTriggersItemSource12(TypedDict):
+    kind: Literal["run"]
+    run: str
+
+
 class _ListTriggersResponseTriggersItemTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -15439,7 +15651,7 @@ class ListTriggersResponseTriggersItemDisabled7(TypedDict):
 
 class _ListTriggersResponseTriggersItemLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -15478,7 +15690,7 @@ class ReleaseTriggerFiringBody(_ReleaseTriggerFiringBodyRequired, total=False):
 
 class _ReleaseTriggerFiringResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -15770,7 +15982,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: UpdateTriggerResponseSource1 | UpdateTriggerResponseSource2 | UpdateTriggerResponseSource3 | UpdateTriggerResponseSource4 | UpdateTriggerResponseSource5 | UpdateTriggerResponseSource6 | UpdateTriggerResponseSource7 | UpdateTriggerResponseSource8 | UpdateTriggerResponseSource9 | UpdateTriggerResponseSource10
+    source: UpdateTriggerResponseSource1 | UpdateTriggerResponseSource2 | UpdateTriggerResponseSource3 | UpdateTriggerResponseSource4 | UpdateTriggerResponseSource5 | UpdateTriggerResponseSource6 | UpdateTriggerResponseSource7 | UpdateTriggerResponseSource8 | UpdateTriggerResponseSource9 | UpdateTriggerResponseSource10 | UpdateTriggerResponseSource11 | UpdateTriggerResponseSource12
     target: UpdateTriggerResponseTarget1 | UpdateTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -15988,6 +16200,25 @@ class UpdateTriggerResponseSource10(TypedDict):
     above: float
 
 
+class UpdateTriggerResponseSource11(TypedDict):
+    kind: Literal["connection"]
+    connection: UpdateTriggerResponseSource11Connection
+
+
+class _UpdateTriggerResponseSource11ConnectionRequired(TypedDict):
+    name: str
+    event: str
+
+
+class UpdateTriggerResponseSource11Connection(_UpdateTriggerResponseSource11ConnectionRequired, total=False):
+    thread: str
+
+
+class UpdateTriggerResponseSource12(TypedDict):
+    kind: Literal["run"]
+    run: str
+
+
 class _UpdateTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -16080,7 +16311,7 @@ class UpdateTriggerResponseDisabled7(TypedDict):
 
 class _UpdateTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -16570,6 +16801,7 @@ OPERATIONS: dict[str, Operation] = {
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRunChanges": Operation(method="GET", path="/runs/{run_id}/changes", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -16591,11 +16823,12 @@ OPERATIONS: dict[str, Operation] = {
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "listRunRecordings": Operation(method="GET", path="/runs/{run_id}/recordings", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "by_host"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getTimeline": Operation(method="GET", path="/runs/{run_id}/timeline", path_params=("run_id",), multi_segment=(), query=("after", "wait_ms", "limit", "calls"), headers=("Last-Event-ID",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunTrace": Operation(method="GET", path="/runs/{run_id}/trace", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17400,6 +17633,10 @@ class RunsResource(Group):
         """End the run (POST /runs/{run_id}/cancel)."""
         return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
+    def changes(self, run_id: str, *, timeout: float | None = None) -> GetRunChangesResponse:
+        """What a run changed in files, step by step (GET /runs/{run_id}/changes)."""
+        return self._call("getRunChanges", (run_id,), None, None, timeout=timeout)
+
     def computer_call(self, run_id: str, body: CallRunComputerBody, *, timeout: float | None = None) -> CallRunComputerResponse:
         """Send a run's computer one protocol call (POST /runs/{run_id}/computer/call)."""
         return self._call("callRunComputer", (run_id,), body, None, timeout=timeout)
@@ -17476,6 +17713,10 @@ class RunsResource(Group):
         """One file's raw bytes (GET /runs/{run_id}/files/{path})."""
         return self._call("readRunFile", (run_id, path), None, {"download": download, "Range": range, "cut": cut}, timeout=timeout, stream=stream)
 
+    def recordings(self, run_id: str, *, timeout: float | None = None) -> ListRunRecordingsResponse:
+        """A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings)."""
+        return self._call("listRunRecordings", (run_id,), None, None, timeout=timeout)
+
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
@@ -17492,9 +17733,9 @@ class RunsResource(Group):
         """Start a held run's agent (POST /runs/{run_id}/start)."""
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
-    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopRunResponse:
+    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, by_host: bool | None = None, timeout: float | None = None) -> StopRunResponse:
         """End the current turn (POST /runs/{run_id}/stop)."""
-        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
+        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "by_host": by_host}, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
         """Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over)."""

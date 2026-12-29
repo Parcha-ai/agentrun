@@ -12,7 +12,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gzip } from "node:zlib";
-import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
+import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens, refusedError } from "../attach.js";
+import { UnaskedTries } from "../client.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
@@ -41,6 +42,7 @@ import {
 	archilRelease,
 	archilSync,
 	claimEpoch,
+	endPrograms,
 	MOUNT_LABEL,
 	mountDrift,
 	type ProviderNote,
@@ -67,6 +69,7 @@ import {
 	type ComputerResources,
 	type ComputerSpec,
 	type CreateContext,
+	type ListContext,
 	type CreatedComputer,
 	type CreateMark,
 	checkGpu,
@@ -336,7 +339,7 @@ export interface HostedDial {
 	/** The server's machine tokens: one minted at each create, revoked at its delete. */
 	tokens: MachineTokens;
 	/** The server's AttachHub, which the server's attach route gives each minted machine's socket. */
-	hub: Pick<AttachHub, "online" | "connection" | "revoke">;
+	hub: Pick<AttachHub, "online" | "connection" | "revoke" | "refused">;
 }
 
 const VERSION: string = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
@@ -359,6 +362,11 @@ const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
 const SPEC_USER = /^(\d+)(?::(\d+))?$/;
 const MAX_ID = 4_294_967_294;
+/** The most a delete of a parked computer waits for it to run again and let its folder go: under the 60 s its callers
+ *  give the whole delete. */
+const LET_GO_PARKED_MS = 30_000;
+/** The provider whose own disks an Archil mount is of: the one that may pause a computer with such a mount. */
+const ARCHIL_VENDOR = "archil";
 const DEFAULTS: HostedTimeouts = {
 	requestMs: 30_000,
 	createMs: 120_000,
@@ -525,6 +533,8 @@ interface Made extends DaemonRead {
 	bake?: string;
 	/** The machine as the vendor's create answered it, where it did (MachineHost.create): read with no get. */
 	machine?: Machine;
+	/** When the vendor's create request was sent, where the machine holds nothing of the caller's until it runs (#launch). */
+	bareSince?: number;
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
@@ -967,11 +977,13 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				if (context.attachAhead === true) this.#asksAhead.add(name);
+				if (context.startWithinMs !== undefined) this.#startsWithin.set(name, context.startWithinMs);
 				try {
 					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
 					this.#asksAhead.delete(name);
+					this.#startsWithin.delete(name);
 				}
 			},
 		});
@@ -982,6 +994,8 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
+	/** How long each create in flight waits for its machine to start, where asked (CreateContext.startWithinMs), by its computer's name. */
+	readonly #startsWithin = new Map<string, number>();
 	/** Each such read begun (#start), by machine id, until its create takes it (CreatedComputer.attached). */
 	readonly #ahead = new Map<string, Promise<Result<AttachedComputer>>>();
 
@@ -1446,6 +1460,7 @@ export class HostedProvider implements ComputerProvider {
 		const { createMs } = this.#timeouts;
 		// The vendor's create request, sent to answered.
 		const sent = performance.now();
+		const sentAt = Date.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
 		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
@@ -1474,7 +1489,10 @@ export class HostedProvider implements ComputerProvider {
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
 		const { machine } = created.value;
-		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon: read.daemon, sha256, gz: read.gz, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
+		// What this request put in the machine: a boot env holds its token, a named volume the caller's files, and an Archil
+		// computer's or an agent's own machine may be held elsewhere by its name. With none of them it is bare until it runs.
+		const bare = request.boot === undefined && request.volumes === undefined && !archil && !kept;
+		return ok({ ref: { id: created.value.id, name }, made: { ...(bare ? { bareSince: sentAt } : {}), deadline, maxDeadline, labels, daemon: read.daemon, sha256, gz: read.gz, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
 	}
 
 	/**
@@ -1719,9 +1737,12 @@ export class HostedProvider implements ComputerProvider {
 		});
 	}
 
-	/** Deletes a machine create gives up on, then waits, under the caller's signal, until get answers none for it. */
-	async #abandon(ref: ComputerRef, error: { code: ComputerError["code"]; message: string; vendor?: string }, signal?: AbortSignal, mounted = false): Promise<Result<never>> {
+	/** Deletes a machine create gives up on, then waits, under the caller's signal, until get answers none for it. One given
+	 *  up as unstarted is left to the caller to delete. */
+	async #abandon(ref: ComputerRef, error: ComputerError, signal?: AbortSignal, mounted = false): Promise<Result<never>> {
 		this.#end(ref.name);
+		// Given up before anything was put in it: its delete is the caller's (ComputerError.unstarted), never waited for here.
+		if (error.unstarted !== undefined) return { ok: false, error };
 		// A computer create made whole (its Archil folder mounted) lets go of the folder first, as release does.
 		const read = mounted ? await this.#get(ref.id) : undefined;
 		const { gone } = await this.#remove(ref, read?.ok ? read.value : undefined, signal);
@@ -1786,9 +1807,10 @@ export class HostedProvider implements ComputerProvider {
 		return readMachine(this.host, id, this.#timeouts.requestMs, signal);
 	}
 
-	/** The machine running, read while it starts (within createMs); gone or failed is refused in words. */
-	async #running(ref: ComputerRef, signal?: AbortSignal): Promise<Result<Machine>> {
-		const until = Date.now() + this.#timeouts.createMs;
+	/** The machine running, read while it starts (within createMs, or until `giveUp`, where one still starting is given up as
+	 *  unstarted); gone or failed is refused in words. */
+	async #running(ref: ComputerRef, signal?: AbortSignal, giveUp?: { readonly at: number; readonly withinMs: number }): Promise<Result<Machine>> {
+		const until = giveUp?.at ?? Date.now() + this.#timeouts.createMs;
 		for (;;) {
 			// Its labels are read after this, as written (#prepare).
 			const read = await readMachine(this.host, ref.id, this.#timeouts.requestMs, signal);
@@ -1798,7 +1820,10 @@ export class HostedProvider implements ComputerProvider {
 			if (machine?.why !== undefined && (machine.state === "gone" || machine.state === "stopped")) return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
 			if (machine === undefined || machine.state === "gone") return this.#fail("gone", `${ref.name} was gone before it ran`);
 			if (machine.state !== "starting") return ok(machine);
-			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+			if (Date.now() + this.#startPollMs() >= until) {
+				if (giveUp === undefined) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+				return { ok: false, error: { code: "timeout", message: `${ref.name} did not start within ${seconds(giveUp.withinMs)} of its create`, unstarted: ref } };
+			}
 			await pause(this.#startPollMs(), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while the machine started");
 		}
@@ -1819,14 +1844,16 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, gz, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, gz, sha256, commands, user, baked, machine, bareSince }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { execMs } = this.#timeouts;
 		let at = performance.now();
 		// The machine as the vendor's create answered it, where it reads as declared (running, its labels): no get. Else read
 		// while it starts.
 		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
 		const asAnswered = answered !== undefined && this.#machineDrift(answered, labels).length === 0;
-		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
+		const withinMs = this.#startsWithin.get(ref.name);
+		const giveUp = withinMs !== undefined && bareSince !== undefined && this.host.facts.startsInSeconds === true && spec.gpu === undefined ? { at: bareSince + withinMs, withinMs } : undefined;
+		const running = asAnswered ? ok(answered) : await this.#running(ref, signal, giveUp);
 		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
@@ -2246,7 +2273,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveStarting: true, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: () => this.#boxesOf(mount, signal),
@@ -2310,6 +2337,7 @@ export class HostedProvider implements ComputerProvider {
 			// A dial machine's connection is over the socket it dialed, which the hub holds under its name: a drop fails the
 			// calls in flight gone, and the first call after a redial is refused gone (attach.ts, AttachHub.connection).
 			const connection = this.#dial?.hub.connection(ref.name);
+			if (connection === undefined && this.#dial?.hub.refused(ref.name)) return { ok: false, error: refusedError(ref.name) };
 			if (connection === undefined) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: `${ref.name} is not attached to this server now: its computerd dials back on its own, so try again shortly` } };
 			// The hub holds the hello of the machine's dial; a desktop's display answered after it, so each open asks again,
 			// as a bridge's open does.
@@ -2343,6 +2371,7 @@ export class HostedProvider implements ComputerProvider {
 		let carried = ready;
 		let said: string[] = [];
 		let tries = 0;
+		const brought = new UnaskedTries();
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2352,7 +2381,7 @@ export class HostedProvider implements ComputerProvider {
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
 			tries += 1;
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
+			const opened = brought.add(await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard));
 			if (carried !== undefined) {
 				if (opened.ok) {
 					// ready passed (the bridge runs only after it), and said so before the first frame; stderr is read on its
@@ -2367,7 +2396,7 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+			if (opened.ok || !opened.notListening || brought.over || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
 				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
 				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
 				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
@@ -3016,11 +3045,11 @@ export class HostedProvider implements ComputerProvider {
 	 * read finds gone or under another name is let go, and its listing's check stopped. Its network is the one its label
 	 * records, as create made it (none without one); attach and network() read it from inside.
 	 */
-	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
-		return this.#list(labels, signal);
+	async list(labels: Record<string, string>, { signal, starting }: ListContext = {}): Promise<Result<ComputerInfo[]>> {
+		return this.#list(labels, signal, undefined, starting);
 	}
 
-	async #list(labels: Record<string, string>, signal?: AbortSignal, recovery?: BulkRecoveryFilter): Promise<Result<ComputerInfo[]>> {
+	async #list(labels: Record<string, string>, signal?: AbortSignal, recovery?: BulkRecoveryFilter, starting?: true): Promise<Result<ComputerInfo[]>> {
 		const problem = filterProblem(labels);
 		if (problem) return this.#fail("invalid", problem);
 		const { listMs, requestMs } = this.#timeouts;
@@ -3053,7 +3082,7 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const infos: ComputerInfo[] = [];
 		for (const machine of machines) {
-			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped")) continue;
+			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped" && !(starting && machine.state === "starting"))) continue;
 			const labels = { ...machine.labels };
 			const owned = entries !== undefined && labels[OWNER_LABEL] !== undefined;
 			const entry = owned ? entries?.get(machine.id) : undefined;
@@ -3238,9 +3267,10 @@ export class HostedProvider implements ComputerProvider {
 	 * has is ok. The vendor answers a delete before the machine is gone, so release then waits (#settle) until get
 	 * answers none (twice running), within goneMs and the caller's signal, the one step the signal ends. A running
 	 * Archil computer lets go of the run's folder first (archilRelease: the final sync through computerd, then checkin as
-	 * root); the delete runs whatever that answers. A folder not let go cleanly loses nothing (every call that changed it
-	 * synced, and the next claim revokes the hold), so it is said through onNote, and the release succeeds once the
-	 * machine is gone. Where the host parks by pause, stop parks a run's computer and detach keeps an agent's own.
+	 * root), and a parked one runs again for it (#letGoParked); the delete runs whatever that answers. A folder not let go
+	 * cleanly loses nothing (every call that changed it synced, and the next claim revokes the hold), so it is said through
+	 * onNote, and the release succeeds once the machine is gone. Where the host parks by pause, stop parks a run's
+	 * computer and detach keeps an agent's own.
 	 */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
@@ -3317,6 +3347,9 @@ export class HostedProvider implements ComputerProvider {
 		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
+		// Only Archil pauses a computer with a folder of an Archil disk mounted.
+		const folder = recordedFolder(machine.labels);
+		if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
 		if (paused.ok) return ok(undefined);
 		// A pause can outlast the request, and goes on at the vendor: what the machine reads says whether it took.
@@ -3368,8 +3401,8 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * The one delete: machine's folder let go first (where it is a running Archil computer, as read; none for undefined),
-	 * then the host's delete, then the wait until get answers none for it. The callers word what failed.
+	 * The one delete: machine's folder let go first (where it is a running or parked Archil computer, as read; none for
+	 * undefined), then the host's delete, then the wait until get answers none for it. The callers word what failed.
 	 */
 	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<{ letGo: Result<void>; gone: Result<void> }> {
 		const letGo = await this.#letGoOf(ref, machine, signal);
@@ -3379,12 +3412,47 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #letGo where machine, as read, is a running Archil computer: a stopped one holds no folder, and a synced folder's
-	 * final delta is its runner's, before it releases.
+	 * #letGo where machine, as read, is a running Archil computer, or a parked one, run again first (#letGoParked): its
+	 * mount still holds the folder. One stopped otherwise holds none, and a synced folder's final delta is its runner's,
+	 * before it releases.
 	 */
 	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
-		return folder !== undefined && folder.mount?.kind !== "sync" && machine?.state === "running" ? this.#letGo(ref, signal) : Promise.resolve(ok(undefined));
+		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
+		if (machine.state === "running") return this.#letGo(ref, signal);
+		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
+	}
+
+	/**
+	 * A parked Archil computer's folder let go: a pause keeps the mount and its hold, and a delete alone would leave the
+	 * hold behind. It runs again only for this, and nothing of a run is sent to it. The run's programs are
+	 * ended first (endPrograms); where they can't be, nothing is let go and the delete ends them. No connection is opened:
+	 * every step runs as root. LET_GO_PARKED_MS bounds all of it together, whatever any step is waiting for, so the delete
+	 * after it never waits longer.
+	 */
+	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+		const bound = new AbortController();
+		const until = signal ? AbortSignal.any([signal, bound.signal]) : bound.signal;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<Result<void>>((done) => {
+			timer = setTimeout(() => {
+				done(this.#fail("timeout", `its folder was not let go within ${seconds(LET_GO_PARKED_MS)} of being run again for it`));
+				bound.abort();
+			}, LET_GO_PARKED_MS);
+		});
+		const letGo = async (): Promise<Result<void>> => {
+			const resumed = await this.#resumed(machine, until);
+			if (!resumed.ok) return resumed;
+			const bounds = { timeoutMs: this.#timeouts.mountMs, signal: until };
+			const root = rootOf(this.host, ref.id, ref.name);
+			const ended = await endPrograms(root, bounds);
+			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...bounds }) : ended;
+		};
+		try {
+			return await Promise.race([letGo(), late]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */
@@ -3569,6 +3637,7 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 				close() {
 					void release().catch(() => undefined);
 				},
+				brought: () => connection.client.brought?.(),
 			};
 			return { ...connection, client, close: release };
 		},
@@ -3625,6 +3694,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 			close() {
 				void close();
 			},
+			brought: () => client.brought?.(),
 		},
 		close,
 	};

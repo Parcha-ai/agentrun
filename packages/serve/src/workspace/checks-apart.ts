@@ -13,6 +13,8 @@
 //   (held-cut-worker.ts), but where its user can't read node, as in the image, it can't raise its score (oom-score.ts).
 // - The process is handed the values and the file over its channel alone, never as an argument, in its environment (it has
 //   none) or in a file.
+// - Time: a check has its own limit from when its process starts. Its wait, for its turn and for room, has another
+//   (APART_WAIT_MS): many big files saved together each get the time one of them needs.
 // - Fail closed: a check ended, late, failed, or whose process went without a whole answer is refused. Refusing says
 //   nothing of the file: the run goes on, told its file was not written.
 import { type ChildProcess, fork } from "node:child_process";
@@ -20,11 +22,14 @@ import { freemem, totalmem } from "node:os";
 import { fileURLToPath } from "node:url";
 import { type ContainerMemory, containerMemory, MEMORY_END_PCT, MEMORY_REFUSE_PCT, memoryPct } from "../runner/memory-pressure.js";
 import { serveFile } from "../serve-file.js";
+import { syncTally } from "./sync-tally.js";
 
 /** The longest file, in bytes (or characters), the runner's own worker checks. A longer one is checked apart. */
 export const APART_BYTES = 1024 * 1024;
 /** How often the container's memory is read while a check runs, or waits for room, ms: a few small files. */
 export const APART_READ_MS = 100;
+/** The most a check waits for its turn and for room, ms. */
+export const APART_WAIT_MS = 15 * 60_000;
 /** How long the runner's end for memory waits for an ended check's process to be gone, ms, before it may end a run. */
 export const APART_GONE_MS = 5_000;
 
@@ -37,21 +42,27 @@ export const machineMemory = (): ContainerMemory | undefined => (process.platfor
 export const sharedMemory = (container: ContainerMemory | undefined, machine: ContainerMemory | undefined): ContainerMemory | undefined =>
   container !== undefined && (machine === undefined || container.limitBytes < machine.limitBytes) ? container : machine;
 
-/** The memory a check shares and the check's file, as read here (a test sets others). */
-export const apartWith: { memory: () => ContainerMemory | undefined; file: () => URL } = {
+/** The memory a check shares, the check's file and its longest wait, as read here (a test sets others). */
+export const apartWith: { memory: () => ContainerMemory | undefined; file: () => URL; waitMs: number } = {
   memory: () => sharedMemory(containerMemory(), machineMemory()),
   file: () => serveFile("dist/workspace/held-cut-worker.js"),
+  waitMs: APART_WAIT_MS,
 };
 
 type Waiting = {
   readonly owner: object;
   readonly job: object;
-  /** When it has waited half its time, ms since the epoch: it no longer waits for MEMORY_REFUSE_PCT. */
+  /** How long it may run, ms. */
+  readonly ms: number;
+  /** When it has waited half of that, ms since the epoch: it no longer waits for MEMORY_REFUSE_PCT. */
   readonly half: number;
   readonly resolve: (reply: unknown) => void;
   readonly reject: (why: string, own?: boolean) => void;
   /** As it was asked no other check was at work or waiting, and there was room. */
   atOnce?: true;
+  /** When its process was started (performance.now()); none while it waits. */
+  begunAt?: number;
+  /** Of its wait, then of its run. */
   timer?: NodeJS.Timeout;
 };
 type Running = { readonly check: Waiting; readonly child: ChildProcess; watch?: NodeJS.Timeout; endedAt?: number; settled?: true };
@@ -74,14 +85,14 @@ function heldPct(): number {
 }
 
 /** `run`'s check settled once, and its process ended: the next starts when that process is gone. */
-function settle(run: Running, reply: { value: unknown } | { why: string; spent?: true }): void {
+function settle(run: Running, reply: { value: unknown } | { why: string; own?: boolean }): void {
   if (run.settled) return;
   run.settled = true;
   clearInterval(run.watch);
   clearTimeout(run.check.timer);
   run.endedAt = Date.now();
   run.child.kill("SIGKILL");
-  if ("why" in reply) run.check.reject(reply.why, reply.spent === true && run.check.atOnce === true);
+  if ("why" in reply) run.check.reject(reply.why, reply.own);
   else run.check.resolve(reply.value);
 }
 
@@ -108,7 +119,10 @@ function pump(): void {
     next.reject(`its process could not be started (${error instanceof Error ? error.name : "error"})`);
     return pump();
   }
+  next.begunAt = performance.now();
   const run: Running = (running = { check: next, child });
+  clearTimeout(next.timer);
+  next.timer = setTimeout(() => settle(run, { why: `it did not finish within ${next.ms} ms`, own: true }), next.ms);
   const gone = (why: string): void => {
     settle(run, { why });
     if (running !== run) return;
@@ -120,27 +134,31 @@ function pump(): void {
   child.on("error", () => (child.pid === undefined ? gone("its process could not be started") : settle(run, { why: "its process failed" })));
   child.send(next.job as never, (error) => void (error && settle(run, { why: "its process could not take it" })));
   const mark = pct < MEMORY_REFUSE_PCT ? MEMORY_REFUSE_PCT : MEMORY_END_PCT;
-  run.watch = setInterval(() => void (heldPct() < mark || settle(run, { why: "the runner's memory ran short", spent: true })), APART_READ_MS);
+  run.watch = setInterval(() => void (heldPct() < mark || settle(run, { why: "the runner's memory ran short", own: next.atOnce === true })), APART_READ_MS);
 }
 
-/** `job` answered by a process of its own in `owner`'s turn, or rejected with why it was not, within `ms`, its wait for
- *  its turn and for room included. The answer is as the process sent it: its caller reads whether it is whole. `own`: the
- *  check started as it was asked and used up its time, or the memory there was, itself. */
-export function checkApart(owner: object, job: object, ms: number, unserved: (why: string, own: boolean) => Error): Promise<unknown> {
+/** `job`, of `bytes`, answered by a process of its own in `owner`'s turn, or rejected with why it was not: its turn did not
+ *  come within `apartWith.waitMs`, or it did not finish within `ms` of its start. The answer is as the process sent it: its
+ *  caller reads whether it is whole. `own`: the check used up its own time, or started as it was asked and used up the
+ *  memory there was. */
+export function checkApart(owner: object, job: object, bytes: number, ms: number, unserved: (why: string, own: boolean) => Error): Promise<unknown> {
+  const askedAt = performance.now();
+  let check: Waiting;
   return new Promise((resolve, reject) => {
-    const check: Waiting = { owner, job, half: Date.now() + ms / 2, resolve, reject: (why, own = false) => reject(unserved(why, own)) };
+    check = { owner, job, ms, half: Date.now() + ms / 2, resolve, reject: (why, own = false) => reject(unserved(why, own)) };
+    const { waitMs } = apartWith;
     check.timer = setTimeout(() => {
-      const why = `it did not finish within ${ms} ms`;
-      const at = waiting.indexOf(check);
-      if (at >= 0) {
-        waiting.splice(at, 1);
-        check.reject(why);
-      } else if (running?.check === check) settle(running, { why, spent: true });
-    }, ms);
+      waiting.splice(waiting.indexOf(check), 1);
+      check.reject(`its turn did not come within ${waitMs} ms`);
+    }, waitMs);
     // An ended check whose process is still going is no wait: only another check at work or waiting is, or no room.
     if (waiting.length === 0 && (running === undefined || running.settled) && heldPct() < MEMORY_REFUSE_PCT) check.atOnce = true;
     waiting.push(check);
     pump();
+  }).finally(() => {
+    const now = performance.now();
+    const { begunAt } = check;
+    syncTally.getStore()?.checked(bytes, (begunAt ?? now) - askedAt, begunAt === undefined ? undefined : now - begunAt);
   });
 }
 
@@ -148,7 +166,7 @@ export function checkApart(owner: object, job: object, ms: number, unserved: (wh
  *  still there (at most APART_GONE_MS), since the memory it held may not be free yet. False when there is none. */
 export function endCheckApart(): boolean {
   if (!running) return false;
-  settle(running, { why: "the runner's memory ran short", spent: true });
+  settle(running, { why: "the runner's memory ran short", own: running.check.atOnce === true });
   return Date.now() - running.endedAt! < APART_GONE_MS;
 }
 

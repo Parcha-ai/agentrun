@@ -148,8 +148,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  written. A value the run held that the message replaces is kept sealed as `retired`, only to be cut, until the turn's
    *  end erases the seal; where what the run holds does not open here, or past RETIRED_MAX values replaced, the seal says
    *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). `moved`:
-   *  where its model requests go once this message moved the run to a model key (model-access-move.ts), over its launch's. */
-  async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined> {
+   *  where its model requests go once this message moved the run to a model key, or back to its host's login
+   *  (model-access-move.ts), over its launch's. `on`: the version of its agent the message names (run-revision-move.ts),
+   *  whose tool keys count. The run's turn on it holds what this message hands and nothing it held before: credentials the
+   *  message leaves out are gone in its write, all but a model key. */
+  async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined> {
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
@@ -159,8 +162,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const why = modelKeyMisfit(getEnv(), target);
       if (why) throw misfit(why);
     }
-    const row = handed.keys || options.runKeys ? await store.runs.get(run.id) : undefined;
-    const revision = row ? await store.agents.revision(row.revisionId) : undefined;
+    const row = !on && (handed.keys || options.runKeys) ? await store.runs.get(run.id) : undefined;
+    const revision = on ?? (row ? await store.agents.revision(row.revisionId) : undefined);
     if (handed.keys) {
       const undeclared = undeclaredKeys(Object.keys(handed.keys), revision ? await declaredKeys(revision as unknown as Revision) : []);
       if (undeclared.length) throw invalid(undeclared);
@@ -174,17 +177,18 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // spent-key end erased the last one.
     const waits = launch?.onModelKeySpent === "wait";
     const ownKeyOnly = handed.model === undefined && (launch?.learning?.settings !== undefined || waits);
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length) return undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin && !on) return undefined;
     const origin = runModelOrigin(getEnv());
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
       const held = opened ?? {};
-      const mcp = handed.mcp ?? held.mcp;
-      const model = handed.model !== undefined && origin ? { key: handed.model, origin } : held.model;
-      const keys = handed.keys ?? held.keys;
+      const mcp = handed.mcp ?? (on ? undefined : held.mcp);
+      // A run moved back to its host's login holds no model key: one it still held is only cut from here on (`retired`).
+      const model = handed.model !== undefined && origin ? { key: handed.model, origin } : moved?.hostLogin ? undefined : held.model;
+      const keys = handed.keys ?? (on ? undefined : held.keys);
       // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on, an
       // empty one with none.
-      const onepassword = handed.onepassword ?? held.onepassword;
+      const onepassword = handed.onepassword ?? (on ? undefined : held.onepassword);
       if (!model && ownKeyOnly) throw waits ? new ApiError("model_key_required", NEEDS_KEY, { fields: [{ field: "model_key", reason: "missing", message: NEEDS_KEY }] }) : new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
       if (!model && needsKey) throw modelKeyRequired(true, getEnv());
       const unpaid = owed.length && revision ? keysOwed(revision, getEnv(), Object.keys(keys ?? {})) : [];

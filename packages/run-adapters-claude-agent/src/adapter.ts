@@ -529,6 +529,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const budget = share < 1 ? windowBudget(contextWindow, spec.system, share) : eachResultBudget(contextWindow);
       // A sub-agent summarises and gives up as the main conversation does, on the same window (env.ts contextWindow).
       const childTurns = options.subagents && share < 1 ? new ChildTurns(share) : undefined;
+      let resumeNote = options.subagents?.resumeNote;
+      const takeResumeNote = () => {
+        const note = resumeNote;
+        resumeNote = undefined;
+        return note;
+      };
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
@@ -604,7 +610,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(spec.deferCatalog === undefined ? {} : { deferCatalog: spec.deferCatalog }),
         ...budget,
         ...(childTurns ? { childTurns } : {}),
-        ...(options.subagents ? { subagents: { ...options.subagents, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
+        ...(options.subagents ? { subagents: { ...options.subagents, takeResumeNote, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
         builtins: false,
         // Off by name too, besides tools: []: the pinned CLI's tools that neither the harness's allowlist nor its off list
         // decide (test/tool-off.test.mjs pins the CLI's whole tool set against these lists), but WebSearch when it is on.
@@ -777,7 +783,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       let opening: Promise<void> | undefined;
       /** The stopped turn's calls with no answer, its sub-agents' too, answered as stopped in the CLI's transcript. */
       const answerStopped = async (transcript: JournalSessionStore) => {
-        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) {
+          const lines = await answerStoppedCalls(drive, transcript, child);
+          if (child === undefined && lines.length > 0) hub?.callsStopped(lines);
+        }
       };
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");

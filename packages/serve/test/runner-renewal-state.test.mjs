@@ -135,7 +135,7 @@ for (const outcome of ["refusal", "deadline", "success"]) {
     const release = store.release;
     store.release = async (...args) => {
       note("release");
-      await release(...args);
+      return release(...args);
     };
     const { createLoop, loops } = fauxLoops({ turns: 0 });
     const runner = run({ createLoop });
@@ -172,7 +172,7 @@ test("a runner ending a failed loop renews during census and stops before releas
     note("release");
     releasing.resolve();
     await proceed.promise;
-    await release(...args);
+    return release(...args);
   };
   const runner = run({
     createLoop: () => ({

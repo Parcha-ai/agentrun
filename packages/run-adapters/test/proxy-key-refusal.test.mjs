@@ -1,6 +1,7 @@
 // The model gateway's refusal of the request's own key (a spent budget, a blocked team or key): a host that gives
-// ModelProxyHooks.keySpent is told the gateway's words and its client is answered them as final; every other error answer,
-// and every answer to a host that gives no keySpent, passes as before. No network.
+// ModelProxyHooks.keySpent is told the gateway's words and its client is answered them as final. So is the client of a host
+// that gives none, where a spent budget comes at 429, which it would read as a rate limit. Every other error answer passes
+// as before. No network.
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
@@ -19,6 +20,8 @@ const policy = {
 };
 // Each row's second booking, as it was before a refusal's take-back read the answer's end.
 const ROW_USD = [70, 73, 24, 55, 11];
+// A blocked key is final at once, whatever else is open; a spent one waits for the others first (proxy-ask-again.test.mjs).
+const BLOCKED = 'Key is blocked. Update via `/key/unblock` if you are admin.';
 const body = (message, type) => JSON.stringify({ error: { message, ...(type ? { type } : {}) } });
 
 test("only the gateway's own refusal of the key is read: a spent budget or a block, never an upstream provider's answer, a rate limit or a revoked key", () => {
@@ -66,7 +69,7 @@ async function answered(t, status, text, waits) {
   return { ...got, told, booked };
 }
 
-test('a host that waits is told the words, the credential cut, and its client is answered them as final, booked at nothing; any other answer and any other host are as before', async (t) => {
+test('a host that waits is told the words, the credential cut, and its client is answered them as final, booked at nothing; any other answer is as before', async (t) => {
   const spent = body(`Budget has been exceeded! Key=${CREDENTIAL}`, 'budget_exceeded');
   const waits = await answered(t, 429, spent, true);
   assert.deepEqual(waits.told, ['Budget has been exceeded! Key=[redacted]']);
@@ -74,18 +77,31 @@ test('a host that waits is told the words, the credential cut, and its client is
   assert.match(waits.text, /model_key_spent/);
   assert.ok(!waits.text.includes(CREDENTIAL));
   assert.deepEqual(waits.booked.map((usage) => usage.usd), [0]);
-  const plain = await answered(t, 429, spent, false);
-  assert.deepEqual([plain.status, plain.told, plain.text], [429, [], spent.replace(CREDENTIAL, '[redacted]')]);
   const upstream = body('Insufficient credits');
   const other = await answered(t, 402, upstream, true);
   assert.deepEqual([other.status, other.told, other.text], [402, [], upstream]);
+});
+
+test('a host that does not wait: a spent budget at 429 is answered as final too, in the same words; at another status, and a rate limit, as before', async (t) => {
+  const spent = body(`Budget has been exceeded! Key=${CREDENTIAL}`, 'budget_exceeded');
+  const plain = await answered(t, 429, spent, false);
+  assert.equal(plain.status, 400, 'a status the client never asks again on');
+  assert.deepEqual(JSON.parse(plain.text).error, { message: 'Budget has been exceeded! Key=[redacted]', type: 'agentrun_proxy', code: 'model_key_spent' });
+  assert.deepEqual([plain.told, plain.booked.map((usage) => usage.usd)], [[], [0]]);
+  const team = 'Budget has been exceeded! Team=ws:t-1 Current cost: 3.02, Max budget: 3.0';
+  assert.equal(JSON.parse((await answered(t, 429, body(team, 'budget_exceeded'), false)).text).error.message, team, "a team's budget, its sentence whole");
+  const elsewhere = await answered(t, 422, spent, false);
+  assert.deepEqual([elsewhere.status, elsewhere.text], [422, spent.replace(CREDENTIAL, '[redacted]')]);
+  const limit = body('Rate limit reached for requests', 'rate_limit_error');
+  const limited = await answered(t, 429, limit, false);
+  assert.deepEqual([limited.status, limited.text], [429, limit]);
 });
 
 test("an answer to the turn takes back a refusal before it, so a harness that goes on past one does not leave the run waiting; a side call's refusal says nothing", async (t) => {
   const told = [];
   const booked = [];
   const hooks = { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage), keySpent: (said) => void told.push(said) };
-  const spent = () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
+  const spent = () => new Response(body(BLOCKED, 'auth_error'), { status: 401, headers: { 'content-type': 'application/json' } });
   const good = () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   let release;
   const held = new Promise((resolve) => (release = resolve));
@@ -100,10 +116,10 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   const running = send('m');
   while (asked < 1) await new Promise((resolve) => setImmediate(resolve));
   await send('m');
-  assert.deepEqual(told, ['Budget has been exceeded!']);
+  assert.deepEqual(told, [BLOCKED]);
   release();
   await running;
-  assert.deepEqual(told, ['Budget has been exceeded!', undefined]);
+  assert.deepEqual(told, [BLOCKED, undefined]);
   assert.deepEqual(booked.map((usage) => usage.usd), [0, 1]);
   const before = ended.length;
   const side = await send('a-small-model');
@@ -115,16 +131,16 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
 test("an answer takes a refusal back once it has completed without an error: one that fails after its headers leaves the run waiting", async (t) => {
   const event = (data) => `data: ${JSON.stringify(data)}\n\n`;
   const endings = [
-    ['an error event', (controller) => { controller.enqueue(new TextEncoder().encode(event({ error: { message: 'the provider failed' } }))); controller.close(); }, ['Budget has been exceeded!']],
-    ['a lost connection', (controller) => controller.error(new Error('the connection was lost')), ['Budget has been exceeded!']],
-    ['its end', (controller) => { controller.enqueue(new TextEncoder().encode(event({ ok: true }))); controller.close(); }, ['Budget has been exceeded!', undefined]],
+    ['an error event', (controller) => { controller.enqueue(new TextEncoder().encode(event({ error: { message: 'the provider failed' } }))); controller.close(); }, [BLOCKED]],
+    ['a lost connection', (controller) => controller.error(new Error('the connection was lost')), [BLOCKED]],
+    ['its end', (controller) => { controller.enqueue(new TextEncoder().encode(event({ ok: true }))); controller.close(); }, [BLOCKED, undefined]],
   ];
   for (const [name, finish, expected] of endings) {
     const told = [];
     const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, keySpent: (said) => void told.push(said) };
     let stream;
     const first = async () => new Response(new ReadableStream({ start: (controller) => { stream = controller; controller.enqueue(new TextEncoder().encode(event({ started: true }))); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    const refused = async () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
+    const refused = async () => new Response(body(BLOCKED, 'auth_error'), { status: 401, headers: { 'content-type': 'application/json' } });
     // The refusal is read first, then the other request gets its headers, and only then does its stream end.
     let release;
     const held = new Promise((resolve) => (release = resolve));
@@ -138,7 +154,7 @@ test("an answer takes a refusal back once it has completed without an error: one
     await (await send()).text();
     release();
     const answer = await running;
-    assert.deepEqual(told, ['Budget has been exceeded!'], `${name}: an answer that only began takes nothing back`);
+    assert.deepEqual(told, [BLOCKED], `${name}: an answer that only began takes nothing back`);
     finish(stream);
     await answer.text().catch(() => {});
     assert.deepEqual(told, expected, name);

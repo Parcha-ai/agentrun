@@ -12,8 +12,8 @@
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, TURN_UNANSWERED, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
@@ -28,7 +28,9 @@ import type { SubagentsOption } from "./config.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
+import type { CodexEgress } from "./host/egress.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
@@ -76,8 +78,20 @@ export interface CodexProvider {
   credential: () => Promise<string> | string;
   /** A person's ChatGPT plan (`credential` its access token), whose rules the proxy keeps (codexPolicy's `plan`). */
   plan?: boolean;
-  /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
-  refused?: (credential: string) => void | Promise<void>;
+  /** Told the credential a request was sent with when the provider answered 401 to it, and may answer another to send it
+   *  again on (ModelProxyOptions.credentialRefused). */
+  refused?: ModelProxyOptions["credentialRefused"];
+  /** The words a turn ends in when the provider refused its request for the plan or the model, not for the credential
+   *  (ModelProxyOptions.planRefused). With it, a turn's end also says where the plan stands (the kernel's PlanLimit). */
+  planRefused?: ModelProxyOptions["planRefused"];
+  /** Who pays for the session's requests now, as the host names it, where that may change between the session's turns: a
+   *  request then leaves out the reasoning made under another payer, which the provider would not open (payer.ts). Absent:
+   *  one payer for the session's life, and nothing is left out. */
+  payer?: string;
+  /** Hold Codex's network, and that of all it starts, to the session's own model proxy: it runs in this jail
+   *  (agentrun-jail), or the turn ends in words that begin `model_login_egress`. Linux 6.7 or newer. Absent: this
+   *  process's own network. */
+  egress?: CodexEgress;
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
@@ -211,10 +225,10 @@ function skillsSeed(skills: readonly HostSkill[]): MachineSeed {
  * The settle reads only this, so it and the next Codex agree on what Codex has. The copied harness keeps its own copy
  * of the rule: its own patch budget has no room for a call here.
  */
-export async function resumedRollout(journal: NativeJournal, withdrawable?: readonly string[]): Promise<string[]> {
+export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSpec, "withdrawable" | "conversation"> = {}): Promise<string[]> {
   const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !withdrawnSince(thread.withdrawable, withdrawable) ? restored : [];
+  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
@@ -251,8 +265,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
-  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(binary).path;
+  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex. Where Codex's network is held,
+  // the check doesn't start it: it starts in its jail alone.
+  const checked = options.standIn ? undefined : verifyCodex(binary, undefined, { start: !options.provider?.egress }).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
@@ -349,6 +364,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
        *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
       let stopped = false;
+      /** Where the plan's limit stands: the refusal the running turn met, which its end says. */
+      let planLimit: PlanLimit | undefined;
+      const payer: SessionPayer | undefined = options.provider.payer === undefined ? undefined : { payer: options.provider.payer, others: new Set() };
+      const told = options.provider.planRefused;
+      const planRefused: ModelProxyOptions["planRefused"] = told && ((refusal) => {
+        if (refusal.why === "plan_limit") planLimit = refusal.limit;
+        return told(refusal);
+      });
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
@@ -392,6 +415,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         model: modelFor(spec),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
+        ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),
         credential: async () => options.provider.credential(),
         gatewayUrl: options.provider.origin,
@@ -401,6 +425,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
         ...budget,
         ...(turn ? { turn } : {}),
+        ...(payer ? { payer } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
@@ -415,6 +440,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // The host's workspace, when it names one: Codex works where the host's file tools write (io.cwd).
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
+            ...(options.provider.egress ? { egress: options.provider.egress } : {}),
             ...(seed ? { seed } : {}),
             ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
@@ -431,6 +457,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(planRefused ? { planRefused } : {}),
+              ...(payer ? { sealedByOthers: payer.others } : {}),
               ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -467,6 +495,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // Halted before it runs (a stop as it was being recovered): still stopped.
         stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
@@ -514,7 +543,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             }
           }
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop, ...(planLimit ? { planLimit } : {}) });
           // Messages this turn did not take: the drive goes on with the next of them by itself (it may have placed it by
           // now), so a turn stands for each, one after another, and the host that waits for the last has its end.
           if (between() && turnsIn(drive).length > before && holdsTurn(drive.state())) void run();
@@ -637,6 +666,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(planRefused ? { planRefused } : {}),
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
@@ -747,7 +777,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
@@ -760,7 +790,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
           await ready();
-          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec.withdrawable));
+          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

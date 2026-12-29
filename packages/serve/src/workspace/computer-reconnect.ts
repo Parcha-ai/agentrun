@@ -5,7 +5,7 @@
 // from its words. A computer is back only when the provider reads it as this claim's, its folder reads back as it did,
 // and the machine has not started again since it last answered (startedSince): one that has may hold an empty folder,
 // which must never pass for the run's.
-import type { ComputerClient, ComputerConnection, ComputerError, ComputerProvider, ComputerRef, DaemonMethod, DaemonMethods, Result } from "@parcha/agentrun-computer";
+import { broughtUnasked, type ComputerClient, type ComputerConnection, type ComputerError, type ComputerProvider, type ComputerRef, type DaemonMethod, type DaemonMethods, type Result, UnaskedRecord } from "@parcha/agentrun-computer";
 
 /** How long a claim waits for a computer whose connection died, from when it found so (`withinMs`), the pauses between its
  *  tries (the last one repeats), how long the call it cut waits to say more than that it was cut (`sayMs`), how long a
@@ -21,7 +21,8 @@ export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" 
 
 /** What `error`, a failed connect's or attach's, says of the computer. */
 export function triedOf(error: ComputerError): Tried {
-  if (error.goneReason === "provider_deleted") return { is: "lost", error };
+  // Before not_connected: its connections are taken no more, so no later try reaches it.
+  if (error.goneReason === "provider_deleted" || (error.unasked && error.standing === "failed")) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
   switch (error.standing) {
     case "failed":
@@ -63,6 +64,9 @@ export type Line = {
   stay(): void;
   /** Which end the last connection to end by itself had (ComputerConnection.endedBy), once known. */
   endedBy(): "connection" | "program" | undefined;
+  /** Whether its connections, those that never came up included, brought too many lines nobody asked for (UnaskedRecord):
+   *  no other is made. */
+  over(): boolean;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
   /** Has the provider open a new way to the computer (ComputerProvider.renewLine), where it can. */
@@ -101,9 +105,17 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let closed = false;
   let mount: string | undefined;
   let last: "connection" | "program" | undefined;
+  const unasked = new UnaskedRecord();
+  /** What a try that failed says, the one connection it made (`on`) counted. */
+  const read = (error: ComputerError, on: object): Tried => {
+    unasked.note(on, error);
+    return unasked.over ? { is: "lost", error } : triedOf(error);
+  };
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
-      const answered = await current.client.call(method, params, options);
+      const on = current;
+      const answered = await on.client.call(method, params, options);
+      if (!answered.ok) unasked.note(on, answered.error);
       if (answered.ok || !UNHEARD.has(answered.error.code)) heard = now();
       return answered;
     },
@@ -123,21 +135,24 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       current.stay?.();
     },
     endedBy: () => current.endedBy?.() ?? last,
+    over: () => unasked.over,
     readAs(read) {
       mount = JSON.stringify(read);
     },
     ...(provider.renewLine ? { renew: (signal: AbortSignal) => provider.renewLine!(ref, { signal }) } : {}),
     async reconnect(signal) {
       const connected = await provider.connect(ref);
-      if (!connected.ok) return triedOf(connected.error);
+      if (!connected.ok) return read(connected.error, {});
       const fresh = connected.value;
       // Before its checks: what they read is of the machine on this socket, never of one that dialed in since.
       fresh.stay?.();
-      const leave = async (tried: Tried): Promise<Tried> => {
-        await fresh.close().catch(() => undefined);
-        return tried;
-      };
       const late: Tried = { is: "again", error: { code: "aborted", message: "the wait for the computer ended" } };
+      // However it is left, what it brought counts: its machine may answer every check wrongly and never hang up.
+      const leave = async (tried: Tried): Promise<Tried> => {
+        unasked.left(fresh, fresh.client.brought?.());
+        await fresh.close().catch(() => undefined);
+        return unasked.over && tried.is === "again" && tried !== late ? { is: "lost", error: tried.error } : tried;
+      };
       if (closed || signal.aborted) return leave(late);
       let answered = heard;
       const [attached, restarted] = await Promise.all([
@@ -149,13 +164,14 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       // The provider's word comes first: a machine it no longer has answers nothing inside.
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
-      if (!restarted.ok) return leave({ is: "again", error: restarted.error });
+      if (!restarted.ok) return leave(broughtUnasked(restarted.error) ? read(restarted.error, fresh) : { is: "again", error: restarted.error });
       // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
       if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
       if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });
       if (closed || signal.aborted) return leave(late);
       const old = current;
       last = old.endedBy?.();
+      unasked.left(old, old.client.brought?.());
       current = fresh;
       turns += 1;
       // When it answered, not when the slower of the two was done: a restart in between is found by the next check.

@@ -68,9 +68,8 @@ test("a Northflank template of spec v1.2 that makes its own project and puts the
   assert.deepEqual(rest.spec.context, { projectId: `\${refs.${project.ref}.id}` });
 });
 
-test("the service runs the image the release pins (the tag a release bumps, as render.yaml's and the other templates')", async () => {
-  const { version } = JSON.parse(await read("packages/serve/package.json"));
-  assert.equal(service.spec.deployment.external.imagePath, `ghcr.io/parcha-ai/agentrun-server:v${version}`);
+test("the service runs the newest release's image, as the other templates do", () => {
+  assert.equal(service.spec.deployment.external.imagePath, "ghcr.io/parcha-ai/agentrun-server:beta");
   assert.equal(service.spec.deployment.external.credentials, undefined, "a public image: no saved credentials");
   // The image's own entrypoint and command: the server and one runner, two processes, on /data.
   assert.deepEqual(service.spec.deployment.docker, { configType: "default" });

@@ -14,7 +14,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { LOCAL_COUNT_MARGIN, responsesInputAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf, pricingOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexPolicy, responsesOutputLeast, usageOf } from '../dist/host/policy.js';
 import { answerOf, billedOf, costOf, requestOf, SOL, STEPS, TOOL_NAMES } from './fixtures/gmail-walk.mjs';
 
@@ -174,6 +176,61 @@ test("the rebuilt walk (a reconstruction): the sixth request, refused at $0.17 o
   assert.equal(sixth.outputTokensLeast, 1_024 + 2 * Math.max(...STEPS.map((step) => step.reasoning)), 'its least output from the reasoning the run saw');
   // Never under what it bills: every request's bound is at least its billed input.
   for (let k = 1; k <= 6; k++) assert.ok(asked[k - 1].inputTokensMax >= await billedOf(k), `request ${k}: bound ${asked[k - 1].inputTokensMax}, billed ${await billedOf(k)}`);
+});
+
+/** The model with a price that doubles past 272,000 input tokens. */
+const TIERED = { ...SOL, price: { ...SOL.price, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] } };
+/** A session that sent a request, billed `billed`, and rested; a new process then sends it on with a short message. What
+ *  that request was held at (`request`), what its count says without the records (`careful`), the figure the records give
+ *  it, and what a run's cap says of it. `sealed`: more sealed reasoning in the conversation, for a long one. */
+async function afterRest(t, billed, sealed = 0) {
+  const options = { model: SOL.id, tools: TOOL_NAMES, maxOutputTokens: 128_000 };
+  const store = memorySessionStore();
+  const reasoned = Array.from({ length: sealed }, (_, i) => ({ ...STEPS[i % 5].item, id: `rs_more_${i}` }));
+  const earlier = { ...requestOf(5), input: [...requestOf(5).input, ...reasoned] };
+  const said = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The drafts are ready.' }] };
+  const short = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Thanks, send the first.' }] };
+  const later = { ...earlier, input: [...earlier.input, STEPS[4].item, said, short] };
+  const sentOn = async (body) => {
+    let request;
+    const { models } = await modelPortFor(await store.open('chat:c'), { key: 'chat:c', beforeRequest: (asked) => { request = asked; return { holdUsd: 1 }; } });
+    const { send } = await proxyOn(t, options, [answerOf(5, billed, 0)], undefined, models);
+    assert.equal((await send(body)).status, 200);
+    return request;
+  };
+  await sentOn(earlier);
+  const request = await sentOn(later);
+  const policy = codexPolicy(options);
+  const careful = await policy.countInputLocally(policy.apply(later, ROUTE));
+  const verdict = (spentUsd, capUsd, inputTokensMax = request.inputTokensMax) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => TIERED })({ ...request, inputTokensMax, key: 's', label: 's', turn: 6, maxTurns: null, spentUsd, inFlight: [] });
+  return { request, careful, verdict, figure: after(billed, earlier, later) };
+}
+
+test('after a rest, a new process holds a short message at the last billed answer of its records and what the message adds: a cap half used lets it go on, one nearly spent still refuses it', { timeout: 120_000 }, async (t) => {
+  const billed = await billedOf(5);
+  const { request, careful, verdict, figure } = await afterRest(t, billed);
+  const leastOf = (input) => pricingOf(TIERED.price)(input, request.outputTokensLeast);
+  t.diagnostic(`bound ${request.inputTokensMax}, billed before it ${billed}, counted without the records ${careful}; least $${leastOf(request.inputTokensMax).toFixed(4)}, without $${leastOf(careful).toFixed(4)}`);
+  assert.equal(request.inputTokensMax, figure);
+  assert.ok(request.inputTokensMax > billed + STEPS[4].reasoning, 'never under what the request bills');
+  // A cap half used, what is left of it between the two.
+  const half = (leastOf(request.inputTokensMax) + leastOf(careful)) / 2;
+  assert.ok('holdUsd' in (await verdict(half, 2 * half)), 'half used: it goes on');
+  assert.ok('refuse' in (await verdict(half, 2 * half, careful)), 'the count without the records does not fit there');
+  assert.ok('refuse' in (await verdict(2 * half - 0.01, 2 * half)), 'nearly spent: refused');
+});
+
+test("after a rest, a conversation the records put past a price's threshold is held at the dearer price, one they put under it at the plain one", { timeout: 120_000 }, async (t) => {
+  for (const [billed, rate] of [[270_000, 5], [200_000, 2.5]]) {
+    const { request, careful, verdict, figure } = await afterRest(t, billed, 30);
+    t.diagnostic(`billed ${billed}: bound ${request.inputTokensMax}, counted without the records ${careful}`);
+    assert.ok(careful > 272_000, 'the count without the records is past the threshold either way');
+    assert.equal(request.inputTokensMax, figure);
+    assert.equal(figure > 272_000, rate === 5);
+    const least = (figure * rate + request.outputTokensLeast * (rate === 5 ? 15 : 10)) / 1e6;
+    assert.ok('holdUsd' in (await verdict(1, 1 + least + 0.001)), `billed ${billed}: its least fits`);
+    assert.ok('refuse' in (await verdict(1, 1 + least - 0.001)), `billed ${billed}: and no less does`);
+  }
 });
 
 test("an answer cut at the output the cap limited it to is told with the run's cap and the least cap that sends it whole; one cut at the model's own limit is not the cap's", async (t) => {

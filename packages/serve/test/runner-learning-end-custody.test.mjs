@@ -17,6 +17,7 @@ import { after, test } from "node:test";
 import { openSqliteStore } from "../dist/store/index.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { raw } from "./store-target.mjs";
 import { mergesOf } from "./learn-support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
@@ -55,28 +56,6 @@ const CLEAN = draft("Answers a question as a number; use when asked");
 /** The owner's correction and the first draft's description, quoting `pointer` as written. */
 const wordsOf = (pointer) => ({ feedback: `Open the browser on session ${pointer} before anything else.`, leaky: draft(`Opens session ${pointer} then answers; use when asked`) });
 
-/** Writes run `runId`'s sign_in_handed as `mark` (JSON), on a connection of its own (no writer writes a malformed mark, so
- *  runs.update can't). The runner's store holds its write lock in this process (a claim poll, a renewal: a transaction its
- *  worker steps from this thread), so the write never busy-waits on this thread: a synchronous busy wait blocked the very
- *  thread that steps the transaction to its commit, so it waited its whole timeout, the claim failed, and the run waited
- *  out its lease past the test's wait (CI: "not within 30000 ms: run-1 ended"). Each try waits for nothing; a held lock
- *  yields to the event loop, which lets the transaction commit, and tries again. */
-async function writeMark(file, runId, mark) {
-  const deadline = Date.now() + WAIT_MS;
-  for (;;) {
-    const db = new DatabaseSync(file, { timeout: 0 });
-    try {
-      db.prepare("UPDATE runs SET sign_in_handed = ? WHERE id = ?").run(JSON.stringify(mark), runId);
-      return;
-    } catch (error) {
-      if (!/database is locked|SQLITE_BUSY/i.test(String(error?.message)) || Date.now() > deadline) throw error;
-    } finally {
-      db.close();
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 /** A store in a directory of its own; agent-1 learns, due to compile at every run, and has a saved Browserbase sign-in;
  *  run-1 starts from its seed on a Browserbase plane, its input quoting the pointer, its owner's feedback (queued before
  *  the claim) quoting `pointer`. The runner runs run-1 on the adapter loop (bound to the pointer whose hash is `handed` at
@@ -107,7 +86,15 @@ async function world(t, { handed, mark, pointer = POINTER, stored }) {
   const script = piAdapterSpec({ script: [{ say: `Logged in on ${POINTER}.` }, { say: `Noted: ${pointer}.` }, { say: words.leaky }, { say: CLEAN }], tools: {}, hooks: quiet });
   const spec = async (claim, run) => {
     if (mark === undefined) await store.runs.update(claim, { signInHanded: [handed] });
-    else await writeMark(join(dir, "store.sqlite"), claim.runId, mark);
+    else {
+      // runs.update cannot write a malformed mark.
+      const db = await raw(join(dir, "store.sqlite"), { timeout: WAIT_MS });
+      try {
+        await db.run("UPDATE runs SET sign_in_handed = ? WHERE id = ?", JSON.stringify(mark), claim.runId);
+      } finally {
+        await db.close();
+      }
+    }
     return { ...(await script(claim, run)), agentId: "agent-1", input: launch.input.content, endOfRun };
   };
   const signIns = signInsOverStore(store, KEY, { remove: async () => {} });

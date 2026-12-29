@@ -1,3 +1,4 @@
+import { visibleQuestionPlaces } from "@timeline/question-places";
 import type { TimelinePage, TimelineRow } from "./v2";
 
 /** The rows held after one timeline page: a reset replaces them, `drop` removes rows by id, and a row sent again (a
@@ -37,7 +38,7 @@ export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && 
  *  nothing failed. A request that failed at the cap is an `error` row with no `paused`. */
 export const rowPaused = (row: TimelineRow) => row.paused === true;
 
-type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { picked: string[] };
+type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { place: number; picked: string[] };
 
 /** One step of a run as a person reads it: a row, and what folds into it. `ms`: how long a tool took (its call to its
  *  result; absent for a media job, whose end is not recorded); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
@@ -52,6 +53,8 @@ export type Step = { row: TimelineRow; questions?: AskedQuestion[]; ms?: number;
  *    ":waiting"), so an ask with no waiting row (one interrupted) still shows.
  *  - A failure repeated in a row is said once, with how many times: the same message, detail and agent.
  *  - What the server told the model about its computer (`phase: "model_note"`) asks nothing of a person: no step.
+ *  - An unpriced tool's "Not metered:" phase row is shown once per tool (at its first row); later rows of the same
+ *    tool make no step, without disturbing the row that follows.
  *  - Of the cumulative "cost so far" rows, only the last stays, at the end. */
 export function steps(rows: readonly TimelineRow[]): Step[] {
   const results = new Map(rows.filter((r) => r.kind === "tool_result" && r.tool_use_id).map((r) => [r.tool_use_id!, r]));
@@ -65,10 +68,15 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
   // answers the whole group, even when it contains only free text.
   const pending = new Map<number | undefined, Map<number, AskedQuestion>>();
   const byCall = new Map<string, Step>();
+  const unmetered = new Set<string>();
   // The step the row before this one belongs to: a phase's saved file goes to the step of the result it follows.
   let before: Step | undefined;
   for (const r of rows) {
     if (r.kind === "usage" || r.phase === "model_note") continue;
+    if (r.kind === "phase" && !r.usage && r.tool_name && !r.path && (r.summary ?? "").startsWith("Not metered:")) {
+      if (unmetered.has(r.tool_name)) continue;
+      unmetered.add(r.tool_name);
+    }
     if (r.tool_name === "ask_person" && (r.kind === "tool_use" || r.kind === "tool_result") && asked(r)) { before = undefined; continue; }
     // A result whose call is on the timeline folds into the call's step.
     if (r.kind === "tool_result" && r.tool_use_id && called.has(r.tool_use_id)) { before = byCall.get(r.tool_use_id); continue; }
@@ -100,10 +108,11 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
       const first = r.first ?? 0;
       const group = (first > 0 && pending.get(conversation)) || new Map<number, AskedQuestion>();
       pending.set(conversation, group);
-      if (r.questions.some(q => q.options?.length)) {
-        step.questions = r.questions.map((q, i) => {
-          const question: AskedQuestion = { ...q, picked: [] };
-          group.set(first + i, question);
+      const questions = r.questions;
+      if (questions.some(q => q.options?.length)) {
+        step.questions = visibleQuestionPlaces(questions).map(i => {
+          const question: AskedQuestion = { ...questions[i], place: first + i, picked: [] };
+          group.set(question.place, question);
           return question;
         });
       }

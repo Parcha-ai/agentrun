@@ -13,6 +13,7 @@ import { mock, test } from "node:test";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { openStore } from "../dist/store/index.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
@@ -103,6 +104,22 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
     const later = at.posts().slice(asked);
     assert.equal(later[0].headers.authorization ?? `Bearer ${later[0].headers["x-api-key"]}`, `Bearer ${KEY_TWO}`);
     assert.match(later[0].raw, /heron/, "the conversation is kept");
+  });
+}
+
+for (const harness of ["pi", "claude-agent", "codex"]) {
+  test(`${harness}: without the option, a spent budget at 429 ends the run in the gateway's words, asked once, and a run the server keeps going gets no wake`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+    const at = await behindGateway(t, harness, { definition: { tools: ["wake"] } });
+    at.state.refusal = { ...SPENT, status: 429 };
+    const runId = await at.start();
+    const run = await at.settle(runId);
+    assert.deepEqual([run.status, run.pending, run.goes_on], ["failed", null, undefined], JSON.stringify(run));
+    assert.match(run.error?.message, /Budget has been exceeded! Current cost: 1\.02, Max budget: 1\.0/);
+    assert.equal(at.posts().length, 1, "the refused request is not asked again");
+    assert.equal(run.cost?.usd ?? 0, 0, "the refused request cost nothing");
+    await until(async () => (await at.store.runs.get(runId)).endedAt !== null, 60_000, "the run's end");
+    assert.equal(await at.store.triggers.get(goalRowId(runId)) ?? undefined, undefined, "no wake");
   });
 }
 
@@ -408,12 +425,12 @@ test("while a runner that would fail a waiting run is there, a start that asks t
   const { api, store } = await behindGateway(t, "pi", { server: { runner: false } });
   const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
   const start = (extra) => api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, ...extra });
-  await store.runners.put({ ...runner, version: "0.1.0-beta.1399" });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1442" });
   const refused = await start({ on_model_key_spent: "wait" });
   assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
   assert.deepEqual((await api("GET", "/agents/spender/runs")).body.runs, [], "nothing was written");
   assert.equal((await start({})).status, 202, "a start that does not ask is taken");
-  await store.runners.put({ ...runner, version: "0.1.0-beta.1400" });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1443" });
   assert.equal((await start({ on_model_key_spent: "wait" })).status, 202);
 });
 
@@ -431,14 +448,14 @@ test("while an earlier runner is there, a message with a new key to a waiting ru
   const runId = await at.start({ on_model_key_spent: "wait" });
   await at.settle(runId);
   at.state.refusal = undefined;
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1442" });
   const before = await asItStands(at, runId);
   assert.equal(before[1], "model_key_spent", JSON.stringify(before));
   const send = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO }, { "idempotency-key": "go-on" });
   const refused = await send();
   assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
   assert.deepEqual(await asItStands(at, runId), before);
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1400" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1443" });
   const taken = await send();
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   const done = await at.settle(runId, () => at.posts().length === 2);
@@ -456,7 +473,7 @@ test("a message with a new key asks the same when the run begins to wait after t
     seam.run = undefined;
     gate.release();
     await at.settle(runId);
-    await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+    await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1442" });
     before = await asItStands(at, runId);
   };
   const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Also this.", model_key: KEY_TWO });
@@ -470,7 +487,7 @@ test("while an earlier runner is there, a new key does not open a completed run 
   const runId = await at.start({ on_model_key_spent: "wait" });
   const done = await at.settle(runId);
   assert.equal(done.status, "completed", JSON.stringify(done));
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1442" });
   const before = await asItStands(at, runId), read = (await at.api("GET", `/runs/${runId}`)).body;
   const plain = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO }, { "idempotency-key": "plain" });
   const guarded = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, expect_mode: "follow_up", follow_up_after: read.completed_turn }, { "idempotency-key": "guarded" });
@@ -479,7 +496,7 @@ test("while an earlier runner is there, a new key does not open a completed run 
     assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
     assert.deepEqual([await asItStands(at, runId), (await at.api("GET", `/runs/${runId}`)).body], [before, read]);
   }
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1400" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1443" });
   const taken = await guarded();
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   await at.settle(runId, () => at.posts().length === 2);
@@ -489,7 +506,7 @@ test("while an earlier runner is there, a completed run that does not wait takes
   const at = await behindGateway(t, "pi");
   const runId = await at.start();
   await at.settle(runId);
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1442" });
   const taken = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   await at.settle(runId, () => at.posts().length === 2);
@@ -504,7 +521,7 @@ test("a message already taken, sent again under its key while the run waits agai
   const first = await send("once");
   assert.equal(first.status, 202, JSON.stringify(first.body));
   await at.settle(runId, () => at.posts().length === 2);
-  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1442" });
   const before = await asItStands(at, runId);
   assert.equal(before[1], "model_key_spent", JSON.stringify(before));
   const again = await send("once");

@@ -19,10 +19,14 @@ import type { RunMoment, State, Status } from "../run-view.js";
 import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
+import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
+import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runWakes } from "../env-switch.js";
+import { endTeam } from "../team-stop.js";
+import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
+import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
+import { runGoesOn, runWakes } from "../env-switch.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -32,28 +36,35 @@ export const MAX_MESSAGE = 20_000;
 const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
+const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
+
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings" | "triggers">;
+  readonly store: Store;
   readonly beside: BesideRunner;
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
-  messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined>;
+  messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined>;
   byServerToken(req: IncomingMessage): boolean;
   /** The run's move from its host's model login to the model key and tool keys (by name) a message hands
    *  (model-access-move.ts keyMoveOf); throws its refusal, nothing written. */
   keyMove(run: RunMoment, key: string, keys: readonly string[]): Promise<AccessMove>;
   /** The run's move to `access`, a newer sign-in of its connection (signInMoveOf), checked as a start on it is. */
   signInMove(run: RunMoment, access: ModelAccess): Promise<AccessMove>;
+  /** The run's move to the version of its agent a message names (run-revision-move.ts revisionMoveOf), checked as a start on
+   *  that version is; throws its refusal, nothing written. `keys` and `ownModelKey`: what the message hands. */
+  revisionMove(run: RunMoment, asked: { readonly revision: string; readonly content: string; readonly effort?: string; readonly keys: readonly string[]; readonly ownModelKey: boolean }): Promise<RevisionMove>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
+  /** For the cut of a worker's stop, as its lead's is made (team-stop.ts). */
+  readonly sealKey: Buffer | undefined;
   /** The server's environment: whose harness table says what a run weighs. */
   readonly env: NodeJS.ProcessEnv;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
@@ -80,17 +91,21 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
-    const target = lastMessageId === undefined ? {} : { last_message_id: lastMessageId };
+    // The host's own stop, no person's: the run's goal stays (going-on.ts).
+    const said = kind === "stop" ? url.searchParams.get("by_host") : null;
+    if (said !== null && said !== "true" && said !== "false") throw invalid([{ field: "by_host", reason: "wrong_type", message: "by_host is true or false" }]);
+    if (said !== null && !byHost(req)) throw goalHostOnly();
+    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(said === "true" ? { by_host: true } : {}) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(said === "true" ? { byHost: true as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -108,7 +123,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
     // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
     const trigger = await store.triggers.get(origin.trigger_id);
-    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
+    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && (text.startsWith(WAKE_WORDS) || text.startsWith(GOAL_OPENS)))) return undefined;
     if (request.lastMessageId !== undefined) return end(now, request);
     try {
       return await end(now, { ...request, lastMessageId: messageId });
@@ -118,12 +133,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked. */
+  /** Ends `run`'s turn and its wakes, for the person who asked, or its host (`request.byHost`). */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    let { stopped, replayed } = await stopRunOverStore(store, run, request);
+    let { stopped, replayed, atRest } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    if ((!stopped || atRest) && !request.byHost && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
+    // A lead's workers end with it (team-stop.ts).
+    await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed };
   }
@@ -197,6 +215,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return endOnce(req, res, url, run, "cancel", async (request) => {
       let { requested, replayed } = await cancel(store, run, request);
       await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED, replayed?.sentAt);
+      await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
       if (!requested) ({ requested, replayed } = (await endWoken(run, request, (now, asked) => cancel(store, now, asked))) ?? { requested, replayed });
       return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
     });
@@ -220,6 +239,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
     const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
+    // `revision`: the run goes on with that version of its agent, the host's decision alone.
+    const versioned = body.revision !== undefined;
+    if ((versioned || body.effort !== undefined) && !byHost(req)) throw new ApiError("forbidden", HOST_REVISION_ONLY, { fields: [{ field: versioned ? "revision" : "effort", reason: "forbidden", message: HOST_REVISION_ONLY }] });
+    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
+    const goalSaid = goalIssues(body.goal, sent.model_key !== undefined);
+    if (goalSaid.length) throw invalid(goalSaid);
+    const says = goalRow(body.goal, sent.model_key !== undefined);
+    const versionIssues = revisionBodyIssues(body);
+    if (versionIssues.length) throw invalid(versionIssues);
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
     // of it, the host's decision alone, as the login was at its start (routes/run-create.ts).
     const moves = body[MODEL_ACCESS_FIELD] !== undefined;
@@ -288,19 +316,27 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       if (structured) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
-      const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
-      const seal = await messageSeal(run, secrets, move?.target);
+      const toVersion = (now: RunMoment): Promise<RevisionMove> => revisionMove(now, { revision: body.revision as string, content: given, ...(body.effort !== undefined ? { effort: body.effort as string } : {}), keys: Object.keys(secrets.keys ?? {}), ownModelKey: secrets.model !== undefined });
+      // Between two turns alone: a run that works, waits or ended otherwise is on the version its turn has.
+      if (versioned && !hostFiring && run.terminalKind !== "completed") throw modeNotExpected(modeOf(run));
+      const version = versioned && !hostFiring ? await toVersion(run) : undefined;
+      const move = version ?? (signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined);
+      const seal = versioned && hostFiring ? undefined : await messageSeal(run, secrets, move?.target, version?.on);
       const files = fileIds?.length ? await messageFiles(run.id, fileIds) : undefined;
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
         // answers the same id, the firing's. Its launch secrets ride as a message's do.
         const mode = modeOf(run);
-        const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-          targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}) }),
-        );
+        const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, async (firing) => {
+          // Read and checked as the firing's own, so a version the run can't go on with ends it as any refusal does.
+          const now = versioned ? await needRun(run.id) : run;
+          const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
+          const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
+          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+        });
         const { status, state } = await runStatusState(run.id);
-        return { status: 202, body: messageBody(run.id, key, mode, status, state), ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+        return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
       }
       // A console key's or session's message is put to the launch hook's host first (message-check.ts), as it would be
       // written: refused, or unanswered, nothing is written.
@@ -332,7 +368,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // write, so what a retry reads is the run as it was before it, and a run it opened again as queued.
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
-        ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}) } });
+        ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}), ...(version ? { agent_version: version.version } : {}) } });
       const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
@@ -377,11 +413,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           env,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
-          ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
+          ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says,
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
-          ...(move ? { relaunch: move.relaunch } : {}),
+          ...(move ? { relaunch: move.relaunch } : {}), ...(version ? { revision: version.revision } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
@@ -399,7 +435,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       });
       const { mode, messageId, acknowledgement } = await write(1);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
-    }, turn === undefined ? undefined : "message");
+    }, turn === undefined ? undefined : "message").catch((error: unknown) => { throw versioned ? reasoned(error) : error; });
     return send(res, answer.status, answer.body, answer.headers);
   }
 

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
-import { TurnConflict } from "./store/store.js";
+import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -47,7 +47,7 @@ import { importedAgentId } from "./workspace/disk-import.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
-import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
+import { hostLoginModelOf, modelAccessOf, modelAccessRunIssues, planModelNamed } from "./model-access.js";
 import { type AccessMove, alreadyMoved } from "./model-access-move.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { type Place, resolvePlace } from "./place.js";
@@ -60,7 +60,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLoginTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
@@ -80,6 +80,8 @@ import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
+import { goalOnLaunch, type GoalRow } from "./goal-says.js";
+import { BY_TEAM } from "./team.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
@@ -158,6 +160,10 @@ export async function archiveRun(store: RunsStore, runId: string, archived: bool
  *  `lastMessageId`: the newest message its sender knew the run to hold ("none": none since its start). */
 export interface EndRequest {
   readonly key?: string;
+  /** The run's host stops it, no person (goal-says.ts by_host). */
+  readonly byHost?: true;
+  /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
+  readonly byTeam?: true;
   readonly lastMessageId?: string;
 }
 
@@ -166,7 +172,7 @@ export interface EndRequest {
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost, byTeam }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
@@ -183,7 +189,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: key === undefined ? {} : { key } }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) } }, after.length ? { after } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
@@ -197,8 +203,8 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
  *  run, or one that reads ended (`moment.terminal`: one looking back after its job's end among them, whose end its
  *  look-back never undoes), has none to stop: `stopped` false, nothing written (and store.command refuses a final run,
  *  RunFinal). `request`: its key and the message it was sent after (sendEnd). `replayed`: when an earlier try under the
- *  key wrote it. */
-export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: { readonly sentAt: number } }> {
+ *  key wrote it. `atRest`: the run had ended, so no command of it says that it was stopped. */
+export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; atRest?: true; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
   for (let tries = 1; ; tries++) {
@@ -211,7 +217,7 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
       const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key }, after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;
-      return { stopped: kept === true };
+      return { stopped: kept === true, atRest: true };
     }
     return typeof sent === "object" ? { stopped: true, replayed: sent } : { stopped: sent === "written" };
   }
@@ -356,7 +362,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners" | "settings">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, newKey, afterMessageId, relaunch, env }: { /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
+  { requestId, answers = true, midTurn, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, newKey, says, afterMessageId, relaunch, revision, env }: { /** With `answers: false`: read at the run's next step, not at its turn's end (a team's message; adapter-loop.ts steer). */ midTurn?: true; /** What the host says of the words and the model key it brings (goal-says.ts goalRow). */ says?: { readonly goal?: GoalRow }; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -369,6 +375,8 @@ export async function message(
   const fileIds = files ? { file_ids: [...files.ids] } : {};
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
   if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
+  // And one that can't read the launch of a run on its host's ChatGPT login would claim its turn and fail it.
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   if (moment.harness !== undefined) await refuseHarnessSharingUser(store.runners, store.settings, moment.harness);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
@@ -404,7 +412,7 @@ export async function message(
     const messageId = newMessageId();
     await files?.keep();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
-    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
+    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...says, ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
       () => true,
       (error: unknown) => {
         if (error instanceof AnswerTaken) return false;
@@ -428,7 +436,7 @@ export async function message(
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...fileIds, ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content, message_id: messageId, ...says, ...fileIds, ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -445,19 +453,23 @@ export async function message(
     });
     return { mode: "follow_up", messageId };
   }
-  const moves = relaunch && { relaunch: ((launch, end) => relaunch(launch, { messageId, afterTurn: `${end.epoch}.${end.endedAt}`, at: end.now })) satisfies Relaunch };
+  const moves = relaunch && { relaunch: ((launch, end) => relaunch(launch, { messageId, afterTurn: `${end.epoch}.${end.endedAt}`, at: end.now })) satisfies Relaunch, ...(revision ? { revision } : {}) };
   // A move is the first write of a turn that has not begun, so it only ever opens the run again: never a steer into a turn
   // that runs on the login, nor an answer to one that waits.
   if (moves && !completed) {
     await refuseNeverFits(store, moment, env);
     await refuseReopen();
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
-      if (!(error instanceof RunFinal)) throw error;
-      if (readLaunchBody((await store.runs.launch(moment.id)).body)?.modelAccessMoved) throw alreadyMoved();
+      if (error instanceof RevisionMovedOn) throw revisionMovedOn();
+      // A firing's own door reads the run again (trigger-targets.ts openingMessage).
+      if (firing || !(error instanceof RunFinal)) throw error;
+      if (revision) throw modeNotExpected(modeOf(moment));
+      const current = readLaunchBody((await store.runs.launch(moment.id)).body);
+      if (current?.modelAccessMoved && !current.modelAccessMoves) throw alreadyMoved();
       const state = (await store.runs.get(moment.id))?.state;
       if (state === undefined || !(FINAL_STATES as readonly string[]).includes(state)) throw new ApiError("precondition_failed", "Not sent: the run's turn has not ended, and model_access moves a run between turns alone. Send it once the run waits for a message or is done.", { details: { reason: "mode_not_expected", mode: modeOf(moment) } });
       throw finished({ ...moment, terminal: true, terminalKind: state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "completed" });
@@ -498,6 +510,7 @@ export async function message(
         }
         throw usageUnavailable();
       }
+      if (error instanceof RevisionMovedOn) throw revisionMovedOn();
       if (error instanceof TurnConflict || (completed.expectedTurnId && error instanceof RunFinal)) throw staleTurn();
       if (error instanceof RunFinal) throw modeNotExpected(mode);
       throw error;
@@ -511,6 +524,8 @@ export async function message(
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
+
+const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: the run moved to another version of its agent while this message was written. Send it again.", { retry_after_ms: 1000 });
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
 export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };
@@ -651,7 +666,7 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   // Before the retry check below, which answers an older raise of the same figure as done. The store checks again in the write.
@@ -685,6 +700,7 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
     return moment.paused && !last.taken ? resumed() : { resumed: false };
   }
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
     await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
@@ -713,7 +729,7 @@ const RAISE_TRIES = 3;
  *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
  *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
  *  `known`: the providers an allowance may name. `afterMessageId`: as raiseCap takes it. */
-export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
@@ -766,7 +782,7 @@ async function endBefore(store: RunsStore, runId: string, { before = Number.POSI
  *  again changes nothing, another is 409 already-answered — and a run with no such waiting call is 404. Two answers at once
  *  each write or lose to the store's one-answer index, and the one that loses reads the one that won. The note is the
  *  person's words, carried on the command for the run's gate. */
-export async function approve(store: RunsStore, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false): Promise<void> {
+export async function approve(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false): Promise<void> {
   const settle = (given: { decision: ApprovalDecision; ended?: true }): void => {
     if (given.decision !== decision) throw alreadyAnswered(id, given.decision, given.ended === true);
   };
@@ -790,6 +806,7 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
   // and arguments that card names, whatever the run writes in its journal after.
   const card = moment.approvalCards?.get(id);
   const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card } : {}) };
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   let sent: { id: number };
   try {
     sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });
@@ -822,7 +839,7 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
 
 /** The revision's body fields a start reads: its default cap, its place, and (agentic) its tools, for the place
  *  fallback. Read with the shapes the old start read them with. */
-type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; readonly tools?: readonly unknown[]; readonly learning?: import("./learning-setting.js").LearningSetting; readonly thinking?: unknown };
+type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; readonly tools?: readonly unknown[]; readonly model?: unknown; readonly learning?: import("./learning-setting.js").LearningSetting; readonly thinking?: unknown };
 
 /** The pieces a start needs that live in the server's request layer, not here: the leaf validators (the create body's field
  *  issues, the revision a run pins, a run's input against its schema, the hint told from the revision, a revision this host
@@ -960,6 +977,10 @@ export interface StartDeps {
  *  its first message is from when the person did not write it. */
 export interface StartOptions {
   readonly trigger?: RunTrigger;
+  /** Labels this server writes on the run, over the body's: a worker's started_by and name (team.ts). */
+  readonly labels?: Readonly<Record<string, string>>;
+  /** A trigger's run whose repository is its revision's `repo`, and never one its first message names: a lead's worker. */
+  readonly ownRepo?: boolean;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
    *  may refuse (a model key where the run's model takes none). */
@@ -1308,7 +1329,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1346,7 +1367,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
   const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1370,7 +1391,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   // the agent's one folder.
   const paneMax = paneMaxOf(deps.planeEnv());
   try {
-    const labels = labelsOf(body.labels);
+    const labels = own ? { ...labelsOf(body.labels), ...own } : labelsOf(body.labels);
     return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
@@ -1651,7 +1672,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1831,7 +1852,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  const model = modelRefused || internal ? undefined : await deps.modelOf(entry, revision, pane);
+  // On its host's ChatGPT login its model is the one its agent names, read from that name alone (planModelNamed): this
+  // server's keys, gateway and own ChatGPT sign-in choose none for it.
+  const modelAccess = modelAccessOf(body.model_access);
+  const model = modelRefused || internal ? undefined : modelAccess?.provider === "chatgpt" ? planModelNamed(rbody.model) : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
@@ -1877,19 +1901,21 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.
   const namedRepo = typeof body.repo === "string" ? body.repo : undefined;
   if (trigger && namedRepo !== undefined) throw invalid([{ field: "repo", reason: "not_allowed", message: "A run a trigger starts takes its repository from the event that fired it.", fix: "Remove repo." }]);
-  const ownRepo = (entry.revision?.body as { repo?: unknown } | undefined)?.repo;
-  const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof ownRepo === "string" ? ownRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
+  const agentRepo = (entry.revision?.body as { repo?: unknown } | undefined)?.repo;
+  // A lead's worker (`ownRepo`) is held to its revision's repository, never one read from its lead's words.
+  const bound: { repo?: string; refused?: string } = ownRepo && typeof (revision.body as { repo?: unknown }).repo === "string" ? { repo: (revision.body as { repo: string }).repo } : {};
+  const picked = trigger ? bound : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof agentRepo === "string" ? agentRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
   // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
-  // rest; here what the run became, before anything is written. Its model is pinned to Anthropic's own Claude model, one
-  // the gateway names included, so no request of it is ever routed to the gateway (provider.ts providerFor).
-  const modelAccess = modelAccessOf(body.model_access);
+  // rest; here what the run became, before anything is written. On a Claude login its model is pinned to Anthropic's own
+  // Claude model, one the gateway names included, so no request of it is ever routed to the gateway (provider.ts
+  // providerFor); on a ChatGPT login it is the plan's model its agent names.
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
-    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);
+    const accessIssues = modelAccessRunIssues({ provider: modelAccess.provider, kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);
     if (accessIssues.length) throw invalid(accessIssues);
   }
-  const pinnedModel = modelAccess ? hostLoginModel(model, MODEL_PROVIDER) : model;
+  const pinnedModel = modelAccess ? hostLoginModelOf(modelAccess.provider, model, MODEL_PROVIDER) : model;
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
@@ -1918,6 +1944,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
     // checked with the body's fields).
     ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    // Whose its model key and its input are (RunCreate `goal`, checked with the body's fields).
+    ...goalOnLaunch(body.goal),
     // Its GitHub token from its operator's launch hook (RunCreate `github`, checked with the body's fields): every claim
     // and turn of the run reads it here (runner/operator-github.ts).
     ...(body.github === "operator" ? { github: "operator" as const } : {}),

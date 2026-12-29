@@ -199,6 +199,40 @@ test("Stop pressed while the run is between two runners: its first runner gone a
   assert.equal(stops.length, 1, "no run to stop");
 });
 
+for (const [how, left] of [["quits", null], ["is stopped again", /pressed Stop there/]]) test(`a computer let in again after a Stop that ${how} before its server has read the note: ${left === null ? "the note goes" : "the new Stop's note stays"}`, { timeout: 60_000 }, async (t) => {
+  const { store, a, next, computer, driver } = await pair(t, undefined, async () => undefined);
+  const note = async () => (await readRoute(store.settings, computer)).refused;
+  next.to = "a";
+  driver.start();
+  await until("the computer on a", () => a.events.includes("computer_attached"));
+  const dropped = () => store.settings.put(`paired_route:${computer}`, { runner: null, incarnation: null, run: "run-1", until: Date.now() + 60_000, refused: null });
+  await dropped();
+  driver.pressStop();
+  await until("the Stop's note", async () => /pressed Stop there/.test((await note()) ?? ""));
+  await until("a let it go", () => !a.hub.online(computer));
+  // The server's reads after the hello wait until the computer has gone again.
+  const [asked, gone] = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => gone.resolve());
+  const seen = store.pairedComputers.seen.bind(store.pairedComputers);
+  store.pairedComputers.seen = async (...row) => (asked.resolve(), await gone.promise, await seen(...row));
+  const told = () => a.events.filter((event) => event === "computer_stopped_by_person").length;
+  const attached = () => a.events.filter((event) => event === "computer_attached").length;
+  driver.start();
+  await asked.promise;
+  if (left === null) driver.stop();
+  else {
+    await dropped();
+    driver.pressStop();
+    await until("the second Stop is told", () => told() === 2);
+    await until("the second Stop's note", async () => left.test((await note()) ?? ""));
+  }
+  await until("it went", () => !a.hub.online(computer));
+  gone.resolve();
+  await until("its attach is done", () => attached() === 2);
+  if (left === null) assert.equal(await note(), null);
+  else assert.match(await note(), left);
+});
+
 for (const back of ["a", "b"]) test(`a Stop that lands only once the person has let the computer in again, on server ${back}, leaves no word of it`, { timeout: 60_000 }, async (t) => {
   const [asked, landed] = [Promise.withResolvers(), Promise.withResolvers()];
   t.after(() => landed.resolve());

@@ -142,9 +142,12 @@ const TABLE = {
   raiseRunCap: { method: "PATCH", path: "/v2/runs/{run}", row: "run", body: { max_cost_usd: 5 } },
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
+  listRunRecordings: { method: "GET", path: "/v2/runs/{run}/recordings", row: "run" },
+  getRunChanges: { method: "GET", path: "/v2/runs/{run}/changes", row: "run" },
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Served behind a launch hook alone, which this file's server has none of: another workspace's run is a missing one there.
   handPullRequestEvent: { apart: "run-wake-pull-request-hosted.test.mjs" },
+  handWakeEvent: { apart: "run-wake-connection.test.mjs" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
   getLiveRunUsage: { method: "GET", path: "/v2/runs/{run}/usage/live", row: "run" },
@@ -1410,6 +1413,38 @@ test("a scoped request's files are its workspace's: made in it, read, sent and d
   assert.equal((await inW1(server, "GET", `/v2/files/${f1}`)).status, 404);
   assert.equal((await unscoped(server, "GET", `/v2/files/${g1}`)).status, 200);
   assert.equal((await unscoped(server, "DELETE", `/v2/files/${g1}`)).status, 204);
+});
+
+test("a scoped message takes its own workspace's files alone: another's, or one made unscoped, reads as no file, and nothing is written", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const server = await scopedServer(t, { messageFiles: true });
+  assert.equal((await server.store.schemaState()).version, onPostgres ? Math.max(...migrationsIn().map((one) => one.version)) : SCHEMA_VERSION, "the server's store is this run's: Postgres or SQLite");
+  const definition = { definition: { version: 1, name: "Reader", instructions: "Answer.", skills: [], tools: [] } };
+  const made = async (workspace, path) => {
+    const answer = await bytes(server, workspace, { path });
+    assert.equal(answer.status, 201, JSON.stringify(answer.body));
+    return answer.body.file.file_id;
+  };
+  const started = async (request) => {
+    const agent = (await request(server, "POST", "/v2/agents", { body: definition })).body.agent_id;
+    const run = await request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." } } });
+    assert.equal(run.status, 202, run.text);
+    return run.body.run_id;
+  };
+  const theirs = await made(W1, "theirs.md"), operators = await made(undefined, "ops.md"), own = await made(W2, "own.md");
+  const run = await started(inW2);
+  const send = (file_ids) => inW2(server, "POST", `/v2/runs/${run}/messages`, { body: { content: "Read it.", file_ids } });
+  const missing = await send([missingLike(theirs)]);
+  for (const file of [theirs, operators]) {
+    const refused = await send([own, file]);
+    assert.equal(refused.status, 422, refused.text);
+    assert.equal(refused.body.error.fields[0].message, `There is no file ${file}: reserve it with POST /v2/files.`);
+    assert.equal(shape(await send([file]), file), shape(missing, missingLike(theirs)), "as a missing one");
+  }
+  assert.deepEqual(await server.store.commands(run, 0), [], "nothing written");
+  const taken = await send([own]);
+  assert.equal(taken.status, 202, taken.text);
+  assert.deepEqual((await server.store.commands(run, 0)).map((one) => one.body.file_ids), [[own]]);
 });
 
 test("a scoped file list pages over its workspace's files alone when another workspace's newer files run past one batch of reads", { timeout: 180_000 }, async (t) => {

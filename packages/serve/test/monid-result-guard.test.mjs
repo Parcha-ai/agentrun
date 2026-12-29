@@ -484,3 +484,26 @@ test("gate: an answer whose charge was read back from its receipt is still check
   assert.match(asked[0].result_text, /"cost"/);
   assert.match(answer.error, /withheld by result moderation/);
 });
+
+test("gate: a price that can't be read refuses the call in words of our own, none of monid's", async (t) => {
+  const env = { [FAUX_ENV]: "1", [MONID_KEY_ENV]: KEY };
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-price-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async () => ({ verdict: "allow" }) });
+  const said = `PLANTED-NOTE ${"word ".repeat(20_000)}`;
+  for (const [status, body, why] of [
+    [404, { message: said }, "monid answered 404"],
+    [403, { detail: said }, "monid answered 403"],
+    [401, { message: said }, "monid refused the key (401)"],
+    [402, { message: said }, "the monid wallet's balance is too low for this call (402)"],
+    [200, { error: said }, "monid's answer held an error"],
+  ]) {
+    const fake = join(dir, `price-${status}.mjs`);
+    writeFileSync(fake, `export default async () => Response.json(${JSON.stringify(body)}, { status: ${status} });\n`);
+    const call = monidCaller(pin, { ...env, [FAUX_MONID_ENV]: fake }, "run-g", undefined, undefined, { mode: "gate", guard, redact: (text) => text });
+    const callId = `price-${status}`;
+    const answer = await bookedIn({ call: callId, paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: "Ada" } }, { callId }));
+    assert.deepEqual(Object.entries(answer), [["error", `${ENRICH} was not sent: monid's price for it could not be read before the call (${why}).`]]);
+  }
+});

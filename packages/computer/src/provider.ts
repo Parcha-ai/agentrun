@@ -490,7 +490,8 @@ export interface ComputerInfo {
 	labels: Record<string, string>;
 	/** undefined when the deadline label is missing or unreadable: the janitor deletes such a run's computer. An agent's has none. */
 	deadline: Date | undefined;
-	state: "running" | "stopped";
+	/** starting: only in a listing that asked for those (ListContext.starting). */
+	state: "running" | "stopped" | "starting";
 	network: NetworkPolicy;
 	/** What is mounted at /workspace, read back, never a token; absent when nothing is. */
 	mount?: MountReadBack;
@@ -531,6 +532,12 @@ export interface KeyChoice {
 	label: string;
 }
 
+/** What a listing is asked for beside its labels. */
+export interface ListContext extends CallContext {
+	/** The computers still starting too: for a caller that deletes what a create under these labels left. */
+	starting?: true;
+}
+
 /**
  * create's context: requestId is the caller's id of this request, not of the computer (serve passes the run's claim; a
  * conformance run one per create). Required, with no generated fallback. Every provider names the computer from it
@@ -550,6 +557,13 @@ export interface CreateContext extends CallContext {
 	archilTakeOver?: ArchilTakeOver;
 	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
 	attachAhead?: true;
+	/**
+	 * The most ms from the vendor's create request, as sent, that a machine the vendor answered and still calls starting is
+	 * waited for, where the host's machines start in seconds (HostFacts.startsInSeconds) and the machine holds nothing yet.
+	 * Past it create gives the machine up for good and answers ComputerError.unstarted, whose delete is the caller's. Any
+	 * other create waits as it does without it.
+	 */
+	startWithinMs?: number;
 }
 
 /**
@@ -697,8 +711,9 @@ export interface ComputerProvider {
 	 * (no owner) is refused; neither changes anything.
 	 */
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
-	/** Every computer this provider made that carries all of these labels: the janitor's view. */
-	list(labels: Record<string, string>, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** Every computer this provider made that carries all of these labels: the janitor's view. One still starting is left
+	 *  out unless the caller asks (ListContext.starting) and the provider can tell. */
+	list(labels: Record<string, string>, context?: ListContext): Promise<Result<ComputerInfo[]>>;
 	listForBulkRecovery?(filter: BulkRecoveryFilter, context?: CallContext): Promise<Result<ComputerInfo[]>>;
 	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
 	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */
@@ -766,6 +781,12 @@ export interface ComputerProvider {
 	 * key. Optional.
 	 */
 	testConnection?(context?: CallContext): Promise<Result<{ detail: string }>>;
+	/**
+	 * What is left of the account's prepaid credit, in whole US cents: one read of the account that spends nothing. A
+	 * vendor whose credit runs out starts no computer, so the janitor's sweep writes it to the log. Optional: a provider
+	 * whose vendor bills afterwards, or doesn't say, has none.
+	 */
+	credit?(context?: CallContext): Promise<Result<{ cents: number }>>;
 	/**
 	 * The values Settings offers for a key a person picks rather than types (its descriptor key's `picked`), by the
 	 * create() option it fills, read from the vendor with the provider's other keys and never making a computer: Orgo's

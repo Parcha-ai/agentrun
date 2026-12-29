@@ -1,3 +1,5 @@
+import type { ComputerRef } from "./provider.js";
+
 /** An expected outcome: a value, or an error in words. Expected failures are results, not throws. */
 export type Result<T, E = ComputerError> = { ok: true; value: T } | { ok: false; error: E };
 
@@ -30,6 +32,9 @@ export type ComputerErrorCode =
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 
+/** How many lines nobody asked for, and how many bytes of them (client.ts). */
+export type UnaskedSent = { readonly lines: number; readonly bytes: number };
+
 export interface ComputerError {
 	code: ComputerErrorCode;
 	message: string;
@@ -43,6 +48,14 @@ export interface ComputerError {
 	 * all the same, and a new connection (or the machine's own next dial) may reach it.
 	 */
 	readonly goneReason?: "provider_deleted" | "not_connected";
+	/**
+	 * With code gone: the connection was ended here because the computer sent lines nobody asked for, past UNASKED_LINES or
+	 * UNASKED_BYTES (client.ts). A caller connects to it again once at most, and makes no computer in its place.
+	 */
+	readonly unasked?: true;
+	/** The lines nobody asked for that the connection brought before it ended, when it brought any: with code gone, and on
+	 *  what a connect says of a daemon that ended so before its hello. */
+	readonly unaskedSent?: UnaskedSent;
 	/**
 	 * What a connect or an attach that failed read of the machine, for a caller that decides whether to wait for it, give
 	 * it up, or leave it alone (never read from the words). failed: its vendor says it failed. stopped: it is there and
@@ -77,6 +90,13 @@ export interface ComputerError {
 	 */
 	readonly left?: true;
 	/**
+	 * With code timeout: the machine this create made and gave up on before anything was put in it (CreateContext.startWithinMs),
+	 * its delete not asked yet: that is the caller's, by this ref. Said from what the provider itself sent, never from the
+	 * vendor's word for the machine's state: its create request held no token, key, folder or volume, and nothing was sent
+	 * after it, nor will be, though it comes up later. So a caller may start one other machine beside it.
+	 */
+	readonly unstarted?: ComputerRef;
+	/**
 	 * The HTTP status the vendor's API answered with, where the failure is that answer (hosted/rest.ts, orgo-channel.ts):
 	 * absent where no answer came (a socket not opened, a bound passed) or the provider has no HTTP API. A caller reads
 	 * whether the vendor's own server answered from it (a 500) or a gateway did for it (a 502), never from the words.
@@ -104,6 +124,11 @@ export interface ComputerError {
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
+/** Whether the connection `error` ended had brought a line nobody asked for. */
+export const broughtUnasked = (error: ComputerError): boolean => error.unasked === true || error.unaskedSent !== undefined;
+/** `failed`, a connect's own words for the end `error`, with the lines nobody asked for that the connection had brought. */
+export const withBrought = (failed: Result<never>, error: ComputerError): Result<never> =>
+	failed.ok || error.unaskedSent === undefined ? failed : { ok: false, error: { ...failed.error, unaskedSent: error.unaskedSent } };
 export const fail = (code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: { code, message } });
 /** A failure the vendor answered with: code vendor, the vendor named by its provider's id. */
 export const vendorFail = (vendor: string, message: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor, message } });
@@ -122,12 +147,15 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+		...(code === "gone" && error.code === "gone" && error.unasked === true ? { unasked: true as const } : {}),
+		...(error.unaskedSent !== undefined ? { unaskedSent: error.unaskedSent } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),
 		...(code === "refused" && error.code === "refused" && error.spec === true ? { spec: true as const } : {}),
 		// A machine left running stays said whatever the words or code over it: no caller may start another beside it.
 		...(error.left === true ? { left: true as const } : {}),
+		...(error.unstarted !== undefined ? { unstarted: error.unstarted } : {}),
 		...(error.parking === true ? { parking: true as const } : {}),
 		...(error.standing !== undefined ? { standing: error.standing } : {}),
 		...(error.refusal !== undefined ? { refusal: error.refusal } : {}),

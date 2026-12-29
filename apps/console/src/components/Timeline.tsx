@@ -134,6 +134,7 @@ const WAITING_CHIP: Record<string, string> = { budget: "Paused at cap" };
 function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }: { step: Step; last: boolean; ended: boolean; waitingChip?: string; files?: RunFile[]; onOpen?: (file: RunFile) => void; fileUrl?: (path: string) => string | undefined; shared?: boolean }) {
   // The row a step shows, and so its label: the one place a row is read for display.
   const row = step.row;
+  const cut = row.tool_result_cut;
   const [open, setOpen] = useState(false);
   const paused = rowPaused(row);
   const Icon = paused ? CirclePause : ICON[row.kind] ?? Flag;
@@ -179,6 +180,9 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
               {step.times && <span className="font-mono text-label">{step.times} times{step.until ? ` over ${took(Math.max(0, Date.parse(step.until) - Date.parse(row.timestamp)))}` : ""}</span>}
             </span>
             <span className={cn("mt-0.5 block break-words text-prose leading-snug", fromServer(row) && "text-muted-foreground")}>{inline(shown)}</span>
+            {cut && <span className="mt-0.5 block text-small text-muted-foreground">{cut.kept === 0
+              ? `(too long for the model: ${cut.whole.toLocaleString("en-US")} characters, not given)`
+              : `(the model got ${cut.kept.toLocaleString("en-US")} of ${cut.whole.toLocaleString("en-US")} characters)`}</span>}
             {step.saved && !preview && <span className="mt-0.5 block font-mono text-small text-muted-foreground">saved {step.saved}</span>}
             {notSent(row) && <span className="mt-0.5 block break-words text-body text-muted-foreground">{notSent(row)}</span>}
           </span>
@@ -186,7 +190,7 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
           {detail && <ChevronRight className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} aria-hidden />}
         </button>
         {questions?.map((q, i) => (
-          <Fragment key={i}>
+          <Fragment key={q.place}>
             {i > 0 && <p className="mt-3 break-words text-prose leading-snug">{inline(q.question)}</p>}
             {q.options?.length ? (
               <ul aria-label={q.question} className="mt-2 space-y-1 text-body">

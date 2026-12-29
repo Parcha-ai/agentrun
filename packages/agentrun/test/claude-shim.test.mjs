@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
 import { connect as tcpConnect } from "node:net";
@@ -266,6 +266,31 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(result("toolu_mcp__hands__read"), [{ type: "text", text: "out" }]);
 });
 
+test("display of an edit: the run's hunks make the TUI's own edit result; without them, or for another tool, the result is as it came", () => {
+  const hunks = [{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" kept", "-a", "+b"] }];
+  const tools = new Map();
+  const call = (id, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } }, tools);
+  call("e", "mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }] });
+  call("w", "mcp__hands__write", { path: "b.md", content: "x" });
+  call("b", "mcp__hands__bash", { command: "x" });
+  call("o", "mcp__other__edit", { path: "a.ts" });
+  const content = [{ type: "text", text: "Successfully replaced 1 block(s) in a.ts." }];
+  const answer = (id, tool_use_result, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content }] }, tool_use_result });
+  const sent = { content, _meta: { "agentrun/editHunks": hunks } };
+  assert.deepEqual(shownAs(answer("e", sent), tools).tool_use_result, { filePath: "a.ts", oldString: "a", newString: "b", originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false });
+  for (const unchanged of [
+    answer("e", content),
+    answer("e", sent, true),
+    answer("e", { content, _meta: { "other/key": hunks } }),
+    // Hunks the server's redaction withheld in their shape: no line of them says what it did.
+    answer("e", { content, _meta: { "agentrun/editHunks": [{ ...hunks[0], lines: ["[redacted]"] }] } }),
+    answer("w", sent),
+    answer("o", sent),
+    answer("unknown", sent),
+  ]) assert.equal(shownAs(unchanged, tools), unchanged);
+  assert.deepEqual(shownAs(answer("b", sent), tools).tool_use_result, { stdout: content[0].text, stderr: "", interrupted: false });
+});
+
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
   const { call, hub } = await shimOf(t, standIn(), { keepaliveMs: 50 });
   const { status, res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true });
@@ -294,6 +319,74 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   await until(() => resent.includes("session_update"));
   assert.deepEqual([...resent.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1])), [7, 8], "the init and the live message, all after 6");
   back.destroy();
+});
+
+test("an answer still being written reaches the TUI in the model's own events, closed once the whole message is there, the turn ends or the line is back", async (t) => {
+  const { call, events, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const live = (id, at, words) => hub.send({ live: { id, at, text: words } });
+  const says = (id, uuid, extra) => hub.send({ message: { type: "assistant", uuid, message: { id, role: "assistant", content: [{ type: "text", text: "whole" }] }, ...extra } });
+  // Each event in short: a piece's words, another event's type and block, a message's uuid.
+  const seen = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => ["stream_event", "assistant", "result"].includes(one?.type))
+    .map(({ type, event, uuid }) => (type !== "stream_event" ? uuid ?? type : event.delta?.text ?? [event.type, event.message?.id ?? event.index].filter((each) => each !== undefined).join(" ")));
+  const next = async (count) => { await until(() => seen().length >= from + count); const got = seen().slice(from); from += got.length; return got; };
+  let from = seen().length;
+  await until(() => text.includes('"subtype":"init"'));
+  from = seen().length;
+  live("m-1", 1, "one ");
+  live("m-1", 1, "two");
+  says("m-sub", "u-sub", { parent_tool_use_id: "toolu_1" });
+  live("m-1", 3, " three");
+  says("m-1", "u-1");
+  assert.deepEqual(await next(13), ["message_start m-1", "content_block_start 1", "one ", "two", "u-sub", "content_block_stop 1", "message_stop", "message_start m-1", "content_block_start 3", " three", "u-1", "content_block_stop 3", "message_stop"]);
+  live("m-2", 0, "cut by a stop");
+  hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "u-2" } });
+  assert.deepEqual(await next(6), ["message_start m-2", "content_block_start 0", "cut by a stop", "content_block_stop 0", "message_stop", "u-2"], "the result last: the TUI's spinner turns on any event after it");
+  live("m-3", 0, "cut with the line");
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  assert.deepEqual((await next(5)).slice(0, 5), ["message_start m-3", "content_block_start 0", "cut with the line", "content_block_stop 0", "message_stop"]);
+  for (const bad of [null, "words", { id: 1, at: 0, text: "x" }, { id: "m-4", at: "0", text: "x" }, { id: "m-4", at: 0, text: 5 }]) hub.send({ live: bad });
+  says("m-4", "u-4");
+  assert.ok((await next(1)).every((one) => !one.startsWith("message_start") && one !== "x"));
+  const page = (await events("limit=500&sort_order=asc")).data.map((event) => event.event_type);
+  assert.ok(page.includes("assistant") && !page.includes("stream_event"), "a page of the session has whole messages alone");
+});
+
+test("Esc in the middle of an answer: what was drawn of it stays, said to be interrupted; an answer that ends all the same is drawn once, whole", async (t) => {
+  const { call, post, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  // What stands on the screen of the answers `id`, in order: a message's words, or a result.
+  const drawn = (id) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload)
+    .filter((one) => one?.type === "result" || one?.type === "user" || (one?.type === "assistant" && one.message.id === id)).map((one) => (one.type === "result" ? one.uuid : `${one.type}: ${one.message.content[0].text}`));
+  const esc = { type: "control_request", request: { subtype: "interrupt" } };
+  const ended = (uuid) => hub.send({ message: { type: "result", subtype: "error_during_execution", uuid } });
+  const pieces = async (id, ...all) => { for (const piece of all) hub.send({ live: { id, at: 0, text: piece } }); await until(() => text.includes(JSON.stringify(all.at(-1)))); };
+  await pieces("m-1", "Read the first file. ", "Then the ");
+  await post({ ...esc, request_id: "esc-1" });
+  ended("u-1");
+  await until(() => text.includes('"u-1"'));
+  assert.deepEqual(drawn("m-1").slice(-3), ["assistant: Read the first file. Then the ", "user: [Request interrupted by user]", "u-1"]);
+  // Stopped elsewhere: nobody here asked for it, and the program clears the piece itself.
+  await pieces("m-2", "Stopped from outside. ");
+  ended("u-2");
+  await until(() => text.includes('"u-2"'));
+  assert.deepEqual(drawn("m-2").slice(-1), ["u-2"]);
+  assert.equal(drawn("m-2").some((one) => one.startsWith("assistant")), false);
+  // Whole before the stop reached it.
+  await pieces("m-3", "Nearly ");
+  await post({ ...esc, request_id: "esc-3" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole", message: { id: "m-3", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-3");
+  await until(() => text.includes('"u-3"'));
+  assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
+  assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
 });
 
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
@@ -387,6 +480,24 @@ test("a lost connection: the shim dials again and serves only what it had not se
   await until(() => slow.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
+});
+
+test("a long run's line cut and back: that only its latest part is sent is said at the first history alone, and after it only for messages this terminal never had", async (t) => {
+  const hub = standIn({ history: fixture("history.jsonl").slice(-2), open: false, truncated: true });
+  const { events } = await shimOf(t, hub);
+  const reply = (n) => ({ type: "assistant", uuid: `u-late-${n}`, message: { id: `msg_late_${n}`, role: "assistant", content: [{ type: "text", text: `late ${n}` }] } });
+  const back = async (history) => {
+    hub.history = { history, open: false, truncated: true };
+    const dials = hub.sockets.length;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === dials + 1);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await back([fixture("history.jsonl").at(-1), reply(1)]);
+  await back([reply(1), reply(2)]);
+  await back([reply(4), reply(5)]);
+  const drawn = (await events("sort_order=asc")).data.map(({ payload }) => payload.content ?? payload.uuid).filter((one) => /^(agentrun: |u-late)/.test(one));
+  assert.deepEqual(drawn, ["agentrun: only the latest part of this run's conversation is shown", "u-late-1", "u-late-2", "agentrun: more was said while this terminal was away than it can show: here is the latest part", "u-late-4", "u-late-5"]);
 });
 
 // A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
@@ -623,6 +734,42 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   assert.match((await post(turn("never acked"))).json.error.message, /did not answer in time/);
 });
 
+const NO_PICTURE = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+const pictured = (bytes) => [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.alloc(bytes).toString("base64") } }];
+
+for (const [what, content, words] of [
+  ["a small picture", pictured(10), NO_PICTURE],
+  ["a picture over 1 MiB", pictured(1_200_000), NO_PICTURE],
+  ["a text over 1 MiB", "x".repeat(1_200_000), "agentrun: too large to send"],
+  ["a text under 1 MiB in characters and over it in bytes", "\u20ac".repeat(400_000), "agentrun: too large to send"],
+]) {
+  test(`${what}: refused here in words, and never sent`, async (t) => {
+    const { hub, post } = await shimOf(t, standIn(), { ackMs: 100 });
+    const answer = await post({ type: "user", uuid: "u-refused", message: { role: "user", content } });
+    assert.deepEqual([answer.status, answer.json.error.message, hub.got.length], [422, words, 0]);
+  });
+}
+
+test("a long text the connection takes is sent as it is", async (t) => {
+  const { hub, post } = await shimOf(t);
+  const content = "x\u20ac".repeat(9_500);
+  const answered = post({ type: "user", uuid: "u-long", message: { role: "user", content } });
+  await until(() => hub.got.length === 1);
+  assert.equal(hub.got[0].event.message.content, content);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+});
+
+test("a picture typed while the run is paused is refused without waking it", async (t) => {
+  const hub = standIn();
+  const { shim, post } = await shimOf(t, hub, { holdMs: 100 });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  const answer = await post({ type: "user", uuid: "u-asleep", message: { role: "user", content: pictured(10) } });
+  assert.deepEqual([answer.status, answer.json?.error.message], [422, NO_PICTURE]);
+  assert.deepEqual([hub.attaches, shim.paused], [1, true]);
+});
+
 // A message the run refused after it had it (a stop came before its turn), as the run's read names it.
 const WITHDRAWN = "the run was stopped before this message was taken, so it did not run: send it again";
 const refusal = (message_id, reason = WITHDRAWN) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" });
@@ -841,6 +988,49 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   assert.deepEqual([undefined, null, "", "minimal", "Low", 2].map(effortOf), Array(6).fill(undefined));
 });
 
+test("the launch keeps how the person's own Claude Code looks and types, and nothing else of its settings", async (t) => {
+  const { shim } = await shimOf(t);
+  const home = mkdtempSync(join(tmpdir(), "agentrun-claude-own-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const launched = (files, env = { HOME: home }, slug = "sea") => {
+    rmSync(home, { recursive: true, force: true });
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(home, path)), { recursive: true });
+      writeFileSync(join(home, path), typeof content === "string" ? content : JSON.stringify(content));
+    }
+    const launch = claudeLaunch(shim, { env });
+    const made = (path) => {
+      const at = join(launch.env.CLAUDE_CONFIG_DIR, path);
+      return existsSync(at) ? readFileSync(at, "utf8") : undefined;
+    };
+    const { disableDeepLinkRegistration, autoUpdates, ...settings } = JSON.parse(made("settings.json"));
+    const kept = { settings, copyOnSelect: JSON.parse(made(".claude.json")).copyOnSelect, keys: made("keybindings.json"), theme: made(`themes/${slug}.json`) };
+    launch.cleanup();
+    assert.deepEqual([disableDeepLinkRegistration, autoUpdates], ["disable", false]);
+    return kept;
+  };
+  const look = { theme: "custom:sea", editorMode: "vim", vimInsertModeRemaps: { jj: "<Esc>" }, axScreenReader: true, timeFormat: "%H:%M" };
+  const rest = { hooks: { SessionStart: [] }, statusLine: { type: "command", command: "x" }, env: { A: "1" }, model: "m", permissions: {}, tui: "default", autoUpdates: true, disableDeepLinkRegistration: "no" };
+  const files = { ".claude/settings.json": { ...look, ...rest }, ".claude.json": { copyOnSelect: false, theme: "light", oauthAccount: { emailAddress: "a@b.c" } }, ".claude/keybindings.json": '{"bindings":[]}', ".claude/themes/sea.json": '{"base":"light"}', ".claude/themes/other.json": "{}" };
+  assert.deepEqual(launched(files), { settings: look, copyOnSelect: false, keys: '{"bindings":[]}', theme: '{"base":"light"}' });
+  // Its own config folder, .claude.json in it too; a theme an older version kept there.
+  assert.deepEqual(launched({ "own/.claude.json": { theme: "light", copyOnSelect: false } }, { HOME: home, CLAUDE_CONFIG_DIR: join(home, "own") }), { settings: { theme: "light" }, copyOnSelect: false, keys: undefined, theme: undefined });
+  // None of their own, files that don't parse, and values of another type (Claude Code stops at a dialog for one): the
+  // terminal's own light or dark.
+  const none = { settings: { theme: "auto" }, copyOnSelect: undefined, keys: undefined, theme: undefined };
+  assert.deepEqual(launched({}), none);
+  assert.deepEqual(launched({ ".claude/settings.json": '{"theme":', ".claude.json": "null", ".claude/keybindings.json": "{" }), none);
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: 5, editorMode: true, verbose: "yes", vimInsertModeRemaps: { jj: 5 } }, ".claude.json": { copyOnSelect: "no" } }), none);
+  for (const vimInsertModeRemaps of [5, true, "<Esc>", ["<Esc>"], null]) assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps } }), none, JSON.stringify(vimInsertModeRemaps));
+  // One remap the program doesn't support takes none of the others with it.
+  assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps: { jj: "<Esc>", jk: "<Tab>", kk: 5 } } }), { ...none, settings: { theme: "auto", vimInsertModeRemaps: { jj: "<Esc>" } } });
+  // Any file's name is a theme's, in any script, as in Claude Code.
+  const slug = "海 の.v2";
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: `custom:${slug}` }, [`.claude/themes/${slug}.json`]: '{"base":"light"}' }, undefined, slug), { ...none, settings: { theme: `custom:${slug}` }, theme: '{"base":"light"}' });
+  // A theme's name is a file's in their themes folder, never a path out of it.
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: "custom:../sea" }, ".claude/sea.json": "{}" }), { ...none, settings: { theme: "custom:../sea" } });
+});
+
 // The pinned TUI, unmodified, through the shim: history drawn, a typed turn sent as a `user` event, the run's live messages
 // drawn (the renamed host tool as Bash(...)), a refusal's words and `/clear`'s shown, and Esc sent as an interrupt. In
 // `unshare -rn`: no network but loopback, so nothing can leave the machine.
@@ -938,7 +1128,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
   assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
-  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)\s*\n\s*⎿\s+Added 2 lines, removed 2 lines/, "a file edit is drawn, its changes counted");
+  assert.match(out.caps.history, /\n\s*1\s+-\s*a\b[\s\S]*\n\s*1\s+\+\s*b\b[\s\S]*\n\s*3\s+-\s*c\b[\s\S]*\n\s*3\s+\+\s*d\b/, "and its lines numbered");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
@@ -990,6 +1181,12 @@ test("a notice from the run (a system informational message) is drawn as a notic
   assert.equal(shown[0].payload.content, "Background process 1 ended: exited with code 1.");
 });
 
+/** What the TUI's request to stop a background command (`x` in its list) is refused with. */
+const refusalOf = async ({ post, events }) => {
+  await post({ type: "control_request", request_id: "r-x", request: { subtype: "stop_task", task_id: "1" } });
+  return (await events("limit=500&sort_order=asc")).data.find(({ payload }) => payload.response?.request_id === "r-x")?.payload.response.error;
+};
+
 test("a run paused with nothing to do: the TUI stays, nothing dials by itself, and a turn typed or a message's wake dials again, the typed one asking to wake", async (t) => {
   const hub = standIn();
   const asked = [];
@@ -1002,6 +1199,7 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   assert.deepEqual(asked, [false], "no dial while paused");
   assert.equal(shim.paused, true);
   assert.match(JSON.stringify(await events()), /paused after 10 minutes/);
+  assert.match(await refusalOf({ post, events }), /^agentrun: this works once the run goes on: the run is paused after 10 minutes/);
   // A message woke it (the watch's read).
   shim.woken();
   await until(() => !shim.paused);
@@ -1236,8 +1434,8 @@ test("a run that paused while the connection was lost: the refused dial is told 
 /** A shim whose run loses its session: `run.now` is what a read says of it (`state`), and its dials find none (404) from
  *  `run.leave()` to `run.back(...messages)`, whose history has these after the first one. `run.posts`: what went to the
  *  run without a session, answered by `run.answers` in turn, else taken. */
-async function sessionLost(t, now, options = {}) {
-  const hub = standIn();
+async function sessionLost(t, now, { history, ...options } = {}) {
+  const hub = standIn(history && { history, open: false });
   const run = { now, gone: false, dials: 0, posts: [], to: [], answers: [] };
   const attach = hub.attach;
   hub.attach = async ({ wake } = {}) => {
@@ -1263,11 +1461,13 @@ async function sessionLost(t, now, options = {}) {
   /** The run's words in the TUI, oldest first; `drawn`, the texts of its user and assistant messages past the first history's. */
   const shown = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).slice(6);
   const notices = async () => (await shown()).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
-  const drawn = async () => (await shown()).filter((payload) => payload.type === "user" || payload.type === "assistant").map((payload) => [payload.type, typeof payload.message.content === "string" ? payload.message.content : payload.message.content.map((block) => block.text).join("")]);
+  const drawn = async () => textsOf(await shown());
   const type = (uuid, content) => made.post({ type: "user", uuid, message: { role: "user", content } });
   const dialed = async (times = 5) => (times += run.dials, until(() => run.dials >= times));
   return { ...made, run, shown, notices, drawn, type, dialed, isOver: () => over };
 }
+/** The texts of the user and assistant messages among `payloads`. */
+const textsOf = (payloads) => payloads.filter((payload) => payload.type === "user" || payload.type === "assistant").map((payload) => [payload.type, typeof payload.message.content === "string" ? payload.message.content : payload.message.content.map((block) => block.text).join("")]);
 const userSaid = (uuid, content) => ({ type: "user", uuid, message: { role: "user", content } });
 const modelSaid = (uuid, text) => ({ type: "assistant", uuid, message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "text", text }] } });
 const ASKS = { asks: "Which color?", id: "2026-01-01T00:00:00.000Z", at: "2026-01-01T00:00:00.000Z" };
@@ -1278,12 +1478,13 @@ const STOPPED = "agentrun: the run was stopped from outside this terminal. Its c
 test("a run that waits on its question: the TUI stays, the question is said once however often it is dialed, and the next message is its answer, sent once and drawn once", async (t) => {
   // The run's copy of the answer comes under another uuid; the first message of a new day with a line above it, in the server's own zone.
   for (const copy of ["green", "Today is Monday 28 December 2026 (UTC).\n\ngreen", "Today is Sunday 27 December 2026 (America/Los_Angeles).\n\ngreen"]) {
-    const { run, hub, notices, shown, drawn, type, dialed, isOver, shim } = await sessionLost(t, ASKS);
+    const { run, hub, notices, shown, drawn, type, dialed, isOver, shim, post, events } = await sessionLost(t, ASKS);
     run.leave();
     await dialed();
     assert.deepEqual(await notices(), [ASKED]);
     assert.equal((await shown()).at(-1).type, "result", "the TUI waits for no reply");
     assert.equal(isOver(), false);
+    assert.equal(await refusalOf({ post, events }), `agentrun: this works once the run goes on: ${ASKED.replace(/^agentrun: /, "")}`);
     assert.equal((await type("typed-1", "green")).status, 200);
     // A read from before the answer names the question once more.
     await dialed();
@@ -1359,6 +1560,129 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   run.back(userSaid("other-1", "one more"), modelSaid("reply-1", "Done too."));
   for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
+});
+
+/** An end as the run's read has it: what tells it from the next, its last answer, and what its timeline holds, a [type, text] each. */
+const endOf = (n, answer, talk) => ({ ended: "completed", end: `2026-01-01T00:0${n}:00.000Z`, answer, talk: talk?.map(([type, text]) => ({ type, text })) });
+const drawnAre = async (made, wanted) => {
+  for (const late = Date.now() + 3_000; (await made.drawn()).length < wanted.length && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(await made.drawn(), wanted);
+};
+
+test("an ended run that went on and ended again before this terminal read it: each later end is shown once, with its answer, also one in the same words", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Nothing new."));
+  const { run, shim, notices } = made;
+  run.leave(1000, "the run ended");
+  const over = async (times) => {
+    await drawnAre(made, Array(times).fill(["assistant", "Nothing new."]));
+    for (const late = Date.now() + 3_000; (await notices()).length < times && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(await notices(), Array(times).fill(ENDED));
+  };
+  await over(1);
+  for (const n of [2, 3]) {
+    run.now = endOf(n, "Nothing new.");
+    shim.woken();
+    await over(n);
+  }
+  // Woken for the end it has said: nothing more.
+  const { dials } = run;
+  shim.woken();
+  await until(() => run.dials > dials);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await over(3);
+  // Typed here, answered in the same words and ended before this terminal was back: shown too.
+  assert.equal((await made.type("typed-1", "and now?")).status, 200);
+  await made.dialed(2);
+  run.now = endOf(4, "Nothing new.");
+  await over(4);
+});
+
+test("messages sent from elsewhere to a run this terminal had lost are drawn with their answers, in order and once; what was typed or shown here is not drawn again", async (t) => {
+  const made = await sessionLost(t, endOf(1, "First from here."));
+  const { run, hub, shim, type } = made;
+  const before = textsOf(hub.history.history.filter((message) => typeof message.message.content === "string" || message.message.content.some((block) => block.type === "text")));
+  const typed = type("typed-1", "typed here");
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await typed).status, 200);
+  // Its own answer never reached this terminal. Two more came from elsewhere, the second long: the timeline has its start.
+  const long = `Another one. ${"All of it again. ".repeat(200)}`.trim();
+  const start = `${long.slice(0, 1997)}...`;
+  const answer = `Third. ${"In full. ".repeat(300)}`.trim();
+  const missed = [["assistant", "First."], ["user", "from elsewhere"], ["assistant", "Second."], ["user", start]];
+  const talk = [...before, ["user", "typed here"], ...missed, ["assistant", `${answer.slice(0, 1997)}...`]];
+  run.now = endOf(1, answer, talk);
+  run.leave();
+  const first = [...missed, ["assistant", answer]];
+  await drawnAre(made, first);
+  const events = async (type) => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.type === type);
+  const ids = (await events("user")).slice(-2).map((payload) => payload.uuid);
+  assert.deepEqual((await events("assistant")).slice(-3).map((payload) => payload.user_message_uuids.filter((id) => ids.includes(id))), [[], ids.slice(0, 1), ids], "each answer names what came before it, so the TUI draws them in that order");
+  // The same end read once more, then a later one, whose answer the run's read words in its own way: only what is new.
+  shim.woken();
+  run.now = endOf(2, "Fourth.", [...talk, ["user", "one more"], ["assistant", "Fourth, with [redacted]."]]);
+  shim.woken();
+  const both = [...first, ["user", "one more"], ["assistant", "Fourth."]];
+  await drawnAre(made, both);
+  const { dials } = run;
+  shim.woken();
+  await until(() => run.dials > dials);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(await made.drawn(), both, "the same end read again: nothing more");
+  // Back: the run's own copies are not drawn a second time, and the next message stands under all of it.
+  run.now = {};
+  run.back(userSaid("typed-1", "typed here"), modelSaid("a-1", "First."), userSaid("b-1", "from elsewhere"), modelSaid("a-2", "Second."), userSaid("b-2", long), modelSaid("a-3", answer), userSaid("b-3", "Today is Monday 28 December 2026 (UTC).\n\none more"), modelSaid("a-4", "Fourth."), userSaid("b-4", "the next"));
+  shim.woken();
+  await drawnAre(made, [...both, ["user", "the next"]]);
+});
+
+test("a run this terminal had lost took a message and was stopped before it answered: an answer it gave before is not drawn below that message", async (t) => {
+  const made = await sessionLost(t, endOf(1, "One."));
+  const { run, hub, shim, notices } = made;
+  const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+  const talk = [...before, ["assistant", "One."], ["user", "from elsewhere"], ["assistant", "Two."], ["user", "and then"]];
+  run.now = { ...endOf(1, "Two.", talk), ended: "stopped" };
+  run.leave();
+  await drawnAre(made, talk.slice(before.length));
+  await until(() => shim.ended);
+  assert.deepEqual([await made.drawn(), await notices()], [talk.slice(before.length), [STOPPED]]);
+});
+
+test("an answer this terminal missed is drawn also in the words of an earlier one, and one it had is not drawn again: known is what was drawn after the message it follows", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Done."), { history: [userSaid("u-1", "one"), modelSaid("a-1", "Done."), userSaid("u-2", "two")] });
+  const { run, shim } = made;
+  const all = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload);
+  const drawn = async () => textsOf(await all());
+  const notices = async () => (await all()).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
+  const talk = [["user", "one"], ["assistant", "Done."], ["user", "two"], ["assistant", "Done."], ["user", "from elsewhere"], ["assistant", "Third."]];
+  run.now = endOf(1, "Third.", talk);
+  run.leave();
+  await drawnAre({ drawn }, talk);
+  // Stopped later with nothing more said (a turn no person began): that end is said, and no answer is drawn again.
+  run.now = { ...endOf(2, "Third.", talk), ended: "stopped" };
+  shim.woken();
+  for (const late = Date.now() + 3_000; (await notices()).length < 2 && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await drawn(), await notices()], [talk, [ENDED, STOPPED]]);
+  // One more in the same words after an answer that was drawn: new all the same.
+  const more = [...talk, ["assistant", "Third."]];
+  run.now = endOf(3, "Third.", more);
+  shim.woken();
+  await drawnAre({ drawn }, more);
+});
+
+test("messages of an ended run that can't be placed are not drawn: its timeline was not read, or holds none that this terminal knows", async (t) => {
+  for (const talk of [undefined, [], [["user", "not known here"], ["assistant", "Hm."], ["user", "nor this"]]]) {
+    const made = await sessionLost(t, endOf(1, "Done.", talk));
+    made.run.leave();
+    await drawnAre(made, [["assistant", "Done."]]);
+    made.shim.close();
+  }
+  // A run that had no message when this terminal lost it: every one came from elsewhere.
+  const made = await sessionLost(t, endOf(1, "Done.", [["user", "the first of all"], ["assistant", "Done."]]), { history: [] });
+  made.run.leave();
+  await until(() => made.shim.ended);
+  const all = (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload);
+  assert.deepEqual(textsOf(all), [["user", "the first of all"], ["assistant", "Done."]]);
 });
 
 test("a line cut and back: each answer names the message it took, one the terminal had before the cut too, and the first history of all goes out unchanged", async (t) => {
@@ -1511,7 +1835,7 @@ test("a message with a picture where the run takes words alone: refused in words
   await dialed();
   const refused = await type("typed-1", [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }]);
   assert.notEqual(refused.status, 200);
-  assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
+  assert.match(refused.body, /agentrun: the run takes text alone from a terminal: no image or file is sent/);
   assert.deepEqual(run.posts, []);
 });
 
@@ -1547,4 +1871,94 @@ test("'/agents is the folder' at a question goes in as the answer", async (t) =>
   await dialed();
   assert.equal((await type("typed-1", "/agents is the folder")).status, 200);
   assert.deepEqual(run.posts, [{ content: "/agents is the folder", key: "typed-1" }]);
+});
+
+/** A refusal for now only, as `post` answers it. */
+const notNow = (ms = 30) => ({ refused: "The server is busy.", ms, sentence: "It goes in by itself in about 1 s. Keep this terminal open until then." });
+const BEHIND = "agentrun: your message was not sent: the one before it did not go in";
+const untilRead = async (check) => {
+  for (const end = Date.now() + 3000; !(await check()); await sleep(10)) if (Date.now() > end) throw new Error("timed out");
+};
+/** A shim on an ended run, its first POSTs answered by `answers`. */
+async function endedShim(t, answers, options) {
+  const made = await sessionLost(t, {}, options);
+  made.run.now = { ended: "completed" };
+  made.run.answers.push(...answers);
+  made.run.leave();
+  await untilRead(async () => (await made.notices()).some((words) => words.includes("ended while this terminal was away")));
+  return made;
+}
+
+test("a message kept for the server's wait, longer than the TUI waits: answered at once, sent once more, and drawn once", async (t) => {
+  const { run, type, drawn, notices } = await endedShim(t, [notNow(150)], { holdMs: 20 });
+  assert.equal((await type("typed-1", "fix the tests")).status, 200);
+  await until(() => run.posts.length === 2);
+  assert.deepEqual(run.posts, [{ content: "fix the tests", key: "typed-1" }, { content: "fix the tests", key: "typed-1" }]);
+  run.back({ type: "user", uuid: "theirs", message: { role: "user", content: "fix the tests" } });
+  await sleep(200);
+  assert.equal((await drawn()).filter(([, text]) => text === "fix the tests").length, 0, "the TUI drew it as typed: no copy of the run's");
+  assert.equal((await notices()).filter((words) => words === "agentrun: The server is busy. It goes in by itself in about 1 s. Keep this terminal open until then.").length, 1);
+  assert.doesNotMatch((await notices()).join("\n"), /out of reach|still waking/);
+});
+
+test("a second message typed while one is kept goes in after it, and not at all when the first is given back", async (t) => {
+  const taken = await endedShim(t, [notNow(200)]);
+  const first = taken.type("typed-1", "one");
+  await until(() => taken.run.posts.length === 1);
+  const second = taken.type("typed-2", "two");
+  await sleep(50);
+  assert.deepEqual([taken.run.posts.length, taken.hub.got.length], [1, 0]);
+  assert.equal((await first).status, 200);
+  taken.run.back();
+  await until(() => taken.hub.got.length === 1);
+  taken.hub.send({ ack: taken.hub.got[0].ack });
+  assert.equal((await second).status, 200);
+  assert.deepEqual([taken.run.posts.map((post) => post.content), taken.hub.got[0].event.uuid], [["one", "one"], "typed-2"]);
+
+  const back = await endedShim(t, [notNow(200), { refused: "Still busy." }]);
+  const one = back.type("typed-1", "one");
+  await until(() => back.run.posts.length === 1);
+  const two = back.type("typed-2", "two");
+  assert.match((await one).body, /Still busy\./);
+  assert.ok((await two).body.includes(BEHIND), (await two).body);
+  assert.equal(back.run.posts.length, 2);
+  // What is typed after that is a message like any other.
+  assert.equal((await back.type("typed-3", "three")).status, 200);
+  assert.equal(back.run.posts.at(-1).content, "three");
+});
+
+test("a kept message is not sent again once the run has gone on, or the terminal closed", async (t) => {
+  const moved = await endedShim(t, [notNow(100)]);
+  const answer = moved.type("typed-1", "go on");
+  await until(() => moved.run.posts.length === 1);
+  moved.run.now = {};
+  assert.match((await answer).body, /your message was not sent: the run has gone on meanwhile/);
+  assert.equal(moved.run.posts.length, 1);
+
+  const left = await endedShim(t, [notNow(100)], { holdMs: 20 });
+  assert.equal((await left.type("typed-1", "go on")).status, 200);
+  assert.deepEqual(left.shim.unsent, ["go on"]);
+  left.shim.close();
+  await sleep(250);
+  assert.deepEqual([left.run.posts.length, left.shim.unsent], [1, ["go on"]]);
+});
+
+test("words sent again after a lost answer and then kept are not named as not sent: `unsure` names them", async (t) => {
+  const { shim, type } = await endedShim(t, [{ refused: "no answer came", unsure: true }, notNow(5_000)], { holdMs: 20 });
+  assert.equal((await type("typed-1", "go on")).status, 422);
+  assert.equal((await type("typed-2", "go on")).status, 200);
+  await sleep(100);
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+  shim.close();
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+});
+
+test("words sent again after a lost answer keep their key when the server then says not yet, however long the wait", async (t) => {
+  const lost = { refused: "no answer came", unsure: true };
+  for (const [refusal, posts] of [[[{ refused: "Come back later.", about: "20 min" }], 3], [[notNow(), { refused: "Still busy.", about: "1 s", ms: 30 }], 4]]) {
+    const { run, type } = await endedShim(t, [lost, ...refusal]);
+    for (const uuid of ["typed-1", "typed-2"]) assert.equal((await type(uuid, "go on")).status, 422);
+    assert.equal((await type("typed-3", "go on")).status, 200);
+    assert.deepEqual(run.posts.map((post) => post.key), Array(posts).fill("typed-1"));
+  }
 });

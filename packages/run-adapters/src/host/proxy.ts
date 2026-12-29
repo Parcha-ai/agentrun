@@ -17,11 +17,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
-import { type BilledRequest, CACHE_WARM_MS, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, type InputMark, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -30,6 +30,7 @@ import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, 
 import { toolCallsIn, toolCallsInBody, type ChildTurns, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf, capRefusal } from "../process/cap-cuts.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
+import { askLineOf, mayAskLater } from "./ask-again.js";
 
 /** The session proxy's own before-send verdict. Provider headers never pass it through. */
 export const REQUEST_OUTCOME_HEADER = "x-agentrun-request-outcome";
@@ -69,8 +70,19 @@ export interface ProxyUsage {
 }
 
 /** A provider credential its host can't give now, for good until a person acts (a sign-in signed out or expired): thrown
- *  by `ModelProxyOptions.credential`, its message (words for a person, never a credential) is the request's refusal. */
-export class CredentialUnavailable extends Error {}
+ *  by `ModelProxyOptions.credential`, its message (words for a person, never a credential) is the request's refusal.
+ *  `endsTurn`: the harness is told it too (`onFinal`), so its turn ends in these words whatever its client makes of the
+ *  refusal; and thrown by `credentialRefused`, it is the answer to the request the provider refused. */
+export class CredentialUnavailable extends Error {
+  readonly endsTurn: boolean;
+  constructor(message?: string, options: { readonly endsTurn?: boolean } = {}) {
+    super(message);
+    this.endsTurn = options.endsTurn === true;
+  }
+}
+
+/** The code a request is refused with where its credential is gone (CredentialUnavailable). */
+const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
 
 /** What one provider-native web search costs, in USD, beside the tokens: $10 per 1,000 searches (Anthropic's "Web search tool"
  *  and OpenAI's "Web search (all models)" list the same price). The one figure every fee reads: the proxy policies of the
@@ -203,6 +215,11 @@ export interface ProviderPolicy {
    *  did not count, its input bound when it is below its other bounds. Undefined: the earlier request says nothing of this
    *  one (they differ in more than what this one adds). Absent: never used. */
   inputAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
+  /** The mark kept on the record of a request with this body (`messagesInputMark`, `responsesInputMark`), and `inputAfter`
+   *  by the mark and the bill of the last request an earlier process recorded: for a session's request before this process
+   *  has an answer of its own to go by. Undefined, or absent: its other bounds stand. */
+  inputMark?(body: Record<string, unknown>): InputMark | undefined;
+  inputAfterMark?(recorded: RecordedRequest, body: Record<string, unknown>): number | undefined;
   /** The conversation the body `apply` returned is a request of, where a client sends several on one model (agy: its turn,
    *  its title and its tool rater, each with its own system prompt and tools): the earlier billed request `inputAfter` and
    *  `cachedAfter` read is the last of the same model and conversation. Undefined, or absent: the last of the same model. */
@@ -229,6 +246,9 @@ export interface ProviderPolicy {
   /** The share of a follow-up's input its provider reads from its cache, above 0 and at most 1: what a stopped request's
    *  own cost counts as cached when its conversation's last bill is recent (runner.ts). No hold reads it. Absent: none. */
   cachedAcrossTurns?: number;
+  /** With `cachedAcrossTurns`: that stop counts as cached what the conversation's last answer reported read from and
+   *  written to the cache, where that is more than the share. Absent: the share alone. */
+  cachedAsReported?: true;
   /** The least output the body may be limited to and still answer: 1,024 tokens for the answer, plus the least thinking
    *  its provider takes when it thinks. Absent: 1,024. `seen`: what the session's model has reasoned in this run, given for
    *  a request on it (ReasoningSeen.most). */
@@ -288,8 +308,13 @@ export interface ProviderPolicy {
   /** An error answer of the provider's that no retry can mend (a subscription plan's limit reached), read from its status
    *  and its body: the words and code its client is answered with instead, at `refusedStatus`, so the client never asks
    *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
-   *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
-  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
+   *  whether the request is the turn's answer request (`answers`) or a side call beside it. `planLimit`: it is a limit of
+   *  the person's plan the request was made on, and what the provider said of it (ModelProxyOptions.planRefused). */
+  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string; planLimit?: PlanLimit } | undefined;
+  /** The event a successful answer's client is sent in place of the provider's own error in it, where the host has words
+   *  for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
+   *  on. Absent: such an event reaches the client as it came. */
+  finalEvent?(final: { message: string; code: string }): string;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
    *  with its error's type on a 400 that gave one; 502 where it gave none, or one that broke off), for a client that would
    *  ask that request again and again where it can go on without it. Only the client's answer: the log and the booking read
@@ -781,10 +806,14 @@ export interface ProxyRequest {
   /** Its size as it left (InputSize), for a stop's own cost, and the same without the host's note; absent: unknown. */
   inputSize?: InputSize;
   inputSizeWithoutNote?: InputSize;
+  /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark). */
+  inputMark?: InputMark;
   /** The conversation the policy tells it apart by (`conversationOf`), beside the client's own label. */
   thread?: string;
   /** The policy's `cachedAcrossTurns`. */
   cachedAcrossTurns?: number;
+  /** The policy's `cachedAsReported`. */
+  cachedAsReported?: true;
   /** When that cache is no longer expected warm, in ms since the epoch: CACHE_WARM_MS after the earlier answer was read,
    *  told on the wall clock (Date.now) so a host that admits the request later reads it against its own. */
   inputTokensCachedUntil?: number;
@@ -826,6 +855,9 @@ export function gatewayBudgetSpent(status: number, body: string): boolean {
   }
 }
 
+/** Whether a gateway's words, at `status`, refuse the key for a block on it or its team. */
+const keyBlocked = (status: number, words: string): boolean => status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
+
 /** The gateway's own words when its error answer refuses the request's key for a spent budget or a block (LiteLLM's shapes),
  *  before any provider was called; undefined for every other answer: an upstream provider's refusal (LiteLLM passes one on
  *  under its own exception's name), a rate limit, a revoked key. */
@@ -835,16 +867,20 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
   if (words.startsWith("litellm.")) return undefined;
   // Its words are read from their start only: an answer that merely mentions a budget or a block is someone else's.
   const spent = type === "budget_exceeded" || gatewayBudgetSpent(status, body) || /^(?:authentication error, )?budget has been exceeded/i.test(words);
-  const blocked = status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
-  return spent || blocked ? words || "Budget has been exceeded" : undefined;
+  return spent || keyBlocked(status, words) ? words || "Budget has been exceeded" : undefined;
 }
 
 export interface ModelProxyHooks {
   /** Given by a host whose run waits, rather than ends, when the gateway refuses the run's own key (gatewayKeyRefusalOf):
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
    *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when an answer to
-   *  one of them completes without an error, as a refusal before that answer no longer stands. */
+   *  one of them completes without an error, as a refusal before that answer no longer stands. On every host a refusal
+   *  while other requests of the run are open waits for them and is asked once more first, and one the
+   *  words and the run's spend (spentUsd) allow is asked again a few times (ask-again.ts mayAskLater); a block is neither. */
   keySpent?(said?: string): void;
+  /** What the run's answered requests have cost (ModelPort.spentUsd); null when one's price is unknown. Read when the
+   *  gateway refuses the key (above). Absent: as unknown. */
+  spentUsd?(): number | null;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -866,6 +902,8 @@ export interface ModelProxyHooks {
   /** The most output a recorded answer of the session's own was billed (ModelPort.outputMost), read for a request on
    *  the session's model. */
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
+  /** The session's last answered request on this model as its records say it (ModelPort.lastAnswered). */
+  lastAnswered?(model: string, of: { conversation?: string; thread?: string }): RecordedRequest | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
@@ -1020,8 +1058,18 @@ export interface ModelProxyOptions {
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
   /** Told the credential a request was sent with when the provider answered 401 to it, so a host whose credential
-   *  renews (a sign-in's token) can renew it before the next request. Never logged. */
-  credentialRefused?: (credential: string) => void | Promise<void>;
+   *  renews (a sign-in's token) can renew it before the next request. Never logged. A host that answers another
+   *  credential has the same request sent once more on it, before the client hears anything: the 401 was not paid, and
+   *  the request keeps its one admission. `again`: the credential refused is that second one, and no answer sends the
+   *  request a third time. A CredentialUnavailable that `endsTurn` is the request's answer, in the host's words; with
+   *  nothing answered, or any other error, the 401 reaches the client as the provider said it. */
+  credentialRefused?: (credential: string, refusal: { readonly again: boolean }) => string | void | Promise<string | void>;
+  /** The credential is a person's plan, and the provider refused a request on it for the plan or the model (PlanRefusal),
+   *  not for the credential: the words the turn ends in (`onFinal`) and the request's client is answered, in place of the
+   *  policy's or the provider's. A limit reached after the answer began, as its stream's error, is told too, and the client
+   *  is sent the policy's `finalEvent` in place of that event and of whatever follows it. Undefined: the refusal goes as it
+   *  would without this. */
+  planRefused?: (refusal: PlanRefusal) => string | undefined;
   /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
    *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
    *  message, else the body's first words) as the harness was sent them (the credential and the host's header values
@@ -1467,6 +1515,74 @@ export function openRouterGenerationOf(text: string): string | undefined {
 
 /** A provider's error inside a stream it began with a 200: its words, and whether it is a rate limit. */
 export type StreamError = { words: string; rateLimit: boolean };
+
+/** An event's end: its last line's and the blank line's. A CR may be the first half of a CRLF, never a line end beside it. */
+const EVENT_END = String.raw`(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r)`;
+/** The longest event an eventGate holds, in characters: far past any event of an answer, and short of the runner's memory. */
+const GATE_MAX_CHARS = 1 << 25;
+/** The word every error event has in its JSON, or an escape that may write a letter of it. */
+const MAY_BE_ERROR = /error|\\u00/;
+/** Passes a successful answer's text on as it came, byte for byte, an event at a time: `instead` reads each event's data
+ *  before anything of it is passed, and what it answers is passed in the event's place and nothing after it. An answer that
+ *  is JSON and no stream is one event, whatever its content type says. Past an event of GATE_MAX_CHARS nothing more is
+ *  passed, as where the provider's connection breaks. `end`: what the answer ended on with no blank line. An answer that
+ *  breaks off is never ended, and what was held of its last event never passed. */
+function eventGate(instead: (data: string) => string | undefined): { push(text: string): string; end(): string } {
+  const ends = new RegExp(EVENT_END, "g");
+  /** What came of the event still coming, in pieces, how long it is, and its last characters, which may begin its end. */
+  let held: string[] = [];
+  let size = 0;
+  let last = "";
+  /** The answer is JSON and no stream: told by its first character. */
+  let json: boolean | undefined;
+  let over = false;
+  const hold = (text: string): void => {
+    held.push(text);
+    size += text.length;
+    last = (last + text.slice(-3)).slice(-3);
+  };
+  const taken = (): string => {
+    const event = held.join("");
+    held = [];
+    size = 0;
+    last = "";
+    return event;
+  };
+  const judged = (event: string): string => {
+    if (!MAY_BE_ERROR.test(event)) return event;
+    const other = instead(json ? event : event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n"));
+    if (other !== undefined) over = true;
+    return other ?? event;
+  };
+  return {
+    push(text) {
+      if (over) return "";
+      const first = json === undefined ? /\S/.exec(text)?.[0] : undefined;
+      if (first !== undefined) json = first === "{";
+      let out = "";
+      let from = 0;
+      if (!json) {
+        const before = last.length;
+        const seen = last + text;
+        ends.lastIndex = 0;
+        while (!over && ends.test(seen)) {
+          const to = ends.lastIndex - before;
+          hold(text.slice(from, to));
+          out += judged(taken());
+          from = to;
+        }
+      }
+      if (over) return out;
+      hold(text.slice(from));
+      if (size > GATE_MAX_CHARS) {
+        over = true;
+        taken();
+      }
+      return out;
+    },
+    end: () => (over || size === 0 ? "" : judged(taken())),
+  };
+}
 
 /** A provider's error answer as the host is told it (ModelProxyOptions.providerError). */
 export type ProviderError = { status: number; words: string; type?: string };
@@ -2140,6 +2256,32 @@ function recordedOutputMost(hooks: ModelProxyHooks, policy: ProviderPolicy, body
   }
 }
 
+/** The input bound the session's last recorded answer gives a request (ModelProxyHooks.lastAnswered,
+ *  ProviderPolicy.inputAfterMark), for a process with no answer of its own yet. Undefined: its other bounds stand. */
+function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): number | undefined {
+  if (!hooks.lastAnswered || !policy.inputAfterMark) return undefined;
+  try {
+    const thread = policy.conversationOf?.(body);
+    const recorded = hooks.lastAnswered(model, { ...(conversation === undefined ? {} : { conversation }), ...(typeof thread === "string" ? { thread } : {}) });
+    const after = recorded && policy.inputAfterMark(recorded, body);
+    if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new Error(`not a token count: ${String(after).slice(0, 40)}`);
+    return after;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the bound from the recorded answer failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return undefined;
+  }
+}
+
+/** What tells a later process's request that carries this one whole (ProviderPolicy.inputMark). Never breaks a request. */
+function inputMarkOf(policy: ProviderPolicy, body: Record<string, unknown>, say: MeasureLog): InputMark | undefined {
+  try {
+    return policy.inputMark?.(body);
+  } catch (error) {
+    say(`model proxy (${policy.id}): the request's mark could not be made; a later process counts without it`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return undefined;
+  }
+}
+
 function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost, say }: {
   policy: ProviderPolicy;
   body: Record<string, unknown>;
@@ -2369,6 +2511,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   let stopTold: string | undefined;
   const brokenCalls = brokenCallCount();
   const inflight = new Set<AbortController>();
+  /** The run's requests at the gateway, whose refusal of its key waits for the others open there (ask-again.ts). */
+  const atGateway = askLineOf(hooks);
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
   let taking = 0;
   let takingOwn = 0;
@@ -2481,6 +2625,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // Only the typed admission refusal supplies this code to refuse(). Upstream replies use the relay below.
     res.writeHead(status, { "content-type": "application/json", connection: "close", ...(code === SPEND_CAP_REACHED ? { [REQUEST_OUTCOME_HEADER]: "cap" } : {}) });
     res.end(JSON.stringify({ error: { message, type: "agentrun_proxy", ...(code ? { code } : {}) } }));
+  };
+
+  /** Tells the harness, which ends its turn in `message` (onFinal). */
+  const tellFinal = (message: string, code: string) => {
+    try {
+      options.onFinal?.(message, code);
+    } catch (error) {
+      say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
   };
 
   /** Serves one request. A note it took and did not bring to its admission (it left before `beforeRequest`: a body with
@@ -2656,7 +2809,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const { byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd } = initial;
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
-    let boundBy: "bytes" | "count" | "local" | "earlier" = "bytes";
+    let boundBy: "bytes" | "count" | "local" | "earlier" | "recorded" = "bytes";
     /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
     let localCount: number | undefined;
     /** What that count says of the body's sealed reasoning items, where it says. */
@@ -2666,26 +2819,32 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
     // refused without being admitted, so it is never booked and spends no turn.
     let credential = "";
+    const setHeader = (name: string, value: string) => {
+      for (const sent of Object.keys(headers)) if (sent.toLowerCase() === name.toLowerCase()) delete headers[sent];
+      headers[name] = value;
+    };
     try {
       credential = await options.credential();
     } catch (error) {
       say(`model proxy (${policy.id}): the provider credential could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       // A credential its host says is gone (signed out, expired) is refused in the host's words, which the client does
       // not try again.
-      if (error instanceof CredentialUnavailable) return refuse(res, refusedStatus, error.message, req, "credential_unavailable");
+      if (error instanceof CredentialUnavailable) {
+        refuse(res, refusedStatus, error.message, req, CREDENTIAL_UNAVAILABLE);
+        if (error.endsTurn) tellFinal(error.message, CREDENTIAL_UNAVAILABLE);
+        return;
+      }
     }
     if (!credential) return refuse(res, 500, "the session has no provider credential", req);
+    /** Every credential this request went on, each cut from the provider's words. */
+    const credentials = [credential];
     try {
       // OpenRouter's attribution, then the host's own headers, over any the client sent by those names; then the
       // credential's, over everything. A name replaces any other spelling of it, so no two headers of one name reach the
       // provider combined.
-      const set = (name: string, value: string) => {
-        for (const sent of Object.keys(headers)) if (sent.toLowerCase() === name.toLowerCase()) delete headers[sent];
-        headers[name] = value;
-      };
-      for (const [name, value] of Object.entries(attribution)) set(name, value);
-      for (const [name, value] of Object.entries(hostHeaders)) set(name, value);
-      for (const [name, value] of Object.entries(policy.authHeaders(credential))) set(name, value);
+      for (const [name, value] of Object.entries(attribution)) setHeader(name, value);
+      for (const [name, value] of Object.entries(hostHeaders)) setHeader(name, value);
+      for (const [name, value] of Object.entries(policy.authHeaders(credential))) setHeader(name, value);
     } catch (error) {
       say(`model proxy (${policy.id}): the policy could not build the provider's credential headers`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return refuse(res, 500, "the provider's credential headers could not be built", req);
@@ -2773,6 +2932,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       inputTokensMax = lowerBound;
       boundBy = "earlier";
     }
+    if (earlier === undefined && ownModel && counted === undefined && !route.free && inputTokensMax !== undefined) {
+      const recorded = recordedInputAfter(hooks, policy, body, asked, conversation, say);
+      if (recorded !== undefined && recorded < inputTokensMax) {
+        inputTokensMax = recorded;
+        boundBy = "recorded";
+      }
+    }
+    // Of the body its client sent, before any note: the note is not in the client's next request.
+    const inputMark = ownModel && !route.free && inputTokensMax !== undefined ? inputMarkOf(policy, body, say) : undefined;
     /** Its place among the session's requests on its own model, for the input bound's log line (below). */
     const ownIndex = ownModel ? ++ownRequests : undefined;
     const { inputTokensAgain, inputTokensCached, inputTokensCachedUntil } = retryAndCacheMeasurement({
@@ -2816,8 +2984,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputSize === undefined ? {} : { inputSize }),
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),
+        ...(inputMark === undefined ? {} : { inputMark }),
         ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }),
         ...(policy.cachedAcrossTurns === undefined ? {} : { cachedAcrossTurns: policy.cachedAcrossTurns }),
+        ...(policy.cachedAsReported === true ? { cachedAsReported: true as const } : {}),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
@@ -2832,6 +3002,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       });
     } catch (error) {
       const words = String((error as Error)?.message ?? error).slice(0, 300);
+      // The bound the cap refused it at, on the same line an answered request gets: numbers only.
+      if (ownIndex !== undefined && inputTokensMax !== undefined && capRefusal(error)) {
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, refused: true, ...(localCount === undefined ? {} : { local: localCount, ...tally }) });
+      }
       if (error instanceof Error && error.name === "UsageCutUnavailable") {
         res.setHeader("Retry-After", "1");
         return refuse(res, 503, "Usage is stale. Retry after a fresh reading.", req);
@@ -2866,6 +3040,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       return refuse(res, refusedStatus, `refused before it was sent: ${words}${cap ? CAP_FINAL : ""}`, req, cap ? SPEND_CAP_REACHED : undefined);
     } finally {
       res.off("close", onLeft);
+    }
+    // Behind a request that waits to be asked again: a client that leaves meanwhile is released below, never sent.
+    if (!route.free) {
+      const gone = new AbortController();
+      const onGone = () => gone.abort();
+      res.once("close", onGone);
+      if (res.destroyed) onGone();
+      await atGateway.turn(gone.signal);
+      res.off("close", onGone);
     }
     /** What its provider was expected to read from its cache as it left (inputTokensCached), when it was admitted while
      *  that cache was warm (inputTokensCachedUntil): a stop whose answer reported no input prices that share of its input
@@ -3043,11 +3226,54 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       tellFiltered(text);
       tellCut(text);
     };
+    /** The host's callback for the provider's status: one that throws must not lose the answer or its booking. */
+    const tellResponse = (status: number): void => {
+      try {
+        options.onResponse?.({ method: route.method, path: route.path, free: route.free === true, status });
+      } catch (error) {
+        say(`model proxy (${policy.id}): onResponse threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    };
     /** The answer's events, whole, at most a window of each: what tellEvent reads. */
     const events = eventReader(window);
     /** The hashes of the sealed reasoning this answer ends an item with, and what reads its events for them. */
     const made: string[] = [];
     const sealing = policy.sealedIn ? eventReader(SEALED_EVENT_MAX) : undefined;
+    /** The host's words for a refusal on a person's plan (`planRefused`); one that throws has none. */
+    const planWords = (refusal: PlanRefusal): string | undefined => {
+      try {
+        return options.planRefused?.(refusal);
+      } catch (error) {
+        say(`model proxy (${policy.id}): planRefused threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        return undefined;
+      }
+    };
+    /** The host's words for the plan's limit this request met after its answer began: its booking keeps them in place of
+     *  the provider's own, which may name the person or their account. */
+    let planSaid: string | undefined;
+    /** The event the client is sent in place of the one with this `data`, where that is a plan's limit the provider met
+     *  after its answer began: the turn ends on it before the client has it, and until the harness opens its next turn no
+     *  other request is sent. Nothing of the provider's own event is passed on. */
+    const planEnd = (data: string): string | undefined => {
+      let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
+      try {
+        const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
+        const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
+        // The status such an error has where no answer began.
+        final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
+      } catch {
+        return undefined;
+      }
+      const words = final?.planLimit && planWords({ why: "plan_limit", limit: final.planLimit });
+      if (!final || words === undefined) return undefined;
+      planSaid = words;
+      if (stopTold === undefined) {
+        say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
+        stopTold = "stopped at a limit of the plan it runs on";
+        tellFinal(words, final.code);
+      }
+      return policy.finalEvent!({ message: words, code: final.code });
+    };
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
      *  reads the answer's end, so the two never disagree on an event, and whether this proxy had aborted then. And when its
      *  data came on several lines, its stops, from its data on one `data:` line (a space where the format joins with a
@@ -3070,8 +3296,83 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      if (!route.free) atGateway.sent(controller);
+      let upstream = await send();
       downstream.waitProvider();
+      /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */
+      let gone: string | undefined;
+      /** The host's answer to a 401 on `refused`: another credential to send this request on, if it gave one. */
+      const renewedAfter = async (refused: string, again: boolean): Promise<string | undefined> => {
+        try {
+          const next = await options.credentialRefused!(refused, { again });
+          return typeof next === "string" && next !== "" ? next : undefined;
+        } catch (error) {
+          if (error instanceof CredentialUnavailable && error.endsTurn) gone = error.message;
+          say(`model proxy (${policy.id}): the host could not renew a refused credential`);
+          return undefined;
+        }
+      };
+      if (upstream.status === 401 && options.credentialRefused) {
+        const next = await renewedAfter(credential, false);
+        if (next !== undefined && !controller.signal.aborted) {
+          tellResponse(upstream.status);
+          await upstream.body?.cancel().catch(() => {});
+          credentials.push(next);
+          for (const [name, value] of Object.entries(policy.authHeaders(next))) setHeader(name, value);
+          downstream.waitProvider();
+          upstream = await send();
+          downstream.waitProvider();
+          if (upstream.status === 401) await renewedAfter(next, true);
+        }
+      }
+      // The gateway refused the run's key, spent: asked once more after what else of the run is open, and then, where its
+      // words allow it (ask-again.ts mayAskLater, read of each refusal anew), a few times more.
+      /** The gateway's words where it refused this request for the key's budget, and not for a block. */
+      const refusedSpent = async (): Promise<string | undefined> => {
+        if (route.free || upstream.ok || upstream.status >= 500) return undefined;
+        const words = gatewayKeyRefusalOf(upstream.status, await upstream.clone().text().catch(() => ""));
+        return words === undefined || keyBlocked(upstream.status, words) ? undefined : words;
+      };
+      let spentKeyWords = await refusedSpent();
+      if (spentKeyWords !== undefined) {
+        const { status } = upstream;
+        /** After a wait: a client that left during it leaves a refused request, booked at nothing. */
+        const stopHere = (): void => {
+          if (!controller.signal.aborted) return;
+          move({ kind: "headers", reply: { ok: false, status } });
+          throw controller.signal.reason;
+        };
+        const askAgain = async (): Promise<void> => {
+          tellResponse(upstream.status);
+          await upstream.body?.cancel().catch(() => {});
+          move({ kind: "send", at: clock() });
+          downstream.waitProvider();
+          upstream = await send();
+          spentKeyWords = await refusedSpent();
+          downstream.holdStall();
+        };
+        downstream.holdStall();
+        const after = await atGateway.again(controller, controller.signal);
+        stopHere();
+        const of = ownIndex === undefined ? {} : { request: ownIndex };
+        if (after) {
+          say(`model proxy (${policy.id}): refused while others of the run were open; asked once more after them`, { status, ...of });
+          await askAgain();
+        }
+        const since = clock();
+        let asks = 0;
+        while (spentKeyWords !== undefined && mayAskLater(spentKeyWords, hooks.spentUsd?.()) && await atGateway.later(controller, controller.signal)) {
+          asks += 1;
+          await askAgain();
+        }
+        const waitedMs = Math.round(clock() - since);
+        if (asks > 0) say(`model proxy (${policy.id}): asked again after gaps`, { status: upstream.status, asks, waited_ms: waitedMs, ...of });
+        stopHere();
+        atGateway.answered(controller);
+        downstream.waitProvider();
+      }
+      if (!route.free && upstream.ok) atGateway.accepted();
       const turnsOwn = answering && host === undefined && !route.free && asked === model;
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
@@ -3090,37 +3391,30 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
-      try {
-        options.onResponse?.({ method: route.method, path: route.path, free: route.free === true, status: upstream.status });
-      } catch (error) {
-        say(`model proxy (${policy.id}): onResponse threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      }
-      if (upstream.status === 401 && options.credentialRefused) {
-        try {
-          await options.credentialRefused(credential);
-        } catch {
-          say(`model proxy (${policy.id}): the host could not renew a refused credential`);
-        }
-      }
+      tellResponse(upstream.status);
       // An error no retry mends (ProviderPolicy.finalError, a plan's limit reached): its client is answered the policy's
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
       // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
       // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
+      // And so is a refused credential its host has none in place of (`gone`), in the host's words.
+      // And so is a spent key's refusal at 429, in the gateway's words: a client reads that status as a rate limit, asks
+      // again, and may end on the status alone.
       /** An error answer that ends the run or refuses the key: its client gets that, never `failedAnswer`'s words. */
       let ends = false;
       let errorType: string | undefined;
-      if (!upstream.ok && (policy.finalError || hooks.keySpent || upstream.status === 400 || upstream.status === 404)) {
+      const spentAt429 = spentKeyWords !== undefined && upstream.status === 429;
+      if (!upstream.ok && (policy.finalError || gone !== undefined || hooks.keySpent || spentAt429 || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
-        let final: { message: string; code: string } | undefined;
+        let final: { message: string; code: string; planLimit?: PlanLimit } | undefined = gone === undefined ? undefined : { message: gone, code: CREDENTIAL_UNAVAILABLE };
         try {
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
-          const refusedKey = hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
+          const refusedKey = final === undefined && (hooks.keySpent || spentAt429) && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
           if (refusedKey !== undefined) {
-            final = { message: credential ? refusedKey.split(credential).join("[redacted]") : refusedKey, code: "model_key_spent" };
-            hooks.keySpent!(final.message);
-          } else final = policy.finalError?.(upstream.status, text, { answering });
+            final = { message: credentials.filter(Boolean).reduce((words, one) => words.split(one).join("[redacted]"), refusedKey), code: "model_key_spent" };
+            hooks.keySpent?.(final.message);
+          } else final ??= policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -3128,6 +3422,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // The provider's refusal of the turn's own request on its safety policies (PROVIDER_REFUSAL_CODES), whatever the
         // policy: the turn ends as a content-filter stop does, never in the provider's words. A side call's is its client's.
         if (!final && answering && providerRefusalOf(upstream.status, text)) final = { message: CONTENT_FILTERED, code: "content_filter" };
+        // A refusal on a person's plan, in its host's words: its limit, its model, or the request itself (a 403).
+        if (options.planRefused && gone === undefined && !route.free) {
+          const why: PlanRefusal | undefined = final?.planLimit ? { why: "plan_limit", limit: final.planLimit }
+            : final?.code === MODEL_REFUSED ? { why: "model_unavailable", ...(upstream.status === 404 ? {} : { status: upstream.status }) }
+              : final === undefined && upstream.status === 403 ? { why: "forbidden" } : undefined;
+          const words = why && planWords(why);
+          if (words !== undefined) final = { message: words, code: final?.code ?? CREDENTIAL_UNAVAILABLE };
+        }
         if (final) say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: upstream.status, code: final.code });
         if (policy.failedAnswer) {
           ends = final !== undefined || gatewayKeyRefusalOf(upstream.status, text) !== undefined;
@@ -3143,13 +3445,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ? new Response(JSON.stringify({ error: { message: final.message, type: "agentrun_proxy", code: final.code } }), { status: refusedStatus, headers: { ...providerIdsOf(upstream.headers), "content-type": "application/json" } })
           : new Response(text, { status: upstream.status, headers });
         // The harness ends the turn in the policy's words, whatever its client makes of the answer.
-        if (final) {
-          try {
-            options.onFinal?.(final.message, final.code);
-          } catch (error) {
-            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          }
-        }
+        if (final) tellFinal(final.message, final.code);
       }
       // Its ids are kept before its body is read: from here the provider has seen it, whatever cuts it off.
       ids = route.free ? undefined : providerIdsOf(upstream.headers);
@@ -3195,13 +3491,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!upstream.ok || eventStream || policy.failedAnswer?.(502, body) === undefined) writeHead();
       const relay = errorCut(
         !upstream.ok ? "error" : eventStream ? "events" : "as-is",
-        echoForms([credential, ...hostValues.filter((value) => value.length >= MIN_ECHO)]),
+        echoForms([...credentials, ...hostValues.filter((value) => value.length >= MIN_ECHO)]),
         options.redact,
         (message) => say(`model proxy (${policy.id}): ${message}`),
         echoForms(hostValues.filter((value) => value.length < MIN_ECHO)),
       );
       const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
       const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
+      // An answer on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
+      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd) : undefined;
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
@@ -3229,7 +3527,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           downstream.holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
-          const passed = rewritten ? rewritten.push(text) : text;
+          const allowed = gate ? gate.push(text) : text;
+          const passed = rewritten ? rewritten.push(allowed) : allowed;
           watched(passed);
           // The provider's content-filter stop, and its cut at the output limit, read before the client has the piece that
           // carries it: the harness ends the turn before its client acts on the stop (asks for the answer again, or ends
@@ -3284,13 +3583,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // The usage is at the start, the end, or both: keep those, not the whole answer.
           length += text.length;
           // What the provider wrote is what it bills, whatever the client was given in its place.
-          sentOf.push(rewritten ? text : out);
+          sentOf.push(rewritten || gate ? text : out);
           if (head.length < USAGE_WINDOW) head += text.slice(0, USAGE_WINDOW - head.length);
           tail += text;
           if (tail.length > 2 * window) tail = tail.slice(-window);
         }
         if (downstream.stalled) throw controller.signal.reason;
         downstream.holdStall();
+        const last = gate?.end() ?? "";
+        if (last !== "") {
+          const passed = rewritten ? rewritten.push(last) : last;
+          watched(passed);
+          await downstream.write(relay.push(passed));
+        }
         const unended = policy.rewritesUnended ? rewritten?.end() : undefined;
         if (unended) {
           watched(unended);
@@ -3300,7 +3605,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const rest = relay.end();
         writeHead();
         await downstream.write(rest);
-        if (!rewritten) sentOf.push(rest);
+        if (!rewritten && !gate) sentOf.push(rest);
       }
       downstream.stopKeepAlive();
       writeHead();
@@ -3337,11 +3642,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         else res.destroy();
         if (answering && options.onFinal) {
           stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
-          try {
-            options.onFinal(words, MODEL_STALLED);
-          } catch (error) {
-            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          }
+          tellFinal(words, MODEL_STALLED);
         }
       } else if (!res.headersSent) {
         // A client that left is told nothing.
@@ -3353,6 +3654,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       downstream.holdStall();
       downstream.stopKeepAlive();
       inflight.delete(controller);
+      atGateway.ended(controller);
       try { watchEnd?.(); } catch {}
     }
     // Every paid request the proxy forwarded is booked exactly once, after the client has its answer (or lost it):
@@ -3386,7 +3688,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // In the provider's words, the credential and the host's header values cut, then the host's redactor, as its client
     // was sent them.
     const wordsOf = (said: string) => {
-      const words = errorCut("error", echoForms([credential, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
+      const words = errorCut("error", echoForms([...credentials, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
       return `${words.push(said)}${words.end()}`.slice(0, 300);
     };
     // An error answer cut part way is still an error answer: its status says it was not paid.
@@ -3423,12 +3725,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // and is booked at an unknown cost as any answer cut short. Missing content is no proof of a refusal, and the error
         // a stop's abort ends a stream in (stoppedByClient) is ours, never the provider's refusal: the stop counts it.
         if (!stoppedByClient && failed !== undefined && reported === undefined && !(policy.contentBytesOf && sentOf.bytes("content") > 0) && !outputBeganIn(kept)) {
-          refusedIn = wordsOf(failed.words);
+          refusedIn = planSaid ?? wordsOf(failed.words);
           say(`model proxy (${policy.id}): the provider refused the request inside its answer (${failed.rateLimit ? "a rate limit" : "an error"}); booked at nothing`);
         }
       }
       if (failed !== undefined && refusedIn === undefined) {
-        erredIn = wordsOf(failed.words);
+        erredIn = planSaid ?? wordsOf(failed.words);
         say(`model proxy (${policy.id}): the provider ended its answer in an error; booked at what it reported${unread && reported === undefined ? " (none: an unknown cost)" : ""}`);
       }
       // A translation's failure in words (wordsErrorOf): an answer that ended in an error all the same, its client asking

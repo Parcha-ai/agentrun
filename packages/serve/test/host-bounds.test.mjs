@@ -46,6 +46,12 @@ import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { wakeRegistration } from "../dist/wake-tool.js";
 import { pullSource } from "../dist/wake-pull-request.js";
+import { connectionSource } from "../dist/wake-connection.js";
+import { filePartAnswer, listAnswer, readAnswer } from "../dist/team-answer.js";
+import { TEAM_AGENTS_MAX } from "../dist/team-list.js";
+import { TEAM_MESSAGES_MAX, TEAM_STARTS_MAX } from "../dist/team.js";
+import { saved, teamRegistration } from "../dist/team-tool.js";
+import { FILE_LIST_CAP } from "../dist/run-files.js";
 import { calendarError, calendarRegistrations, calendarText } from "../dist/calendar/tools.js";
 const PRIVATE_HOST = "10.0.0.1"; // key-gate: denylist an address the guard must refuse
 
@@ -126,12 +132,46 @@ test("every host tool's largest result is within the host's result bound, which 
   const widestCalendar = JSON.parse(calendars[0]);
   assert.ok(widestCalendar.truncated === true && widestCalendar.events.length > 0 && widestCalendar.events.length < 200, "the events that do not fit are dropped from the end, and the answer says truncated");
   keep("calendar_events", ...calendars);
-  // wake: the most wakes a run has, each with the longest reason and the longest repository's name.
-  const wakes = await Promise.all(fills.map(async (fill) => {
-    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
+  // wake: the most wakes a run has, each with the longest reason and the longest name of what it waits for:
+  // a repository, or a connection, its event and a thread.
+  const waited = [pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), connectionSource({ name: "n".repeat(64), event: "e".repeat(64), thread: "t".repeat(256) })];
+  const wakes = await Promise.all(fills.flatMap((fill) => waited.map(async (source) => {
+    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source, target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
     return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] }, runs: { workspace: async () => "org:one" } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
-  }));
+  })));
   keep("wake", ...wakes);
+  // team: as many workers, agents, letters and files as there may be, each with the longest name, words and reasons past
+  // every cut; a file's part; and the answer of a file that was saved.
+  const long = "n".repeat(64);
+  await mkdir(join(dir, "team-work"));
+  const teamWork = localWorkspace(join(dir, "team-work"));
+  for (const fill of fills) {
+    const words = fill.repeat(60_000);
+    const run = { id: "r".repeat(36), costUsd: 1234.567891, lost: Array.from({ length: TEAM_MESSAGES_MAX }, () => fill.repeat(5_000)), words };
+    const crew = Array.from({ length: TEAM_STARTS_MAX }, () => ({ name: long, agent: "a".repeat(128), state: `ended: ${words}`, run }));
+    const all = listAnswer(crew, Array.from({ length: TEAM_AGENTS_MAX }, () => ({ id: "a".repeat(128), name: words, description: words })));
+    assert.deepEqual([JSON.parse(all).workers.length, JSON.parse(all).you_may_start.length], [TEAM_STARTS_MAX, TEAM_AGENTS_MAX], "nobody is left out of the list");
+    const letters = Array.from({ length: TEAM_MESSAGES_MAX }, (_, i) => `${i}: ${fill.repeat(20_000)}`);
+    const files = Array.from({ length: FILE_LIST_CAP }, () => fill.repeat(1_024));
+    const read = readAnswer({ name: long, runId: run.id, words, question: words, letters, files });
+    const said = JSON.parse(read);
+    assert.ok(said.letters.length > 0 && said.letters.at(-1).startsWith(`${TEAM_MESSAGES_MAX - 1}: `), "the newest letters are kept");
+    assert.deepEqual([said.letters.length + said.older_letters_left_out, said.files.length + said.files_left_out, typeof said.note], [TEAM_MESSAGES_MAX, FILE_LIST_CAP, "string"], "it says what it leaves out");
+    const path = "p".repeat(1_024);
+    // Every part of a file, read one after another, is the file.
+    let text = "";
+    for (let from = 0; from !== undefined;) {
+      const part = filePartAnswer({ name: long, path, from, text: words });
+      if (from === 0) keep("team", part);
+      text += JSON.parse(part).text;
+      from = JSON.parse(part).next_from;
+    }
+    assert.equal(text, words);
+    const kept = await saved(teamWork, { output: [{ type: "text", text: JSON.stringify({ save_to: `team/${long}/${"p".repeat(200)}`, chars: 1, cut: true }) }, { type: "text", text: words }] });
+    assert.ok(!kept.isError, kept.output[0].text);
+    keep("team", all, read, kept.output[0].text);
+  }
+  assert.deepEqual(JSON.parse(readAnswer({ name: "a", runId: "r", words: "Done.", letters: ["One.", "Two."], files: ["f"] })), { name: "a", run_id: "r", last_words: "Done.", letters: ["One.", "Two."], files: ["f"] }, "what fits is whole, and nothing is said of a cut");
 
   // web_save: its answers made by its own code from inputs past every cap: a URL at URL_MAX, a path at PATH_MAX_CHARS
   // (and one past it), a redirect to a URL far past URL_MAX, a declared type and a failure's words far past theirs, each in
@@ -261,7 +301,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration()];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), teamRegistration(() => ws)];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");

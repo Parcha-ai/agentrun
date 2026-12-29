@@ -43,7 +43,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { LIGHT_JOURNAL, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf, UNSTATED_RULE } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -116,7 +116,8 @@ export type RunUsageLine = {
    *  (released at its let-go, or by a release by a session's tag beside its own); `cut_unpriced`, on `tools`, the paid
    *  calls of an ended run with no figure (unpricedPaidCalls). Absent on every other line. */
   absorbed?: Absorbed;
-  /** On a `cut_unpriced` line: what the run's cap held for its calls, the sum of their holds. On a `tokens` line whose cost
+  /** On a `cut_unpriced` line: what the run's cap counts for its calls, summed: a call's hold, or 0 for one that finished
+   *  and stated no price. On a `tokens` line whose cost
    *  is unknown (`runusage/13`): what the cap counts for the requests its `unpriced` counts (heldForUnpriced). Null when
    *  one was held at none (a run with no cap, or a CLI's requests that went past its proxy). Shown beside the line, never its cost: a hold is no charge. */
   held_usd?: number | null;
@@ -467,8 +468,8 @@ function upstreamOf(model: string | null, launch: Pick<RunLaunch, "model"> | und
 /** The provider a request on `model` went to where a plan paid for it: as upstreamOf, over the model the run's login ran.
  *  A run that moved to a model key (model-access-move.ts) has the key's route in its launch, so the login's is read back:
  *  the lines of the login's turns, and the ids a host settles them by, stay as they were. */
-const planUpstreamOf = (model: string | null, launch: Pick<RunLaunch, "model" | "modelAccessMoved"> | undefined): string | null =>
-  upstreamOf(model, launch?.modelAccessMoved ? { model: hostLoginModel(launch.model, MODEL_PROVIDER) } : launch);
+const planUpstreamOf = (model: string | null, launch: Pick<RunLaunch, "model" | "modelAccessMoved" | "modelAccessMoves"> | undefined): string | null =>
+  upstreamOf(model, launch?.modelAccessMoves ? { model: launch.modelAccessMoves.loginModel } : launch?.modelAccessMoved ? { model: hostLoginModel(launch.model, MODEL_PROVIDER) } : launch);
 
 /** Whose money a run's own model request on `model` drew (model-charger.ts modelChargedBy): the deployment its gateway
  *  said served it (`servedHost`, kept on its booking), else the provider this server sent it to (`upstream`, on a direct
@@ -486,7 +487,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features" | "modelAccessMoved">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features" | "modelAccessMoved" | "modelAccessMoves">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -575,14 +576,19 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Match bookedSpend: the first booking decides the payer. Only an open request
   // takes it from its admission. A model name or a zero price proves neither.
   const planByTurn = new Map<string, boolean>();
+  // Paid steps that finished with no price stated: the cap counts each at $0, so nothing is held for it.
+  const unstated = new Set<string>();
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.turn) continue;
-    const booking = e.data as { servedHost?: unknown; billing?: unknown } | undefined;
+    const booking = e.data as { servedHost?: unknown; billing?: unknown; rule?: unknown } | undefined;
+    if (booking?.rule === UNSTATED_RULE) unstated.add(turnOf(e));
     if (!planByTurn.has(turnOf(e))) planByTurn.set(turnOf(e), booking?.billing === "plan");
     const host = booking?.servedHost;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
   }
   const absorbed = absorbedProviders(process.env);
+  // What a key paid for went on the key's route, which a run back on its host's login has no longer in its launch.
+  const onKey = launch?.modelAccessMoves ? { model: launch.modelAccessMoves.keyModel } : launch;
   const modelGroup = (e: EntryLike, name: string | null, provider: string | null): Group => {
     const group = { meter: "tokens" as const, name, provider };
     if (planByTurn.get(turnOf(e)) ?? billedToPlan(e.data)) {
@@ -591,7 +597,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     // A request admitted against a provider this server absorbs is the server's to pay whatever deployment served it: its
     // line keeps that provider, as the run's cap does.
     const admitted = named((e.data as { charged_by?: unknown } | undefined)?.charged_by);
-    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), launch));
+    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), onKey));
     return { ...group, ...(chargedBy ? { chargedBy } : {}), at: at(e) };
   };
   for (const e of entries) {
@@ -602,7 +608,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: at(e), pendingReport: true });
     } else if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: { ...at(e), billable: false }, absorbed: "cut_unpriced" });
-      heldOf.set(turnOf(e), (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
+      heldOf.set(turnOf(e), unstated.has(turnOf(e)) ? 0 : (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
     } else if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e), ...(d.on_model_key === true ? { onModelKey: true as const } : {}) });
     else if (named(d.model)?.startsWith("decision:")) {
       const receipt = receipts.get(String(d.model).slice("decision:".length));
@@ -620,7 +626,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       if (input !== undefined && output !== undefined) decisionTokens.set(turnOf(e), { input, output });
     } else {
       const model = named(d.model);
-      const upstream = upstreamOf(model, launch);
+      const upstream = upstreamOf(model, onKey);
       groups.set(turnOf(e), modelGroup(e, model, upstream));
     }
     // Attribute the journal copy before grouping. Two claims can have the same attempt
@@ -1729,7 +1735,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     if (ids?.length === count && ids.every(Boolean)) {
       for (const id of ids) {
         const amount = charges.get(id);
-        if (!amount || overlap[id]) return;
+        if (amount === undefined || overlap[id] !== undefined) return;
         overlap[id] = amount;
         reserved += amount;
       }
@@ -1744,7 +1750,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     } else return;
     projected[index] = { ...line, providerMicros: known };
   }
-  return reserved > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
+  return Object.keys(overlap).length > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
 }
 
 // Match the entire decision epoch including retries. A missing reply still has no price.

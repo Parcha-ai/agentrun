@@ -26,7 +26,7 @@ import { MCP_SERVER } from "./calls.js";
 import { recipeFile } from "./goose.js";
 import { MUSE_CONTEXT_LIMIT, museProxy, type MuseProxyOptions } from "./host/muse-proxy.js";
 import { STEP_ENDS } from "./host/failing-step.js";
-import { MUSE_MODELS } from "./muse-facts.js";
+import { MUSE_MODELS, museFacts } from "./muse-facts.js";
 import { MUSE_PIN, pinnedRelease, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 
@@ -81,10 +81,6 @@ export function museRecipe(options: MuseRecipeOptions): AcpRecipe {
   return recipe;
 }
 
-/** The most UTF-8 bytes of a tool's result handed to Muse 1.5.1: past its own limit it gives its model a preview and the
- *  name of a file no tool here reads, so our own note of the cut would never arrive. */
-const RESULT_MAX_BYTES = 30_000;
-
 export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes" | "turnShare">, Omit<MuseProxyOptions, "log"> {
   /** The Muse binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Muse
    *  process (a restart included), and it is never run for the check. */
@@ -104,7 +100,7 @@ export function museAdapter(options: MuseAdapterOptions): AgentAdapter {
   const proxy = museProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(contextLimit ? { contextLimit } : {}), ...(stepFailingMs === undefined ? {} : { stepFailingMs }), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}) });
   return acpAdapter({
     ...rest,
-    resultMaxBytes: RESULT_MAX_BYTES,
+    resultMaxBytes: museFacts.resultMaxBytes,
     turnShare: false,
     recipe: museRecipe({ command: binary, model }),
     // Checked again before each process starts: a binary replaced since the adapter was made never runs unchecked.

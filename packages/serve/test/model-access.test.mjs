@@ -24,9 +24,10 @@ const { withClaudeLogin } = await import("../dist/claude-login.js");
 const { staysInRunner } = await import("../dist/runner/run-child-host.js");
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { prepareLaunch } = await import("../dist/runs-over-store.js");
-const { keepPresence, MODEL_LOGIN_FLOOR, modelLoginKnown, runnersIsolation } = await import("../dist/runner/presence.js");
+const { CHATGPT_LOGIN_FLOOR, keepPresence, MODEL_LOGIN_FLOOR, modelLoginKnown, modelLoginProvidersKnown, runnersIsolation } = await import("../dist/runner/presence.js");
 
 const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
+const CHATGPT = { ...ACCESS, provider: "chatgpt" };
 const HOST = { launchHook: true, isolation: "uid" };
 const GATEWAY = "https://gateway.example.test";
 const codes = (issues) => issues.map((issue) => issue.code);
@@ -104,6 +105,47 @@ test("on a server whose web tools rank on the operator's key, a run on its host'
   const onKey = await start({});
   assert.equal(onKey.plane.jev, undefined, JSON.stringify(onKey.plane));
   assert.equal(onKey.read.web_ranking, undefined);
+});
+
+test("a run on its host's ChatGPT login is Codex on the plan's own model, as its agent names it; any other harness or model is refused by the same codes, at its start and its claim; a Claude login's rules are not its", () => {
+  assert.deepEqual(modelAccessOf(CHATGPT), { kind: "host_login", provider: "chatgpt", connectionId: "conn-0001", generation: 3 });
+  const launch = { input: { content: "hi" }, title: "hi", place: { mode: "runner" }, harness: "codex", model: { provider: "chatgpt", modelId: "gpt-6.1-sol" }, modelAccess: modelAccessOf(CHATGPT) };
+  assert.deepEqual(launchBody(launch).model_access, CHATGPT);
+  assert.deepEqual(readLaunchBody(launchBody(launch)).modelAccess, launch.modelAccess);
+  const run = { provider: "chatgpt", kind: "agentic", harness: "codex", model: launch.model, tools: [] };
+  const claim = { provider: "chatgpt", isolation: "uid", harness: "codex", inRunner: false, personStarted: true, learns: false, subagents: false, model: launch.model, modelKey: false, source: true };
+  assert.deepEqual(modelAccessRunIssues(run, "agent-model"), []);
+  assert.equal(claimRefusal(claim), undefined);
+  for (const [change, code] of [
+    [{ harness: "claude-agent" }, CODES.harness], [{ harness: "pi" }, CODES.harness],
+    [{ model: undefined }, CODES.model], [{ model: { provider: "openai", modelId: "gpt-6.1-sol" } }, CODES.model],
+    [{ model: { provider: "agent-model", modelId: "gpt-6.1-sol" } }, CODES.model], [{ model: { provider: "openrouter", modelId: "openai/gpt-6.1-sol" } }, CODES.model],
+    [{ model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } }, CODES.model], [{ model: { provider: "chatgpt", modelId: "" } }, CODES.model],
+    [{ model: { provider: "chatgpt", modelId: "a/b" } }, CODES.model],
+  ]) {
+    assert.deepEqual(codes(modelAccessRunIssues({ ...run, ...change }, "agent-model")), [code], JSON.stringify(change));
+    assert.equal(claimRefusal({ ...claim, ...change }).code, code, JSON.stringify(change));
+  }
+  assert.deepEqual(codes(modelAccessRunIssues({ ...run, provider: "claude" }, "agent-model")), [CODES.harness, CODES.model], "a Claude login never runs it");
+  assert.equal(claimRefusal({ ...claim, isolation: "process" }).code, CODES.isolation);
+  assert.equal(claimRefusal({ ...claim, modelKey: true }).code, CODES.modelKey);
+});
+
+test("providerFor: a model env carrying its host's ChatGPT login sends the plan's model to OpenAI on it, before the gateway or any key; any other model or wire is refused, never paid for another way", async () => {
+  const { PLAN_ORIGIN, withPlan } = await import("../dist/chatgpt-plan.js");
+  const plan = { state: "signed_in", models: ["gpt-6.1-sol"], token: async () => "host-token", refused: async () => "next-token", watch: () => {}, hostLogin: {} };
+  const keys = { AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "gw-key", OPENAI_API_KEY: "o-key", ANTHROPIC_API_KEY: "a-key" };
+  const env = withPlan({ ...keys }, plan);
+  const provider = providerFor("openai-responses", env, { provider: "chatgpt", modelId: "gpt-6.1-sol" }, "codex");
+  assert.deepEqual([provider.origin, provider.modelId, provider.billing, await provider.credential(), await provider.refused("host-token", { again: false })], [PLAN_ORIGIN, "gpt-6.1-sol", "plan", "host-token", "next-token"]);
+  for (const [wire, model] of [
+    ["openai-responses", { provider: "chatgpt", modelId: "gpt-6-luna" }], ["openai-responses", { provider: "openai", modelId: "gpt-6.1-sol" }],
+    ["openai-responses", { provider: "agent-model", modelId: "gpt-6.1-sol" }], ["openai-responses", { provider: "openrouter", modelId: "openai/gpt-6.1-sol" }],
+    ["anthropic-messages", { provider: "anthropic", modelId: "claude-sonnet-5-5" }], ["gemini-generate", { provider: "agent-model", modelId: "gemini-4-neon" }],
+  ]) {
+    assert.throws(() => providerFor(wire, env, model, "codex"), HarnessUnavailable, JSON.stringify(model));
+  }
+  assert.equal(new URL(providerFor("openai-responses", { ...keys }, { provider: "agent-model", modelId: "gpt-6.1-sol" }, "codex").origin).origin, GATEWAY, "control: without it, the gateway takes its model");
 });
 
 test("readiness: a start on its host's login is checked as one whose model needs no key here, and a spend cap's price is still asked; any other start is checked as before", async () => {
@@ -279,13 +321,57 @@ test("a runner of an earlier build would run model_access on a key: a start with
   const checked = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
   assert.equal(checked.status, 422, JSON.stringify(checked.body));
   assert.ok(codes(checked.body.error.fields).includes(CODES.isolation));
+  // That runner takes a Claude login and can't read a launch on a ChatGPT one: only its own start waits.
+  assert.deepEqual(await modelLoginProvidersKnown(store.runners), ["claude"]);
+  const chatgpt = () => api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: CHATGPT });
+  const waits = await chatgpt();
+  assert.equal(waits.status, 503, JSON.stringify(waits.body));
+  assert.match(waits.body.error.message, /can't run it on its host's ChatGPT login/);
+  await store.runners.put({ ...runner, version: CHATGPT_LOGIN_FLOOR });
+  assert.deepEqual(await modelLoginProvidersKnown(store.runners), ["claude", "chatgpt"]);
+  assert.equal((await chatgpt()).status, 422);
+});
+
+test("a ChatGPT login waits for every runner to be 0.1.0-beta.1537, the first release that can hold Codex's network; a Claude login does not", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  for (const [id, harness, model] of [["codex", "codex", "chatgpt/gpt-6.1-sol"], ["claude", "claude-agent", "anthropic/claude-sonnet-5-5"]]) assert.equal((await api("POST", "/agents", agent(id, { harness, model }))).status, 201);
+  const runner = async (name, version) => {
+    await store.runners.put({ runner: name, incarnation: `i-${name}`, refused: null, slots: 1, version });
+    await store.settings.put(`runner.run_isolation.v1.i-${name}`, "uid");
+  };
+  const providers = async () => (await api("GET", "/capabilities")).body.features.model_login_providers;
+  const start = (id, model_access) => api("POST", `/agents/${id}/runs`, { input: { content: "hi" }, model_access });
+  const runs = async (id) => (await api("GET", `/agents/${id}/runs`)).body.runs.length;
+
+  // One release below the floor, beside a runner at it.
+  await runner("new", "0.1.0-beta.1537");
+  await runner("old", "0.1.0-beta.1536");
+  assert.deepEqual(await providers(), ["claude"]);
+  const refused = await start("codex", CHATGPT);
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.ok(refused.body.error.retry_after_ms > 0, JSON.stringify(refused.body));
+  assert.match(refused.body.error.message, /old at 0\.1\.0-beta\.1536/);
+  assert.equal(await runs("codex"), 0, "nothing was written");
+  assert.equal((await start("claude", ACCESS)).status, 202, "a Claude login's start is taken");
+
+  await runner("old", "0.1.0-beta.1537");
+  assert.deepEqual(await providers(), ["claude", "chatgpt"]);
+  assert.equal((await start("codex", CHATGPT)).status, 202);
+  assert.equal((await start("claude", ACCESS)).status, 202);
+  assert.deepEqual([await runs("codex"), await runs("claude")], [1, 2]);
 });
 
 test("a server with no runner of its own goes by its runners: model_access is taken while each says its runs are users of their own, 422 while one says they share one, 503 while one says nothing; with none there it queues", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
   const start = () => api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
-  const said = async () => { const { run_isolation, features } = (await api("GET", "/capabilities")).body; return [run_isolation, features.model_login]; };
+  const said = async () => {
+    const { run_isolation, features } = (await api("GET", "/capabilities")).body;
+    // The providers go with it: the runners here are of the Claude login's release, and with none there both are taken.
+    assert.deepEqual(features.model_login_providers, !features.model_login ? [] : (await store.runners.live(60_000)).length ? ["claude"] : ["claude", "chatgpt"]);
+    return [run_isolation, features.model_login];
+  };
   const runs = async () => (await api("GET", "/agents/coder/runs")).body.runs.length;
   // A runner of a release that knows model_access, and what it says of its isolation (keepPresence's own word, below).
   const runner = async (name, isolation, refused = null) => {

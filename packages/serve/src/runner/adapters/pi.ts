@@ -19,9 +19,9 @@ import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Convers
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, type ModelProxyOptions, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
-import { boundTo, firstLineOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
+import { boundTo, type CutRule, cutRuleOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
 import { harnessLog } from "../../adapters.js";
 import { DEFAULT_HARNESS } from "../../harness.js";
@@ -29,13 +29,14 @@ import { durableWait } from "../../workflow/pi-versions.js";
 import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
 import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
-import { CALL_REFUSED } from "../../timeline/index.js";
+import { CALL_REFUSED, resultCut } from "../../timeline/index.js";
 import { ENDS_READ, withoutEndsRead } from "../loop/background-ended.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
 import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
+import { preparedEdit } from "../../workspace/pi-env.js";
 import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
@@ -159,7 +160,7 @@ export interface PiAdapterOptions {
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
    *  its port all read it. `maxOutputTokens`: the most output its policy lets a request ask on Responses (a gateway
    *  model's ceiling: model-route.ts); absent, the policy's own. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: ModelProxyOptions["credentialRefused"]; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */
@@ -571,6 +572,16 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     else tooLong.delete(String(conversationId));
     run.summariseAll?.(tooLong.size > 0);
   };
+  // Failed background summary task ids seen in the current turn of each conversation, capped at two tries; kept in
+  // memory for the turn, so a new runner that takes over the run may try twice more.
+  const FAILED_BACKGROUND_SUMMARY_TRIES = 2;
+  const startedBackgroundSummaries = new Map<string, Set<string>>();
+  const failedBackgroundSummaries = new Map<string, Set<string>>();
+  const clearBackgroundSummaries = (conversationId: unknown): void => {
+    const key = String(conversationId);
+    startedBackgroundSummaries.delete(key);
+    failedBackgroundSummaries.delete(key);
+  };
   const extension = defineExtension({
     name: `agentrun-session-${spec.key}`,
     tools,
@@ -630,7 +641,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
           const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, firstLineOf(schema, call.arguments))) as never;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, cutRuleOf(schema, call.arguments))) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
@@ -687,19 +698,48 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
           return undefined;
         },
-        onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
+        onRunEnd: (_end, api) => {
+          summariseAll(api.conversationId, false);
+          clearBackgroundSummaries(api.conversationId);
+        },
       }),
       hook(CompactionTask, {
         // A background summary that finished between a tool round and the next request waits in pi's inbox for the next
         // round, and that request still looks long: pi would start a second one of the same messages beside it. It is
-        // declined. One a request waits for (blocking), one after a request refused as too long and one asked for by hand
-        // are never declined.
+        // declined. After two failed background summaries in one turn of a conversation, further background summaries are
+        // also declined until the turn ends or a summary is written. One a request waits for (blocking), one after a
+        // request refused as too long and one asked for by hand are never declined.
         beforeCompact: async ({ reason }, api, hookContext: Context) => {
           if (reason === "threshold") {
+            const key = String(api.conversationId);
             const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
             const inbox = await api.snapshot(InboxDoc, api.conversationId, hookContext);
             const waits = inbox?.items.some((item) => item.mode === "write" && item.entry.kind === CompactionEntry.kind);
+            const own = live?.compactions?.find((compaction) => compaction.taskId === api.taskId);
+            const background = own?.blocking === false;
+            const failedId = live?.compactionFailure ? String(live.compactionFailure.taskId) : undefined;
+            if (!failedId) {
+              failedBackgroundSummaries.delete(key);
+            } else if (startedBackgroundSummaries.get(key)?.has(failedId)) {
+              let seen = failedBackgroundSummaries.get(key);
+              if (!seen) {
+                seen = new Set();
+                failedBackgroundSummaries.set(key, seen);
+              }
+              seen.add(failedId);
+            }
             if (waits && !live?.compactions?.some((compaction) => compaction.blocking)) return { kind: "decline" };
+            if (background && (failedBackgroundSummaries.get(key)?.size ?? 0) >= FAILED_BACKGROUND_SUMMARY_TRIES) {
+              return { kind: "decline" };
+            }
+            if (background) {
+              let started = startedBackgroundSummaries.get(key);
+              if (!started) {
+                started = new Set();
+                startedBackgroundSummaries.set(key, started);
+              }
+              started.add(String(api.taskId));
+            }
           }
           summariseAll(api.conversationId, false);
           return undefined;
@@ -750,7 +790,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     return false;
   };
   let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
-  let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+  let running: Promise<{ status: TurnStatus; error?: string; reason?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
     try {
@@ -775,7 +815,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
           const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
-          return { status };
+          return { status, ...(status === "failed" && record.status === "unanswered" && record.reason !== undefined ? { reason: record.reason } : {}) };
         };
         // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
         // nothing and never fails the turn. Unset, the turn ends as it always did.
@@ -1023,24 +1063,31 @@ export async function turnRecordsOf(
  * Return undefined when neither text nor details change. Join cut text parts and include the cut note or, where
  * too little fits, a refusal. Keep the images after the text.
  */
-export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number): Promise<R | undefined> {
+export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}): Promise<R | undefined> {
   const parts = result.output;
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
   const max = await maxOf(contextWindow, claim);
-  const { text, truncated, charge } = await boundText(whole, max, Boolean(result.isError), claim, firstLine);
+  const { text, truncated, charge, bound } = await boundText(whole, max, Boolean(result.isError), claim, rule);
   claim?.turn.settle(claim.callId, charge);
   const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
   const details = (changed ?? result).details;
-  if (charge !== text.length && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
-    return { ...(changed ?? result), details: { ...details, [TURN_CHARGE]: charge } } as R;
+  if ((bound || charge !== text.length) && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
+    // A host tool may already have cut its answer. Never count any of its notice as original text.
+    const first = resultCut((details as { agentrunResultCut?: unknown } | undefined)?.agentrunResultCut);
+    const cut = bound && { kept: Math.min(bound.kept, first?.kept ?? bound.kept), whole: first?.whole ?? bound.whole };
+    return { ...(changed ?? result), details: {
+      ...details,
+      ...(cut ? { agentrunResultCut: cut } : {}),
+      ...(charge !== text.length ? { [TURN_CHARGE]: charge } : {}),
+    } } as R;
   }
   return changed as R | undefined;
 }
 
-async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number) {
-  if (claim) return claim.turn.bound(claim.callId, text, max, error, firstLine);
-  const result = boundTo(text, max, { error, firstLine });
+async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}) {
+  if (claim) return claim.turn.bound(claim.callId, text, max, error, rule);
+  const result = boundTo(text, max, { error, ...rule });
   return { ...result, charge: result.text.length };
 }
 
@@ -1102,6 +1149,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
     // record by its key (executeTool), never run twice.
     replay: tool.replay === "safe" || tool.nests ? "safe" : "unsafe",
     outputLimits: HOST_TOOL_OUTPUT,
+    ...(tool.name === "edit" ? { prepareArguments: preparedEdit as never } : {}),
     // A catalog tool the run defers: pi never offers it, and a nested call (tools_call, a script) runs it by its name.
     ...(tool.deferred ? { deferred: true as const } : {}),
     execute: async (args: unknown, api, toolContext: Context) => {
@@ -1134,7 +1182,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
+      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, cutRuleOf(tool.inputSchema, args));
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.
@@ -1144,7 +1192,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(bound && !api.callId.includes("/") ? { agentrunResultCut: resultCut(bound) } : {}), ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });

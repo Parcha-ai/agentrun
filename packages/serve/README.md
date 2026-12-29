@@ -1067,9 +1067,9 @@ searches keeps about 300 KiB, so the default keeps about 440 such runs; the whol
 in two more memos of an eighth of the bound each, and the rows a read rendered (so a run read again with nothing
 changed, a Timeline's long-poll among them, is not rendered again) in one of half the bound. What is kept is counted at
 2 bytes a character, more than it costs the heap. An ended run's own answers (the run, its final timeline pages, its
-usage) are kept whole in another of half the bound, one run taking at most a quarter of it. Each is served again only
+usage, its trace) are kept whole in another of half the bound, one run taking at most a quarter of it. Each is served again only
 while everything it was built from still reads the same, so a client polling a run long over is answered without its
-journal being read. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
+journal being read. An installation token made after an answer was read, or gone since, leaves it kept under the same rule as a text's cut. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
 as 4096. A value that is not a number reads as the default.
 
 A run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) changes nothing the
@@ -2776,7 +2776,8 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -3385,7 +3386,8 @@ run: nothing is written into a saved definition. `GET /capabilities` marks each 
 server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
 books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
 nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
-(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+(`"tool_settings": {"web_search": {"permission": "deny"}}`; a template package says it in its `tool_policy`,
+`web_search: deny`); one the run can't be given (a provider picked `off`, or
 picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
 work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
 tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in
@@ -3823,7 +3825,10 @@ either way.
 All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
 decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
-`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. A connected tool's line
+names its `call`. A check without an answer says why in `no_answer`: `stopped` (the caller stopped the call),
+`timeout`, `busy`, `ceiling` (the operator's Jev ceiling), `cut` (a web read ended by its deadline or a stop) or
+`error`; `stopped` only where no check had another cause. With no host configured,
 web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
 
 Runners apart from the server share 8 result check slots. A check that finds them full waits for one inside
@@ -5496,12 +5501,20 @@ can wake itself too.
 
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
-turned off is not missed.
+turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that time
+as `at`. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned off, and stay off
+when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
-check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
+
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent puts its question once
+where the person reads (the thread or mail it writes to them in, else the last words of its turn), and the run sleeps. A
+person's message is the answer. The run doesn't read `input_required` meanwhile, and no `run.needs_input` is sent. With
+no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
+Approvals, budgets and hand-overs hold a run with or without a wake.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -5523,8 +5536,88 @@ For whoever runs the server:
   the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
   judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
   look. `GET /v2/openapi.json` has both shapes.
+- **Connections in a workspace** (a calendar, a mailbox) need a launch hook too, whose host hears of their events. The
+  server asks the host whether the run may wait for the event it names (kind `connection`), and the host sends each one to
+  `POST /v2/runs/{run_id}/wake-events`: its name, its time and its id, no more. The run is told these and reads the rest
+  itself. Events that come within a minute are one turn; once three turns in a row were begun by such events alone, those
+  within 15 minutes are, until a person writes or an hour passes without one. Such a wake names its last day, 30 days
+  ahead at most, and the run is told when it comes. An older server turns such a wake off.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
+
+#### Runs that go on until their goal is reached: `AGENTRUN_RUN_GOES_ON`
+
+Off by default, and only with `AGENTRUN_RUN_WAKES=1`. A run may end its turn, set no wake, and still not be done. With
+`AGENTRUN_RUN_GOES_ON=wakes` the server looks at every such end of a run that ever set a wake on itself; with `granted`, of
+every run whose agent has the tool `wake`.
+
+One model request that did not do the work reads the person's messages and what the run did in its last turn. It has no
+tools and sees nothing else of the session. It says whether that turn came nearer to the goal, and one of three:
+
+- the goal is reached: the run ends;
+- something is left: the server sets a wake on the run, which begins with the person's messages and says why;
+- only the person can go on: the run waits for their message.
+
+The first wake comes at once, the next after 5 and after 30 minutes while no turn comes nearer. After three such wakes
+in a row, or 30 wakes in all, the server sets no more: the run's `review` (kind `goal_open`) says that it waits for the
+person. Both counts start anew when a person writes, or when a wake that the run set itself has come. A turn that failed
+because the model's service did not answer, that gave no answer or that broke off by itself is not read; the wake comes
+all the same, and the turn counts as no nearer. A turn that ends at the spend cap, or that a person ends at a terminal
+(Esc), gets no wake and takes away one that still stands; the goal stays. A person's stop ends the goal: only what they
+write afterwards counts. A run nobody wrote in, one that a webhook began for example, is left as it is.
+
+What the server's host does by its own decision is not the person's: a stop with `?by_host=true`, a message or a start with
+`goal: {"by_host": true}`. Such words are no part of the goal, and such a stop leaves it as it was; neither starts
+the counts of the server's wakes anew. Without the word a stop or a message is a person's.
+
+The request is paid as the run's own requests are, under its cap. `AGENTRUN_GOAL_READERS` names the models that may
+read, by comma: a run on one of them is read by its own model, any other by the first
+(`anthropic/claude-opus-5-6,openai/gpt-6.3-astra`). A run on a person's own key is never read by another model, and one
+on their sign-in by none: its ends count as unread, and the wake comes. A key a run brings counts as the person's own
+unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
+server says so in the run's `review` and sets no more wakes.
+
+#### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
+
+Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
+other agents (its workers), reads what they did, messages and stops them, through the tool `team`.
+
+**Who leads.** An agent whose definition grants `team` and lists the agents its runs may start:
+
+```json
+{ "tools": ["team", "wake"], "tool_settings": { "team": { "agents": ["researcher", "writer"] } } }
+```
+
+The list is 1 to 20 agent ids of the same workspace, never the agent itself, and only its own definition sets it: a run's
+`tool_settings` and the server's can't. The list read is that of the revision the run is on. A grant with no list saves
+with a warning, and the tool starts nobody.
+
+**A worker never has more than its lead.** A start is refused, naming what is too much, when the worker's revision
+grants anything the lead's run lacks: a tool (one it would get by default too), an MCP server or a tool not as the lead's
+revision saved it, another computer than the lead's (none at all is fine) or one it keeps between runs, a model of another
+provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
+a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
+back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
+don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+that is denied the tool `wake`: no wake would tell it of their end.
+
+A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
+alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
+is its revision's `repo`, never one the lead's words name: it must be the lead's own (the start's, its agent's, or the
+one its event or first message names), and a worker with a `checkout` or a GitHub App server needs a `repo`. A worker
+names a model, and the tier models, wherever the lead does. A lead started with `raises: "never"` has workers started so.
+
+The worker runs the version of its agent that was compared, and stays on it: an edit reaches the next worker, a
+message's `revision` is refused for a worker's run, and a launch hook is told that version's `revision_id`.
+
+**How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
+ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
+a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
+
+At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
+each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
+person's stop of the lead ends its workers.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
@@ -5996,7 +6089,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run or one awaiting final usage is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run that was handed it is running, and for the vendor's settle window after such a run ends or parks. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
-| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run listed is built again, and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
+| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run's listing is built again (by the server in the background, newest first, or by the first list that meets it), and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
 | `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
@@ -6865,6 +6958,14 @@ token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_fi
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
 
+A team (`AGENTRUN_RUN_TEAMS=1`) goes to the host too, with `team`, which the server writes from its own row and no request
+can set. A lead's start of a worker carries `team: { "lead": <the lead's run>, "name": <the worker's> }`, and a message to
+a worker the same with `from`, `"lead"` or the name of the worker that wrote it. Its `input` is the writer's words as they
+are: the host marks them as another agent's before it delivers them. The host decides on each start and message. Its final
+no ends that one, and the lead is told that something didn't start or arrive and reads the answer's `code` and `message` in
+its list of the team. `{"code": "run_asks"}` on a message means that its run waits on its person: the same firing is handed
+again after a minute, then after as long as it has waited, a quarter of an hour at most. Once a person stopped the lead, a start or message the host still holds is refused with 422 `not_due`.
+
 A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
 its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
 `firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
@@ -6892,6 +6993,12 @@ trigger's message, and they mean nothing in the answer to any other trigger's fi
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over.
+
+A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
+repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
+those written before a person's stop, left out when there are none. Each text stands word for word in `input.content`, in
+that order, `before_stop` first, with nothing but the server's fixed sentences before and between them. What comes after the
+last is the server's note and is to be read as words from outside. A message too long to repeat is in neither.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -7150,9 +7257,19 @@ once read; a background process's log) is not cut, and holds a token that stops 
 
 #### A run's model login from its host
 
-A host that supplies a model login (for example, a person's own Claude plan) starts a run with `model_access` (a server
-token's start alone; `features.model_login` says where it is taken). The run's model requests then go to Anthropic on a
-login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
+A host that supplies a model login (a person's own Claude or ChatGPT plan) starts a run with `model_access` (a server
+token's start alone; `features.model_login` says where it is taken). `model_access.provider` says whose login it is, and
+with it the run's one harness and its models; `features.model_login_providers` lists the ones taken here now:
+
+| `provider` | Harness | Model | The token goes to |
+|---|---|---|---|
+| `claude` | `claude-agent` | Anthropic's own Claude models | the run's Claude Code CLI |
+| `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 11) |
+
+Any other harness is refused with `model_access_harness`, any other model with `model_access_model`. The items below hold
+for both; where one names Claude Code or Anthropic, item 11 says what a ChatGPT login does instead.
+
+The run's model requests then go to Anthropic or OpenAI on a login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
@@ -7284,8 +7401,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    like any other. The host is asked for no login again, a runner that restarts included; the web tools rank as the
    agent and the server say; and the cap and the cost count what the key spends. The login's turns stay at zero. Later
    messages take a `model_key` as on any run, with no `model_access`.
-   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only, between
-     turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
+   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only (a ChatGPT
+     login's run may go back: item 11), between turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
      one 409. `follow_up_after` and `expected_turn_id` work with it.
    - **The key is checked first.** The run's model must go through the model gateway at `AGENT_MODEL_BASE_URL`, and the
      gateway must list the model to this key (`GET /v1/models`). A key it refuses, or lists other models to, is 422
@@ -7313,13 +7430,14 @@ The server, the store's relay and the runner carry ciphertext alone.
      same answers otherwise (403, 412, 409).
    - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
      generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
-     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
+     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`; a ChatGPT login's
+     run goes back to its login instead: item 11).
    - **Send it first.** The host must send the new generation with the first message to each run after a new sign-in. A
      turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
 10. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
-   `api.anthropic.com:443`. Unset or `off` (the default) leaves the CLI on the runner's network. Set it on every runner
-   and on the server; any other value is refused as one that can't be held.
+   `api.anthropic.com:443` (Codex on a ChatGPT login: item 11). Unset or `off` (the default) leaves the CLI on the
+   runner's network. Set it on every runner and on the server; any other value is refused as one that can't be held.
    - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
      `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
      other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
@@ -7350,6 +7468,52 @@ The server, the store's relay and the runner carry ciphertext alone.
 
    What it does not hold is in [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md#what-is-not-covered).
 
+11. **A ChatGPT login.** The ask, the binding and the envelope carry `provider` `chatgpt`, and the sealed token is an
+   OpenAI access token. The server needs no ChatGPT sign-in of its own; where it has one, or a model key or gateway, such
+   a run uses none of them.
+   - **Held.** The token stays in the worker, whose model proxy puts it on each request it sends to OpenAI. Codex gets the
+     proxy's address and a key for that session alone, so the token is in no environment, configuration, argument or file
+     of its own. Usage lines say `billing: "plan"` and carry no price.
+   - **During a turn.** The proxy asks the host for a new token before a request when the one it holds has under a minute
+     left, and once with the refused token's fingerprint when OpenAI answers HTTP 401. It sends the same request again on
+     the new token, and Codex runs on without a restart. A new token refused too ends the turn with
+     `model_login_token_refused`; a host that refuses or doesn't answer ends it with that item 5 code.
+   - **Refusals.** The three codes of item 5 that are not about the token read OpenAI's answer: a used-up plan is
+     `model_login_plan_limit`, HTTP 403 (an account whose plan can't be used here, for one) is `model_login_forbidden`, and
+     a 400 or 404 that refuses the model is `model_login_model_unavailable`. OpenAI's own words are not kept. A limit
+     reached after the answer began to stream counts too: Codex is sent this server's words in place of OpenAI's error
+     event, which may name the person, and keeps what was said before it. `pending.plan_limit`
+     has `resets_at` only when OpenAI's answer gives the time. The run's own `plan_limit` is written by such a refusal
+     alone, as OpenAI's other answers don't say where the plan stands: it stays after a later turn that went well.
+   - **To a model key and back.** The move of item 8 takes the run to OpenAI's model of the same id
+     (`chatgpt/gpt-6.1-sol` goes on as `openai/gpt-6.1-sol`), through the model gateway the key is for. The message of item 9 takes it back to its login: the same connection, at the generation it left
+     or a later one. A run may move as often as its host asks, and only when it asks. `model_payer` then has `moves`,
+     oldest first:
+
+     ```json
+     {"now": "host_login", "moves": [
+       {"to": "model_key", "after_turn": "...", "message_id": "...", "at": "..."},
+       {"to": "host_login", "after_turn": "...", "message_id": "...", "at": "..."}]}
+     ```
+
+     Each turn's usage lines say who paid: `billing` `plan` at `usd` 0 on the login, the key's cost on a key. A run back on
+     its login holds no key any more, so a later move to a key sends one again.
+   - **Reasoning.** Codex sends the model's reasoning back with each request, sealed by OpenAI for the account that paid
+     for it. After a move, requests leave out what was sealed for the other payer. The messages, tool calls and results all
+     stay, and so does the run's journal.
+   - **Network.** `AGENTRUN_LOGIN_EGRESS=required` (item 10) holds Codex too, in the same jail and with the same needs.
+     - Codex and everything it starts can open TCP to one loopback port and nothing else. That port is the run's own
+       model proxy, so there is no forwarder: OpenAI's hosts are out of Codex's reach as any other host is.
+     - The run's tools work as before, as none goes through Codex's network. MCP servers, the computer and AgentRun's web
+       tools are called by the run's own process, which Codex asks over its pipe. Codex's own web search runs at OpenAI,
+       inside the model request.
+     - A runner says for each login whether its jail holds it. While one can't hold Codex, or the server is set `required`
+       and a runner has not said that it does, `features.model_login_providers` leaves `chatgpt` out, and a start or a
+       move onto the login is `503 unavailable` with `details.reason` `model_login_egress`. A runner that can't hold it
+       refuses the run at its claim, and a jail that fails later ends the turn with `model_login_egress`. Codex never
+       starts without the jail.
+     - After a move to a model key, Codex is on the runner's network, as on every run on a key.
+
 #### A sealed model login kept on the workspace's disk
 
 EXPERIMENTAL. A host can keep the login behind each connection on the workspace's own disk (`POST /v2/workspace/disk`),
@@ -7375,6 +7539,35 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
   bytes, never opens them and never hands them to a run: a run's token comes from the hook above.
+
+#### A run on an edited agent
+
+A run stays on the version of its agent it was started on. The hook's host can let it go on with another
+(`features.messages.revision`): a message with `revision`, the version's id, to a run that has completed.
+
+```sh
+curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+  -H "content-type: application/json" -H "idempotency-key: $KEY" \
+  -d '{"content": "Go on.", "revision": "<revision id>"}'
+```
+
+- **What stays, what changes.** The run keeps its id, conversation, folder, spend and cap. From this message's turn on it
+  has the version's model, instructions, tools and skills. `effort` beside it picks the reasoning effort; without it the
+  version's own holds. The cap is never the version's: a run without one stays without.
+- **What the agent is told.** Where its instructions or tools changed, its instructions say so, and that it reads its
+  notes before it goes on. On Pi and Claude Code the conversation goes on; Codex starts a new one, given the conversation
+  so far as a note.
+- **Who and when.** A server token that names no person (403 otherwise), between two turns: any other run is 412
+  `mode_not_expected`. With `trigger_firing` it is that firing's message, and a wake that finds its run at work is 409
+  `run_working` and comes again after that turn.
+- **Credentials.** `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none.
+  A `model_key` left out is kept.
+- **Learning.** A run that began without it stays without it, whatever the version says. On a version that does not learn,
+  a run's learning ends, unless its start asked for it.
+- **What is refused.** Before anything is written, with a `details.reason`: `revision_unknown` (422), and as 409
+  `revision_harness`, `revision_computer`, `revision_repo`, `revision_run_kind` and `revision_run_state`. The API
+  reference says when each is given. A run on its host's model login stays on its version.
+- **Afterwards.** `GET /runs/{id}` has the new `revision` and `agent_version`, and `revision_moves` lists each move.
 
 ## Uploads
 
@@ -7659,11 +7852,12 @@ harness this server does not run yet saves with a warning on `definition.harness
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
 ([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
 
-An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent`, `codex` and `opencode` directly. A verified install at
 the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
 even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
 harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
-See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md), and, for a server that fetches nothing,
+[OpenCode on an API-only server](#opencode-on-an-api-only-server).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.180.0`) from npm into `<data>/harnesses/claude-agent`
@@ -7768,6 +7962,34 @@ and never carries a run's.
 `definition.harness` and `capabilities.harnesses` are this server's, outside the `agentrun.v2/0` contract:
 `GET /v2/openapi.json` marks each `x-agentrun-serve: "harness/1"`, beside the other properties it adds (`model/1`,
 `serve/1`), and lists them in `info.x-agentrun-serve.fields`.
+
+### OpenCode on an API-only server
+
+An API-only server (`AGENTRUN_API_ONLY`) runs `opencode` only when both hold, and refuses it otherwise:
+
+1. Its image holds OpenCode, sealed. The public image does not hold a sealed one. Build your own from a checkout with
+   `--build-arg AGENTRUN_BAKE_HARNESSES=opencode` (a comma list: `codex,opencode`), or add it to the public image:
+
+   ```dockerfile
+   FROM ghcr.io/parcha-ai/agentrun-server:<version>
+   USER root
+   RUN --mount=type=cache,target=/root/.npm \
+       node /opt/agentrun/packages/serve/scripts/bake-harnesses.mjs /opt/harnesses opencode
+   USER node
+   ```
+
+   It adds about 205 MiB to the image (80 MB compressed). The cache mount keeps npm's download cache out of it.
+2. `AGENTRUN_SERVE_HARNESSES` names it. The list is the whole offer, so name every harness the server offers:
+   `AGENTRUN_SERVE_HARNESSES=pi,codex,opencode`.
+
+A runner started apart from its server (`--no-runner`) learns from the store that its server is API-only, and holds
+OpenCode to the same two rules by its own image and its own list. Give it the same image and the same list. Set
+`AGENTRUN_API_ONLY=1` on it too: by that alone a runner knows not to fetch Claude Code or Codex.
+
+Nothing is fetched at run time: the build lays OpenCode from the lock the server ships, every package by sha512, and each
+claim checks it against its seal. The server never uses the `opencode-ai` beside it, or `OPENCODE_BIN`, there. OpenCode also
+needs a user of its own for each run, as the image gives by default (not `AGENTRUN_RUN_USER=same`). On any other server, an
+image that holds OpenCode runs that one, and an image that holds none runs the one beside the server.
 
 ### Email hook
 
@@ -8266,11 +8488,13 @@ left out: 2 sessions still being written: they come in next time
      answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
      only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
      under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
-     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
-     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
+     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A run
+     told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
+     step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
+     whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
      trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
      CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
-     that finds the continue's turn ended on the record never asks again. A host that bills a run on what it delivered maps this end to no
+     that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A
@@ -9219,7 +9443,9 @@ last answered request unchanged, apart from the messages it adds, is bounded by 
 whole input at (its answer's input, cache read and cache write tokens) plus the bytes of the messages it adds, each
 image among them at what it is billed as, when that is below its byte bound: the earlier request's system prompt, tools
 and messages bill alike in the later one, and what it adds is bounded as the byte bound bounds any body. A request that
-differs in anything else, or adds a document, keeps its other bounds.
+differs in anything else, or adds a document, keeps its other bounds. On codex and claude-agent, a process that takes a
+run up bounds its first request the same way from the run's records, which keep each request's item count and a hash of
+what it sent, never its text.
 
 **The smallest cap that works.** The byte bound reads text as about two to three times the tokens it is billed as, and a
 step is sent only when the run's spend plus that step's least (its whole input bound at the cache-write price, and a
@@ -9430,6 +9656,7 @@ keyless Exa, as a capped codex run does; pi's own search request is held at its 
 plus 125,000 (5 searches) and its most fee, 5 searches at $0.01. What the request
 cost, booked once it answers, stops the next request through the cap, and a run whose booked spend passes its cap shows
 one timeline row saying by how much (`Spent $X, $Y over the run's cap of $Z`, in cents).
+Y is X minus Z, or “less than $0.01” when the two figures round to the same cent.
 
 The server also checks the run's cost after each response, as a backstop, and stops a run whose cost passed its cap.
 Either way the run keeps the answer it paid for: a run the cap stopped has `result: {output: null, final_answer}`, the

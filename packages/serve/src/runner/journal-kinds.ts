@@ -137,6 +137,10 @@ export const KINDS = {
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
    *  computerTurnedOff. Neither a call nor a message, and never on the Timeline. */
   computerOff: "agentrun.computer.off",
+  /** A person stopped a background command of the run's (`key`: which, background.ts BackgroundEnd; `ranMs`), written on
+   *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
+   *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
+  backgroundStopped: "agentrun.background.stopped",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
@@ -164,6 +168,10 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
+  /** What the server made of a turn that ended with no wake set, for a run it keeps going (going-on.ts GoingOnData):
+   *  written on the root before the run closes, so a later claim asks no reader again. Neither a call nor a message, and
+   *  never on the Timeline. */
+  goingOn: "agentrun.going_on",
   /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
    *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
    *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
@@ -399,6 +407,12 @@ export interface TurnRecordData {
   /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
    *  `endsRead`), as keys. */
   readonly endsRead?: readonly string[];
+  /** The gateway's refusal of the run's model key that this turn ended on, as the run's end keeps it (EndData.modelKeySpent):
+   *  here too, for a claim that finds this end and no end of the run. */
+  readonly keySpent?: { readonly said: string; readonly at: string };
+  /** The run's usage could not be read afresh while this turn, which did not complete, ran: the run pauses at its end.
+   *  Here too, for a claim that finds this end and no pause. */
+  readonly usageStale?: true;
 }
 
 /** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */
@@ -594,6 +608,8 @@ export interface EndData {
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
+  /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
+  readonly byHost?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;

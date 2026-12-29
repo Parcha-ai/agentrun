@@ -10,12 +10,12 @@
 // `agentrun grok` (grok.mjs) starts the run and opens the line; tui-guard.mjs starts the TUI and ends it with the command.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { isObject, partsOf, startRunLine, textOf, unseen } from "./run-line.mjs";
+import { isObject, partsOf, startRunLine, TEXT_ONLY, textOf, unseen } from "./run-line.mjs";
 
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Ctrl+C";
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun grok";
 export const NO_SHELL = "agentrun: a command typed here is not run: ask the run to run it in its sandbox";
-export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+export { TEXT_ONLY };
 export const SENT = "agentrun: the run already has this message: it can't be changed or taken back";
 
 /** The largest message read from the TUI. */

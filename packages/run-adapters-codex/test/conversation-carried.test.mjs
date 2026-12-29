@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { NOTE_BYTES, NOTE_HEAD } from '@parcha/agentrun-kernel/process';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
-import { CONVERSATION_RESTARTED } from '../dist/harness.js';
+import { CONVERSATION_CHANGED, CONVERSATION_RESTARTED } from '../dist/harness.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -41,18 +41,18 @@ function world(t, { store = memorySessionStore(), answer = () => 'ok', tools = [
     fetch,
   });
   /** A claim given `kept` (whether KEPT is still among its instructions). */
-  const open = async (kept, signal = new AbortController().signal) => {
+  const open = async (kept, signal = new AbortController().signal, conversation = undefined) => {
     const events = [];
     const session = await codex.open(
-      { key: KEY, label: 'task', system: kept ? [`Be brief.\n\n${KEPT}`] : ['Be brief.'], tools, context: 'fresh', withdrawable: kept ? ['d1'] : [] },
+      { key: KEY, label: 'task', system: kept ? [`Be brief.\n\n${KEPT}`] : ['Be brief.'], tools, context: 'fresh', withdrawable: kept ? ['d1'] : [], ...(conversation ? { conversation } : {}) },
       { writer: await store.open(KEY), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal, onEvent: (e) => events.push(e) }
     );
     return { session, notices: () => events.filter((e) => e.type === 'notice').map((e) => e.text) };
   };
   /** One claim that sends `text`: the requests it made, and what the run was told. */
-  const turn = async (text, kept) => {
+  const turn = async (text, kept, conversation) => {
     const from = seen.length;
-    const { session, notices } = await open(kept);
+    const { session, notices } = await open(kept, undefined, conversation);
     try {
       await session.send(text);
       const end = await session.turnEnd();
@@ -79,6 +79,18 @@ test('an instruction withdrawn: the new thread is given the conversation so far 
     assert.equal(JSON.parse(asked).find((item) => JSON.stringify(item).includes(NOTE_HEAD)).role, 'user', "never as the host's words");
   }
   assert.ok(third.asked[0].includes('And once more?') && times(third.asked[0], 'Which code word?') === 1, 'the third turn is on the second thread');
+});
+
+test('an agent changed since: a new thread is given the conversation so far once, and the turns after it stay on that thread', async (t) => {
+  const w = world(t);
+  await w.turn('The code word is heron.', true);
+  const changed = await w.turn('Which code word?', true, 'msg_1');
+  assert.deepEqual(changed.notices, [CONVERSATION_CHANGED]);
+  const after = await w.turn('And once more?', true, 'msg_1');
+  assert.deepEqual(after.notices, []);
+  for (const asked of [...changed.asked, ...after.asked]) assert.deepEqual([times(asked, NOTE_HEAD), times(asked, '- user: The code word is heron.')], [1, 1], asked.slice(0, 900));
+  assert.equal(times(after.asked[0], 'Which code word?'), 1);
+  assert.deepEqual((await w.turn('Changed again.', true, 'msg_2')).notices, [CONVERSATION_CHANGED]);
 });
 
 test('nothing withdrawn: the thread is resumed, and no request holds a note', async (t) => {

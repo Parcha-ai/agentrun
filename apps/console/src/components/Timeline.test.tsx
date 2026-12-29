@@ -219,6 +219,20 @@ describe("Timeline question choices", () => {
     expect(el.querySelector("button ul, ul button, ul input")).toBeNull();
   });
 
+  it("draws the repeated question once and matches picks by their original places", () => {
+    const plain = { question: "  Which format? ", multiSelect: false };
+    const other = { ...format, question: "Which backup?" };
+    const el = show([{ ...ask, questions: [plain, format, other], of: 3 },
+      { ...reply, answers: [{ question: 1, picked: ["CSV"] }, { question: 2, picked: ["PDF"] }] }]);
+    expect(el.textContent?.match(/Which format\?/g)).toHaveLength(1);
+    expect([...el.querySelectorAll("ul")].map(list => list.textContent)).toEqual(["PDFCSVPicked", "PDFPickedCSV"]);
+  });
+
+  it("keeps two sets of choices with identical wording", () => {
+    const el = show([{ ...ask, questions: [format, format], of: 2 }, reply]);
+    expect([...el.querySelectorAll("ul")].map(list => list.textContent)).toEqual(["PDFCSVPicked", "PDFCSV"]);
+  });
+
   it("groups several questions and multiple picks", () => {
     const extras = { question: "Which extras?", multiSelect: true, options: [{ label: "Index" }, { label: "Notes" }, { label: "Map" }] };
     const el = show([{ ...ask, of: 2, questions: [format, extras] },
@@ -244,5 +258,16 @@ describe("Timeline question choices", () => {
     const el = show([ask, reply], true);
     expect(el.innerHTML).toBe(show([{ ...ask, questions: undefined }, reply], true).innerHTML);
     expect(el.textContent).not.toMatch(/PDF|Picked/);
+  });
+
+  it("never draws a question twice when its call row carries the question words", () => {
+    const call = row({ id: "c1", seq: 1, kind: "tool_use", tool_name: "ask_person", tool_use_id: "u1", summary: "Asked you: Which format?", questions: [format] });
+    const result = row({ id: "r1", seq: 2, kind: "tool_result", tool_name: "ask_person", tool_use_id: "u1", tool_status: "success", summary: "Asked you: Which format?: ok" });
+    const waiting = { ...ask, id: "r1:waiting", seq: 3 };
+    const whileWaiting = renderToStaticMarkup(<Timeline rows={[call, result, waiting]} live={false} asking={[waiting.id]} />);
+    expect(whileWaiting.match(/Which format\?/g) ?? []).toHaveLength(0);
+    expect(whileWaiting).toContain("Asked you the question above.");
+    const afterAnswer = show([call, result, waiting, { ...reply, id: "4", seq: 4 }]);
+    expect(afterAnswer.textContent?.match(/Which format\?/g)).toHaveLength(1);
   });
 });

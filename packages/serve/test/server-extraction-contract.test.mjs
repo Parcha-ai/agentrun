@@ -81,12 +81,14 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 284);
+  assert.equal(routes.length, 287);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
   const handed = routes.filter(([, , , name]) => name === "handPullRequestEvent");
   assert.deepEqual(handed, [["POST", /^\/runs\/([^/]+)\/pull-request-events$/.source, "", "handPullRequestEvent", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "4e8bc5936b3495c8a5bab66a785ac24fd5b02e7ceee66d452b31dfae64d61b7d");
+  const heard = routes.filter(([, , , name]) => name === "handWakeEvent");
+  assert.deepEqual(heard, [["POST", /^\/runs\/([^/]+)\/wake-events$/.source, "", "handWakeEvent", undefined, undefined]]);
+  assert.equal(digest(JSON.stringify(routes)), "fa95b62566105639f73ddb030d45807503645f0c4d1a2d020509331ce220671b");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -130,12 +132,12 @@ async function checkRuns(server) {
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");
 
-  const first = await page(server, "/runs?limit=1", "16850ffca5d98a8a8ded6ee06abd1fe00cf623c76963a59638d09f9064f8962b");
+  const first = await page(server, "/runs?limit=1", "f3b2954b4db2f8fa67df3213af8f48f790d43396344c96394107e3750ef59a67");
   assert.deepEqual(first.runs.map((row) => row.run_id), ["run-2"]);
   assert.equal(first.next_cursor, "MQ");
 
   // All three routes below should return the same last page, byte for byte.
-  const lastPage = "dcc78a1d26a3f461217851f82fd607f22be208dff9a4c88349319b60f3cb8ec3";
+  const lastPage = "765369f0c3364be64294024551f1041ca679b13d1a7be1e9c743af96b23ab73c";
   for (const path of [
     "/runs?limit=1&cursor=MQ",
     "/runs?agent=agent-1&revision=rev-1",

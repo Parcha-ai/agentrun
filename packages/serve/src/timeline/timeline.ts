@@ -6,8 +6,15 @@ import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scr
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
-import { webHeld, webShownOf, webWithin } from "./web-calls.js";
+import { isWebCall, webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
+
+/** The bridge records its limit too. Only the lengths of the original text belong on the timeline. */
+export function resultCut(value: unknown): TimelineEvent["tool_result_cut"] {
+  const { kept, whole } = obj(value) ?? {};
+  return typeof kept === "number" && Number.isSafeInteger(kept) && kept >= 0 &&
+    typeof whole === "number" && Number.isSafeInteger(whole) && whole > kept ? { kept, whole } : undefined;
+}
 
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
@@ -41,6 +48,8 @@ export type TimelineEvent = {
   tool_input_preview: string | null;
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
+  /** Original characters kept for the model and total before AgentRun cut the result. External cuts are unknown. */
+  tool_result_cut?: { kept: number; whole: number };
   text: string | null;
   sandbox?: SandboxEvent;
   /** Log order inside the run; a page sorts by it, never by time. */
@@ -74,8 +83,9 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a
+   *  person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, and
+   *  nothing was lost with one before it; `computer_kept`,
    *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
@@ -423,6 +433,9 @@ export type TimelineOptions = {
    *  withholds them whole: the call's rows read it as one with no arguments, or its output's preview, summary and a
    *  `calls` read's text read "[redacted]". Default: none withheld. */
   holds?: (text: string) => boolean;
+  /** `holds`' answer for a web call's output (web-calls.ts webHeld), for a host that keeps it by the output: asked in
+   *  place of each view webHeld reads. Asked of a web call alone, and only beside `holds`. */
+  webHolds?: (tool: string, text: string) => boolean;
   /** Whether a number in a call's arguments shows a held value (a key that is all digits): where a row shows the arguments
    *  as they are (a catalog tool's input preview, a `calls` read's `tool_input` when `calls.held` is not given), such a
    *  number reads "[redacted]". Default: none held. */
@@ -436,8 +449,9 @@ export type TimelineOptions = {
    *  `redact` stops at the head a row shows, so without `input`, `tool_input` reads the arguments as the rows show them,
    *  each string no longer than that head. Arguments `holds` withholds whole have no `tool_input` either way: it reads
    *  them as the call came. `held`: whether a number in the arguments shows a held value (a key that is all digits);
-   *  such a number is shown as "[redacted]". */
-  calls?: { result: number; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
+   *  such a number is shown as "[redacted]". `noOutput`: the arguments alone, for a reader of what the calls were asked:
+   *  no `tool_result_text`, whose cut is most of what such a read costs. */
+  calls?: { result: number; noOutput?: true; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
 };
 
 /** A tool's calls in a run, and how many failed. */
@@ -983,7 +997,7 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
 };
 
 /** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
- *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  reaches, where its files are, a command a person stopped, and a cap told before anything has a price are words for the model alone. A replaced
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
@@ -991,7 +1005,7 @@ function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number]
     const some = (left: unknown) => Array.isArray(left) && left.length > 0;
     return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
   }
-  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true || data?.stopped !== undefined ? "model_note" : "computer_replaced_note";
   if (data?.nonePriced === true) return "model_note";
   return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
 }
@@ -1131,7 +1145,7 @@ function createProjector(options: TimelineOptions) {
     : options.redact ? { ...view, text: view.text ? options.redact(view.text) : view.text, details: redactValue(view.details) } : view;
   /** Whether a call of `tool`'s output is withheld whole before any row shows it: a web call's output, read as it came
    *  through `holds` (TimelineOptions.holds, web-calls.ts webHeld). */
-  const withheld = (tool: string, text: string): boolean => (options.holds && text ? webHeld(tool, text, options.holds) : false);
+  const withheld = (tool: string, text: string): boolean => (options.holds && text && isWebCall(tool) ? (options.webHolds?.(tool, text) ?? webHeld(tool, text, options.holds)) : false);
   const failure = (text: string) => scrubUrls(firstLine(str(json(text)?.message) ?? diagnosticOf(text) ?? text)) || "no detail";
   /** A call's name on its rows: a refused one's in plain words (refusedLabel), else its label. */
   const nameFor = (tool: string, args: Obj, view: ToolResultView, result: ToolResultView) => (refused(view) ? refusedLabel(labelled(tool), shown(args)) : label(tool, args, result));
@@ -1157,7 +1171,7 @@ function createProjector(options: TimelineOptions) {
     if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
       const input = questions.length ? { questions } : {};
-      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), { question: questions.map(q => q.question).join(" ") }, options.labels),
+      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
         tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
@@ -1220,12 +1234,14 @@ function createProjector(options: TimelineOptions) {
     const unended = endedWithRun(view);
     const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
+    const lengths = resultCut(obj(view.details)?.agentrunResultCut);
     return make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
-      ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
+      ...(lengths ? { tool_result_cut: lengths } : {}),
+      ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };
 
@@ -1409,8 +1425,11 @@ function createProjector(options: TimelineOptions) {
           // their validated explicit parent.
           const nesting = (entry.recordedCall ? (entry.parentCall ?? nestingCallOf(id)) : undefined) ?? str(obj(entry.data)?.parentCallId);
           const use = useRow(conv, `${base}:${index}`, id, name, args, raw, { round, ...(nesting ? { parent_tool_use_id: nesting } : {}) });
+          const callArgs = name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)
+            ? (use.questions ? { questions: use.questions } : {})
+            : args;
           const before = early.get(`${conv}:${id}`);
-          const opened: OpenCall = { conv, name, args, round, use, done: before !== undefined };
+          const opened: OpenCall = { conv, name, args: callArgs, round, use, done: before !== undefined };
           calls.set(`${conv}:${id}`, opened);
           if (BROWSER_STEPS.has(name)) browserCalls.set(conv, opened);
           add(use);
@@ -1420,7 +1439,7 @@ function createProjector(options: TimelineOptions) {
           // Its result came first: it is this call's, so it reads with the call's label and sits right after it.
           if (before) {
             early.delete(`${conv}:${id}`);
-            const named = nameFor(name, args, before.view, before.shown);
+            const named = nameFor(name, callArgs, before.view, before.shown);
             use.summary = clean(named, caps.summary);
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
@@ -1525,7 +1544,7 @@ function createProjector(options: TimelineOptions) {
           summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
           tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
           tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
-          ...(options.calls ? { tool_result_text: resultText("bash", output) } : {}),
+          ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText("bash", output) } : {}),
         }));
       }
     } else if (entry.kind === SECRET_AUDIT) {

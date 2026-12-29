@@ -311,10 +311,12 @@ export const TRIGGER_KINDS: Record<TriggerSource["kind"], { label: string; what:
   composio: { label: "App", what: "On an event in an app a saved Composio server connects, such as a new issue in a GitHub repository." },
   feed: { label: "Feed", what: "On each new item in the feeds you name, read every few minutes: a status page's incidents, a blog, or an API's JSON list such as a repository's pull requests." },
   email: { label: "Email", what: "On each new message in a mailbox of this server's email account." },
+  connection: { label: "Connection", what: "When something happens at a connection a run waits on: the run sets it itself." },
+  run: { label: "Run", what: "When a run that another run started ends or waits: set for the one that started it." },
 };
 
 /** A firing's cause, in words: its schedule, a Run now, or a signed request to a webhook. */
-export const FIRED_BY: Record<Firing["by"], string> = { schedule: "On schedule", manual: "Run now", webhook: "On a request", github: "On a GitHub event", composio: "On an app event", email: "On an email", feed: "On a feed item", device: "On a device event" };
+export const FIRED_BY: Record<Firing["by"], string> = { schedule: "On schedule", manual: "Run now", webhook: "On a request", github: "On a GitHub event", composio: "On an app event", email: "On an email", feed: "On a feed item", device: "On a device event", connection: "On an event at a connection", run: "On news of a run it started" };
 
 /** When a trigger from an app fires, in one line: its event, from the saved Composio server it names. */
 export const composioWhen = (source: Extract<TriggerSource, { kind: "composio" }>): string => `On ${source.event} from ${source.server}`;

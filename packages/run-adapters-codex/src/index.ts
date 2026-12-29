@@ -10,6 +10,7 @@ export type { SubagentsOption } from "./config.js";
 export { ATTACH_GRACE_MS, CLIENT_METHODS, NEW_RUN } from "./attach.js";
 export type { Attached, AttachClient, AttachDoor } from "./attach.js";
 export type { ChildCommand, ConfineChild } from "./host/machine.js";
+export type { CodexEgress } from "./host/egress.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";
 /** A message as Codex's JSON-RPC reader can read it, every lone UTF-16 surrogate replaced by U+FFFD (app-server.ts): for a
@@ -20,6 +21,7 @@ export { codexSchemaProblems, codexToolSchemaProblems } from "./schema.js";
 /** Codex's state databases, made once by the host for its binary and copied into each session (state-seed.ts). */
 export { holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_FILES } from "./state-seed.js";
 export type { HeldStateSeed } from "./state-seed.js";
+export type { CodexCheck } from "./verify.js";
 export { codexBinaryVouch, keepCodexBinaryVouch, verifyCodex, verifyCodexAsync, verifyCodexBinary, verifyCodexBinaryAsync } from "./verify.js";
 /** The code-mode host under agentrun-jail (host-jail.ts): the wrapper an install writes where Codex looks for its host. */
 export { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostWrapperOf, installHostWrapper, walkBeyondOthers } from "./host-jail.js";

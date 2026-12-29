@@ -1,28 +1,26 @@
-// A test's write to the store a live serve() still owns goes through raw() (store-target.mjs), never a DatabaseSync of its
+// A test's write to a live store goes through raw() (store-target.mjs), never a DatabaseSync of its
 // own. node:sqlite waits for a write lock synchronously, and the in-process server or runner holding that lock commits from
 // this same thread: the wait can never end before its busy timeout ("database is locked" at any timeout, however long).
 // raw() runs its statements on a worker, so nothing blocks here.
 //
-// How it holds: sqlite-guard-register.mjs (the serve package's test script runs node with --import of it) installs a resolve
-// hook that gives every module under packages/serve/test this module in place of node:sqlite. Its DatabaseSync refuses to
-// open a SQLite file under the data directory of a server running now (support.mjs's serve() holds it, holdStore) unless it
-// is readOnly: a WAL reader takes no write lock. A store with no running server (a closed one, a fixture's own) opens as
-// before. The registry is this module's, on the main thread; raw()'s worker has a node:sqlite of its own, and that is how
-// raw() writes.
+// sqlite-guard-register.mjs redirects a test's node:sqlite to this module. serve() and startInProcessRunner hold
+// their data directories. The preload also tracks each SQLite connection by file, including stores opened directly
+// and those used by startRunner and startRunnerProcess. A readOnly WAL reader takes no write lock. The registry
+// belongs to this thread, so raw() can write on its worker.
+import { realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as sqlite from "node:sqlite";
 
 export * from "node:sqlite";
 
-export const GUARD_MESSAGE = "write a live server's store through raw() (store-target.mjs): a DatabaseSync of its own waits for the lock on the thread the server commits from";
+export const GUARD_MESSAGE = "write a live store through raw() (store-target.mjs): DatabaseSync waits for the lock on the thread the server or runner commits from";
 
-/** Data directories of the servers running now, with how many each has (a restart on the same data holds it twice). */
-const held = new Map();
+const directories = new Map();
+const files = new Map();
 
-/** `dir` held as a running server's data directory: the release to call once that server has closed. */
-export function holdStore(dir) {
-  const key = resolve(dir);
+/** Overlapping opens each hold the same path until their own release. */
+function hold(held, key) {
   held.set(key, (held.get(key) ?? 0) + 1);
   let released = false;
   return () => {
@@ -34,6 +32,19 @@ export function holdStore(dir) {
   };
 }
 
+export const holdStore = (dir) => hold(directories, resolve(dir));
+
+/** Connection.where uses the real path, so a symlink to a held file is guarded too. */
+export function guardConnections(Connection) {
+  const open = Connection.open;
+  Connection.open = async (...args) => {
+    const connection = await open(...args);
+    // close() terminates the worker. Its exit also releases the hold if the worker crashes.
+    Connection.workerOf(connection).once("exit", hold(files, connection.where));
+    return connection;
+  };
+}
+
 const pathOf = (file) => {
   if (typeof file === "string") return file;
   if (file instanceof URL) return fileURLToPath(file);
@@ -41,12 +52,19 @@ const pathOf = (file) => {
   return undefined;
 };
 
-/** A live server's store file: a SQLite file under a held data directory. */
 function liveStore(file) {
   const path = pathOf(file);
-  if (path === undefined || path === ":memory:" || path === "" || !path.endsWith(".sqlite")) return false;
+  if (path === undefined || path === ":memory:" || path === "") return false;
   const full = resolve(path);
-  for (const dir of held.keys()) if (full.startsWith(dir + sep)) return true;
+  if (files.size) {
+    // A fixture can create a new file, which has no real path yet.
+    let real;
+    try { real = realpathSync(full); } catch { real = full; }
+    if (files.has(`sqlite:${real}`)) return true;
+  }
+  if (full.endsWith(".sqlite")) {
+    for (const dir of directories.keys()) if (full.startsWith(dir + sep)) return true;
+  }
   return false;
 }
 

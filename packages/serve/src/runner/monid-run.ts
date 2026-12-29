@@ -32,7 +32,7 @@ import { Fenced } from "../store/index.js";
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, readFailedWords, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -267,10 +267,10 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   };
   /** monid's price now for the endpoint `at` (`name`) (an inspect, which monid does not charge and which never runs the
    *  call): `usd`, its fixed price (fixedUsd), null when monid prices it by usage; or the call's answer when the price
-   *  could not be read, so the call is not sent. */
+   *  could not be read, so the call is not sent. That answer is in words of our own (readFailedWords). */
   const priceNow = async (name: string, at: Endpoint, signal: AbortSignal): Promise<{ usd: number | null } | { answer: MonidAnswer }> => {
     const now = await (await clientOf()).inspect({ provider: at.provider, endpoint: `/${at.endpoint}` }, signal);
-    if (now.error !== undefined) return { answer: uncharged({ error: `${name} was not sent: monid's price for it could not be read before the call (${String(now.error)}).` }) };
+    if (now.error !== undefined) return { answer: uncharged({ error: `${name} was not sent: monid's price for it could not be read before the call (${readFailedWords(now)}).` }) };
     return { usd: fixedUsd(now.price) ?? null };
   };
   /** A call of the endpoint `at` (`name`) pinned at the fixed price `pin` with `input`, once its hold (the pin) is
@@ -386,7 +386,7 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     const shaped = checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW);
     const json = JSON.stringify(shaped);
     const redacted = check.redact(json);
-    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
+    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels, ...(context.callId ? { callId: context.callId } : {}) };
     const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
     const started = Date.now();
     let checked = await guardResult(ask, deps);

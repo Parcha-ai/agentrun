@@ -27,6 +27,10 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
   vendor never edits the error type. An error passed up in new words keeps its code, and with code `vendor`, its vendor.
 - A hosted connection reports confirmed machine deletion as `gone` with `goneReason: "provider_deleted"`. An unqualified
   `gone` can indicate connection loss. Rewording a `gone` error preserves its reason while its code stays `gone`.
+- `unasked: true` on a `gone` error says that the connection was ended because the computer sent lines nobody asked for
+  ([`wire.md`](wire.md#requests-replies-and-order)). A caller connects to it again
+  once at most. `unaskedSent` counts such lines and their bytes on the error of any connection or connect that brought some: a
+  caller adds them up over a computer's connections, and makes no other once they come to twice what one may bring.
 
 ## Members
 
@@ -35,9 +39,9 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 | `id`, `version` | The provider's id (its registry name) and its own version. A computer whose daemon reports another version is never handed out. |
 | `capabilities()` | What its computers are and can do, before any is made (below). |
 | `check(spec)` | Every way a spec is beyond what it declares, in words, field by field, with no vendor call. `create` refuses the same. |
-| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). |
+| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). With `startWithinMs`, a provider whose machines start in seconds gives up one still starting after that long, where nothing of the caller's is in it yet, and names it in the error's `unstarted`: its delete is the caller's. |
 | `attach(ref)` | Finds one computer this provider made, by id or by labels, with its spec read back from it. None or several is an error in words. |
-| `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. |
+| `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. One still starting is left out unless the caller asks for those (`starting`). |
 | `network(ref, policy?)` | Reads the network back; with a policy, sets it, or refuses in words. Never wider than asked. A remote computer's network is fixed at create: a change is refused `refused`, and asking for the network it has answers ok. |
 | `connect(ref)` | A connection to the computer, after `hello`. It refuses a `hello` whose protocol, version, kind or groups differ from what it declared. |
 | `release(ref, how)` | `delete`, `stop` where declared, or `detach` (an agent's computer, kept with its state) where `persistence` is declared. An undeclared `stop` or `detach` is refused in words, with the computer left as it was. Idempotent: a computer already gone is ok. A deleted computer stays gone: no later call, a read included, brings it back. |
@@ -191,13 +195,16 @@ the computer's own `files` and `exec` calls, so no FUSE is needed and a GPU host
 - `FolderSync` (`packages/computer/src/sync-folder.ts`) takes the delta against a `SyncSink` (put, mkdir, remove,
   meta). It reads one paged `files.list` of the folder and compares it with the last listing's manifest. A new tree
   comes in one `tar.pull`. A changed file of up to 512 KiB comes through `files.read`, and a larger one through
-  `tar.pull`; 8 pulls and 8 puts run at once. Deletes run only when every put landed, deepest first. While a directory the computer's user can't read hides
+  `tar.pull`; 8 pulls run at once, and 8 puts, or 32 of files up to 256 KiB. The pages of a folder listed before are
+  asked for 8 at once, from where each ended then; what they give is joined by the entries in them, never taken from
+  the last listing. Deletes run only when every put landed: the files, 32 at once, then the directories, deepest first. While a directory the computer's user can't read hides
   what the sink holds under it, a sync writes nothing and fails in words. A path whose old entry the sink did not
   remove gets nothing new until a later sync removes it. Modes and links
   come from the listing alone, never as bytes; a link is kept by its target as written, never followed. A path that is
   no plain relative path (absolute, a `.` or `..` segment, a backslash, a NUL) fails the sync in words.
 - A file whose mtime is within 1 s of the newest in its listing is read again at the first sync 1 s later (git's
-  racy rule). Bytes that equal the ones last put are not put again. A write that leaves both the size and the mtime as
+  racy rule). Bytes that equal the ones last put are not put again. Where half or more of a directory's files and bytes
+  are read, the directory is read as one tar. A write that leaves both the size and the mtime as
   they were is not seen.
 - Over `SYNC_MAX_ENTRIES` (20,000) entries or `SYNC_MAX_BYTES` (2 GiB), a sync fails with code `limit`. The entry cap
   is checked as each page arrives, so no listing past it is held. The byte cap holds for what a sync reads too: each

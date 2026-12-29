@@ -65,6 +65,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Agent, fetch as undiciFetch } from "undici";
 import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
 export { GrepPatternRefused } from "./archil-grep.js";
+import { syncTally } from "./sync-tally.js";
 import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
@@ -377,11 +378,12 @@ function renewS3Session(failed: S3Session): void {
   s3Current = undefined;
   failed.agent.close().catch(() => undefined);
 }
-/** Node's codes for an HTTP/2 stream or session that failed: a stream the peer reset (with ENHANCE_YOUR_CALM among
- *  others), a session it closed or sent GOAWAY on. */
-const SESSION_CODE = /^ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)$/;
+/** The codes for an HTTP/2 stream or session that failed. Node's: a stream the peer reset (with ENHANCE_YOUR_CALM among
+ *  others), a session it closed or sent GOAWAY on. undici's UND_ERR_INFO: a stream closed before its answer with no
+ *  error said, or a session that ended or went quiet. */
+const SESSION_CODE = /^(?:ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)|UND_ERR_INFO)$/;
 /** Whether a call failed on its HTTP/2 session, so that session is not one to try again on: a stream or session error
- *  (Node's code) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
+ *  (SESSION_CODE) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
 export function sessionRefused(error: unknown): boolean {
   let at: unknown = error;
   for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
@@ -401,10 +403,17 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
     GET: notS3, PUT: notS3, POST: notS3, DELETE: notS3, PATCH: notS3,
     raw: async (method, url, init = {}) => {
       const session = s3Session();
+      // The SDK tries a broken call again, so one that then landed is told nowhere but in its sync's tally.
+      const tally = syncTally.getStore();
+      const call = `${method} ${url}`;
+      tally?.asked(call);
       try {
         const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        if (transient(response.status)) tally?.broke(call, { status: response.status });
+        else tally?.answered(call);
         return response as unknown as Response;
       } catch (error) {
+        tally?.broke(call, { error });
         if (sessionRefused(error)) renewS3Session(session);
         throw error;
       }

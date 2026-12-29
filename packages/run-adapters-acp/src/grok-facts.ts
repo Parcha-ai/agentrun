@@ -80,6 +80,9 @@ export const grokFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   // One run's memory, beside the run's: the peak anonymous memory of Grok's whole tree over a turn with an MCP call was
   // 263 MiB on the installed runtime (its agent host 235 of it), so 320 leaves a fifth over it.
   runMib: 320,
+  // The most UTF-8 bytes of a tool's result Grok 2.0.25 hands its model: a longer one it writes to a file under HOME and
+  // gives the model the path alone, which no tool here reads. Measured: 40,000 whole, 40,004 a file.
+  resultMaxBytes: 40_000,
   modelNotAnswering: saysNotAnswering,
   // Its model table asks for no thinking: the model thinks at its own level, and no level is passed to it.
   thinking: Object.freeze(["medium"] as const),

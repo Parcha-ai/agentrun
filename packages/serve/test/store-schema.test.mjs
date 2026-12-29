@@ -17,7 +17,7 @@ import { raw, sqliteOnly } from "./store-target.mjs";
 const TABLES = [
   "agent_attaches", "agent_named_panes", "agent_panes", "agents", "channel_attempts", "channel_posts", "channel_told", "commands", "computer_intervals", "computer_leases", "computer_ledger", "computer_owed", "computer_viewers", "hand_backs", "idempotency", "imported_templates", "learning", "learning_items", "learning_ledger", "learning_proposals", "learning_records", "learning_saves", "learning_spend", "mcp_oauth_pending",
   "mcp_servers", "minted_tokens", "paired_computers", "pairing_codes", "review_ledger", "revisions", "run_attempts", "run_changes", "run_launch", "run_live", "run_origins", "runners", "runs", "sealed_keys", "settings", "sign_in_tombstones", "sign_ins", "store_meta",
-  "tool_decisions", "tool_intents", "tool_outcomes",
+  "task_computer_events", "task_computers", "tool_decisions", "tool_intents", "tool_outcomes",
   "trigger_conversations", "trigger_firings", "trigger_holds", "trigger_scopes", "trigger_settings", "triggers", "usage_cuts",
 ];
 
@@ -316,13 +316,13 @@ test("a store an earlier build left with two answers to one approval opens: the 
     const rows = (await reopened.commands("run-1", 0)).map((c) => [c.kind, c.body.approval, c.refused === null]);
     assert.deepEqual(rows, [["approve", "call-1", true], ["deny", "call-1", false], ["approve", "call-1", false]], "the first stands; the rest refused, none deleted");
     // A refused answer holds no place: once the standing one is refused too, a new answer is written.
-    const db = new DatabaseSync(file);
+    const db = await raw(file);
     try {
-      db.exec("BEGIN IMMEDIATE");
-      db.prepare("UPDATE commands SET taken_at = ?, refused = ? WHERE id = (SELECT MIN(id) FROM commands WHERE run_id = ?)").run(T0, "the run could not resume", "run-1");
-      db.exec("COMMIT");
+      await db.exec("BEGIN IMMEDIATE");
+      await db.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = (SELECT MIN(id) FROM commands WHERE run_id = ?)", T0, "the run could not resume", "run-1");
+      await db.exec("COMMIT");
     } finally {
-      db.close();
+      await db.close();
     }
     await reopened.command("run-1", { kind: "approve", body: { approval: "call-1" } });
     await assert.rejects(reopened.command("run-1", { kind: "deny", body: { approval: "call-1" } }), StoreConstraint, "and then one answer again");
