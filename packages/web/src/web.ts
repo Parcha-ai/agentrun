@@ -15,6 +15,7 @@ import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebCl
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
 import { type FetchProvider, type KeyedProvider, type ProviderId, providerOf, type ProviderSettings, type SearchProvider, settingsProblemsOf } from "./providers/registry.js";
+import { trimmed } from "./text-urls.js";
 import { type Breaker, breakers, datedResults, fitSearch, type Holding, type Limit, renderSearch, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
 
 /** What an answer took and cost. `asked`: a search's objective, a fetch's URL as its page names it (no user name or
@@ -168,11 +169,63 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
 type Found = Exclude<Search, { error: string }>;
+
+/** `text` with the address and the title of each of `hits` cut from it: the address with or without its scheme, `www.`,
+ *  query and fragment, as raw or as a URL parser writes it, never one of another page, nor one of `kept`'s as written;
+ *  the title where it is words, never inside another address. */
+function withoutNames(text: string, hits: readonly { url: string; title: string }[], kept: readonly { url: string }[]): string {
+  const literal = (words: string) => words.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  const parsed = (url: string) => URL.parse(/^https?:\/\//i.test(url) ? url : `https://${url}`);
+  const pageOf = (url: URL) => `${url.host.replace(/^www\./, "")}${url.pathname.replace(/\/+$/, "")}`;
+  const parsedHits = hits.flatMap(({ url }) => parsed(url) ?? []);
+  const pages = new Set(parsedHits.map(pageOf));
+  const others = new Set(kept.flatMap(({ url }) => parsed(url)?.href ?? []));
+  const hosts = [...new Set(hits.flatMap(({ url }) => [url.replace(/^[a-z][a-z\d+.-]*:\/\//i, "").replace(/[/?#].*$/s, ""), parsed(url)?.host ?? ""]).map((host) => host.replace(/^www\./i, "")))].filter(Boolean);
+  let left = text;
+  if (hosts.length) {
+    const address = new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:https?:\\/\\/)?(?:www\\.)?(?:${hosts.map(literal).join("|")})(?![\\p{L}\\p{N}_-])`, "giu");
+    left = cutNames(left, address, (written) => {
+      const url = parsed(written);
+      return url !== null && pages.has(pageOf(url)) && !others.has(url.href);
+    });
+  }
+  // The longest first, so a title that holds another is cut whole.
+  const titles = hits.map(({ title }) => title.trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!titles.length) return left;
+  return cutNames(left, new RegExp(`(?<title>(?<![\\p{L}\\p{N}_])(?:${titles.map(literal).join("|")})(?![\\p{L}\\p{N}_]))|https?:\\/\\/`, "giu"), () => false);
+}
+
+/** `text` with each title `at` finds cut, and each address it finds the start of, where `cut` says so. The search goes
+ *  on where an address ends, so links written side by side are each read, and the reading stays linear. */
+function cutNames(text: string, at: RegExp, cut: (address: string) => boolean): string {
+  let left = "", from = 0;
+  for (let found = at.exec(text); found; found = at.exec(text)) {
+    const title = found.groups?.title !== undefined;
+    const written = title ? found[0] : trimmed(text.slice(found.index, addressEnd(text, at.lastIndex)));
+    const end = found.index + Math.max(written.length, 1);
+    left += text.slice(from, found.index) + (title || cut(written) ? "[withheld]" : text.slice(found.index, end));
+    from = at.lastIndex = end;
+  }
+  return left + text.slice(from);
+}
+
+/** Where the address running through `from` ends in `text`: at what ends a URL in text, at a ")" it did not open, at a
+ *  markdown "](", or at a comma or semicolon that the next address follows. */
+function addressEnd(text: string, from: number): number {
+  let end = from;
+  for (let depth = 0; end < text.length && !/[\s"`<>\\|]/.test(text[end]!); end++) {
+    if (text[end] === "(") depth++;
+    else if (text[end] === ")" && depth-- === 0) break;
+    else if (text.startsWith("](", end) || /^[,;]https?:\/\//i.test(text.slice(end, end + 9))) break;
+  }
+  return end;
+}
+
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
  *  wrote with them, all at once. In gate nothing of a result goes unchecked: a URL that is not a web URL, or is over
  *  URL_MAX, is left out, so the rest fits one window, and a result it refuses, or cannot judge, is only the line saying
- *  so, the others standing; with none judged, the search answers that line alone. In warn a marked result carries the
- *  warning. */
+ *  so, the others standing, and the prose names neither its URL nor its title; with none judged, the search answers that
+ *  line alone. In warn a marked result carries the warning. */
 async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>, log: WebLog): Promise<Search> {
   const [results, prose] = await Promise.all([
     Promise.all(found.results.map(async (hit) => {
@@ -199,15 +252,19 @@ async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, tex
     : verdict.refusal && !verdict.refusal.retryable ? verdict.refusal.withheld : verdict.injection === "unjudged" ? withheldLine(at, true) : verdict.withheld ? withheldLine(at) : undefined;
   const warningOf = (verdict: GuardCheck) => (mode === "warn" && verdict.injection !== "unjudged" && verdict.injection.verdict === "injection" ? verdict.warning : undefined);
   let changed = false;
+  const refused: Found["results"] = [];
   const hits = results.map(({ hit, left, verdict }) => {
     const line = lineOf(verdict, "a search result"), warning = warningOf(verdict);
     if (line === undefined && warning === undefined && !left) return hit;
     changed = true;
-    if (line !== undefined) return { url: "", title: "", snippet: line };
+    if (line !== undefined) {
+      refused.push(hit);
+      return { url: "", title: "", snippet: line };
+    }
     return { ...hit, ...(left ? { url: "" } : {}), ...(warning ? { snippet: `${warning}. ${hit.snippet}` } : {}) };
   });
   const line = prose && lineOf(prose, "web_search"), warning = prose && warningOf(prose);
-  const text = line ?? (warning && `${warning}. ${found.text}`);
+  const text = line ?? (warning ? `${warning}. ${found.text}` : found.text && refused.length ? withoutNames(found.text, refused, found.results.filter((hit) => !refused.includes(hit))) : undefined);
   return changed || text ? { ...found, results: hits, ...(text ? { text } : {}) } : found;
 }
 
