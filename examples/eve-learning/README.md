@@ -6,7 +6,7 @@ Use the client, extension and server from the same reviewed checkout. `@parcha/a
 
 ## Run the original agent first
 
-Build the checkout and the extension as described in the [cookbook](../../docs/tutorials/eve-learning.md), then install this independent example:
+With Node 24.22.3 or newer, npm and pnpm 12.22.0, [build the checkout and start its server](../../docs/tutorials/platform-sdk-runs.md#start-a-matching-server). This builds the extension too. In a second terminal at the checkout root, install the example directly from the local packages:
 
 ```sh
 npm ci --prefix examples/eve-learning --ignore-scripts
@@ -80,6 +80,15 @@ Service names are string inputs; the two fictional records are data, not an enum
 
 Use a **separate clean copy of this example** and a new `AGENTRUN_AGENT_ID` so its compiled workflow has a verifiable origin. If another eve development server is running, give the copy its own working directory, `.eve` state, output directory and port; two eve servers must not build from the same directory. Install that copy against the same built AgentRun checkout. Do not copy an existing generated `agent/extensions/agentrun.ts` mount or prior `.eve` state.
 
+For example, from the checkout root, copy the tracked files to a new sibling directory so the relative package paths still work:
+
+```sh
+mkdir examples/eve-proof
+git archive HEAD:examples/eve-learning | tar -x -C examples/eve-proof
+cd examples/eve-proof
+npm ci --ignore-scripts
+```
+
 Set the same model and AgentRun connection variables as above, plus:
 
 ```sh
@@ -99,7 +108,7 @@ npm run dev -- --port 7443
 
 The mount supplies the existing workflow interpreter, the exact two callback references, their schemas, explicit native tool names and a live allow policy. The extension's package metadata preserves the interpreter's schema assets; the application's `agent.ts` needs no build override. It does not automatically expose any other eve tools. Keep the generated mount named `agentrun.ts`; other names require setting the extension's `workflows.toolName` to its actual namespaced eve tool name.
 
-In another terminal with the same connection variables and audit path:
+In another terminal in the same example copy, with the same connection variables and audit path:
 
 ```sh
 npm run validate:workflows -- --live --output /tmp/eve-workflow-proof.json
