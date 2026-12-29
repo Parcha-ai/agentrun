@@ -35,8 +35,8 @@ async function gatewayFor(t, harness, reading) {
 
 /** A server that keeps runs going (`goes`), its reader answering `reading`; each close's wake in `closes`, `closing` called
  *  before each. `route`: the harness whose requests go to a gateway in place of the faux model (gatewayFor).
- *  `inProcess`: runs in this process, whose failed model requests are asked again at once and not over two minutes. */
-export async function server(t, reading, { goes = "granted", closing, route, inProcess, runnerTiming, ...more } = {}) {
+ *  `opening`: told each runner's store as it opens. `inProcess`: runs in this process, whose failed model requests are asked again at once and not over two minutes. */
+export async function server(t, reading, { goes = "granted", closing, opening, route, inProcess, runnerTiming, ...more } = {}) {
   const file = join(await scratch(t), "reading.json");
   const reads = (next) => writeFileSync(file, JSON.stringify(next));
   reads(reading);
@@ -44,9 +44,10 @@ export async function server(t, reading, { goes = "granted", closing, route, inP
   const routed = route ? await gatewayFor(t, route, () => JSON.parse(readFileSync(file, "utf8"))) : undefined;
   const closes = [];
   const lines = [];
-  const { api, store, crashRunner } = await serve(t, {
+  const { api, store, crashRunner, closeRunner } = await serve(t, {
     faux: route ? undefined : FAUX, harnessTable: fauxTable(FAUX), ...(inProcess ? { log: (line) => lines.push(line) } : { childRuns: { log: (line) => lines.push(line) } }), ...(runnerTiming ? { runnerTiming } : {}), ...more,
     watchRunnerStore(opened) {
+      opening?.(opened);
       const close = opened.closeToMessages.bind(opened);
       opened.closeToMessages = async (claim, options) => {
         await closing?.(claim, options);
@@ -66,7 +67,7 @@ export async function server(t, reading, { goes = "granted", closing, route, inP
     return run.body.run_id;
   };
   const answers = async (run) => (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.goingOn).map(({ data }) => data);
-  return { api, store, crashRunner, closes, asked, start, answers, reads, file, lines };
+  return { api, store, crashRunner, closeRunner, closes, asked, start, answers, reads, file, lines };
 }
 
 /** The environment of a server of another suite whose runs go on. */

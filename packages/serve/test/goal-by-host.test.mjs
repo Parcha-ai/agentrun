@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { goalOf, keptOf } from "../dist/going-on.js";
 import { inputOf } from "../dist/runner/goal-reader.js";
 import { goalRowId } from "../dist/store/goal-row.js";
-import { GOAL, server } from "./goes-on-support.mjs";
+import { GOAL, runEntries, server } from "./goes-on-support.mjs";
 import { messages } from "./run-wake-tool-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { scratch } from "./support.mjs";
@@ -46,10 +46,10 @@ test("neither a host's stop nor its message starts the counts of the server's wa
 
 const until = async (check, what) => { for (let i = 0; !(await check()); i++) { assert.ok(i < 1_800, what); await new Promise((resolve) => setTimeout(resolve, 50)); } };
 /** A run at work in its first turn, held there until `go` exists. */
-async function working(t, given) {
+async function working(t, given, options) {
   const go = join(await scratch(t), "go");
   await serverStoreOnTarget();
-  const made = await server(t, given);
+  const made = await server(t, given, options);
   const run = await made.start("keeper", { more: `\nWait for ${go}` });
   await until(() => existsSync(`${go}.waits`), "the turn is at work");
   // A read says stopped a moment before the stop's end is written: at rest means both.
@@ -94,6 +94,37 @@ for (const when of ["as the run stands stopped by its host", "with the host's ow
     assert.deepEqual([asked().length, (await answers(run)).length], [0, 0]);
     assert.notEqual((await store.triggers.get(goalRowId(run)))?.enabled, true);
     assert.equal((await read()).goes_on, undefined);
+  });
+}
+
+// The runner hears of no row written and polls for none: only a read of its own finds the stop, as it closes, or as its
+// loop takes up a run whose runner was lost (the stop written once the claim's first delivery had read its rows).
+for (const when of ["as its runner closes", "with its runner lost, before the next one's turn"]) for (const by of ["host", "person"]) {
+  test(`a stop by the run's ${by} taken ${when} ${by === "host" ? "leaves the goal" : "ends the goal"}`, { timeout: 90_000 }, async (t) => {
+    let read;
+    const { store, run, stop: end, stopped, closeRunner, crashRunner } = await working(t, { answer: "not_yet", reason: "x" }, {
+      runnerTiming: { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 1_000, pollMs: 20, commandPollMs: 600_000 },
+      opening: (opened) => {
+        opened.watchCommands = () => () => {};
+        const commands = opened.commands.bind(opened);
+        opened.commands = async (...given) => {
+          const rows = await commands(...given);
+          await read?.();
+          return rows;
+        };
+      },
+    });
+    const stop = () => end(by === "host" ? "?by_host=true" : "");
+    if (when.startsWith("as")) {
+      await stop();
+      await closeRunner();
+    } else {
+      read = () => ((read = undefined), stop());
+      await crashRunner();
+    }
+    await stopped();
+    const goal = goalOf(await runEntries(store, run));
+    assert.equal(goal?.goal[0].text.startsWith(GOAL), by === "host" ? true : undefined);
   });
 }
 

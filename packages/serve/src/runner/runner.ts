@@ -183,6 +183,8 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
+/** What `row`, a run's stop or cancel, tells its loop: whose it is comes with it (goal-says.ts). */
+const stopOf = (row: Command): StopReason => ({ kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : saidByHost(row.body) ? { byHost: true as const } : {}) });
 /** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
  *  failed (longer after each). Past them the claim is handed back. */
 const STOP_FIRST_TRIES = 3;
@@ -809,7 +811,7 @@ export function startRunner(options: RunnerOptions): Runner {
     if (end && !held.fence.state.stopping) {
       held.cursor = Math.max(held.cursor, end.id);
       held.closeStop = end;
-      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+      stopLoop(held, stopOf(end));
       return false;
     }
     advance(held.fence, { type: "stop", reason: "shutdown" });
@@ -1252,7 +1254,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
       if (end) {
         now.cursor = Math.max(now.cursor, end.id);
-        stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        stopLoop(now, stopOf(end));
         if (now.fence.state.stopping) return;
       }
       stopLoop(now, { kind: "shutdown" });
@@ -1349,7 +1351,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const rows = await Promise.race([store.commands(held.claim.runId, 0), late]);
         const end = endingRow(rows.filter((row) => row.takenAt === null));
         if (!end) return told();
-        if (!told()) stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        if (!told()) stopLoop(held, stopOf(end));
         return true;
       } catch (error) {
         emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
@@ -1408,7 +1410,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // The delivery under way reads each of these too, once its own row is answered: that one the loop has already.
     if (end) {
       held.passed.add(end.id);
-      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+      stopLoop(held, stopOf(end));
     }
     if (held.fence.state.stopping || held.fence.state.stoppedFor !== "command") return;
     for (const row of waiting) {
@@ -1450,7 +1452,7 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           if (row.kind === "stop" || row.kind === "cancel") {
             if (!blocked) held.cursor = Math.max(held.cursor, row.id);
-            stopLoop(held, { kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : saidByHost(row.body) ? { byHost: true as const } : {}) });
+            stopLoop(held, stopOf(row));
             // A stop that keeps the run's computer leaves the rows after it to be handed on (the loop head ends the rest).
             continue;
           }
@@ -3037,7 +3039,7 @@ export function startRunner(options: RunnerOptions): Runner {
             // Handed on once, the cursor left where it is: a row before it (its owner's release of the computer a stop
             // keeps) is still to be handed on.
             held.passed.add(end.id);
-            stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+            stopLoop(held, stopOf(end));
             ended.push(held.done);
             continue;
           }
@@ -3096,7 +3098,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const end = ends.get(held.claim.runId);
         if (end && !held.fence.state.stopping) {
           held.cursor = Math.max(held.cursor, end.id);
-          stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+          stopLoop(held, stopOf(end));
         }
         // A loop a stop or cancel already stops writes that end: it is never cut for the close, but its release under way
         // is cut by the close's window (releaseBy), as a shutdown's would be.
