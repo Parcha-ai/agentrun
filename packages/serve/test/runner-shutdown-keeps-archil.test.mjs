@@ -10,7 +10,6 @@ import { mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { readKept } = await import("../dist/workspace/computer-kept.js");
 
@@ -73,7 +72,7 @@ async function running(t, { wrap = (loop) => loop, onEvent } = {}) {
   let launch;
   // `state.fenced`: the store answers every later renewal as it does once another claim took the run.
   const renewed = new Proxy(store, { get: (target, key) => (key === "renewMany" ? async (claims, options) => (state.fenced ? claims.map(() => ({ kind: "fenced" })) : target.renewMany(claims, options)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
-  const runner = startRunner({ ...(onEvent ? { onEvent } : {}), store: renewed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 12_000, stopMarginMs: 2_000, renewEveryMs: 3_000, drainMs: 0, createLoop: (made) => { launch = { ...made, input: { content: "Read notes.md." } }; return wrap(loop(made)); } });
+  const runner = startRunner({ ...(onEvent ? { onEvent } : {}), store: renewed, name: "runner-a", leaseMs: 12_000, stopMarginMs: 2_000, renewEveryMs: 3_000, drainMs: 0, createLoop: (made) => { launch = { ...made, input: { content: "Read notes.md." } }; return wrap(loop(made)); } });
   t.after(() => runner.close().catch(() => {}));
   await until(() => state.inFlight && run.mounts.length === 1, "the turn in flight on its sandbox");
   return { run, state, store, runner, claimGone: () => launch.claimGone };

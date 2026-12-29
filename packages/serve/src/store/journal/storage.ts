@@ -43,14 +43,16 @@ import {
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
-import { isFinalRunState } from "../run-states.js";
+import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
+import { FOLDER_SYNC_FAILED } from "../../timeline/timeline.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
+import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { readableJson } from "../sqlite/run-launch.js";
-import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
+import { applyRunPatch, nameUnanswered, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
 
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
@@ -141,6 +143,34 @@ export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect:
   return true;
 }
 
+/** What a last copy of a run's folder that did not land says on its root (timeline.ts FOLDER_SYNC_FAILED), field by field:
+ *  the only data writeCopyLostAfterEnd stores. */
+export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number };
+
+/** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
+ *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this
+ *  does not loosen: the row must be final, with no runner, at the one epoch `claim`'s own end left it (its epoch + 1), so a
+ *  run reopened, claimed again or purged since takes nothing. The run's row keeps its state, end, cost and metrics, and no
+ *  ledger is written; only its listing mark moves, as with every commit. False: refused, nothing written. */
+export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: CopyLostNote): Promise<boolean> {
+  const { runId, epoch } = claim;
+  // A commit's own lock order: the run's row, then its journal's key.
+  await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, runId);
+  await tx.dialect.lockKey(tx as never, `journal:${runId}`);
+  const ended = await tx.get(`SELECT 1 AS one FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch + 1);
+  const metadata = ended && (await tx.get<{ next_id: string; next_seq: number }>(`SELECT next_id, next_seq FROM ${T.metadata} WHERE run_id = ?`, runId));
+  if (!metadata) return false;
+  const id = Number(metadata.next_id);
+  const seq = Number(metadata.next_seq);
+  const { words, code, timed_out, deadline_ms, provider, at } = note;
+  await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
+  await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
+    encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at } }));
+  await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
+  await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
+  return true;
+}
+
 /** The most ids one statement of a batch's id check reads (#readChecks): far under what SQLite or Postgres binds. */
 const ID_READ_GROUP = 1000;
 
@@ -157,6 +187,8 @@ type DocumentContent = { readonly kind: "base"; readonly version: number; readon
 type DocumentAction = { create?: DocumentRecord; content?: DocumentContent; copy?: { readonly id: DocumentId; readonly at: DocumentPoint }; retire: boolean };
 type ScanOrder = "ascending" | "descending";
 
+/** The entries one statement of wholeEntries reads. */
+const WHOLE_READ = 64;
 const parseJson = <T>(value: SqliteValue): T => JSON.parse(String(value)) as T;
 const encodeJson = (value: unknown): string => JSON.stringify(value);
 // Some SQLite bindings replace lone UTF-16 surrogates. JSON encoding keeps indexed identities lossless.
@@ -312,14 +344,17 @@ export class RunStorage implements Journal {
   /** What its scans of entries and tasks keep of each end of a long string of a call's input, in bytes as stored
    *  (light-record.ts): a reader for a view that shows no input whole (Store.readJournal's `keep`). Undefined: read whole. */
   readonly keep: number | undefined;
+  /** Its scans of entries leave a harness's kept state in the database (state-record.ts): a reader on the server. */
+  readonly withoutState: boolean;
 
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `keep`: see `keep`; one
    *  that is not a positive whole number reads whole. */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, browserEnded }: { keep?: number; browserEnded?: () => Promise<void> } = {}) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, withoutState, browserEnded }: { keep?: number; withoutState?: boolean; browserEnded?: () => Promise<void> } = {}) {
     this.#browserEnded = browserEnded;
     this.#landing = landing;
     this.keep = keep !== undefined && Number.isSafeInteger(keep) && keep > 0 ? keep : undefined;
+    this.withoutState = withoutState === true;
     this.#db = db;
     this.#where = where;
     this.#dialect = db.dialect ?? SQLITE;
@@ -338,6 +373,38 @@ export class RunStorage implements Journal {
    *  enough to hold a string it cuts (#records). */
   get #recordColumn(): string {
     return this.keep !== undefined ? `${this.#dialect.textOrBytesOver("record", lightMaxOf(this.keep))} AS record` : "record";
+  }
+
+  wholeEntries(ids: readonly number[]): Promise<EntryRecord[]> {
+    return this.#admitRead(async () => {
+      const out: EntryRecord[] = [];
+      for (let at = 0; at < ids.length; at += WHOLE_READ) {
+        const some = ids.slice(at, at + WHOLE_READ);
+        const rows = await this.#read.all<Row>(`SELECT record FROM ${T.entries} WHERE run_id = ? AND id IN (${some.map(() => "?").join(", ")}) ORDER BY id ASC`, this.#runId, ...some);
+        for (const row of rows) out.push(parseJson<EntryRecord>(row.record!));
+      }
+      return out;
+    });
+  }
+
+  /** The columns a scan of entries selects: the record's, or for a reader that leaves state out, a state record's head
+   *  with its ids, to name it by, and to read it whole by should it be no state after all (#entries). */
+  get #entryColumns(): string {
+    if (!this.withoutState) return this.#recordColumn;
+    const whole = this.keep !== undefined ? this.#dialect.textOrBytesOver("record", lightMaxOf(this.keep)) : "record";
+    return `id, conversation_id, ${withoutStateColumn("record", whole)} AS record`;
+  }
+
+  /** A page of entries as #entryColumns read them, each state record's head as its stub. */
+  async #entries(rows: Row[]): Promise<EntryRecord[]> {
+    if (!this.withoutState) return this.#records<EntryRecord>(rows);
+    const read: Row[] = [];
+    for (const row of rows) {
+      if (!isStateHead(row.record)) { read.push(row); continue; }
+      const stub = stateStub(row.record, Number(row.id), Number(row.conversation_id));
+      read.push(stub !== undefined ? { ...row, record: stub } : (await this.#read.get<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE run_id = ? AND id = ?`, this.#runId, Number(row.id)))!);
+    }
+    return this.#records<EntryRecord>(read);
   }
 
   /** Decode a page in order. For a large read-only record, let timers and sockets run between the store's
@@ -580,6 +647,7 @@ export class RunStorage implements Journal {
             const effect = patching.find((write) => writeId(write) === staged.effect);
             if (effect?.type === "entry" && effect.value.kind === "agentrun.end") {
               const { data } = effect.value;
+              if (won === "cancelled" || staged.run.outcome === "cancelled") await nameUnanswered(tx, this.#runId, (data as { unanswered?: unknown } | undefined)?.unanswered, now);
               if (data && typeof data === "object" && !Array.isArray(data)) {
                 const record = { ...effect.value, data: { ...data, cancelPhase: true } };
                 await tx.run(`UPDATE ${T.entries} SET record = ? WHERE run_id = ? AND id = ?`, encodeJson(record), this.#runId, effect.value.id);
@@ -913,8 +981,8 @@ export class RunStorage implements Journal {
       if (minEntryId !== undefined) (clauses.push("id >= ?"), params.push(minEntryId));
       if (upper !== undefined) (clauses.push("id <= ?"), params.push(upper));
       params.push(limit + 1 - values.length);
-      const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
-      values.push(...await this.#records<EntryRecord>(rows));
+      const rows = await this.#read.all<Row>(`SELECT ${this.#entryColumns} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
+      values.push(...await this.#entries(rows));
       const parent: Parent | undefined = parentOf(conversation);
       if (values.length > limit || parent === undefined) break;
       const bound: number = upper === undefined ? parent.at : Math.min(upper, parent.at);
@@ -949,8 +1017,8 @@ export class RunStorage implements Journal {
       if (lower !== undefined) (clauses.push("id >= ?"), params.push(lower));
       if (segment.upper !== undefined) (clauses.push("id <= ?"), params.push(segment.upper));
       params.push(limit + 1 - values.length);
-      const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
-      values.push(...await this.#records<EntryRecord>(rows));
+      const rows = await this.#read.all<Row>(`SELECT ${this.#entryColumns} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
+      values.push(...await this.#entries(rows));
       if (values.length > limit) break;
     }
     return page(values, limit, "ascending");

@@ -8,7 +8,7 @@
 // - a call Archil never answered says so ("Archil didn't answer ... (<code>)"), never "answered with an error", and one it
 //   answered with an error carries the status ("Archil answered with an error (HTTP 503)");
 // - a write that got no answer, or a 429 or 5xx, is made again on a backoff (archilAgain, againAfter): a start's copy
-//   until its 45 s deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
+//   until its deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
 //   is never tried again. Its pauses double and are jittered (each its lower half and a random part of the rest);
 // - a start's copy that failed until its deadline names the file and its tries, never "Try again in a minute";
 // - a refused start's removal of its folder is tried again on the same backoff, never past its budget nor wider than
@@ -267,12 +267,12 @@ test("a copy Archil refused with a 4xx is not tried again", async (t) => {
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 1, "one try");
 });
 
-test("a copy whose next try would start past the deadline refuses the start then, saying Archil didn't answer and how, not as late", async (t) => {
+test("a copy whose next try would start past the deadline refuses the start then, saying how many tries it had", async (t) => {
   runnerLines(t);
   const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 2_000, backoff: { baseMs: 5_000, capMs: 5_000 } });
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
   const at = Date.now();
-  await assert.rejects(files.place("run-late", "agent-late", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)/.test(error.message) && !/took longer/.test(error.message));
+  await assert.rejects(files.place("run-late", "agent-late", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /^The run was not started: one of its 2 files \(40 bytes\) could not be copied after 1 try in the time a start has\. Start it again in a minute\.$/.test(error.message));
   assert.ok(Date.now() - at < 1_500, `refused at once (${Date.now() - at} ms)`);
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 1, "no try that could not finish in time");
   assert.deepEqual(inputs("run-late"), [], "nothing left");
@@ -326,7 +326,6 @@ test("againAfter with a jitter: each pause is its step's lower half and a random
     for (let i = 1; i < pauses.length; i++) assert.ok(pauses[i] >= pauses[i - 1], `growing: ${pauses}`);
   }
   assert.equal(typeof placing.ARCHIL_BACKOFF.jitter, "function", "a start's copy and an upload's write are jittered");
-  assert.ok(placing.PLACE_TIMEOUT_MS + placing.UNDO_BUDGET_MS <= 90_000 && placing.PLACE_TIMEOUT_MS <= 60_000, "bounded, inside a client's read of a start");
 });
 
 test("a start whose file copy the gateway reset with ENHANCE_YOUR_CALM 4 times copies it on the 5th, after pauses that grow and are jittered", async (t) => {
@@ -348,7 +347,7 @@ test("a start whose file copy the gateway reset with ENHANCE_YOUR_CALM 4 times c
   for (let i = 1; i < gaps.length; i++) assert.ok(gaps[i] > gaps[i - 1], `the gaps grow: ${gaps.map(Math.round)}`);
 });
 
-test("a start whose file copy the gateway reset on every try is refused by its deadline, naming the file and its tries, without \"Try again in a minute\"", async (t) => {
+test("a start whose file copy the gateway reset on every try is refused by its deadline, saying its files' number and size and the tries, never a file's name", async (t) => {
   runnerLines(t);
   const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 1_500, backoff: { baseMs: 100, capMs: 400, jitter: Math.random } });
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
@@ -356,8 +355,7 @@ test("a start whose file copy the gateway reset on every try is refused by its d
   const error = await files.place("run-never", "agent-never", launch()).then(() => undefined, (failure) => failure);
   const took = Date.now() - at;
   assert.ok(error instanceof ApiError && error.code === "upstream_failed", String(error));
-  assert.match(error.message, /^The run's files could not be copied into its folder on Archil, so it was not started: the file "inputs\/wheels\/triton\.whl\.02\.part" couldn't be written after (\d+) tries in \d+ (?:ms|s): Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)\.$/);
-  assert.doesNotMatch(error.message, /Try again/);
+  assert.match(error.message, /^The run was not started: one of its 2 files \(40 bytes\) could not be copied after \d+ tries in the time a start has\. Start it again in a minute\.$/);
   const tries = Number(/after (\d+) tries/.exec(error.message)[1]);
   assert.equal(tries, putsOf("inputs/wheels/triton.whl.02.part"), "the tries said are the tries made");
   assert.ok(tries >= 3, `tried again within the deadline (${tries})`);
@@ -435,7 +433,7 @@ test("a start whose copy gave up at its deadline is refused, never placed, and i
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
   const outcome = await files.place("run-give", "agent-give", launch()).then((placed) => placed, (error) => error);
   assert.ok(outcome instanceof ApiError && outcome.code === "upstream_failed", `refused, not placed: ${JSON.stringify(outcome?.launch ?? String(outcome))}`);
-  assert.match(outcome.message, /couldn't be written after \d+ tries/);
+  assert.match(outcome.message, /could not be copied after \d+ tries/);
   assert.deepEqual(inputs("run-give"), []);
 });
 

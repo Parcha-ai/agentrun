@@ -23,7 +23,7 @@ import { BODY_FIELDS } from "./body-fields.js";
 import { SHARED_STORE_ENV } from "./env-switch.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS, META_TOOLS, runScript, type ScriptAnswer, type ScriptBinding } from "./runner/meta-tools.js";
-import { SCRIPT_JAIL_ENV, scriptJailOf } from "./runner/script-jail.js";
+import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
 import { newScriptId, passedOn, passTo, type ScriptOwners } from "./script-owner.js";
 import { freeScriptPlace, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
@@ -170,7 +170,8 @@ function endLine(answer: ScriptAnswer): Json {
  */
 async function startScript(body: Json, res: ServerResponse, workspace: string | undefined, owners: ScriptOwners | undefined): Promise<void> {
   const asked = started(body);
-  if (scriptJailOf().mode !== "required") throw new ApiError("script_jail_off", SCRIPT_JAIL_OFF);
+  // Requiring isolation for a shared run does not opt the server into this endpoint.
+  if (process.env[SCRIPT_JAIL_ENV]?.trim() !== "required") throw new ApiError("script_jail_off", SCRIPT_JAIL_OFF);
   const id = owners === undefined ? newScriptId() : owners.signed(newScriptId(), asked.ms);
   if (id === undefined) throw unsupported("scripts", SHARED_NO_SCRIPTS);
   const place = placeOf(workspace);

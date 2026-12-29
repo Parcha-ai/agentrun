@@ -275,3 +275,20 @@ test('native capability evidence rejects unknown, duplicate, overlapping or inco
     assert.throws(() => validateSourceSnapshot(signed(snapshot)), error => error.code === 'invalid');
   }
 });
+
+test("Git control aliases and a repository left by an interrupted seed are never trusted", async t => {
+  const p = await places(t, "local"), snapshot = fixture({ git: true });
+  const alias = structuredClone(snapshot);
+  alias.entries[1].path = "project/sub/.GiT./config";
+  await refuses(commitSourceSnapshot(p.snapshots, signed(alias)), "invalid");
+  const digest = await commitSourceSnapshot(p.snapshots, snapshot);
+  let restores = 0;
+  const options = { ...p, digest, beforeDispatch: true, preparation: { ...preparation([]), async restoreGit(work) {
+    restores++;
+    await work.write(".git/config", "[core]\n hooksPath = hooks\n");
+    throw new Error("interrupted");
+  } } };
+  await assert.rejects(seedSourceSnapshot(options), /interrupted/);
+  await refuses(seedSourceSnapshot(options), "conflict");
+  assert.equal(restores, 1);
+});

@@ -13,9 +13,9 @@
 // background tools run on. With no computer there are none, and the registry refuses those tools in words.
 import { StringDecoder } from "node:string_decoder";
 import type { Hands, ProcessInfo, Processes as KernelProcesses } from "@parcha/agentrun-kernel/kernel";
-import type { Result } from "@parcha/agentrun-computer";
+import { noteOf, type Result } from "@parcha/agentrun-computer";
 import type { Processes } from "./attach.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 
 export type { Hands } from "@parcha/agentrun-kernel/kernel";
@@ -52,30 +52,37 @@ async function valueOf<T>(call: Promise<Result<T>>): Promise<T> {
   throw Object.assign(new Error(result.error.message), { code: result.error.code });
 }
 
+/** An answer's note alone. */
+const noted = (value: unknown): { note?: string } => {
+  const note = noteOf(value);
+  return note === undefined ? {} : { note };
+};
+
 /** The attached Workspace's processes as the kernel's port: only the fields the five background tools use. Each start's
- *  output goes to its log (the "log" stream is what a read reads); a listing is read to its last page. */
-export function processesOf(processes: Processes, commandEnv?: CommandEnv): KernelProcesses {
+ *  output goes to its log (the "log" stream is what a read reads); a listing is read to its last page. `link`: shell text
+ *  each command runs after. */
+export function processesOf(processes: Processes, commandEnv?: CommandEnv, link = ""): KernelProcesses {
   return {
     async start(spec) {
       // A background process starts with the computer's own environment, and what `commandEnv` adds to none (a run's
       // GitHub token, which it keeps as it was when it started).
       const env = commandEnv ? await commandEnv({}) : {};
       const started = await valueOf(processes.start({
-        argv: [...spec.argv], cwd: spec.cwd, log: spec.log, waitGroup: spec.waitGroup, orphans: spec.orphans, ...(Object.keys(env).length ? { env: { ...env } } : {}),
+        argv: spec.argv[1] === "-c" ? [spec.argv[0]!, "-c", `${link}${spec.argv[2]}`, ...spec.argv.slice(3)] : [...spec.argv], cwd: spec.cwd, log: spec.log, waitGroup: spec.waitGroup, orphans: spec.orphans, ...(Object.keys(env).length ? { env: { ...env } } : {}),
         ...(spec.stdin ? { stdin: true } : {}), ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}),
       }));
-      return { handle: started.id, pid: started.pid };
+      return { handle: started.id, pid: started.pid, ...noted(started) };
     },
     async read(handle, range) {
       const page = await valueOf(processes.read({ id: handle, stream: "log", offset: range.offset, maxBytes: range.maxBytes }));
-      return { data: Buffer.from(page.data, "base64"), size: page.size, capped: page.capped === true };
+      return { data: Buffer.from(page.data, "base64"), size: page.size, capped: page.capped === true, ...noted(page) };
     },
     async write(handle, input) {
-      await valueOf(processes.write({ id: handle, ...(input.data ? { data: Buffer.from(input.data).toString("base64") } : {}), ...(input.close ? { close: true } : {}) }));
+      return noted(await valueOf(processes.write({ id: handle, ...(input.data ? { data: Buffer.from(input.data).toString("base64") } : {}), ...(input.close ? { close: true } : {}) })));
     },
     async signal(handle, name) {
       const sent = await valueOf(processes.signal({ id: handle, signal: name }));
-      return sent.note === undefined ? {} : { note: sent.note };
+      return noted(sent);
     },
     async list() {
       const out: ProcessInfo[] = [];
@@ -93,11 +100,11 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv): Kern
 
 /** The run's hands over `workspace`: its files, its shell with `env` for at most `maxExecS` a command, and the
  *  computer's processes when it has one (`processes`, the attached Workspace's); `prelude`, shell text each command runs
- *  after (a bash policy's). */
-export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (a bash policy's, bash-read-only.ts policyPrelude). */ readonly prelude?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from none, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
+ *  after (the folder's links, and a bash policy's). */
+export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (run-tools.ts: the folder's links, and a bash policy's). */ readonly prelude?: string; /** The part of `prelude` a background command runs after too (folder-link.ts linkScript). */ readonly link?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from none, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
   return {
     maxExecS: options.maxExecS,
-    ...(options.processes ? { processes: processesOf(options.processes, options.commandEnv) } : {}),
+    ...(options.processes ? { processes: processesOf(options.processes, options.commandEnv, options.link) } : {}),
     async stat(path) {
       const stat = await workspace.stat(path);
       return stat === undefined ? undefined : { kind: kindOf(stat), size: stat.size, mtimeMs: stat.mtimeMs };
@@ -137,6 +144,7 @@ export function handsOf(workspace: Workspace, options: { readonly maxExecS: numb
       }
       emit("stdout", decoders.stdout.end());
       emit("stderr", decoders.stderr.end());
+      if (ran.note !== undefined) emit("stderr", noteLine(ran.note));
       return { exitCode: ran.code, signal: ran.signal, timedOut: ran.timedOut };
     },
   };

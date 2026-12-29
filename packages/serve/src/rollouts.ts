@@ -7,6 +7,7 @@
 // The journal keeps a piece's text exactly as the CLI wrote it (the pane rebuilds its files from it at the next claim,
 // runner/pane-loop.ts restoreThreads), so the text is cut here, at the read, by the run's one cut (run-cut.ts
 // runCutValues), as its timeline is: a run whose cut cannot be read is refused (403), never answered uncut.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type EntryQuery, type EntryRecord } from "@earendil-works/pi-durable";
 import { ApiError, invalid } from "./errors.js";
@@ -77,7 +78,7 @@ export async function runRollouts(deps: Parameters<typeof runCutValues>[0], stor
   const launch = await store.runs.launch(runId).catch(() => undefined);
   const harness = (launch?.body as { pane?: unknown } | undefined)?.pane;
   if (typeof harness !== "string") throw new ApiError("not_found", `run ${runId} is no pane run: it has no rollouts`);
-  const journal = store.readJournal(runId);
+  const journal = store.readJournal(runId, SERVED_JOURNAL);
   const pieces: { entry_id: number; path: string; text: string }[] = [];
   let bytes = 0;
   let last = after;

@@ -172,7 +172,10 @@ async function visible(server, archived) {
     for (const query of ["", "?archived=true"]) {
       const bytes = await wire(server, "GET", list + query, 200);
       const shown = archived === Boolean(query);
-      assert.equal(digest(bytes), shown ? listed : empty, list + query);
+      // The row names its agent since; without that one field the page is what it was, byte for byte.
+      const page = bytes.toString(), name = ',"agent_name":"agent-saved"';
+      assert.equal(page.split(name).length - 1, shown ? 1 : 0, list + query);
+      assert.equal(digest(page.replace(name, "")), shown ? listed : empty, list + query);
       assert.deepEqual(JSON.parse(bytes).runs.map((run) => run.run_id), shown ? ["saved"] : [], list + query);
     }
   }
@@ -187,7 +190,7 @@ test("archive and unarchive return the full view, change list visibility and wri
   await visible(server, false);
 
   const archived = await post(server, "saved/archive", 200);
-  assert.equal(digest(archived), "3e45fc790ec64e53190903a026e02788b9a03661b2360d07163af935d149de7e");
+  assert.equal(digest(archived), "117eb41c3d176982244dc310a1816f92c211b0d5e6304b21de92fa73a2ca5288");
   assert.equal(JSON.parse(archived).archived_at, "2026-07-01T00:00:00.000Z");
   assert.equal(JSON.parse(archived).console_url, "http://127.0.0.1:7340/#/runs/saved");
   await visible(server, true);
@@ -197,7 +200,7 @@ test("archive and unarchive return the full view, change list visibility and wri
   await visible(server, true);
 
   const restored = await post(server, "saved/unarchive", 200);
-  assert.equal(digest(restored), "3fc8f947ec1a7530bb227ab5a468a7098ce014d26f6d73e759bd2917356bdb89");
+  assert.equal(digest(restored), "65146708e63f2587ec306877ad01dd92c4aa8fe9e873cd5f40058a9af5c4ace7");
   assert.equal(JSON.parse(restored).archived_at, null);
   assert.deepEqual(await post(server, "saved/unarchive", 200), restored);
   await visible(server, false);

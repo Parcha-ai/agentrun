@@ -1,10 +1,12 @@
-// The held-files cut (held-files.ts heldCuts) of a run's big write, or of a piece a sync streams, in a worker thread: a
+// The held-files cut (held-files.ts heldCuts) of a run's big write, or of a piece a sync streams, in a worker thread, or
+// for the longest in a process of its own (checks-apart.ts): a
 // file of megabytes that is not text is read for every held value in one pass (bytesHold), seconds a MiB of it, and on
 // the runner's thread that pass held its event loop, its heartbeat and every claim it held, until a supervisor killed it.
 // One job at a time, each answered by its id: the data as it came (`same`), its cut, a refusal's words, whether bytes
 // hold a value, or the name of what it threw (never its message, which may quote the data).
 import { createHash } from "node:crypto";
 import { parentPort } from "node:worker_threads";
+import { OOM_SCORE_MAX, raiseOomScore } from "../runner/oom-score.js";
 import { heldRedactorOf, type Redact } from "../runner/redact.js";
 import { heldCuts } from "./held-files.js";
 
@@ -50,4 +52,11 @@ export function heldCutAnswer(job: HeldCutJob): HeldCutReply {
   }
 }
 
-parentPort?.on("message", (job: HeldCutJob) => parentPort!.postMessage(heldCutAnswer(job)));
+// A thread's port, or the channel to the runner that made this process (checks-apart.ts).
+if (parentPort) parentPort.on("message", (job: HeldCutJob) => parentPort!.postMessage(heldCutAnswer(job)));
+else if (process.send) {
+  // To be taken first should the container run out of memory. Refused where its user can't read node, as in the image
+  // (oom-score.ts): the marks in checks-apart.ts keep the runner there.
+  raiseOomScore(OOM_SCORE_MAX);
+  process.on("message", (job: HeldCutJob) => void process.send!(heldCutAnswer(job)));
+}

@@ -24,8 +24,9 @@ export const NO_PROGRAMS_WORDS = "this agent's computer runs no programs: its ex
 /** The ops whose command runs in the computer's shell. */
 const SHELL_OPS: ReadonlySet<string> = new Set(["shell.run", "processes.start"]);
 
-/** What the run's bash adds under its bash policy: the environment that locks git's config down, set over any a call
- *  gives, and the line that runs git only at the floor version. */
+/** What the run's bash adds to each command: under its bash policy, the environment that locks git's config down, set over
+ *  any a call gives, and in `prelude` the line that runs git only at the floor version; ahead of that line, the links to
+ *  the run's folder (folder-link.ts). */
 export type ShellPolicy = { readonly env: Readonly<Record<string, string>>; readonly prelude: string; /** Each shell op's environment from the policy's over the call's own, asked as it is sent (a run's GitHub token: runner/operator-github.ts). */ readonly commandEnv?: CommandEnv };
 
 /** `args` of a shell op as the computer is sent them: with the policy's environment over the call's own, and its prelude

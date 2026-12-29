@@ -38,11 +38,20 @@ export interface OwnProcess {
   readonly session?: number;
   /** When it started, in clock ticks since boot (field 22): with its pid, which process this is. */
   readonly start?: number;
+  /** Its first thread has ended or is on its way out (PF_EXITING, a zombie), read after its arguments: "threads" while
+   *  another thread of it is still there, "alone" when none is, so it runs nothing more. Such a process has no file and
+   *  no arguments left to read, so it is `pending`. */
+  readonly leaving?: "alone" | "threads";
+  /** The name the kernel shows for it (field 2, at most 15 bytes): for a log, never for a judgment, as a process may name
+   *  itself. */
+  readonly called?: string;
 }
 
 /** The kernel's per-task flag for a process forked that has not yet exec'd (include/linux/sched.h): set by fork, cleared
  *  by exec. Field 9 of /proc/<pid>/stat. */
 const PF_FORKNOEXEC = 0x40;
+/** The kernel's per-task flag for a thread that is ending: set before its memory goes, and never cleared. */
+const PF_EXITING = 0x4;
 /** The unit of /proc/<pid>/stat's start time (field 22): USER_HZ, 100 on Linux, fixed for userspace. */
 const USER_HZ = 100;
 /** How long a process whose program cannot be read yet (pending) is let be: a fork reaches its exec in far less, even on
@@ -50,21 +59,24 @@ const USER_HZ = 100;
  *  execs, and works on its own, is found. */
 export const EXEC_GRACE_MS = 1_000;
 
-type Stat = { state: string; parent: number; forked: boolean; group: number; session: number; threads: number; start: number };
+type Stat = { called: string; state: string; parent: number; forked: boolean; exiting: boolean; group: number; session: number; threads: number; start: number };
 
-/** /proc/<pid>/stat's state, parent, flags, process group, session, count of threads and start time; throws what its
+/** /proc/<pid>/stat's name, state, parent, flags, process group, session, count of threads and start time; throws what its
  *  read throws. */
 const statRead = (read: (path: string) => string, proc: string, pid: number): Stat => {
   const stat = read(join(proc, String(pid), "stat"));
   // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
   const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
   const flags = Number(fields[6]);
-  return { state: fields[0] ?? "", parent: Number(fields[1]), forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), session: Number(fields[3]), threads: Number(fields[17]), start: Number(fields[19]) };
+  return { called: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")), state: fields[0] ?? "", parent: Number(fields[1]), forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, exiting: Number.isInteger(flags) && (flags & PF_EXITING) !== 0, group: Number(fields[2]), session: Number(fields[3]), threads: Number(fields[17]), start: Number(fields[19]) };
 };
 
 /** Whether a process has ended and only waits to be reaped (a zombie). One whose first thread has ended while another
  *  runs reads as a zombie too, with more than one thread: it still runs. */
 const unreaped = ({ state, threads }: Stat): boolean => (state === "Z" || state === "X") && !(threads > 1);
+
+/** OwnProcess.leaving, of a process read as `stat`. */
+const leavingOf = ({ state, exiting, threads }: Stat): OwnProcess["leaving"] => (exiting || state === "Z" || state === "X" ? (threads > 1 ? "threads" : "alone") : undefined);
 
 /** Whether a read of a process's /proc entry failed because the process is gone (ENOENT, ESRCH). Any other failure
  *  (EMFILE, ENFILE, ENOMEM) tells nothing about the process. */
@@ -309,8 +321,10 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     const start = after?.start ?? before?.start;
     const group = after?.group ?? before?.group;
     const session = after?.session ?? before?.session;
+    const leaving = after && leavingOf(after);
+    const called = (after ?? before)?.called;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
-    out.push({ pid: child, parent, ...files, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
+    out.push({ pid: child, parent, ...files, argv, pending, ...(leaving ? { leaving } : {}), ...(called ? { called } : {}), ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
     queue.push(...below(child));
   }
   return out;
@@ -402,6 +416,8 @@ export interface Origin {
   readonly parents: readonly string[];
   /** The helpers it was itself, once matched. */
   readonly names?: readonly string[];
+  /** When a look first read it leaving with other threads still there (performance.now), while it stays so. */
+  readonly leftAt?: number;
 }
 
 /** Each process in `seen` not known to have ended, once each. */

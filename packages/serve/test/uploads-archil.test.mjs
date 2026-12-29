@@ -360,7 +360,7 @@ test("a start's files on a disk that makes no parent for a put: each folder is p
   }
   assert.ok(!calls.some((call) => call.startsWith(`listPage ${work}/inputs/docs`)), "a folder the copy makes is not listed");
   assert.deepEqual(lines.map((line) => / event=step run=run-a step=(\S+) ms=\d+/.exec(line)?.[1]), ["run.files.disk", "run.files.ready", "run.files.copy"], lines.join("\n"));
-  assert.match(lines[2], / count=4 waited=\d+$/);
+  assert.match(lines[2], / count=4 bytes=\d+ waited=\d+$/);
 });
 
 test("a start whose run folder already holds files (a caller's run id used before) keeps them: its own get the next free names", async (t) => {
@@ -386,7 +386,7 @@ test("a log that throws on a placing's steps is not the start's failure: the fil
   assert.ok(!disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
 });
 
-test("a start whose file marks can't be written is refused, with no file written, no step said and its folder removed", async (t) => {
+test("a start whose file marks can't be written is refused, with no file written, its steps said and its folder removed", async (t) => {
   let failing = false;
   const puts = [];
   const wrap = (disk) => new Proxy(disk, {
@@ -404,7 +404,8 @@ test("a start whose file marks can't be written is refused, with no file written
   failing = true;
   await assert.rejects(place(), (error) => error instanceof ApiError && error.code === "upstream_failed");
   assert.ok(!puts.includes(`${work}/inputs/a.txt`), puts.join("\n"));
-  assert.deepEqual(lines.filter((line) => / event=step /.test(line)), []);
+  assert.deepEqual(lines.map((line) => / step=(\S+) /.exec(line)?.[1]), ["run.files.disk", "run.files.refused"], lines.join("\n"));
+  assert.match(lines[1], / why=failed in=ready count=1 bytes=5 copied=0 waited=0$/);
   const run = work.slice(0, -"/work".length);
   assert.deepEqual([...disk.files.keys(), ...disk.dirs].filter((key) => key === run || key.startsWith(`${run}/`)), []);
 });

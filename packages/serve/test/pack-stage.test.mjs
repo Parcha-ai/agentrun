@@ -103,6 +103,9 @@ test("the script host is a file of its own that imports nothing of the server, s
   assert.ok(written.includes(HOST), `${HOST} stays a file of its own: the script jail execs it by path`);
   assert.deepEqual(relativeImports(join(out, HOST)), [], `${HOST} imports no chunk: the jail lets its child read nothing else of the package`);
   const { readsFor } = await import(pathToFileURL(join(out, "dist", "runner", "script-jail.js")).href);
+  const workflow = "dist/runner/code-wasm-worker.js";
+  assert.deepEqual(relativeImports(join(out, workflow)), [], "the jailed workflow worker imports no chunk");
+  assert.deepEqual(readsFor("workflow").filter(path => path.startsWith(`${out}/`)).map(path => relative(out, path)).sort(), [workflow, "package.json"]);
   for (const language of ["javascript", "python"]) {
     const reads = readsFor(language);
     for (const path of reads) assert.ok(existsSync(path), `${language}: the jail is to let its child read ${path}, which is not there`);

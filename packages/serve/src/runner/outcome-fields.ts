@@ -16,7 +16,7 @@ const models = new Set([
   "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
   "particle-1", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash",
   "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "glm-5.1",
-  "glm-5.2", "glm-5.2-fast", "glm-5.3-flash", "qwen-3.8-27b", "kimi-k3", "kimi-k3-fast", "inkling",
+  "glm-5.2", "glm-5.2-fast", "glm-5.3-flash", "glm-5.4", "qwen-3.8-27b", "kimi-k3", "kimi-k3-fast", "inkling",
   "deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "grok-4.7",
 ]);
 

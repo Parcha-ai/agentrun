@@ -11,7 +11,7 @@
 //
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
-import { idlePaused } from "./idle-pause.js";
+import { idlePaused, WAKE_HEADER } from "./idle-pause.js";
 import { type AttachCaller, SESSION_CALLER } from "./run-caller.js";
 import type { IncomingMessage } from "node:http";
 import { connect, type Socket } from "node:net";
@@ -23,6 +23,8 @@ import type { Claim, Store } from "./store/store.js";
 import { ATTACH_CLIS, type AttachCli, attachSlot, PI_CLI, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
+import { loginProviderOf } from "./run-launch.js";
+import { refuseLoginTurnWhileEarlierRunner } from "./runner/presence.js";
 
 
 /** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
@@ -91,8 +93,9 @@ export const WAKE_MS = 120_000;
 /** Run `runId`'s live session for `cli`, as readAgentAttach reads it; a pane run parked with none (nothing used it) woken
  *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
  *  the run ends or `signal` aborts.
- *  Undefined: no session, and none coming. */
-export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
+ *  Undefined: no session, and none coming. A run on its host's ChatGPT login is not woken while a runner that can't read
+ *  its launch is there: thrown `unavailable` (503, retryable), the run left parked. */
+export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents" | "runners">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
   const run = await store.runs.get(runId);
   // Paused idle (idle-pause.ts): only an attach that asks to wakes it, and the hand-over left by its last claim is no
@@ -110,7 +113,11 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
   if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
   if (harnessRun && run.state === "parked" && !paused) return undefined;
-  if (run.state === "parked") await store.runs.wake(runId);
+  const wake = async (): Promise<void> => {
+    await refuseLoginTurnWhileEarlierRunner(store.runners, loginProviderOf(body));
+    await store.runs.wake(runId);
+  };
+  if (run.state === "parked") await wake();
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
@@ -121,7 +128,7 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
     if (later.state === "parked" && harnessRun && !idlePaused(later)) return undefined;
     // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
     // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
-    if (later.state === "parked") await store.runs.wake(runId);
+    if (later.state === "parked") await wake();
   }
   return undefined;
 }
@@ -158,6 +165,7 @@ export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buf
         `Host: ${host}:${handover.port}`,
         `Authorization: Bearer ${handover.token}`,
         ...(caller !== undefined && SESSION_CALLER.test(caller.caller) && /^[0-9a-f]{64}$/.test(caller.proof) ? [`AgentRun-Caller: ${caller.caller}`, `AgentRun-Caller-Proof: ${caller.proof}`] : []),
+        ...(req.headers[WAKE_HEADER] !== undefined ? [`${WAKE_HEADER}: 1`] : []),
         "Upgrade: websocket",
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${key}`,

@@ -18,7 +18,7 @@ import { networkRefusal } from "./hosted/network.js";
 import { type DaemonRead, daemonAt, gzWithin } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { childCommands, type DaemonExpected, daemonDrift } from "./hosted/scripts.js";
-import { DaemonClient } from "./client.js";
+import { DaemonClient, UnaskedTries } from "./client.js";
 import { ORGO, ORGO_BASE_IMAGE } from "./descriptors/orgo.js";
 import { DESKTOP_GROUPS } from "./desktop.js";
 import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, SOCKET_DIR, WORK } from "./drift.js";
@@ -89,7 +89,7 @@ import {
 } from "./provider.js";
 import { noDaemonWords } from "./daemon-fix.js";
 import { DAEMON_VERSION } from "./daemon-version.js";
-import { type ComputerError, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, failAs, failFor, ok, type Result, vendorFail, withBrought } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -917,8 +917,8 @@ export class OrgoProvider implements ComputerProvider {
 			await close();
 			if (signal?.aborted) return fail("aborted", `hello to the daemon in ${ref.name} was aborted`);
 			if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(helloMs)}`);
-			if (hello.error.code !== "gone") return hello;
-			return { ...vendorFail("orgo",`cannot reach the daemon in ${ref.name}: ${stream.said() || hello.error.message}`), notListening: true };
+			if (hello.error.code !== "gone" || hello.error.unasked) return hello;
+			return { ...withBrought(vendorFail("orgo",`cannot reach the daemon in ${ref.name}: ${stream.said() || hello.error.message}`), hello.error), notListening: true };
 		}
 		return ok({ client, hello: hello.value, close });
 	}
@@ -926,9 +926,10 @@ export class OrgoProvider implements ComputerProvider {
 	/** #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. */
 	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal): Promise<Result<ComputerConnection>> {
 		const until = Date.now() + this.#timeouts.helloMs;
+		const brought = new UnaskedTries();
 		for (;;) {
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()));
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return opened;
+			const opened = brought.add(await this.#open(ref, signal, Math.max(1, until - Date.now())));
+			if (opened.ok || !opened.notListening || brought.over || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return opened;
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}

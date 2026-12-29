@@ -10,6 +10,7 @@
 // everything the server shows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import * as emailTools from "../dist/email/tools.js";
 import { agent, call, clientOwnerSession, follow, serve } from "./support.mjs";
 import { fakeClock, firings, keyOf, made } from "./trigger-support.mjs";
 import { ADDRESS, checked, emailTrigger, FAUX_EMAIL, launchText, mailbox, saved, sawOf } from "./email-support.mjs";
@@ -443,7 +444,6 @@ test("elsewhere, a search the mail server takes too long to answer says so, not 
   assert.doesNotMatch(String(search), /Couldn't reach/);
 });
 
-const emailTools = await import("../dist/email/tools.js");
 /** threadRootOf, or (before it is there) one that reads no root at all, so the test fails on what it answers. */
 const threadRootOf = emailTools.threadRootOf ?? (() => undefined);
 

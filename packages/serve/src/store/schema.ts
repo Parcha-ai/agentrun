@@ -264,7 +264,9 @@ export const MINTED_TOKENS = `CREATE TABLE IF NOT EXISTS minted_tokens (
  *  neither says (a hosted vendor that sizes its own machines and says nothing): never a guess. `booked_ms`: how much of
  *  its time a claim of its run booked on the run's ledger (compute-cost.ts), the rest being time no claim held. `kept`: 1 once
  *  the run's park kept it past the claim (computer-kept.ts). `ended_at`: written once, only when the provider's delete of
- *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end. Not
+ *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end.
+ *  `connected_at`: when a claim's connection to it first stood, written once; 0 while none has, null on a row of a build
+ *  that did not keep it. Not
  *  the agent's own computer (it outlives every run), a paired one or --faux's. In STORE_DDL, and added at a server open to
  *  a store an earlier build of this version made, as MINTED_TOKENS is. */
 export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals (
@@ -281,13 +283,15 @@ export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals
     kept INTEGER NOT NULL DEFAULT 0 CHECK (kept IN (0, 1)),
     ended_at INTEGER,
     booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0),
+    connected_at INTEGER,
     PRIMARY KEY (provider, provider_id)
   ) STRICT`;
-/** The columns a computer_intervals an earlier build of this version made lacks (its disk and its booked time), each
+/** The columns a computer_intervals an earlier build of this version made lacks (its disk, its booked time and its first connection), each
  *  added at a server open where missing (sqlite/store.ts). */
 export const COMPUTER_INTERVALS_ADDED: Readonly<Record<string, string>> = {
   disk_gb: "ALTER TABLE computer_intervals ADD COLUMN disk_gb REAL",
   booked_ms: "ALTER TABLE computer_intervals ADD COLUMN booked_ms INTEGER NOT NULL DEFAULT 0 CHECK (booked_ms >= 0)",
+  connected_at: "ALTER TABLE computer_intervals ADD COLUMN connected_at INTEGER",
 };
 /** A run's computers, read by its run (store.computerIntervals.forRun). */
 export const COMPUTER_INTERVALS_RUN = "CREATE INDEX IF NOT EXISTS computer_intervals_run ON computer_intervals (run_id, started_at)";
@@ -501,6 +505,58 @@ export const TRIGGER_HOLDS = `CREATE TABLE IF NOT EXISTS trigger_holds (
     held_until INTEGER NOT NULL,
     PRIMARY KEY (trigger_id, key, holder, kind)
   ) STRICT`;
+
+/** The computers that live as long as a coding task (store.taskComputers, task-computers.ts): one row per task, and one
+ *  event per write of it that says what was done and who asked. A task's name (`task_id`) is its workspace's own, or its
+ *  own among those of no workspace (`workspace` null): `task_key` holds the two as one value that is never null, so one
+ *  UNIQUE of the table keeps both, where a null in it would match nothing. What is written during a change of a row's
+ *  state names the change (`change_id`), which holds the row until `change_until`. `running_since` is set while a machine
+ *  of it may run.
+ *  No foreign key to runs: a computer outlives the run that took it last (`run_id`). Tables no earlier build reads: in
+ *  STORE_DDL, and made at a server open on a store an earlier build made. On Postgres: 0053_task_computers.sql. */
+export const TASK_COMPUTERS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS task_computers (
+    id TEXT PRIMARY KEY,
+    workspace TEXT,
+    task_id TEXT NOT NULL,
+    task_key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL UNIQUE,
+    run_id TEXT,
+    repo TEXT,
+    branch TEXT,
+    base_commit TEXT,
+    template TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    runner_count INTEGER NOT NULL,
+    computer_count INTEGER NOT NULL,
+    machine_name TEXT,
+    machine_id TEXT,
+    agent_seen_at INTEGER,
+    visitor_seen_at INTEGER,
+    limit_ms INTEGER NOT NULL,
+    ran_ms INTEGER NOT NULL,
+    running_since INTEGER,
+    limit_at INTEGER,
+    change_id TEXT,
+    change_kind TEXT,
+    change_holder TEXT,
+    change_until INTEGER,
+    error TEXT,
+    closing_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS task_computer_events (
+    computer_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    detail TEXT,
+    PRIMARY KEY (computer_id, revision)
+  ) STRICT`,
+];
 
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
@@ -1168,6 +1224,7 @@ export const STORE_DDL: readonly string[] = [
   AGENT_PANES,
   AGENT_NAMED_PANES,
   TRIGGER_HOLDS,
+  ...TASK_COMPUTERS,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,

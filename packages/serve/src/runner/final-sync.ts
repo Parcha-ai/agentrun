@@ -1,15 +1,17 @@
-// A synced folder's final sync, made before the run's end or park is written (the spec's beforeRelease), so it runs under
+// The final sync of a run's folder in its computer: a synced folder's, made before the run's end or park is written (the
+// spec's beforeRelease), and an Archil mount's own save, before the end alone (resolve-computer.ts). So it runs under
 // the run's live claim: a failure, or a sync that did not finish within its deadline, is said on the run's root
 // (FOLDER_SYNC_FAILED), where a release after the end could say it nowhere (the fence refuses every write once the claim
 // is gone). The run goes on to its end or park whatever the sync answered: its outcome is the run's own. The release that
-// lets the computer go after makes no second sync (resolve-computer.ts StartedComputer.final).
+// lets the computer go after makes no second sync of a synced folder (resolve-computer.ts StartedComputer.final).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Result } from "@parcha/agentrun-computer";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
+import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy } from "../workspace/synced-folder.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
@@ -29,10 +31,15 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
     : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
 
+/** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
+export function lostNote(lost: LostCopy, provider: string, deadlineMs: number): CopyLostNote {
+  const timedOut = lost.late === true;
+  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+}
+
 /** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
 async function sayLost(lost: LostCopy, provider: string, deadlineMs: number, harness: Pick<Harness, "commit">): Promise<void> {
-  const timedOut = lost.late === true;
-  const data = { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+  const data = lostNote(lost, provider, deadlineMs);
   await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
 }
 
@@ -41,9 +48,6 @@ async function tellLost(lost: LostCopy, provider: string, deadlineMs: number, to
   told.log(finalSyncFailedLine({ run: told.runId, provider, code: lost.code, deadlineMs }));
   await sayLost(lost, provider, deadlineMs, harness);
 }
-
-/** How often a copy waited on is read for having moved, and how long one such read is waited for. */
-const MOVED_EVERY_MS = 1_000;
 
 /** `copy`, waited for while it works: `deadlineMs` whether it moves or not, and past it for as long as it moved (`moves`
  *  reads another number) within the last `deadlineMs` and `spare` has room, each stretch taken from `spare` and told to
@@ -137,11 +141,12 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
+      const how = room?.ending ? { last: true as const } : undefined;
       const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
       const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final.provider, deadlineMs, told, harness)));
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
-        await copyHook(() => final.sync(), final, told, spare, leftOf(final), say)(harness, under);
+        await copyHook(() => final.sync(how), final, told, spare, leftOf(final), say)(harness, under);
       } finally {
         if (waiting === mine) waiting = undefined;
       }
@@ -171,7 +176,8 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
   };
 }
 
-/** A claim's computer's part of the run's release: its synced folder's final sync on the spec's beforeRelease, a copy of
+/** A claim's computer's part of the run's release: the wait for the syncs behind commands answered early (beforeEnd,
+ *  before any of the copies below, whose bounds then start), its synced folder's final sync on the spec's beforeRelease, a copy of
  *  that folder before a job's end is kept for the run's look-back (beforeJobEnd: every reader serves the run as ended
  *  from then, and its final sync comes only after the look-back, so a run read as ended says a copy that failed), the note
  *  of a final sync the release's cut left (releaseCut), and its
@@ -179,11 +185,17 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
   const { finalSync, settle, ending } = computer;
   if (finalSync) {
+    if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());
     const spare: Spare = { ms: SPARE_MS };
-    register.beforeJobEnd(copyHook(() => finalSync.copy(), finalSync, told, spare, leftOf(finalSync)));
+    // A copy that left only files refused until they change says nothing: the final sync comes after it, and tries them.
+    const copy = async () => {
+      const copied = await finalSync.copy();
+      return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
+    };
+    register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
     const final = finalSyncHooks(finalSync, told, spare);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);

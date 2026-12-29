@@ -76,6 +76,9 @@ export interface AgentDeleteHost {
    *  purge, or its agent's), so its own folder on that disk is deleted there too; with an external agent's delete that
    *  disk went whole. */
   forgetRun(agentId: string, runId: string, alone: boolean): Promise<void>;
+  /** Run `runId`'s mark that a claim left something behind (runner/cli-run-spec.ts markLeft), once its purge committed:
+   *  until then the run can take a follow-up, whose claim reads it. */
+  forgetLeftMark(runId: string): Promise<void>;
   /** The agent's things outside its rows: its folders, its settings, the answers kept under its idempotency keys. */
   forgetAgent(agentId: string): Promise<void>;
   /** The runs made from run `runId` (store runs.madeFrom, and its audit's shadow run), by id, whether there or not. */
@@ -234,6 +237,7 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   if (!run) throw new ApiError("not_found", `no run ${runId}`);
   if (run.purgedAt !== null) {
     await unnameRun(host.store.settings, run.agentId, runId);
+    await host.forgetLeftMark(runId);
     return host.forgetCopies(run.agentId, runId);
   }
   const made = await madeFromAll(host, runId);
@@ -294,6 +298,7 @@ async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: s
   // Its answer and input as this process last served them: every route of it is 410 from here, so none is read again.
   forgetServed(host.store, runId);
   await unnameRun(host.store.settings, agentId, runId);
+  await host.forgetLeftMark(runId);
 }
 
 /** Every run made from run `runId` that is there and not purged, each one's own before it (deepest first), never `runId`. */

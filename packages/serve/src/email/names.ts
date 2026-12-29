@@ -84,6 +84,12 @@ export function sendSummary(args: unknown): string | undefined {
  *  and sends it from its own sender. */
 export const RELAYED_SEND_DESCRIPTION = "Send an email, as plain text, through this server's host, which sends it from its own sender to the recipients it allows (on a hosted service, often the address of the person the run is for alone); in_reply_to (a message_id) threads it as a reply. Answers JSON {sent: true, message_id?}. A send the host refuses or can't deliver ends the run failed in the host's words, with how to fix it: nothing is sent, and it is not tried again.";
 
+/** Why the email tools do nothing for a run in a workspace: the saved account is the server's operator's. */
+export const WORKSPACE_NO_MAILBOX = "a workspace doesn't use this server's email account: connect a mail app (such as Gmail) to read and send mail";
+
+/** Why an agent in a workspace has no email trigger. */
+export const WORKSPACE_NO_EMAIL_TRIGGER = "An agent in a workspace doesn't use this server's email account, so it can't have an email trigger.";
+
 /** Why a tool that reads or changes a mailbox does nothing on a server that sends through its host (email-hook.ts): it
  *  has no mailbox of its own. */
 export const RELAYED_NO_MAILBOX = "this server sends mail through its host and has no mailbox to read, draft in or file in: connect a mail app (such as Gmail) to read and file mail";

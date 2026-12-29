@@ -12,7 +12,7 @@ import { closeSync, constants, mkdirSync, openSync, writeFileSync } from "node:f
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { isObject, partsOf, startRunLine, textOf, unseen } from "./run-line.mjs";
+import { isObject, partsOf, startRunLine, TEXT_ONLY, textOf, unseen } from "./run-line.mjs";
 
 /** What the pinned release says of itself, held to by the TUI when it attaches. */
 export const MUSE_SPEAKS = Object.freeze({
@@ -24,7 +24,7 @@ export const MUSE_SPEAKS = Object.freeze({
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun muse";
 export const NO_SHELL = "agentrun: a command typed here is not run: ask the run to run it in its sandbox";
-export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+export { TEXT_ONLY };
 
 /** Muse's own provider that has no model and no sign-in: what the TUI is told the session is on. */
 export const PROVIDER = "echo";
@@ -35,12 +35,15 @@ const SETTLED_MS = 60_000;
 const LIMITS = { sandboxEnabled: true, sandboxNetwork: "proxy-only", writesEnabled: true, shellEnabled: true, workspaceTrusted: true };
 const own = { mode: 0o600, flag: "wx" };
 
-/** A call's line on screen: the tool's name and what it is on. Muse has words of its own for a command (`bash`) alone. */
-function labelled(tool, args) {
-  if (tool === "bash") return {};
+/** A call's line on screen: the tool's name and what it is on. Muse has words of its own for a command (`bash`) alone, and
+ *  says "Ran" over one refused and never run too: one that `failed` goes to it as another tool, with a line that says so. */
+function labelled(tool, args, failed = false) {
+  const command = tool === "bash";
+  if (command && !failed) return {};
   const on = isObject(args) ? Object.values(args).find((value) => typeof value === "string" && value.trim()) : undefined;
-  const words = `${tool}${on ? ` ${on.trim().split("\n")[0].slice(0, 100)}` : ""}`;
-  return { displayLabel: { active: words, done: words, neutral: words } };
+  const call = [...(command && on ? [] : [tool]), ...(on ? [on.trim().split("\n")[0].slice(0, 100)] : [])].join(" ");
+  const words = failed ? `Failed: ${call}` : call;
+  return { ...(command ? { tool: "command" } : {}), displayLabel: { active: words, done: words, neutral: words } };
 }
 
 /** Holds `path` locked for as long as this process lives, as Muse holds a live session's entry: with flock(2), which Node
@@ -117,7 +120,9 @@ export async function startMuseHost({ runId, folder, work, model, settledMs = SE
     else tell(next.status !== "inProgress" ? "item/completed" : was ? "item/updated" : "item/started", { item: next });
     return next;
   };
-  const agentText = (text) => put({ kind: "agentMessage", text, messagePhase: "finalAnswer" });
+  // Muse draws one "finalAnswer" a turn, and drops the next. Which text is a turn's last is known only when it ends, so
+  // each goes as "commentary": Muse draws every one of them, and the same way.
+  const agentText = (text) => put({ kind: "agentMessage", text, messagePhase: "commentary" });
   const note = (words) => (ready ? void agentText(words) : void early.push(words));
 
   const startTurn = (id = randomUUID()) => {
@@ -144,7 +149,7 @@ export async function startMuseHost({ runId, folder, work, model, settledMs = SE
     const { held: _held, heldFor: _for, ...was } = calls.get(toolCallId);
     calls.delete(toolCallId);
     const text = textOf(content);
-    put({ status: isError ? "failed" : "completed", visibleOutput: text, ...(isError ? { failureReason: text } : {}) }, was);
+    put({ status: isError ? "failed" : "completed", visibleOutput: text, ...(isError ? { failureReason: text, ...labelled(was.tool, JSON.parse(was.args), true) } : {}) }, was);
   };
   /** One message of the conversation, drawn: a person's starts a turn. */
   const draw = (message) => {

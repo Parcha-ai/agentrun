@@ -98,11 +98,17 @@ async function record(d) {
 // The turn a guarded reopen takes, whole: a completed one, or one the run's model login stopped under one of these two codes.
 const FOLLOWABLE = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped' AND (substr(summary, 1, 24) = 'model_login_plan_limit: ' OR substr(summary, 1, 27) = 'model_login_token_refused: ')))";
 
-// Digests of the calls with only completed turns taken, as they first were (that clause is asserted apart, exact), including SQL whitespace, ordered binds,
+// The plain launch read a reopen makes: no census (Runs.launch).
+const LAUNCH_READ = "SELECT run_id, body, sealed, created_at FROM run_launch WHERE run_id = ?";
+const LAUNCH_READ_FIRST = "SELECT run_id, body, sealed, census, created_at FROM run_launch WHERE run_id = ?";
+
+// Digests of the calls with only completed turns taken and the launch read with its census, as they first were (each is asserted apart, exact), including SQL whitespace, ordered binds,
 // the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
+// Each reopen that lands also reads, after the usage head, the run's messages (whether the caller answers an older stop)
+// and, with no launch secrets handed, the launch (whether the run spends only its caller's keys).
 for (const [dialect, expected] of [
-  [SQLITE, "12a94817e63bef40d29b64454ebcf2da614fd9d075a6d71b2b292e28d1b299a6"],
-  [postgresDialect("ends"), "4a392c1f25a4dbc38ca32b97422383c85601ce03ff073ee5273144a322f55ebe"],
+  [SQLITE, "f48ae304cae496810ee44664b558b7e6ba21623d3d7ca7e688faf232904c7870"],
+  [postgresDialect("ends"), "9d8c526f1ab30f3eb525f38654acde736ed86d8484033deff2a81ccab17e5d6d"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
@@ -143,7 +149,9 @@ for (const [dialect, expected] of [
       "begin", "commit", "wake", "begin", "commit", "wake", "begin", "rollback",
       "begin", "commit", "begin", "commit", "wake",
     ]);
-    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'") : part)));
+    const launches = calls.filter(([, sql]) => typeof sql === "string" && /^SELECT run_id, body, sealed\b.* FROM run_launch/.test(sql)).map(([, sql]) => sql);
+    assert.ok(launches.length > 0 && launches.every((sql) => sql === LAUNCH_READ), JSON.stringify(launches));
+    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
     assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }

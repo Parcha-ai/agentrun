@@ -81,10 +81,14 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 281);
+  assert.equal(routes.length, 287);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "8fe9944b310553db70f333ddba6fe48bddba68171355cfb20a00be4e66a8a1cc");
+  const handed = routes.filter(([, , , name]) => name === "handPullRequestEvent");
+  assert.deepEqual(handed, [["POST", /^\/runs\/([^/]+)\/pull-request-events$/.source, "", "handPullRequestEvent", undefined, undefined]]);
+  const heard = routes.filter(([, , , name]) => name === "handWakeEvent");
+  assert.deepEqual(heard, [["POST", /^\/runs\/([^/]+)\/wake-events$/.source, "", "handWakeEvent", undefined, undefined]]);
+  assert.equal(digest(JSON.stringify(routes)), "fa95b62566105639f73ddb030d45807503645f0c4d1a2d020509331ce220671b");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -117,23 +121,23 @@ async function refusal(server, path, status, code, message, authenticated = true
 }
 
 async function checkRuns(server) {
-  const waiting = await page(server, "/runs/run-1", "8fbec372da4396d8cb37395d9954a6db2ea347822e23065e145b5d7a2ffcdd86");
+  const waiting = await page(server, "/runs/run-1", "a6496f3698516e315d31b6b895fff7ec2412a696c048a54602eb7efe9f8f8a0f");
   assert.equal(waiting.state, "waiting");
   assert.equal(waiting.pending.kind, "approval");
   assert.equal(waiting.pending.call_id, "c1");
   assert.equal(waiting.console_url, "http://127.0.0.1:7340/#/runs/run-1");
 
-  const working = await page(server, "/runs/run-2", "0b5fad149ca9cb2fe7bde53a13c88150b295cae800ad2296679d85639e638342");
+  const working = await page(server, "/runs/run-2", "7ff00b5b4fc95eff90298110286ef0b30a9d1238bfd3df84c0ba70051e64ef80");
   assert.equal(working.status, "working");
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");
 
-  const first = await page(server, "/runs?limit=1", "16850ffca5d98a8a8ded6ee06abd1fe00cf623c76963a59638d09f9064f8962b");
+  const first = await page(server, "/runs?limit=1", "f3b2954b4db2f8fa67df3213af8f48f790d43396344c96394107e3750ef59a67");
   assert.deepEqual(first.runs.map((row) => row.run_id), ["run-2"]);
   assert.equal(first.next_cursor, "MQ");
 
   // All three routes below should return the same last page, byte for byte.
-  const lastPage = "dcc78a1d26a3f461217851f82fd607f22be208dff9a4c88349319b60f3cb8ec3";
+  const lastPage = "765369f0c3364be64294024551f1041ca679b13d1a7be1e9c743af96b23ab73c";
   for (const path of [
     "/runs?limit=1&cursor=MQ",
     "/runs?agent=agent-1&revision=rev-1",
@@ -319,6 +323,7 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_after_message.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
   assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);

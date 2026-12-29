@@ -409,7 +409,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // lands while the test runs (a dead process writes nothing more), and fails when the runner's handle is closed.
   let dead = false;
   const frozen = [];
-  // A journal-commit fault (`failJournalCommit(n)`, a test's): the n-th commit of any journal of this runner's, counting
+  // A journal-commit fault (`failJournalCommit(n, batches)`, a test's): the n-th commit of any journal of this runner's, counting
   // from 1, rejects with the error it returns, writing nothing; undefined lets the commit through.
   let commits = 0;
   const journalOf = (journal) => new Proxy(journal, {
@@ -418,7 +418,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
       return (...args) => {
         if (dead) return new Promise((_, reject) => frozen.push(reject));
-        const fault = failJournalCommit?.(++commits);
+        const fault = failJournalCommit?.(++commits, args[0]);
         return fault === undefined ? value.apply(target, args) : Promise.reject(fault);
       };
     },
@@ -474,8 +474,10 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // A test's harness table reaches the runner with or without the faux model (fauxEnvOf hands it either way): a CLI
   // harness's run on a gateway or a vendor's fake runs on the table's harness, never on the real CLI.
   // `fauxVendorApi` (a test's): the module whose default export is the fetch the runner's own sign-in calls to a vendor
-  // (a context or profile made at a launch, tools.ts) go through; the check fakes (fauxBrowserbase, fauxKernel) are the server's.
-  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}), ...envWith };
+  // (a context or profile made at a launch, tools.ts) go through; when a test hands only a server check fake
+  // (`fauxBrowserbase`, `fauxKernel`), the runner gets it too so signed-in runs use the same stand-in vendor.
+  const vendorApi = fauxVendorApi ?? switches.fauxBrowserbase ?? switches.fauxKernel;
+  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(vendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(vendorApi) } : {}), ...envWith };
   let seal;
   try {
     seal = await bootSealKey(store, data, { role: "runner" });
@@ -507,7 +509,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     // given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs", "testModelLoginBaseUrl"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const childMore = Object.fromEntries(["liveness", "subreaper", "oomKills", "deathResumes", "walk", "traceDecisionMs", "testModelLoginBaseUrl"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),

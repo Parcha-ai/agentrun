@@ -58,3 +58,27 @@ test("a person's stop waits past its grace for a process whose release says it s
   assert.deepEqual(await stopped(t, 30_000, 2 * GRACE_MS), { end: "interrupted", killed: false });
   assert.deepEqual(await stopped(t, 0, 50_000), { end: "died", killed: true });
 });
+
+test("a run's own process asks its runner for a waiting stop, and hears its answer or that it is not known", { timeout: 60_000 }, async (t) => {
+  const { store, dir: data } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 4 }) });
+  const claim = await store.claim(RUN, "runner-1", { leaseMs: 60_000 });
+  const lines = [];
+  const asks = `
+    import { Socket } from "node:net";
+    import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+    const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+    channel.expose("loop", async (method) => {
+      if (method !== "start") return;
+      for (let i = 0; i < 3; i++) channel.post("runner", "log", ["heard " + await channel.call("runner", "stopFirst", []).catch(() => "not known")]);
+      return { state: "interrupted" };
+    });
+  `;
+  const answers = [async () => true, async () => false, async () => { throw new Error("the store did not answer"); }];
+  const loop = childLoops({ deps: { store, data, sealKey: randomBytes(32), env: {} }, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv: [process.execPath, "--input-type=module", "-e", asks] })({
+    signal: t.signal, journal: (one) => store.journal(one), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text), stopFirst: () => answers.shift()(),
+  });
+  await loop.start(claim);
+  assert.deepEqual(lines.flatMap((line) => /heard (.*)$/.exec(line)?.[1] ?? []), ["true", "false", "not known"]);
+});

@@ -8,8 +8,9 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_READ_ONLY, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, failingStep, MUSE_READ_ONLY, MUSE_STEPS, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, STEP_TRIES_MOST, MUSE_STEP_ENDED, STEP_FAILED, MUSE_SUMMARY_FAILED, MUSE_SUMMARY_UNFINISHED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
+import { until } from './helpers.mjs';
 
 // Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
 // default, is off in this file.
@@ -24,7 +25,7 @@ const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/muse-requests.json'
 const recorded = (name) => structuredClone(RECORDED[name]);
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
-async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
+async function started(t, { cap, usage, step, tools = ['echo'], server, stepFailingMs } = {}) {
   const logged = [];
   const origin = await fakeResponses({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
@@ -36,7 +37,7 @@ async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
     onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
   });
   const halted = [];
-  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]) });
+  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, ...(stepFailingMs === undefined ? {} : { stepFailingMs }), log: (message, fields) => logged.push([message, fields]) });
   const proxy = await factory({ models: booking.models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(String(reason?.message ?? reason)) });
   t.after(() => proxy.close());
   const key = proxy.env.META_API_KEY;
@@ -87,6 +88,17 @@ test('a step of Muse\'s turn as recorded reaches the provider with its credentia
   assert.deepEqual(halted, []);
 });
 
+test("the fake Responses origin does not count a request without a credential outside the API's paths; a wrong path with one, or under /v1/, is counted", async (t) => {
+  const { origin, post } = await started(t);
+  const { status } = await fetch(`${origin.url}/`);
+  assert.deepEqual(origin.requests, [], 'nothing recorded');
+  assert.equal(status, 404);
+  assert.equal((await fetch(`${origin.url}/v1/other`)).status, 404);
+  assert.equal((await fetch(`${origin.url}/other`, { headers: { authorization: 'Bearer any' } })).status, 404);
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.deepEqual(origin.requests.map(({ method, path }) => `${method} ${path}`), ['GET /v1/other', 'GET /other', 'POST /v1/responses']);
+});
+
 test('a step that asks the provider to keep it is sent with store off', async (t) => {
   const { origin, post } = await started(t);
   const step = recorded('mainFirst');
@@ -119,6 +131,291 @@ test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are
   assert.equal(booking.turns(), 0);
   assert.deepEqual(halted, []);
   assert.deepEqual(logged.filter(([message]) => message === MUSE_SIDE_LOGGED), [[MUSE_SIDE_LOGGED, { status: 400 }], [MUSE_SIDE_LOGGED, { status: 400 }]], 'each said in the log: a Muse that asks again shows');
+});
+
+/** Muse's summary of a full conversation, as it sends one: a step's body with its request last, not streamed. */
+const summary = () => {
+  const { headers, body } = recorded('mainAfterTool');
+  const { 'x-tbh-thread-id': _thread, ...kept } = headers;
+  const { stream: _stream, ...rest } = body;
+  return { headers: { ...kept, 'x-tbh-agent-role': 'summarizer', accept: '*/*' }, body: { ...rest, input: [...body.input, { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Summarize the conversation.' }] }] } };
+};
+
+test("Muse's summary of a full conversation reaches the provider checked as a step is, and is booked at its own usage; the run goes on", async (t) => {
+  const usage = { input_tokens: 45_000, output_tokens: 900, input_tokens_details: { cached_tokens: 40_000 }, output_tokens_details: { reasoning_tokens: 0 } };
+  const { origin, post, ends, halted } = await started(t, { usage, step: () => ({ text: 'THE_SUMMARY' }) });
+  const { headers, body } = summary();
+  const answer = await post({ headers, body });
+  assert.equal(answer.status, 200);
+  assert.equal(JSON.parse(answer.text).output[0].content[0].text, 'THE_SUMMARY');
+  const [sent] = origin.responses();
+  assert.equal(sent.headers.authorization, `Bearer ${PROVIDER_KEY}`);
+  assert.equal(sent.headers['x-tbh-agent-role'], undefined);
+  assert.equal(sent.body.store, false);
+  assert.equal(sent.body.input.at(-1).content[0].text, 'Summarize the conversation.');
+  assert.deepEqual(ends.map((u) => [u.input, u.cacheRead, u.output]), [[5_000, 40_000, 900]]);
+  assert.deepEqual(halted, []);
+  // Each of a step's rules holds for it, and it may not stream.
+  for (const [name, bad] of [
+    ['a sub-agent\'s', { headers: { ...headers, 'x-tbh-parent-thread-id': 'p1' }, body }],
+    ['streamed', { headers, body: { ...body, stream: true } }],
+    ['another model', { headers, body: { ...body, model: 'another-model' } }],
+    ['a tool not ours', { headers, body: { ...body, tools: [{ type: 'namespace', name: 'muse', tools: [{ type: 'function', name: 'bash' }] }] } }],
+    ['a key Muse does not send', { headers, body: { ...body, previous_response_id: 'r1' } }],
+    ['another cache key', { headers, body: { ...body, prompt_cache_key: 'other' } }],
+  ]) assert.equal((await post(bad)).status, 403, name);
+  assert.equal(origin.responses().length, 1, 'none of them sent');
+  assert.equal(ends.length, 1, 'none of them booked');
+});
+
+/** Muse's summary of a conversation it wrote out in one message: its own cache key, no tools and no instructions. */
+const writtenOut = () => {
+  const { headers, body } = summary();
+  const { tools: _tools, instructions: _instructions, ...rest } = body;
+  return { headers: { ...headers, 'x-tbh-invocation-kind': 'side_call:summarizer' }, body: { ...rest, prompt_cache_key: body.prompt_cache_key.replace('tbh:main:', 'tbh:summarizer:'), input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<cold-summary-context>THE CONVERSATION</cold-summary-context> Summarize it.' }] }] } };
+};
+
+test('a summary Muse asks under its own cache key, the conversation written out, is sent and booked as its other one; with tools, streamed or as a step it is refused', async (t) => {
+  const { origin, post, ends, halted } = await started(t, { step: () => ({ text: 'THE_SUMMARY' }) });
+  const { headers, body } = writtenOut();
+  assert.match(body.prompt_cache_key, /^tbh:summarizer:/);
+  const answer = await post({ headers, body });
+  assert.equal(answer.status, 200);
+  assert.equal(JSON.parse(answer.text).output[0].content[0].text, 'THE_SUMMARY');
+  const [sent] = origin.responses();
+  assert.deepEqual([sent.body.store, sent.body.tools, sent.headers['x-tbh-invocation-kind']], [false, undefined, undefined]);
+  assert.equal(ends.length, 1);
+  assert.deepEqual(halted, []);
+  for (const [name, bad] of [
+    ['with our tools', { headers, body: { ...body, tools: summary().body.tools } }],
+    ['with no tool in its list', { headers, body: { ...body, tools: [] } }],
+    ['streamed', { headers, body: { ...body, stream: true } }],
+    ['as a step', { headers: { ...headers, 'x-tbh-agent-role': 'main' }, body: { ...body, stream: true } }],
+    ['a sub-agent\'s', { headers: { ...headers, 'x-tbh-parent-thread-id': 'p1' }, body }],
+    ['another model', { headers, body: { ...body, model: 'another-model' } }],
+    ['another cache key', { headers, body: { ...body, prompt_cache_key: 'tbh:judge:s1' } }],
+  ]) assert.equal((await post(bad)).status, 403, name);
+  assert.equal(origin.responses().length, 1, 'none of them sent');
+  assert.equal(ends.length, 1, 'none of them booked');
+});
+
+test('a written-out summary that fails at the provider is told Muse at 402 in our words, the log keeps the status, and it is booked as the provider answered it', async (t) => {
+  const down = (status, error = { message: 'BUDGET_WORDS exceeded', type: 'server_error' }) => ({ refused: { status, error } });
+  const SPENT_KEY = { message: 'Budget has been exceeded! Current cost: 1.2, Max budget: 1.0', type: 'budget_exceeded' };
+  let plan;
+  const { post, ends, halted, logged } = await started(t, { step: () => plan });
+  const asked = async (request, answer) => {
+    [plan, ends.length, logged.length] = [answer, 0, 0];
+    const { status, text } = await post(request);
+    return { status, text, booked: ends.map(({ usd, input, output }) => ({ usd, input, output })), said: logged.filter(([, fields]) => fields?.told).map(([, { status: was, told }]) => [was, told]) };
+  };
+  for (const status of [400, 408, 409, 429, 500, 503, 504]) {
+    const told = await asked(writtenOut(), down(status));
+    assert.deepEqual([told.status, JSON.parse(told.text)], [402, { error: { message: MUSE_SUMMARY_FAILED, type: 'agentrun_proxy' } }], `${status}`);
+    assert.deepEqual(told.said, [[status, 402]]);
+    const asBefore = await asked(summary(), down(status));
+    assert.equal(asBefore.status, status, "Muse's other summary: as it came");
+    assert.deepEqual(told.booked, asBefore.booked, `${status}: the same booking`);
+  }
+  const broken = await asked(writtenOut(), { text: 'half '.repeat(400), broken: true });
+  assert.deepEqual([broken.status, JSON.parse(broken.text).error.message, broken.said], [402, MUSE_SUMMARY_FAILED, [[502, 402]]]);
+  await assert.rejects(asked(summary(), { text: 'half '.repeat(400), broken: true }));
+  t.diagnostic(`broken off, booked: ${JSON.stringify(broken.booked)}, the other summary: ${JSON.stringify(ends.map(({ usd, input, output }) => ({ usd, input, output })))}`);
+  assert.deepEqual(broken.booked, ends.map(({ usd, input, output }) => ({ usd, input, output })), 'the same booking');
+  // What Muse asks once keeps its way: a request the provider finds wrong, a refused key; so does a spent key's 400,
+  // whatever its type; and a step's failure is Muse's to ask again.
+  for (const status of [401, 403, 404]) assert.equal((await asked(writtenOut(), down(status))).status, status);
+  for (const error of [{ message: 'too long', type: 'invalid_request_error' }, SPENT_KEY]) {
+    const kept = await asked(writtenOut(), down(400, error));
+    assert.deepEqual([kept.status, kept.said], [400, []], error.type);
+  }
+  assert.equal((await asked(recorded('mainFirst'), down(500))).status, 500);
+  assert.deepEqual(halted, []);
+});
+
+test('a written-out summary its client leaves is told to no one as a failed answer', async (t) => {
+  const never = new Promise(() => {});
+  const { origin, proxy, key, ends, logged } = await started(t, { step: () => never });
+  const { headers, body } = writtenOut();
+  const client = new AbortController();
+  const sent = fetch(`${proxy.baseUrl}/responses`, { method: 'POST', signal: client.signal, headers: { ...headers, authorization: `Bearer ${key}` }, body: JSON.stringify(body) }).catch(() => {});
+  await until(() => origin.responses().length === 1, 'the summary at the provider');
+  client.abort();
+  await sent;
+  await until(() => ends.length === 1, 'its booking');
+  assert.deepEqual(logged.filter(([, fields]) => fields?.told), []);
+});
+
+const DOWN = { refused: { status: 500, error: { message: 'down', type: 'server_error' } } };
+const BROKEN = { text: 'half an answer', broken: true };
+/** A recorded step of Muse's turn whose newest message says `words`: another message is another step. */
+const stepSaying = (words) => {
+  const step = recorded('mainFirst');
+  step.body.input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: words }] });
+  return step;
+};
+const stepRefused = (answer) => answer.status === 402 && JSON.parse(answer.text).error.message === STEP_FAILED;
+const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('a step whose answers keep breaking off is paid for five times, each booked with nothing left held; its next try is refused unsent in our words, and the next message goes', async (t) => {
+  let plan = BROKEN;
+  const { origin, post, ends, halted, logged, writer } = await started(t, { cap: 50, step: () => plan });
+  for (let n = 1; n <= STEP_TRIES_MOST; n++) {
+    await assert.rejects(post(stepSaying('FIRST')), `try ${n} breaks off`);
+    await until(() => ends.length === n, `booking ${n}`);
+  }
+  const refused = await post(stepSaying('FIRST'));
+  assert.ok(stepRefused(refused), refused.text);
+  assert.deepEqual([origin.responses().length, ends.length, halted], [5, 5, []], 'the sixth is unsent and unbooked, and the run goes on');
+  assert.equal(logged.filter(([message]) => message === MUSE_STEP_ENDED).length, 1);
+  const records = await writer.read();
+  const [held, booked] = [records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.heldUsd), records.filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.bookedUsd)];
+  t.diagnostic(`held ${held.join(', ')}; booked ${booked.join(' + ')} = $${booked.reduce((sum, usd) => sum + usd, 0).toFixed(6)}`);
+  assert.deepEqual([held.length, booked], [5, held], 'each booked once, within what was held for it');
+  plan = { text: 'BACK' };
+  assert.equal((await post(stepSaying('SECOND'))).status, 200);
+});
+
+test("under a cap, a step whose answers keep breaking off ends in the cap's words once the cap has no room, its bookings within it", async (t) => {
+  const { origin, post, writer } = await started(t, { cap: 3, step: () => BROKEN });
+  let refused;
+  for (let n = 0; n < 5 && !refused; n++) await post(stepSaying('FIRST')).then((answer) => (refused = answer), () => {});
+  assert.match(refused?.text ?? '', /spend_cap_reached/);
+  const booked = (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.bookedUsd);
+  t.diagnostic(`booked ${booked.join(' + ')}`);
+  assert.equal(booked.length, origin.responses().length);
+  assert.ok(booked.length < 5 && booked.reduce((sum, usd) => sum + usd, 0) <= 3);
+});
+
+test('a step that keeps failing is asked again as it came until its time is up, then refused unsent; an answer and a new message each start from nothing', async (t) => {
+  let plan = DOWN;
+  const { origin, post, halted } = await started(t, { step: () => plan, stepFailingMs: 400 });
+  assert.equal((await post(stepSaying('A'))).status, 500);
+  assert.equal((await post(stepSaying('A'))).status, 500);
+  await later(450);
+  assert.equal((await post(stepSaying('B'))).status, 500, "another message's step has its own time");
+  await later(450);
+  assert.ok(stepRefused(await post(stepSaying('B'))));
+  assert.equal(origin.responses().length, 3);
+  // Answered within its time, the step goes on; asked once more, its time starts from nothing.
+  assert.equal((await post(stepSaying('C'))).status, 500);
+  plan = { text: 'WELL' };
+  assert.equal((await post(stepSaying('C'))).status, 200);
+  await later(450);
+  plan = DOWN;
+  assert.equal((await post(stepSaying('C'))).status, 500);
+  assert.deepEqual(halted, []);
+});
+
+test("an old step's answer that breaks off once the next step is asked counts for neither", async () => {
+  const broken = [];
+  const steps = failingStep({ api: MUSE_STEPS, failingMs: 60_000 });
+  const send = steps.fetch(async () => new Response(new ReadableStream({ start: (controller) => void broken.push(() => controller.error(new Error('broke off'))) })));
+  const stepOf = (input) => ({ stream: true, input });
+  const ask = async (input) => {
+    assert.equal(steps.refused(stepOf(input)), undefined);
+    return (await send('http://provider', { body: JSON.stringify(stepOf(input)) })).text().catch(() => {});
+  };
+  const old = Array.from({ length: STEP_TRIES_MOST }, () => ask('OLD'));
+  await until(() => broken.length === STEP_TRIES_MOST, 'the old tries at the provider');
+  const next = ask('NEW');
+  broken.slice(0, STEP_TRIES_MOST).forEach((end) => end());
+  await Promise.all(old);
+  assert.equal(steps.refused(stepOf('NEW')), undefined);
+  await until(() => broken.length > STEP_TRIES_MOST, 'the new try at the provider');
+  broken.at(-1)();
+  await next;
+});
+
+test('an answer that is arriving when the time is up is read to its end', async (t) => {
+  let slow = false;
+  const { post } = await started(t, { step: async () => (slow ? (await later(500), { text: 'WHOLE_ANSWER' }) : DOWN), stepFailingMs: 300 });
+  assert.equal((await post(stepSaying('A'))).status, 500);
+  slow = true;
+  const answer = await post(stepSaying('A'));
+  assert.deepEqual([answer.status, /WHOLE_ANSWER/.test(answer.text)], [200, true]);
+});
+
+test("only a step's own failures count: a summary's or a side call's neither start nor end its time, and a refused key or a wrong request is none", async (t) => {
+  const refusedAs = (status, message, type) => ({ refused: { status, error: { message, type } } });
+  const SPENT = ['Budget has been exceeded! Current cost: 1.2, Max budget: 1.0', 'budget_exceeded'];
+  let plan = DOWN;
+  const { origin, proxy, key, post } = await started(t, { step: (body) => (typeof plan === 'function' ? plan(body) : plan), stepFailingMs: 300 });
+  for (const request of [summary(), writtenOut(), recorded('judge')]) await post(request);
+  for (const answer of [refusedAs(400, ...SPENT), refusedAs(422, ...SPENT), refusedAs(429, ...SPENT), refusedAs(401, 'no such key', 'auth'), refusedAs(400, 'wrong', 'invalid_request_error'), refusedAs(422, 'wrong', 'invalid_request_error')]) {
+    plan = answer;
+    assert.equal((await post(stepSaying('A'))).status, answer.refused.status);
+  }
+  await later(350);
+  plan = DOWN;
+  assert.equal((await post(stepSaying('A'))).status, 500, 'its time had not begun');
+  plan = { text: 'A summary.' };
+  assert.equal((await post(summary())).status, 200);
+  await later(350);
+  assert.ok(stepRefused(await post(stepSaying('A'))), 'an answered summary did not end it');
+});
+
+test("the host's one-time note goes on the step after the summary, never on the summary, which is marked as no answer of the turn", async (t) => {
+  const NOTE = 'About $0.02 left of this run: finish now with your answer.';
+  const origin = await fakeResponses();
+  t.after(() => origin.close());
+  const asked = [];
+  let told = false;
+  const models = {
+    note: () => (told ? undefined : ((told = true), NOTE)),
+    beforeRequest: async (request) => (asked.push(request), { turn: 0 }),
+    afterRequest: async () => {},
+  };
+  const proxy = await museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price })({ models, tools: ['echo'], halt: () => {} });
+  t.after(() => proxy.close());
+  for (const { headers, body } of [summary(), recorded('mainAfterTool')]) {
+    const answer = await fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...headers, authorization: `Bearer ${proxy.env.META_API_KEY}` }, body: JSON.stringify(body) });
+    assert.equal(answer.status, 200, await answer.text());
+  }
+  assert.deepEqual(origin.responses().map(({ body }) => JSON.stringify(body.input).includes(NOTE)), [false, true]);
+  assert.deepEqual(asked.map(({ unanswered, noted }) => [unanswered, noted]), [[true, undefined], [undefined, true]]);
+});
+
+/** A Responses answer that did not finish, for `reason`, after the start of its text. */
+const unfinished = (reason) => [{ type: 'response.incomplete', response: { id: 'r1', object: 'response', status: 'incomplete', incomplete_details: { reason }, output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'HALF_SUMMARY' }] }], usage: { input_tokens: 45_000, output_tokens: 900 } } }];
+
+test('a summary cut at its output limit or stopped by the content filter is handed on with no text, booked as billed, and does not end the run; a step the filter stops does', async (t) => {
+  for (const reason of ['max_output_tokens', 'content_filter']) {
+    const { post, ends, halted, logged } = await started(t, { step: () => ({ events: unfinished(reason) }) });
+    const answer = await post(summary());
+    assert.equal(answer.status, 200);
+    const { status, output, usage } = JSON.parse(answer.text);
+    assert.deepEqual([status, output, usage.output_tokens], ['incomplete', [], 900]);
+    assert.deepEqual(ends.map((u) => [u.input, u.output]), [[45_000, 900]]);
+    assert.deepEqual(halted, []);
+    assert.equal(logged.filter(([message]) => message === MUSE_SUMMARY_UNFINISHED).length, 1);
+    const step = await post(recorded('mainAfterTool'));
+    assert.match(step.text, /HALF_SUMMARY/, "a step's own text goes on");
+    assert.equal(halted.length, reason === 'content_filter' ? 1 : 0);
+  }
+});
+
+test('a summary its client leaves is booked once, as a stopped request within what was held for it, and its late answer adds nothing', async (t) => {
+  let answer;
+  const late = new Promise((resolve) => (answer = resolve));
+  const { origin, proxy, key, booking, ends, halted } = await started(t, { cap: 2, step: async () => (await late, { text: 'THE_SUMMARY' }) });
+  const { headers, body } = summary();
+  const client = new AbortController();
+  const sent = fetch(`${proxy.baseUrl}/responses`, { method: 'POST', signal: client.signal, headers: { ...headers, authorization: `Bearer ${key}` }, body: JSON.stringify(body) }).catch(() => {});
+  await until(() => origin.responses().length === 1, 'the summary at the provider');
+  const held = booking.heldUsd();
+  client.abort();
+  await sent;
+  await until(() => ends.length === 1, 'the stopped summary booked');
+  const booked = booking.spentUsd();
+  assert.equal(ends[0].estimated, true);
+  assert.ok(booked > 0 && booked < held, `${booked} of ${held}`);
+  assert.equal(booking.heldUsd(), 0, 'its hold given back');
+  answer();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(ends.length, 1);
+  assert.equal(booking.spentUsd(), booked);
+  assert.deepEqual(halted, []);
 });
 
 test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a part or a part\'s key Muse does not send, a step not streamed, a role it does not send, a sub-agent\'s step', async (t) => {
@@ -205,6 +502,12 @@ test('under a cap, a step is sent with its output limited to what is left, and o
   assert.equal(ends.length, 1);
   assert.equal(booking.spentUsd(), ends[0].usd);
   assert.deepEqual(halted, [], 'the cap ends the turn in its own words, not the policy\'s');
+});
+
+test('the policy estimates the tokens of reasoning, text and tool arguments as they stream', () => {
+  const policy = musePolicy({ model: MODEL, tools: ['echo'] });
+  const tokens = (type, delta) => policy.contentTokensOf(`data: ${JSON.stringify({ type, delta })}\n\n`);
+  assert.deepEqual([tokens('response.reasoning_summary_text.delta', 'abcd'), tokens('response.output_text.delta', '漢字'), tokens('response.function_call_arguments.delta', '{"a":"b"}'), tokens('response.output_item.added', 'abcd')], [1, 1.25, 2.25, 0]);
 });
 
 test('the policy: recorded steps pass whole (a tool\'s result, a resumed history), and its usage, cut, filter, note and limit are read as the API writes them', () => {
@@ -315,4 +618,62 @@ test('the tools are our namespace under the start\'s server name, holding only t
   assert.equal(museToolName('echo', 'ar3f12ab'), 'mcp__ar3f12ab.echo');
   assert.equal(museRefusedWords({ status: 400, message: MUSE_SIDE_REFUSED }), undefined);
   assert.throws(() => applyMuse(step.body, { model: MODEL, tools: ['echo'] }, {}), (e) => e.status === 403);
+});
+
+test('a written-out summary its client leaves counts nothing as cached of the ordinary one before it; an ordinary one left there does', async (t) => {
+  const left = async (request) => {
+    const { origin, proxy, key, post, writer } = await started(t, {
+      cap: 50, usage: { input_tokens: 1100, output_tokens: 100, input_tokens_details: { cached_tokens: 600 } },
+      step: (_body, n) => (n === 1 ? { text: 'THE_SUMMARY' } : new Promise(() => {})),
+    });
+    assert.equal((await post(summary())).status, 200);
+    const leave = new AbortController();
+    const sent = fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...request.headers, authorization: `Bearer ${key}` }, body: JSON.stringify(request.body), signal: leave.signal }).catch(() => {});
+    await until(() => origin.responses().length === 2, 'the second summary at the provider');
+    leave.abort();
+    await sent;
+    let turns = [];
+    for (let waited = 0; turns.length < 2; waited += 5) {
+      assert.ok(waited < 5000, 'the stop was never booked');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      turns = (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    }
+    const [, { rule, stoppedCachedTokens, stoppedCostUsd, bookedUsd }] = turns;
+    t.diagnostic(JSON.stringify({ rule, stoppedCachedTokens, stoppedCostUsd, bookedUsd }));
+    return { rule, stoppedCachedTokens };
+  };
+  assert.deepEqual(await left(writtenOut()), { rule: 'stopped', stoppedCachedTokens: undefined });
+  assert.deepEqual(await left(summary()), { rule: 'stopped', stoppedCachedTokens: 600 });
+});
+
+test("a step stopped before its answer ends counts what the answer before it reported cached at the cache-read rate, on Muse's own bodies", async (t) => {
+  const stoppedAfter = async (details) => {
+    const begun = answerEvents('002', { text: 'BEGUN' }).slice(0, 3);
+    const { proxy, key, post, writer } = await started(t, {
+      cap: 50, usage: { input_tokens: 1100, output_tokens: 100, input_tokens_details: details },
+      // The second answer ends without its terminal event: cut by its client below, once its text began.
+      step: (_body, n) => (n === 1 ? { text: 'First.' } : { events: begun, open: true }),
+    });
+    assert.equal((await post(recorded('mainFirst'))).status, 200);
+    const next = recorded('mainAfterTool');
+    const leave = new AbortController();
+    const response = await fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...next.headers, authorization: `Bearer ${key}` }, body: JSON.stringify(next.body), signal: leave.signal });
+    let read = '';
+    try {
+      for await (const piece of response.body) if ((read += Buffer.from(piece).toString()).includes('BEGUN')) leave.abort();
+    } catch { /* left */ }
+    const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    for (let waited = 0; (await turns()).length < 2; waited += 5) {
+      if (waited > 5000) throw new Error('the stop was never booked');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return (await turns())[1];
+  };
+  const cold = await stoppedAfter({ cached_tokens: 0 });
+  assert.deepEqual([cold.rule, cold.stoppedCachedTokens], ['stopped', undefined]);
+  const read = await stoppedAfter({ cached_tokens: 600 });
+  assert.deepEqual([read.rule, read.stoppedCachedTokens], ['stopped', 600], 'no written figure: 0 written');
+  assert.ok(Math.abs(cold.bookedUsd - read.bookedUsd - 600 * (RATES.input - RATES.cacheRead) / 1e6) < 1e-9, `${cold.bookedUsd} against ${read.bookedUsd}`);
+  const written = await stoppedAfter({ cached_tokens: 600, cache_write_tokens: 300 });
+  assert.equal(written.stoppedCachedTokens, 900, 'read and written');
 });

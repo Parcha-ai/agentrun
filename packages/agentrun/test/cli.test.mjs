@@ -76,6 +76,48 @@ function cliOf(env, seen) {
   }, { beside });
 }
 
+for (const [args, expected, helpArgs] of [
+  [["claude", "--taks", "hi"], "agentrun claude has no flag --taks. Did you mean --task? agentrun claude --help lists its flags."],
+  [["claude", "--modell", "x", "--task", "hi"], "agentrun claude has no flag --modell. agentrun claude --help lists its flags."],
+  [["claude", "--task"], "agentrun claude: --task needs a value."],
+  [["runs", "message", "r1", "--content", "- first point"], 'agentrun runs message: --content needs a value. One that begins with a dash is written --content="-...".'],
+  [["runs", "wait", "--time=5"], "agentrun runs wait has no flag --time. Did you mean --timeout? agentrun runs wait --help lists its flags."],
+  [["api", "--he"], "agentrun api has no flag --he. agentrun api --help lists its flags."],
+  ...["claude", "pi", "grok", "muse"].map((name) => [
+    [name, "hello"],
+    `agentrun ${name} takes no arguments. For a first message, use --task "...".`,
+  ]),
+  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2.', ["runs", "get"]],
+  // An unquoted header: its value arrives as words of its own, and none of them is said again.
+  [["api", "GET", "/runs", "--header", "X-Sample:", "first", "second"], "Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word"],
+  [["login", "sample"], "agentrun login takes no arguments, given 1.", ["login"]],
+  [["login", "--share", "https://example.test", "--", "first", "second"], "agentrun login takes no arguments, given 2.", ["login"]],
+]) {
+  test(`usage error before any request: ${args.join(" ")}`, async (t) => {
+    const { env } = scratch();
+    const { base, connections } = await dropping(t);
+    const target = { ...env, AGENTRUN_BASE_URL: base };
+    const help = helpArgs ? (await run(target, [...helpArgs, "--help"])).out + "\n" : "";
+    const { code, out, err } = await run(target, args);
+    assert.equal(connections(), 0);
+    assert.equal(code, 2);
+    assert.equal(out, "");
+    assert.equal(err, `${help}${expected}\n`);
+  });
+}
+
+test("codex forwards words and flags after -- and accepts short and negated help", async () => {
+  const { runLocal } = await import("../lib/cli.mjs");
+  const { LOCAL } = await import("../lib/local.mjs");
+  const entry = LOCAL.find((item) => item.command[0] === "codex");
+  const run = ({ args, values }) => {
+    assert.deepEqual(args, ["resume", "--last"]);
+    assert.equal(values.help, false);
+    return 0;
+  };
+  assert.equal(await runLocal({ ...entry, run }, ["codex", "-h", "--no-help", "--", "resume", "--last"], {}, process), 0);
+});
+
 test("API commands identify the CLI and preserve an explicit User-Agent", async (t) => {
   const { env } = scratch(t);
   const { base, requests } = await listener(t);
@@ -294,10 +336,16 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   const start = cli(["runs", "start", "--help"]);
   assert.equal(start.code, 0);
   assert.match(start.out, /--max-cost-usd NUMBER/);
+  // The two commands whose body fields differ between servers say so, and no other does.
+  const fieldsNote = "\n\nA server may not take every body field above: it then refuses the request, and its error names the field.";
+  assert.ok(start.out.includes(fieldsNote), start.out);
+  assert.ok(cli(["runs", "message", "--help"]).out.includes(fieldsNote));
+  assert.ok(!cli(["agents", "create", "--help"]).out.includes(fieldsNote.trim()));
   const guide = readFileSync(join(ROOT, "packages/agentrun/skills/agentrun-cli/references/commands.md"), "utf8");
   assert.match(guide, /\bagentrun codex\b/);
   assert.match(guide, /\bagentrun claude\b/);
   assert.match(guide, /\bagentrun pi\b/);
+  assert.equal(guide.split(fieldsNote).length, 3, "the guide says it at the same two commands");
   assert.doesNotMatch(guide, /\bagentrun agy\b/);
   assert.match(cli(["--help"]).out, /^Usage: npx @parcha\/agentrun \[--port N\]/);
 });
@@ -664,6 +712,53 @@ test("a file path argument keeps its slashes and refuses a dot segment (plain or
   assert.equal((await run(env, ["home", "read", "a", "notes/a b.md", ...at], { extra })).code, 0);
   const homeFile = ["", "v2", "agents", "a", "home", "files", "notes", "a%20b.md"].join("/");
   assert.deepEqual(server.requests.map((r) => r.url), ["/v2/agents/a/learning/files/workflows%2Ffind-policies%2FREADME.md", homeFile]);
+});
+
+test("runs read-file reads a path that starts with /workspace/ as the rest of it", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  for (const path of ["/workspace/a/b.txt", "/workspace/notes.md", "workspace/a.txt"]) {
+    const read = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(read.code, 0, `${path}: ${read.err}`);
+  }
+  assert.deepEqual(server.requests.map((r) => r.url), ["a/b.txt", "notes.md", "workspace/a.txt"].map((path) => `/v2/runs/r1/files/${path}`));
+});
+
+test("runs read-file refuses any other path that starts with a slash, and says where the path is taken from", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  for (const path of ["/etc/x", "/workspace", "/workspaces/x", "//workspace/x", "/etc/../x"]) {
+    const refused = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(refused.code, 2, `${path}: ${refused.err}`);
+    assert.match(refused.err, /PATH is taken from the run's work folder, as `agentrun runs files RUN_ID` lists it: for example, notes\/a\.md\./, path);
+  }
+  assert.equal(server.requests.length, 0, "nothing was sent");
+});
+
+test("runs read-file refuses behind /workspace/ what it refuses without it: an empty, . or .. segment (plain or encoded) and an encoded slash", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const dots = /an argument may not hold a \. or \.\. path segment\./;
+  const segments = /PATH may not hold an empty, \. or \.\. segment \(plain or encoded\) or an encoded slash\./;
+  for (const [rest, words] of [["", segments], ["../x", dots], ["./x", dots], ["%2e%2e/x", segments], ["%2E/x", segments], ["/x", segments], ["a//b", segments], ["a/", segments], ["a%2Fb", segments]]) {
+    const path = `/workspace/${rest}`;
+    const refused = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(refused.code, 2, `${path}: ${refused.err}`);
+    assert.match(refused.err, words, path);
+  }
+  assert.equal(server.requests.length, 0, "nothing was sent");
+});
+
+test("home read still refuses a file path that starts with /workspace/", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const refused = await run(env, ["home", "read", "a", "/workspace/a/b.txt", "--base-url", server.base], { extra: { AGENTRUN_API_KEY: "fake-test-key" } });
+  assert.equal(refused.code, 2, refused.err);
+  assert.match(refused.err, /PATH may not hold an empty, \. or \.\. segment \(plain or encoded\) or an encoded slash\./);
+  assert.equal(server.requests.length, 0, "nothing was sent");
 });
 
 test("agents create --help and runs start --help end with the document's working body as a --body to paste, and pasted it works", { timeout: 120_000 }, async (t) => {

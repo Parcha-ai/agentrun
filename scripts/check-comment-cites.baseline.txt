@@ -8,7 +8,6 @@ packages/serve/src/cap.ts	file	request-start.ts	be3bd83476f50e0c0fb9b508e484c43e
 packages/serve/src/harness-opencode/harness.ts	file	core/src/git.ts	57ed9cbfa6665ea3267f399dfdf9b44eb9428937fe267a5fec3e58a58c95b5bf
 packages/serve/src/harness-opencode/harness.ts	file	opencode/src/server/routes/instance/httpapi/middleware/workspace-routing.ts	c1cb76e55966445b01f2b438685dd6ee05a93780c196c0d40c7a78dc2bdd3592
 packages/serve/src/runner/adapter-loop.ts	file	app.ts	1ee59fa4a7aebdf5c67a7d41ef5ef706b4e7ec4d6920def77b4b2109c2362493
-packages/serve/src/runner/adapter-loop.ts	file	harness-app.ts	5cb96c836430b1132c44ceb1af77c0e947e521ea1f054d1a3c4c7f38d6dab082
 packages/serve/src/runner/adapter-loop.ts	file	process/tools.ts	9cf72535735f4b9072e6196e94ae0fa2dc5fb0bbaa3b9bdeffa34bc5c2a45599
 packages/serve/src/runner/adapter-run-spec.ts	file	learning-dispatch.ts	8deea05925cfd20783ed00fa6a46b74e668bba90af5a4ea9482d8769e204957b
 packages/serve/src/runner/agy-attach.ts	file	.agents/agents/pane.md	f2e50e870aad05f38886a734bf30f104d0537c24a5522ff1adfa7ec7053b8428

@@ -23,7 +23,8 @@ import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
-import { runEnded } from "@/lib/format";
+import { capDollars, chargeWords, runEnded } from "@/lib/format";
+import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
@@ -155,9 +156,23 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   const ask = askOf(run);
   if (ask) return { title: `Waiting for you at the ${askedAt(ask)}`, note: "The run continues once you answer the ask above, or hand the computer back on the Screen tab.", spin: false };
   if (run.status === "input_required" && run.state === "waiting") return { title: "Waiting for your answer", note: view.messageMode === "answer" ? "The run continues when you reply below." : "The run continues once the question is answered.", spin: false };
+  // The model gateway refused the run's own key (on_model_key_spent "wait"): a message with a new key goes on.
+  if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked. The run continues with the next message and its new model key.", spin: false };
   if (run.status === "input_required") return { title: "Stopped", note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
   if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
+}
+
+/** What the Report says of a completed run that wound down for its spend cap (`stopped_for`) and wrote no answer:
+ *  to its last message, when `earlier` (an earlier one was answered: the server then sends no final answer, though the
+ *  timeline holds one). Each figure only as served and above zero, worded as the run header words it: one missing is left out, an estimate stays
+ *  one ("about"), and a cost known only in part is not what was spent. */
+function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
+  const known = (usd: number | null | undefined): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd > 0;
+  const cap = known(cost?.cap_usd) ? `${capDollars(cost.cap_usd)} ` : "";
+  const about = cost?.basis === "estimate" && !cost.upper_bound ? "about " : "";
+  const spent = cost && known(cost.usd) ? `, having spent ${about}${chargeWords(cost)}` : "";
+  return `This run stopped for its ${cap}spend cap before it answered${earlier ? " the last message" : ""}${spent}.`;
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
@@ -170,7 +185,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: a message is no answer to it, but one to a working run.
   const ask = askOf(run);
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
-  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
+  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
@@ -184,7 +199,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A tool call waiting on the owner's approval takes the question's place: an earlier question, answered, may still be
   // the newest waiting row, and is no question now.
   const approval = approvalOf(run);
-  const waiting = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  const asked = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  // Every question of the answer that asked, as the run read says them: the newest row holds the last one alone.
+  const waiting = asked && run.pending?.kind === "question" ? { ...asked, text: run.pending.question } : asked;
+  // Their timeline rows: the newest, and the others of its round.
+  const askedRows = rows.filter((r) => r.id === asked?.id || (r.kind === "waiting" && asked?.round !== undefined && r.round === asked.round && r.conversation_id === asked.conversation_id)).map((r) => r.id);
   // The approval's timeline row, which follows the call's result: its step points to the card above.
   const approvalRow = approval ? rows.findLast((r) => r.kind === APPROVAL_ROW && r.tool_use_id === approval.call_id) : undefined;
   // A refused answer, in words. The run is read again after it, and when another answer, a stop or a cancel came first
@@ -361,13 +380,19 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             <section className="border border-border-strong/60 p-4"><p className="caps text-label text-muted-foreground">Cancelled</p>
               <p className="mt-2 text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
           )}
-          {run.status === "completed" && run.review && (
-            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Needs review"><p className="caps text-label text-warning-text">Needs review</p>
+          {run.review && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label={run.status === "completed" ? "Needs review" : "Review"}><p className="caps text-label text-warning-text">{run.status === "completed" ? "Needs review" : "Review"}</p>
               <p className="mt-2 text-lead">{run.review.reason}</p>
               <p className="mt-1 font-mono text-small text-muted-foreground">{[run.review.node && `Stopped at ${run.review.node}`, run.review.kind].filter(Boolean).join(" · ")}. A person takes it from here.</p></section>
           )}
           {refused && refused.id !== approval?.id && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {refused.text}</p>}
           {askRefused && askRefused.at !== ask?.asked_at && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {askRefused.text}</p>}
+          {!!run.refused_messages?.length && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
+              <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
+                <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
+                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
+          )}
           {approval ? <ApprovalCard key={approval.id} pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} />
             : ask ? <ComputerAskCard key={askKey} ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} />
@@ -378,10 +403,13 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}
           {tab === "report" && !run.result && !view.final && <Working {...beforeAnswer(run, view)} />}
+          {tab === "report" && run.status === "completed" && run.stopped_for === "budget" && !(run.result ? run.result.final_answer : rootAnswer(run, rows))?.trim() && !run.result?.output && (
+            <p className="text-body">{endedAtCap(run.cost, rows.some((r) => r.kind === "final_answer" && !r.parent_tool_use_id && Boolean(r.text?.trim())))}</p>
+          )}
           {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow ? [approvalRow.id] : view.needsYou && !budget ? askedRows : undefined} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}

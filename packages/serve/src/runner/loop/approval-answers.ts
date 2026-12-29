@@ -20,7 +20,8 @@ export function createApprovalAnswers(live: {
   readonly gate: Gate | undefined;
   readonly context: Context;
   readonly mcp: Pick<ClaimMcp, "effectOf"> | undefined;
-  readonly delivery: Promise<void> | undefined;
+  /** Done once the claim's stored commands are with the loop, or a stop was told (`reason`): then nothing is written. */
+  readonly delivery: Promise<void>;
   readonly delivered: boolean;
   readonly refusals: number;
   readonly reason: StopReason | undefined;
@@ -42,6 +43,8 @@ export function createApprovalAnswers(live: {
     if (first) askedCalls.add(call.callId);
     const known = findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === call.callId);
     if (known) return known;
+    // The run stops: no call is asked about and no answer taken any more. A row that waits is the end's to refuse.
+    if (live.reason) return "park";
     // The ask names the call as the person is asked about it (`asked`: its settings key), so every reader of the ask (the
     // run's pending approval, its approval row, an "always" answer pinned by it) has the one name main gives it.
     // An MCP tool its run's pin marks destructive (ClaimMcp.effectOf), or a call whose allow covers one (`destructive`):
@@ -65,8 +68,8 @@ export function createApprovalAnswers(live: {
     };
     for (;;) {
       const row = inboxAnswer(call.callId);
-      if (row) return await landRow(call.callId, row);
       if (live.reason) return "park";
+      if (row) return await landRow(call.callId, row);
       // No answer for this call came with the claim's first delivery (a steer woke the run, or the row that woke it named
       // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
       // holding the claim while it reads running.
@@ -112,7 +115,8 @@ export function createApprovalAnswers(live: {
   async function allowedBySetting(call: AskedCall, price: ApprovalPrice | null, asked: string): Promise<AnswerData | "park"> {
     // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
     // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
-    await (live.delivery ?? Promise.resolve());
+    await live.delivery;
+    if (live.reason) return "park";
     const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, price, asked);
     const conversation = await live.harness!.root(live.context);
@@ -129,7 +133,8 @@ export function createApprovalAnswers(live: {
    *  deny of theirs stands, answered as any (answerOf). */
   async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
     // As allowedBySetting: decided only once the claim's stored commands are with the loop.
-    await (live.delivery ?? Promise.resolve());
+    await live.delivery;
+    if (live.reason) return "park";
     const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, null, asked);
     const conversation = await live.harness!.root(live.context);

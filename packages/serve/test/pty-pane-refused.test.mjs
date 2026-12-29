@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { endsWith } from "./fixtures/endings.mjs";
 
 const { startPtyPane } = await import("../dist/runner/pty-pane.js");
 const { PTY_WIRE } = await import("../dist/runner/pty-host.js");
@@ -36,9 +37,9 @@ async function until(check, what, ms = 30_000) {
  *  the requests that reached the provider. */
 async function paneAsking(t, asked) {
   const base = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pty-pane-refused-"));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(base, { recursive: true, force: true }));
   const model = await fakeAnthropic({ reply: () => ({ text: "ok" }) });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" } };
   const refused = [];
   const lines = [];
@@ -67,9 +68,9 @@ async function paneAsking(t, asked) {
     jail: "/nonexistent/agentrun-jail",
     log: (line) => lines.push(line),
   });
-  t.after(() => pane.stop());
+  endsWith(t, () => pane.stop());
   const ws = new WebSocket(`ws://127.0.0.1:${pane.host.port}`, { headers: { authorization: `Bearer ${pane.host.token}` } });
-  t.after(() => ws.terminate());
+  endsWith(t, () => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30 }));
   const cli = await until(() => existsSync(out) && readFileSync(out, "utf8") && JSON.parse(readFileSync(out, "utf8")), "the CLI's answer").catch((error) => {

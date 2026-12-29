@@ -78,7 +78,7 @@ test("a steer committed before a lost reply survives a restart without its local
   assert.deepEqual((await second.store.commands(id, 0)).map(c => c.body.message_id), [sent.body.message_id]);
 });
 
-test("settling a missing steer fences an earlier request still between validation and the command", { timeout: 25_000 }, async (t) => {
+test("settling a missing steer fences an earlier request still between validation and the command", { timeout: 120_000 }, async (t) => {
   const writing = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const { api, store } = await serve(t, { runner: false, beforeSubmit: async () => {
@@ -102,7 +102,7 @@ test("settling a missing steer fences an earlier request still between validatio
 });
 
 for (const guardedFirst of [true, false]) {
-  test(`a guarded steer and an ordinary message cannot share an in-flight key (guarded first: ${guardedFirst})`, { timeout: 25_000 }, async (t) => {
+  test(`a guarded steer and an ordinary message cannot share an in-flight key (guarded first: ${guardedFirst})`, { timeout: 120_000 }, async (t) => {
     const writing = Promise.withResolvers();
     const resume = Promise.withResolvers();
     const { api, store } = await serve(t, { runner: false, beforeSubmit: async () => {

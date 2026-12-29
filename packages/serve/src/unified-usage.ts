@@ -1,5 +1,6 @@
 /** One token view over recorded runs and native observations. Requestless aggregates only establish a
  * lower bound on overlapping usage; select coherent views instead of assuming one completely covers another. */
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { createHash } from 'node:crypto';
 import type { Store } from './store/store.js';
 import type { AnalyticsFilter } from './store-reads/analytics.js';
@@ -212,7 +213,7 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
       // journal before separating the root; a missing journal or namespaced/redacted root proves no split.
       let root: Counts | undefined;
       if (!run.opaqueImport && !run.purged) try {
-        const entries = await journalEntries(store.readJournal(run.id), BACKGROUND_CONTEXT) as unknown as EntryLike[];
+        const entries = await journalEntries(store.readJournal(run.id, SERVED_JOURNAL), BACKGROUND_CONTEXT) as unknown as EntryLike[];
         const complete = runCounts(runMetricsOf(entries));
         const own = runCounts(runMetricsOf(entries.filter(entry => entry.kind !== REQUEST_COST || object(entry.data).request !== 'subagent')));
         if (complete.tokens !== null && own.tokens !== null && fields.every(field => complete[field] === run.fact[field] && own[field]! <= complete[field]!)) root = own;

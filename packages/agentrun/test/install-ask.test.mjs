@@ -12,6 +12,10 @@ import { promisify } from "node:util";
 
 const INSTALL = new URL("../install.sh", import.meta.url);
 const wantService = /^want_service\(\) \{\n[\s\S]*?\n\}\n/m.exec(await readFile(INSTALL, "utf8"))?.[0];
+// The installer's choice once AgentRun is installed (its `default)` start), run with a fake agentrun whose
+// `service status` exits as a service manager would: 0 or 1 a service is there, 3 none.
+const choice = /^    default\)\n([\s\S]*?)\n      ;;\n  esac/m.exec(await readFile(INSTALL, "utf8"))?.[1];
+const refusal = /^no_service_over_service\(\) \{\n[\s\S]*?\n\}\n/m.exec(await readFile(INSTALL, "utf8"))?.[0];
 
 async function ask(t, { answer, noService = "", terminal = true }) {
   const dir = await mkdtemp(join(tmpdir(), "install-ask-"));
@@ -46,10 +50,6 @@ test("with its output going to a pipe, the installer does not ask on a terminal 
   assert.equal(await promisify(execFile)("sh", [join(dir, "script.sh")]).then(() => 0, (e) => e.code), 1, "--no-service still says no");
 });
 
-// The installer's choice once AgentRun is installed (its `default)` start), run with a fake agentrun whose
-// `service status` exits as a service manager would: 0 or 1 a service is there, 3 none.
-const choice = /^    default\)\n([\s\S]*?)\n      ;;\n  esac/m.exec(await readFile(INSTALL, "utf8"))?.[1];
-const refusal = /^no_service_over_service\(\) \{\n[\s\S]*?\n\}\n/m.exec(await readFile(INSTALL, "utf8"))?.[0];
 async function started(t, { status, noService = "", wanted = false }) {
   const dir = await mkdtemp(join(tmpdir(), "install-start-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

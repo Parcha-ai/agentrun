@@ -8,10 +8,13 @@
 //    not a free port of the system's choosing to OpenCode, which takes its default when that is free.
 //  - Every request carries the server's basic auth (user `opencode`, the drive's own password), on connections of the
 //    drive's own, which end with it: none is ever used for the next drive's OpenCode.
+//  - With `egress` it runs in the network-only jail, which is its watch on this process, and which opens those connections
+//    (egress.ts). A jail that starts nothing is the start's failure: nothing runs without it.
 import { spawn } from "node:child_process";
 import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
 import { createInterface } from "node:readline";
-import { parentWatched, watchedEnv, watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { childRunning, parentWatched, watchedEnv, watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { doorAgent, EgressRefused, jailed, jailRefused, type OpenCodeEgress } from "./egress.js";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -60,13 +63,16 @@ export interface OpenCodeServerOptions {
   from?: Readonly<Record<string, string | undefined>>;
   password: string;
   confine?: ConfineChild;
+  /** Hold OpenCode's network in this jail: it connects to `ports` alone, on loopback, and only this process to it. */
+  egress?: OpenCodeEgress & { readonly ports: readonly number[] };
   parentWatch?: ParentWatch;
   /** How long OpenCode may take to say it listens. Default 60 s. */
   startMs?: number;
   signal: AbortSignal;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Told the pid OpenCode runs in as soon as it is spawned, before it can have called anything (the model proxy's
-   *  admitProcess): a number under setpriv, a promise of the shim's child under the shim (watchedProcessOf). */
+   *  admitProcess): a number under setpriv, a promise of the shim's child under the shim (watchedProcessOf), or of the
+   *  jail's. */
   onSpawn?: (pid: number | Promise<number | undefined>) => void;
 }
 
@@ -90,11 +96,14 @@ type OpenCodeStart = { kind: "listening"; server: OpenCodeServer } | ListenFailu
 
 /** Start `opencode serve` and report its listening endpoint or the reason startup failed. */
 export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeStart> {
-  const run = confined(parentWatched({ command: options.command, args: options.args }, options.parentWatch), options.confine);
-  const child = spawn(run.command, run.args, { cwd: options.cwd, env: watchedEnv(childEnv(options.from ?? process.env, options.env), options.parentWatch), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const { egress } = options;
+  const own = { command: options.command, args: options.args };
+  const env = childEnv(options.from ?? process.env, options.env);
+  const run = confined(egress ? jailed(egress, own, env, egress.ports) : parentWatched(own, options.parentWatch), options.confine);
+  const child = spawn(run.command, run.args, { cwd: options.cwd, env: egress ? env : watchedEnv(env, options.parentWatch), detached: true, stdio: ["ignore", "pipe", "pipe", ...(egress ? ["ipc" as const] : [])] });
   // The process OpenCode runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child
-  // under the shim).
-  if (child.pid !== undefined) options.onSpawn?.(watchedProcessOf(child.pid, options.parentWatch));
+  // under the shim), or the jail's child.
+  if (child.pid !== undefined) options.onSpawn?.(egress ? childRunning(child.pid, own.command) : watchedProcessOf(child.pid, options.parentWatch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => void (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
@@ -147,7 +156,11 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
       const match = LISTENING.exec(line);
       if (match) finish({ kind: "listening", url: match[1]! });
     });
-    void exited.then(({ code, signal }) => fail(startupExit, `OpenCode exited before it listened (${signal ?? `code ${code}`})`));
+    void exited.then((exit) => {
+      const refused = egress && jailRefused(exit, stderr);
+      if (refused) finish({ kind: "failed", reason: startupExit, error: new EgressRefused(`its jail started nothing (${refused})`) });
+      else fail(startupExit, `OpenCode exited before it listened (${exit.signal ?? `code ${exit.code}`})`);
+    });
   });
   if (listening.kind === "failed") return listening;
   const { url } = listening;
@@ -156,7 +169,7 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
   // The drive's own connections, ended with its OpenCode: a connection kept alive for a server that is gone is never used
   // for the next one. A process-wide pool would hand the next drive's first request a socket to the killed process when
   // the new OpenCode listens on the same port (it takes 4096 whenever that is free), and that request fails with a reset.
-  const agent = new Agent({ keepAlive: true });
+  const agent = egress ? doorAgent(child) : new Agent({ keepAlive: true });
   const call = (method: string, path: string, body: unknown, accept: string, signal: AbortSignal) => new Promise<IncomingMessage>((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const sent = httpRequest(`${url}${path}`, {

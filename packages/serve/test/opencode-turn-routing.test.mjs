@@ -65,3 +65,18 @@ test("a delayed HTTP refusal cannot end a newer turn with the same message ID", 
   turns.dispatch(second.token, { kind: "finish", outcome: completed });
   assert.deepEqual(await second.ended, completed);
 });
+
+test("an error stands until an answer ends the turn: one that calls a tool, or a late word on an older step, clears nothing", async () => {
+  const endAfter = async (...answers) => {
+    const turns = turnRouting(() => {});
+    const turn = turns.open("prompt");
+    turns.dispatch(turn.token, { kind: "accepted", catchUp: () => {} });
+    turns.dispatch(turn.token, { kind: "error", error: { kind: "present", value: "refused for length" } });
+    for (const ends of answers) turns.dispatch(turn.token, { kind: "finished-answer", cut: { kind: "absent" }, ends });
+    turns.dispatch(turn.token, { kind: "idle" });
+    return turn.ended;
+  };
+  assert.deepEqual(await endAfter(), { status: "failed", error: "refused for length" });
+  assert.deepEqual(await endAfter(false), { status: "failed", error: "refused for length" });
+  assert.deepEqual(await endAfter(false, true), completed);
+});

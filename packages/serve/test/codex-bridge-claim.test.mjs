@@ -2,14 +2,13 @@
 // connections, with an in-memory socket and computer so we can pause exactly at each handoff.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { DaemonClient } from "@parcha/agentrun-computer";
 import { activityClock } from "../dist/runner/activity-clock.js";
 import * as attach from "../dist/runner/codex-attach.js";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { client as pgClient, onPostgres, schemaOf } from "./store-target.mjs";
+import { client as pgClient, onPostgres, raw, schemaOf } from "./store-target.mjs";
 
 // Request the exact lock that a change of owner takes, with no wait. A timer alone can't tell
 // a lock from a runner that simply hasn't been scheduled.
@@ -22,11 +21,11 @@ async function expectLocked(file) {
       await db.end();
     }
   } else {
-    const db = new DatabaseSync(file);
+    const db = await raw(file, { timeout: 0 });
     try {
-      assert.throws(() => db.exec("BEGIN IMMEDIATE"), { errcode: 5 });
+      await assert.rejects(db.exec("BEGIN IMMEDIATE"), { errcode: 5 });
     } finally {
-      db.close();
+      await db.close();
     }
   }
 }

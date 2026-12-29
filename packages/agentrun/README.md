@@ -203,7 +203,9 @@ another server, set `AGENTRUN_BASE_URL` and `AGENTRUN_API_KEY`, or sign in once 
 (`--to cloud` for AgentRun cloud): when the server offers a device sign-in, it prints an address and a code to approve
 there, then keeps the token in `$XDG_CONFIG_HOME/agentrun/config.json` (0600); else it reads the token from stdin, as
 `agentrun login --base-url URL < FILE` does. `agentrun login --base-url URL` typed on a terminal takes the device
-sign-in too, when the server offers one. The response's JSON goes to stdout and an error's to
+sign-in too, when the server offers one. On a machine behind a proxy, commands and terminals reach an https server
+through `HTTPS_PROXY`, and one that `NO_PROXY` names directly; where that proxy signs certificates of its own,
+`NODE_USE_SYSTEM_CA=1` trusts what the machine trusts. The response's JSON goes to stdout and an error's to
 stderr; the exit code is 0 when it worked, 1 when the server refused, 2 for bad usage, 3 when the server cannot be
 reached, 4 for a missing or refused token and 5 when the server does not offer the command here (a 501,
 `unsupported_here`, its error saying why). The token is never a flag and never printed. A list command (`agents list`,
@@ -211,14 +213,20 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 as one list.
 
 `agentrun codex` starts a new run of the agent bound to the checkout's GitHub repo, on Codex's harness, and puts your
-own Codex TUI on its session; each start is a new run, and `--run RUN_ID` attaches to one still going. The run holds
-while the TUI is attached and ends a short while after it leaves; a message (`agentrun runs message`, the console)
-continues it. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
+own Codex TUI on its session; each start is a new run. The run holds while the TUI is attached and ends a short while
+after it leaves, its conversation kept. `--run RUN_ID` goes on with it at any time, and `--continue` with the run last
+open in this folder: one still going opens as it is; for one that ended the command prints its last answer and asks for
+your next message, then opens the TUI on the whole conversation. `--task TEXT` with either sends that message for you.
+`agentrun claude`, `pi`, `grok` and `muse` take the same flags. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
 agent with `--agent`.
 
 If the run's session goes away while the TUI is open (its runner handing the run over, a server restart), the terminal
 says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press
 Enter again once it is back.
+
+The terminal also stays open when the run asks you a question or finishes. It shows the question, and your next message is
+the answer; after the end, your next message goes on with the run. When the run waits for an approval, the terminal says
+so, and the approval is given in the console.
 
 A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
 run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
@@ -240,7 +248,10 @@ goes on. `runs message RUN_ID --content "..." --wait` sends a message and waits 
 way: it reads the timeline before it sends, so the turn before the message never counts, even on a server that goes on
 answering the ended run for a few seconds after it takes a message. `runs wait RUN_ID --message MESSAGE_ID` waits for
 the turn of a message already sent (the `message_id` `runs message` answered): run right after the message, it skips
-the run's end as it finds it and waits for the message's row and the end after it. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
+the run's end as it finds it and waits for the message's row and the end after it. A message the run refused ends both
+waits: its reason goes to stderr, no answer is printed, and the exit code is 6. `runs wait RUN_ID` alone prints the run's
+answer and exits 6 too, with the reason on stderr, when the run refused a message after that answer: the run itself is
+complete, so send only the message again, as its reason says, and start no new run. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
 (its time, kind and what it says, the run's text without control characters) and the run's status as it changes. Piped,
 it prints one page per line (NDJSON): upsert its `rows` by `id`, delete its `drop` ids, and drop everything first on a
 page with `reset: true`. It resumes a dropped connection where it left off and ends when the run ends, 0 completed, 1

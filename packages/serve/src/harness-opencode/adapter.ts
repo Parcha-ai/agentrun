@@ -15,9 +15,11 @@ import type { AdapterEvent, AgentAdapter, GateCall, HostTool, SessionSpec, TurnS
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
-import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { answerStoppedCalls, INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
+import type { OpenCodeEgress } from "./host/egress.js";
 import type { ConfineChild } from "./host/server.js";
+import type { FoundOpenCode } from "./binary.js";
 import { verifyOpenCode } from "./verify.js";
 import { learnedFront } from "../learn/workflow-draft.js";
 
@@ -38,12 +40,19 @@ export interface OpenCodeProvider {
   headers?: Readonly<Record<string, string>>;
   /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
   gateway?: "litellm";
+  /** Hold OpenCode's network, and that of all it starts, to the session's own model proxy and tools: it runs in this jail
+   *  (agentrun-jail), where this process alone reaches its server, or the turn ends in words that begin
+   *  `model_login_egress`. Linux 6.7 or newer, with CONFIG_TCP_MD5SIG. Absent: this process's own network. */
+  egress?: OpenCodeEgress;
 }
 
 export interface OpenCodeAdapterOptions {
   /** The provider's model id, or one per tier (`default` when a node names none). */
   model: string | { default: string; fast?: string; strong?: string };
   provider: OpenCodeProvider;
+  /** The OpenCode to run, as the host found it (an image's own install of it): checked against the pins as any other, and
+   *  no other is looked for. Absent: the one this machine has (findOpenCode). */
+  binary?: FoundOpenCode;
   /** Start OpenCode under the host's confinement (a `setpriv --no-new-privs` prefix, say). It may only add in front of
    *  the pinned binary and its arguments, and never touches its environment. */
   confine?: ConfineChild;
@@ -115,13 +124,14 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
   const headersWrong = hostHeaderProblems(options.provider?.headers);
   if (headersWrong.length) throw new Error(`opencode: provider.headers: ${headersWrong.join("; ")}`);
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
-  // any run starts (OpenCodePinMismatch, OpenCodeNotInstalled). A test's stand-in runs no OpenCode.
+  // any run starts (OpenCodePinMismatch, OpenCodeNotInstalled). A test's stand-in runs no OpenCode. Where OpenCode's
+  // network is held, the check doesn't start it: it starts in its jail alone.
   if (options.standIn) {
     if (process.env.AGENTRUN_OPENCODE_STANDIN !== "1") throw new TypeError("opencode: a stand-in for OpenCode needs AGENTRUN_OPENCODE_STANDIN=1");
     // A test runner's own mark (node --test's NODE_TEST_CONTEXT), never NODE_ENV=test, which a production server can carry.
     if (!process.env.NODE_TEST_CONTEXT) throw new TypeError("opencode: a stand-in for OpenCode runs only under a test runner");
   }
-  const checked = options.standIn ? undefined : verifyOpenCode().path;
+  const checked = options.standIn ? undefined : verifyOpenCode(options.binary, undefined, { start: !options.provider?.egress }).path;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -181,6 +191,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         // A stand-in is given the same server arguments as OpenCode, so it listens where OpenCode would.
         command: options.standIn ? { command: options.standIn.command, args: [...(options.standIn.args ?? []), ...SERVE_ARGS], ...(options.standIn.env ? { env: options.standIn.env } : {}) } : { command: checked!, args: [...SERVE_ARGS] },
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.provider.egress ? { egress: options.provider.egress } : {}),
         provider: options.provider,
         hooks: io.models as never,
         ...(options.price ? { price: options.price } : {}),
@@ -194,6 +205,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         ...(options.fetch ? { fetch: options.fetch } : {}),
         // The host's gate, asked by the kernel's tool bridge before anything of a call is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       }, (c) => void (control = c));
 
       const live = (event: unknown) => {
@@ -310,6 +322,11 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("opencode: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive);
         },
         turnEnd: session.turnEnd,
         async interrupt() {

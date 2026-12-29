@@ -6,6 +6,8 @@
 // reports it, so unknown would bill it $0.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { timelineOf, REQUEST_STARTED, REQUEST_ENDED } from "../dist/timeline/index.js";
+import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const { bookedSpend } = await import("../dist/runner/metrics.js");
 const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
@@ -62,8 +64,6 @@ test("a stop booked before its figure was marked (no `streamed`, no `atMost`) st
 // The usage row from a pi run's entries alone (timelineOf): a stopped request's end mark names what it was booked at
 // (`usd`, below its hold; `atMostUsd`, at it), and that figure is its cost, its end before or after pi's aborted entry, or
 // with no entry at all (stopped before anything streamed); with neither, it stays unknown.
-const { timelineOf, REQUEST_STARTED, REQUEST_ENDED } = await import("../dist/timeline/index.js");
-const { assistant, custom, user } = await import("./timeline-lib-support.mjs");
 const usageRow = (entries, settled = true) => timelineOf(entries, { settled }).find((row) => row.kind === "usage")?.usage;
 const started = () => custom(REQUEST_STARTED, {});
 const paidAnswer = () => assistant([{ type: "text", text: "done" }], 0, { usage: { input: 10, output: 5, cost: { total: 0.01 } } });

@@ -256,6 +256,41 @@ test("archil: the exec's status is its LAST marker line, and a timeout the progr
   assert.deepEqual([quick.timedOut, quick.code], [false, 124], "no timeout before the deadline: the exit code stands");
 });
 
+test("archil: a command that ran but whose writes the disk did not commit is no success: it fails in plain words, runs once, and Archil's words go to the log", async () => {
+  const lines = [];
+  const key = "made-up-value-0123456789-abcdefghij";
+  const { disk, workspace } = fresh({ tell: { runId: "run-1", log: (line) => lines.push(line), secrets: [key] } });
+  const exec = disk.exec.bind(disk);
+  let calls = 0;
+  let exitCode = 1;
+  // The key lies across the 300th character, where the log line's words are shortened.
+  const said = "archil: command output may not have been durably committed ".padEnd(285, ".") + key;
+  disk.exec = async (request) => (calls++, { ...(await exec(request)), exitCode, stderr: said });
+  for (exitCode of [1, -1]) {
+    await assert.rejects(workspace.exec(["bash", "-c", "echo work > kept.txt"], { env: ENV, timeoutMs: 10_000 }), (error) => {
+      assert.equal(error.code, "UNAVAILABLE");
+      assert.equal(error.message, "the command ran, but the disk did not confirm that what it wrote was saved. Check its files before running it again.");
+      return true;
+    });
+  }
+  assert.equal(calls, 2, "neither was run again");
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^run run-1 exec: other: exit 1 after the line ended: archil: command output may not have been durably committed/);
+  for (const line of lines) assert.ok(!line.includes(key.slice(0, 10)), "no part of a key is in the log line");
+  // An answer without the line's own word: its text is in the error, and no part of a key is.
+  for (const answer of [{ stdout: "", stderr: said }, { stdout: said, stderr: "" }]) {
+    disk.exec = async () => ({ exitCode: 1, ...answer });
+    await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 }), (error) => {
+      assert.match(error.message, /does not hold its line's \(exit 1\): archil: command output/);
+      assert.ok(!error.message.includes(key.slice(0, 10)), "no part of a key is in the error");
+      return true;
+    });
+  }
+  // The program's own exit code is never the call's: it stays a result.
+  disk.exec = async (request) => { const answer = await exec(request); assert.equal(answer.exitCode, 0); return answer; };
+  assert.equal((await workspace.exec(["bash", "-c", "exit 3"], { env: ENV, timeoutMs: 10_000 })).code, 3);
+});
+
 test("archil: sweep() queues behind execs and before later ones, removes empty folders, and takes what a failed cleanup left", async () => {
   const reports = [];
   const { disk, workspace } = fresh({ onCleanupFailed: (message) => reports.push(message) });
@@ -327,27 +362,36 @@ test("archil: an exec asked for no network is sent with its egress denied; one n
   assert.deepEqual(execNetworks(disk), [DENY, undefined]);
 });
 
-test("archil: a plan that takes no network policy (403 network_plan_required) runs the command with the network open and says so in one line, Archil's status and code in serve's words, its own words on the runner log", async () => {
+test("archil: a plan that takes no network policy refuses every guarded command without an open retry", async () => {
   const disk = new FakeArchilDisk();
   disk.refuseNetwork = PLAN_REFUSAL;
   const lines = [];
   const workspace = archilWorkspace(disk, ROOT, { tell: { runId: "run-1", log: (line) => lines.push(line) } });
   const seen = [];
-  const ran = await workspace.exec(["sh", "-c", "echo ran; echo own >&2"], { env: ENV, timeoutMs: 10_000, network: "deny", onOutput: ({ stream, data }) => seen.push([stream, text(data)]) });
-  assert.equal(text(ran.stdout), "ran\n", "the command ran, once");
-  const [warning, ...rest] = ran.stderr.split("\n");
-  assert.equal(warning, "agentrun: this command ran with the network open. Archil refused the exec's network policy (403 network_plan_required): the Archil account's plan takes none.");
-  assert.equal(lines.length, 1, "Archil's own words on one runner log line");
+  for (const command of ["echo first", "echo next"]) {
+    await assert.rejects(workspace.exec(["sh", "-c", command], {
+      env: ENV, timeoutMs: 10_000, network: "deny", onOutput: (chunk) => seen.push(chunk),
+    }), { name: "ArchilEgressRefused", code: "REFUSED", message: /403 network_plan_required/ });
+  }
+  assert.deepEqual(execNetworks(disk), [DENY, DENY]);
+  assert.deepEqual(seen, []);
+  assert.equal(lines.length, 2);
   assert.match(lines[0], /^run run-1 exec: quota: .*network policies need the Developer plan$/);
-  assert.deepEqual(rest, ["own", ""], "the program's own stderr after the one line");
-  assert.deepEqual(seen.find(([stream]) => stream === "stderr")?.[1], ran.stderr, "the stream a caller reads carries the line too");
-  assert.deepEqual(execNetworks(disk), [DENY, undefined], "refused with the policy (nothing ran), then run without it");
-  // The refusal is remembered: a later exec is not sent with the policy again, and says the same.
-  const again = await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "deny" });
-  assert.match(again.stderr, /^agentrun: this command ran with the network open\. .*network_plan_required/);
-  assert.deepEqual(execNetworks(disk), [DENY, undefined, undefined]);
-  // An exec that asked for no policy says nothing of it.
   assert.equal((await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 })).stderr, "");
+  assert.deepEqual(execNetworks(disk), [DENY, DENY, undefined]);
+});
+
+test("archil: losing the answer after dispatch never repeats a guarded command", async () => {
+  const disk = new FakeArchilDisk();
+  const exec = disk.exec.bind(disk);
+  disk.exec = async (request) => {
+    await exec(request);
+    throw Object.assign(new Error("network connection lost"), { code: "ECONNRESET" });
+  };
+  const workspace = archilWorkspace(disk, ROOT);
+  await refused(workspace.exec(["sh", "-c", "echo done >> log"], { env: ENV, timeoutMs: 10_000, network: "deny" }), "UNAVAILABLE");
+  assert.deepEqual(execNetworks(disk), [DENY]);
+  assert.equal(text(await workspace.read("log")), "done\n");
 });
 
 test("archil: an exec cancelled while Archil refuses its network policy is not started with the network open", async () => {
@@ -362,9 +406,8 @@ test("archil: an exec cancelled while Archil refuses its network policy is not s
   await assert.rejects(cancelled, (error) => error.name === "AbortError");
   answer();
   // The queue's next exec runs after the cancelled one has settled: by then a fallback would have been sent.
-  const next = await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "deny" });
-  assert.match(next.stderr, /^agentrun: this command ran with the network open\./, "the refusal is still remembered");
-  assert.deepEqual(execNetworks(disk), [DENY, undefined], "the cancelled command was never sent again; only the next one ran");
+  await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "deny" }), { name: "ArchilEgressRefused", code: "REFUSED" });
+  assert.deepEqual(execNetworks(disk), [DENY, DENY]);
   assert.deepEqual(disk.calls.filter((call) => call.op === "exec").map((call) => call.command.includes("'echo ran'")), [true, false]);
 });
 

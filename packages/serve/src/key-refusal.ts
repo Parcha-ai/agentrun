@@ -5,10 +5,10 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
+import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -76,17 +76,32 @@ export const redactionWindow = (secrets: readonly string[], shown = SHOWN): numb
  *  starts before SHOWN, so it ends inside that head and is found whole; one that starts later is never shown. So a long
  *  error costs no more to redact than a short one, whatever it holds. `shown`: a head of another length, for a reader
  *  that is shown more. */
-export function redacted(text: string, secrets: readonly string[], shown = SHOWN): string {
+export const redacted = (text: string, secrets: readonly string[], shown = SHOWN): string => redactedRead(text, secrets, shown).made;
+
+/** What a cut made of a text, and whether it cut nothing at all of what it read (`whole`): no value and no shape found in
+ *  any form, so what it made is the text's own. */
+export type CutRead<T> = { readonly made: T; readonly whole: boolean };
+
+/** Whether `out`, what redactSecrets made of `read`, is all of it: nothing cut in place, nothing withheld. A text that
+ *  holds the mark itself says nothing either way, so it counts as cut. */
+const uncut = (read: string, out: string): boolean => out === read && !read.includes("[redacted]");
+
+/** redacted, and whether it cut nothing of the head it read, its end past what is shown included. */
+export function redactedRead(text: string, secrets: readonly string[], shown = SHOWN): CutRead<string> {
   cutPasses.count++;
   const window = redactionWindow(secrets, shown);
-  if (text.length <= window) return redactSecrets(text, secrets, Buffer.byteLength(text));
-  const out = redactSecrets(text.slice(0, window), secrets, window * 4);
+  if (text.length <= window) {
+    const out = redactSecrets(text, secrets, Buffer.byteLength(text));
+    return { made: out, whole: uncut(text, out) };
+  }
+  const head = text.slice(0, window);
+  const out = redactSecrets(head, secrets, window * 4);
   // A replacement moves what follows it left by at most S characters in all: the shortening, plus 2 for each "[redacted]"
   // (a value of 8 or 9 characters grows into it). So output[0, shown - S) comes from raw text before `shown`, where every
   // key that starts ends inside the window and was found whole; past that, a copy the window cut could come into view.
   const shift = window - out.length + 2 * out.split("[redacted]").length - 2;
   const keep = shown - shift;
-  return keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`;
+  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: uncut(head, out) };
 }
 
 /** The most of a run's answer one redaction pass reads: learning's redactSecrets restarts after each overlapping match,
@@ -143,9 +158,10 @@ export const answerPasses = { count: 0 };
  *  read across whitespace, a Bearer scheme and its token, is never cut between the two (endsInScheme); nor is a private
  *  key block, cut whole by its shape from its BEGIN line to its END line (keyWhole). A run with no
  *  whitespace past a piece is cut at the end of a JSON string in it (never in a URL's user and password), or, a run of
- *  a JSON array's numbers only, after a comma (runCut), so compact JSON reads in pieces too. A run of more than ANSWER_PIECE characters with neither is no
+ *  a JSON array's numbers only, after a comma, or after a line break a JSON string writes "\n" (runCut), so compact JSON
+ *  reads in pieces too. A run of more than ANSWER_PIECE characters with none of them is no
  *  person's text and is shown as "[redacted]", unread, from where its run starts. A value or a secret shape split across
- *  a cut, or a form only found across pieces, still shows to one pass over the joined pieces (heldIn: valueLeft over
+ *  a cut, or a form only found across pieces, still shows to one pass over the joined pieces (heldIn: holds over
  *  them as they came, and secretShapes over them redacted; with the head of each run left unread, where the rest of a
  *  value split before it would be, and its tail, where the head of a value split after it would be), and then the whole
  *  answer is "[redacted]", as redactSecrets does with a text that still holds a value. So is an answer whose pieces,
@@ -153,8 +169,8 @@ export const answerPasses = { count: 0 };
 export function redactedAnswer(text: string, secrets: readonly string[]): string {
   if (!text) return text;
   answerPasses.count++;
-  const { out, seen } = inPieces(text, secrets);
-  return heldIn(seen, secrets, out) ? "[redacted]" : out;
+  const { out, seen, views } = inPieces(text, secrets);
+  return heldIn(seen, secrets, out, views, views?.out) ? "[redacted]" : out;
 }
 
 /** Whether redactedAnswer withholds a stretch of `text`: "[redacted]" stands for more than a value or a secret shape cut
@@ -163,6 +179,7 @@ export function redactedAnswer(text: string, secrets: readonly string[]): string
 export function withholdsPart(text: string, secrets: readonly string[]): boolean {
   if (!text) return false;
   const { out, seen, withheld } = inPieces(text, secrets);
+  // A piece withheld only for a value in an escape's tail (`views`) is withheld too.
   return withheld || heldIn(seen, secrets, out);
 }
 
@@ -178,12 +195,13 @@ export function withholdsPart(text: string, secrets: readonly string[]): boolean
  *  whole text, with the cuts already made and the part after the display stop covered. */
 export function redactedCall(text: string, secrets: readonly string[], shown: number, show: (piece: string) => string = (piece) => piece): string {
   if (!text) return text;
-  const { out, seen, short, readTo, sourceCuts } = inPieces(text, secrets, shown, show);
+  const { out, seen, short, readTo, sourceCuts, sourceTailCuts, views } = inPieces(text, secrets, shown, show);
   // A read that stopped on what it read, before what it shows reached `shown`, ends as a cut does ("...", timeline/util.ts
   // cut), so a reader (the link check) knows it is not whole.
   const result = short ? `${out}...` : out;
-  if (heldIn(seen, secrets, result)) return "[redacted]";
-  if (readTo < text.length && holds(text, heldNeedles(secrets), { cuts: [...sourceCuts, [readTo, text.length]], propertyNamesOnly: true })) return "[redacted]";
+  if (heldIn(seen, secrets, result, views, views && (views.short ? `${views.out}...` : views.out))) return "[redacted]";
+  const rest: Span = [readTo, text.length];
+  if (readTo < text.length && holds(text, heldNeedles(secrets), { cuts: [...sourceCuts, rest], ...(views ? { tailCuts: [...sourceTailCuts, rest] } : {}), propertyNamesOnly: true })) return "[redacted]";
   return result;
 }
 
@@ -192,33 +210,53 @@ export function redactedCall(text: string, secrets: readonly string[], shown: nu
  *  (a call's arguments or a web call's output: TimelineOptions.holds). `held`: spans of `text` cut in place beside its
  *  own finds, so a value read wholly inside one of them is taken there (sdk/runs.ts withheldParts: a part withheld by
  *  itself). */
-export function withheldWhole(text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): boolean {
+export const withheldWhole = (text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): boolean => withheldRead(text, secrets, held).made;
+
+/** withheldWhole, and whether nothing of the text is cut at all. */
+export function withheldRead(text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): CutRead<boolean> {
   cutPasses.count++;
-  return redactSecrets(text, secrets, Number.POSITIVE_INFINITY, held) === "[redacted]";
+  const out = redactSecrets(text, secrets, Number.POSITIVE_INFINITY, held);
+  return { made: out === "[redacted]", whole: uncut(text, out) };
 }
 
 /** Whether the text a reader is about to be shown (`shown`, what the caller returns) holds a held value, or the joined
- *  pieces still hold one or a secret shape: one a cut split. `shown` is read whole for a held value (valueMatcher, one
+ *  pieces still hold one or a secret shape: one a cut split. `shown` is read whole for a held value (holds, one
  *  linear pass): however the pieces were put together, as each was cut or shown, or an unread run's "[redacted]"
  *  between them, no text that reads as a held value is returned (a held value holding "[redacted]", its parts on either
  *  side of a cut in another piece). A value is also looked for in the pieces as they came, joined by line breaks, each
- *  piece's own cuts covering it (valueLeft): a piece's cut can take part of a value split across pieces (a credential
+ *  piece's own cuts covering it (holds): a piece's cut can take part of a value split across pieces (a credential
  *  parameter's value cut in place at the end of a piece, the rest of the held value in the next), and the rest then no
  *  longer reads as the value. A piece withheld whole covers all of itself, so a value split inside one piece is that
  *  piece's own redaction's, and only a value no cut covers across pieces (or in the text read past where they stopped)
  *  withholds the text. Each unread run's head and tail are covered (it shows as "[redacted]") and read: its head for
  *  the rest of a value split before it, its tail for the head of a value whose rest comes after it. A shape is looked
  *  for in the pieces each redacted (a shape whole in one is no shape a cut split). A peek too long to read or too
- *  costly (`unread`) withholds the text too. */
-function heldIn(seen: Seen, secrets: readonly string[], shown: string): boolean {
-  return seen.unread || valueMatcher(secrets)(shown) || valueLeft(seen.raw, secrets, seen.cuts) || secretShapes(seen.shapes).length > 0;
+ *  costly (`unread`) withholds the text too. A piece withheld only for a value in an escape's tail covers all of itself
+ *  for the values in such tails alone (`tailCuts`): for every other value its own cuts cover it, and what the pieces
+ *  would show without such finds (`views`, `viewsShow`) is read as well, so no text is shown for such a find that would
+ *  be withheld without it. */
+function heldIn(seen: Seen, secrets: readonly string[], shown: string, views?: Views, viewsShow = ""): boolean {
+  const needles = heldNeedles(secrets);
+  return (
+    seen.unread ||
+    holds(shown, needles) ||
+    holds(seen.raw, needles, { cuts: seen.cuts, ...(views ? { tailCuts: seen.tailCuts } : {}) }) ||
+    secretShapes(seen.shapes).length > 0 ||
+    (views !== undefined && (holds(viewsShow, needles, { tails: false }) || secretShapes(views.shapes).length > 0))
+  );
 }
 
+/** What the pieces show, joined, whether that ends short (redactedCall), and each redacted, for the shapes, where a
+ *  piece withheld only for a value in an escape's tail (match.ts planCutApart) is cut as it is without that find. */
+type Views = { out: string; short: boolean; shapes: string };
+
 /** What the pass after the pieces reads: their text as it came, joined by line breaks (`raw`), with the spans of it the
- *  pieces cut (`cuts`), and the pieces each redacted, for the shapes (`shapes`). */
-type Seen = { raw: string; cuts: Span[]; shapes: string; unread: boolean };
-/** A stretch of the text as it came, as the pass reads it, and the spans of it its piece cut. */
-type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span };
+ *  pieces cut (`cuts`; `tailCuts`, for a value in an escape's tail), and the pieces each redacted, for the shapes
+ *  (`shapes`). */
+type Seen = { raw: string; cuts: Span[]; tailCuts: Span[]; shapes: string; unread: boolean };
+/** A stretch of the text as it came, as the pass reads it, and the spans of it its piece cut. `tail`: it is withheld
+ *  only for a value in an escape's tail, and `cuts` are the others. */
+type Read = { text: string; cuts: readonly Span[]; tail?: boolean; from?: number; hidden?: Span };
 
 /** `text` read in pieces as redactedAnswer says (pieceEnd), each redacted by itself: what the pieces show, joined, and
  *  what the pass after them reads (heldIn): each piece as it came and the spans its redaction cut, and each piece
@@ -227,13 +265,18 @@ type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span 
  *  no place to cut is unread from its start, the pieces of it already read taken back, so no piece shows the head of a
  *  value or a shape the cut split. With `enough`, no piece is read once the pieces show more than `enough` characters,
  *  and the text where they stopped, `hold` characters the matcher sees of it (peek), goes to the pass the same way.
- *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown. */
-function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[]; withheld: boolean } {
+ *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown.
+ *  `views`, where a piece is withheld only for a value in an escape's tail: what they show without that find. Where to
+ *  stop is counted by that, so such a find never shows text from further on. */
+function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[]; sourceTailCuts: Span[]; withheld: boolean; views?: Views } {
   const hold = widestForm(secrets);
   const fold = foldsHeld(secrets);
   const out: string[] = [];
   const shapes: string[] = [];
   const reads: Read[] = [];
+  // The pieces withheld only for a value in an escape's tail, by their index in `out`.
+  const tails = new Set<number>();
+  const needles = heldNeedles(secrets);
   let shown = 0;
   let unread = false;
   let withheld = false;
@@ -252,6 +295,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       const start = run?.from ?? from;
       if (run) {
         for (const part of out.splice(run.at)) shown -= part.length;
+        for (const at of tails) if (at >= run.at) tails.delete(at);
         shapes.splice(run.at);
         reads.splice(run.at);
       }
@@ -272,10 +316,12 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       shown += "[redacted]".length;
       run = undefined;
     } else {
-      const cut = cutSecrets(raw, secrets, Buffer.byteLength(raw));
+      const cut = planCutApart(raw, needles, SECRET_SHAPES);
       const part = cut === "whole" ? "[redacted]" : cut.out;
-      withheld ||= cut === "whole";
-      reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans, from });
+      const tail = cut !== "whole" && cut.tail;
+      if (tail) tails.add(out.length);
+      withheld ||= cut === "whole" || tail;
+      reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans, tail, from });
       // A piece that ends inside a run (runCut's): its run goes on in the next piece.
       if (to < text.length && /\S/.test(text[to - 1] ?? "") && /\S/.test(text[to] ?? "")) run ??= { from, at: out.length };
       else run = undefined;
@@ -304,21 +350,39 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
   // line break as nothing, so a value whole across two pieces is no form found as it stands there, and is left.
   let raw = "";
   const cuts: Span[] = [];
+  const tailCuts: Span[] = [];
   const sourceCuts: Span[] = [];
+  const sourceTailCuts: Span[] = [];
   const bounded = from < text.length;
   reads.forEach((read, at) => {
     if (at > 0) raw += "\n";
-    if (bounded && read.hidden) sourceCuts.push(read.hidden);
-    for (const [start, end] of read.cuts) {
-      cuts.push([raw.length + start, raw.length + end]);
-      if (bounded && read.from !== undefined) sourceCuts.push([read.from + start, read.from + end]);
+    const each: [readonly Span[], Span[], Span[]][] = [[read.cuts, cuts, sourceCuts]];
+    if (tails.size) each.push([read.tail ? [[0, read.text.length]] : read.cuts, tailCuts, sourceTailCuts]);
+    for (const [spans, joined, source] of each) {
+      if (bounded && read.hidden) source.push(read.hidden);
+      for (const [start, end] of spans) {
+        joined.push([raw.length + start, raw.length + end]);
+        if (bounded && read.from !== undefined) source.push([read.from + start, read.from + end]);
+      }
     }
     raw += read.text;
   });
-  const [shows, cutShapes] = [out.join(""), shapes.join("")];
-  // Each of the three joins read once.
-  scanned.chars += raw.length + shows.length + cutShapes.length;
-  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: bounded && shown <= enough, readTo: from, sourceCuts, withheld };
+  const joined = (): Views => {
+    const [shows, cutShapes] = [out.join(""), shapes.join("")];
+    scanned.chars += shows.length + cutShapes.length;
+    return { out: shows, short: bounded && shown <= enough, shapes: cutShapes };
+  };
+  // Each join read once.
+  scanned.chars += raw.length;
+  const views = tails.size ? joined() : undefined;
+  for (const at of tails) {
+    const instead = show("[redacted]");
+    shown += instead.length - out[at]!.length;
+    out[at] = instead;
+    shapes[at] = "[redacted]";
+  }
+  const { out: shows, short, shapes: cutShapes } = joined();
+  return { out: shows, seen: { raw, cuts, tailCuts, shapes: cutShapes, unread }, short, readTo: from, sourceCuts, sourceTailCuts, withheld, ...(views ? { views } : {}) };
 }
 
 /** text from `from` on, each run of whitespace in it written short (collapsed), as far as `count` characters every view
@@ -388,6 +452,24 @@ function tailOf(text: string, start: number, to: number, count: number, fold: bo
   return undefined;
 }
 
+/** Where the last `count` characters of `text` begin, as the view of the matcher that shows least of its end counts them
+ *  (match.ts shownIn, with `fold` as peek's, read as tailOf reads a run's end), so what a view reads as nothing between
+ *  them moves the place back; 0 where a view shows fewer. For a text still being written (runner/live-answer.ts). */
+export function tailStart(text: string, count: number, fold: boolean): number {
+  if (text.length <= count) return 0;
+  const marks = marksOf(text);
+  for (let size = 2 * count; ; size *= 4) {
+    const from = referenceStart(text, 0, Math.max(0, text.length - size));
+    let start = text.length;
+    for (const ends of shownIn(text.slice(from), fold, undefined, Number.POSITIVE_INFINITY, marks.openAt(from))) {
+      const before = (ends?.length ?? 0) - count;
+      start = before > 0 ? Math.min(start, from + ends![before - 1]!) : 0;
+      if (start === 0) break;
+    }
+    if (start > 0 || from === 0) return start;
+  }
+}
+
 /** text from `from` on, each run of whitespace written short as every view reads it alike (match.ts shortRun: one
  *  space where it stands outside any terminal sequence and no backspace after it can strike past it), as far as `size`
  *  characters so written (`whole` where that reaches the text's end), and, short of its end, never ending inside an
@@ -445,28 +527,34 @@ const SPACES = /\s+/y;
 
 /** Where the piece of `text` read from `from` ends: at its last whitespace before ANSWER_PIECE characters; with none, at
  *  runCut's place, else at the next whitespace (a run read as one, or unread past ANSWER_PIECE). Never inside a private
- *  key block whose END line is in reach (keyWhole). */
+ *  key block (keyWhole). */
 function pieceEnd(text: string, from: number): number {
   return keyWhole(text, from, spaceEnd(text, from));
 }
 
 /** `end`, the end of the piece read from `from`, or, where a private key block crosses it, where the piece ends instead,
  *  so the block is read whole in one piece and cut whole by its shape: a piece cut inside it would show the rest of its
- *  body and its END line in the next piece, where no shape starts. Only the last "-----BEGIN" in the piece (at most a
- *  piece back from `end`) can start a block that crosses it: the END line an earlier one reads stops at that one's
- *  dashes. The piece ends at the last whitespace before the block's BEGIN line, so the next piece starts with the block;
- *  with none in the piece (the block starts it, a run glued to it), at the block's END line, so the block is one piece
- *  (or, longer than a piece, one run read as "[redacted]"). */
+ *  body in the next piece, where no shape starts. Only the last "-----BEGIN" in the piece (at most a piece back from
+ *  `end`) can start a block that crosses it: an earlier one's reading stops at that one's dashes. The piece ends at the
+ *  last whitespace before the block's BEGIN line, so the next piece starts with the block; or at the BEGIN line itself
+ *  where that whitespace may be inside an earlier block's own BEGIN or END line ("-----" stands between: a JSON string's
+ *  line breaks are no whitespace). With none in the piece (the block starts it, a run glued to it), it ends where the
+ *  block does, so the block is one piece (or, longer than a piece, one run read as "[redacted]"). */
 function keyWhole(text: string, from: number, end: number): number {
   if (end >= text.length) return end;
   const start = Math.max(from, end - ANSWER_PIECE);
   const window = text.slice(start, end);
   const begin = window.lastIndexOf("-----BEGIN");
   scanned.chars += window.length;
-  if (begin < 0) return end;
-  const block = privateKeyEnd(text, start + begin);
-  if (block <= end) return end;
-  const space = window.slice(0, begin).search(/\s\S*$/);
+  const block = begin < 0 ? -1 : privateKeyEnd(text, start + begin);
+  if (block <= end) {
+    // A key's lines with no BEGIN line before them: the piece ends where they start, or, started by them, where they end.
+    const part = keyPartAcross(text, end, end - start);
+    return part ? (part[0] > from ? part[0] : part[1]) : end;
+  }
+  const before = window.slice(0, begin);
+  const space = before.search(/\s\S*$/);
+  if (before.includes("-----", space + 1)) return start + begin;
   return space >= 0 ? start + space + 1 : block;
 }
 
@@ -501,8 +589,9 @@ function runEnd(text: string, at: number): number {
 
 /** Where a run with no whitespace in text[from, to) may be cut, or -1: after the last quote in it that ends a JSON
  *  string (no backslash before it; a comma, colon or closing bracket after it) and is in no URL's authority
- *  (authorities); or, a run of a JSON array's numbers only, after its last comma. The one secret shape that may hold a
- *  quote is a URL's user and password, so no cut splits a shape, whatever its length: a run with no other place to cut
+ *  (authorities); or, a run of a JSON array's numbers only, after its last comma; or lineCut's. The one secret shape
+ *  that may hold a quote is a URL's user and password, so no cut splits a shape, whatever its length: a run with no other
+ *  place to cut
  *  is read to its end, or unread from its start. A held value cut there still shows to the pass over the joined pieces
  *  (heldIn), and withholds the text whole. Each search keeps to text[from, to), but for where a URL's authority ends,
  *  which is read once per URL, to the end of its run at most. */
@@ -519,7 +608,29 @@ function runCut(text: string, from: number, to: number): number {
     if (!inUrl && (at > 0 ? head[at - 1] : text[from - 1]) !== "\\" && /[,:\]}]/.test(text[from + at + 1] ?? "")) return from + at + 1;
   }
   const comma = head.lastIndexOf(",");
-  return comma > 0 && /^\s?[-+.\deE,[\]{}:]+$/.test(head) ? from + comma + 1 : -1;
+  if (comma > 0 && /^\s?[-+.\deE,[\]{}:]+$/.test(head)) return from + comma + 1;
+  return lineCut(text, from, head, urls);
+}
+
+/** runCut's place in a run with no quote to cut at: after the last line break in `head` (text from `from`) that a JSON
+ *  string writes "\n" (an even number of backslashes before it, so it is no backslash and an "n"), or -1. It is
+ *  whitespace in the text the string holds, where that text read by itself is cut: a list of paths, or prose in a script
+ *  that writes no spaces. Never in a URL's authority, as a quote; and none where a private key's header stands in
+ *  `head`, whose body reads on across such line breaks. */
+function lineCut(text: string, from: number, head: string, urls: readonly [number, number][]): number {
+  // Read twice: for the header, and back from its end for each line break and the backslashes before it.
+  scanned.chars += 2 * head.length;
+  if (head.includes("-----BEGIN")) return -1;
+  let url = urls.length - 1;
+  for (let at = head.lastIndexOf("\\n"); at >= 0; ) {
+    let first = from + at;
+    while (first > 0 && text[first - 1] === "\\") first--;
+    while (url >= 0 && urls[url]![0] >= at) url--;
+    if ((from + at - first) % 2 === 0 && !(url >= 0 && at < urls[url]![1])) return from + at + 2;
+    const before = first - from - 1;
+    at = before >= 0 ? head.lastIndexOf("\\n", before) : -1;
+  }
+  return -1;
 }
 
 /** Each URL authority in `head` (text from `from`) that holds a user and password, as [start, end) in `head`: from its

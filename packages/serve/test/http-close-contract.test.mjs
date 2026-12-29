@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { attachUpgradeRoutes } from "../dist/routes/attach.js";
 import { computerHttpRoutes } from "../dist/routes/computers.js";
 import { mcpReadRoutes } from "../dist/routes/mcp-reads.js";
-import { runTimelineRoute } from "../dist/routes/run-timeline.js";
+import { runTimelineRoute, streamOpens } from "../dist/routes/run-timeline.js";
 import { serverReadRoutes } from "../dist/routes/server-reads.js";
 import { templateCatalogRoutes } from "../dist/routes/template-catalog.js";
 import { workspaceRoutes } from "../dist/routes/workspace.js";
@@ -266,7 +266,10 @@ test("pane waits watch socket close then end before lookup and also stop at shut
 test("timeline close during the pending mark ends once without rendering a page", async (t) => {
   const beat = t.mock.method(globalThis, "setInterval", () => Symbol("heartbeat"));
   const clear = t.mock.method(globalThis, "clearInterval", () => {});
-  for (const immediate of [false, true]) {
+  const { ms } = streamOpens;
+  t.after(() => { streamOpens.ms = ms; });
+  // Closed at once, while its first page is awaited, and once the stream has opened before that page (streamOpens).
+  for (const when of ["at once", "waiting", "opened"]) {
     const { req, res, listening } = exchange();
     req.headers = { accept: "text/event-stream" };
     const mark = Promise.withResolvers();
@@ -277,9 +280,9 @@ test("timeline close during the pending mark ends once without rendering a page"
     };
     const timeline = runTimelineRoute({ store, runView: () => assert.fail("rendered after close") });
     res.writeHead = (status, headers) => trace.push([status, Object.entries(headers)]);
-    res.write = () => trace.push("row");
+    res.write = (text) => trace.push(text);
     res.end = () => trace.push("end");
-    if (immediate) {
+    if (when === "at once") {
       const once = res.once;
       res.once = function (name, callback) {
         once.call(this, name, callback);
@@ -287,22 +290,25 @@ test("timeline close during the pending mark ends once without rendering a page"
         return this;
       };
     }
+    const beats = beat.mock.callCount();
+    streamOpens.ms = when === "opened" ? 0 : ms;
+    const opened = when !== "opened" ? [] : [[200, [
+      ["content-type", "text/event-stream"], ["cache-control", "no-cache, no-transform"],
+      ["connection", "keep-alive"], ["x-content-type-options", "nosniff"],
+    ]], ": keepalive\n\n"];
     const pending = timeline(req, res, new URL("http://localhost/timeline"), "desk", false);
-    const timer = beat.mock.calls.at(-1).result;
     try {
-      listening(immediate ? undefined : res);
-      assert.deepEqual(trace, [[200, [
-        ["content-type", "text/event-stream"], ["cache-control", "no-cache, no-transform"],
-        ["connection", "keep-alive"], ["x-content-type-options", "nosniff"],
-      ]], "mark"]);
-      if (!immediate) res.emit("close");
+      listening(when === "at once" ? undefined : res);
+      if (when === "opened") while (trace.length < 3) await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(trace, ["mark", ...opened]);
+      if (when !== "at once") res.emit("close");
       listening();
-      assert.equal(trace.at(-1), "mark");
     } finally {
       mark.resolve();
       await pending;
     }
-    assert.deepEqual(trace.slice(1), ["mark", "end"]);
-    assert.equal(clear.mock.calls.filter((call) => call.arguments[0] === timer).length, 1);
+    assert.deepEqual(trace, ["mark", ...opened, "end"]);
+    assert.equal(beat.mock.callCount() - beats, when === "opened" ? 1 : 0);
+    if (when === "opened") assert.equal(clear.mock.calls.filter((call) => call.arguments[0] === beat.mock.calls.at(-1).result).length, 1);
   }
 });

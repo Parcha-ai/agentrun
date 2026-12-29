@@ -27,6 +27,10 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
   vendor never edits the error type. An error passed up in new words keeps its code, and with code `vendor`, its vendor.
 - A hosted connection reports confirmed machine deletion as `gone` with `goneReason: "provider_deleted"`. An unqualified
   `gone` can indicate connection loss. Rewording a `gone` error preserves its reason while its code stays `gone`.
+- `unasked: true` on a `gone` error says that the connection was ended because the computer sent lines nobody asked for
+  ([`wire.md`](wire.md#requests-replies-and-order)). A caller connects to it again
+  once at most. `unaskedSent` counts such lines and their bytes on the error of any connection or connect that brought some: a
+  caller adds them up over a computer's connections, and makes no other once they come to twice what one may bring.
 
 ## Members
 
@@ -191,13 +195,16 @@ the computer's own `files` and `exec` calls, so no FUSE is needed and a GPU host
 - `FolderSync` (`packages/computer/src/sync-folder.ts`) takes the delta against a `SyncSink` (put, mkdir, remove,
   meta). It reads one paged `files.list` of the folder and compares it with the last listing's manifest. A new tree
   comes in one `tar.pull`. A changed file of up to 512 KiB comes through `files.read`, and a larger one through
-  `tar.pull`; 8 pulls and 8 puts run at once. Deletes run only when every put landed, deepest first. While a directory the computer's user can't read hides
+  `tar.pull`; 8 pulls run at once, and 8 puts, or 32 of files up to 256 KiB. The pages of a folder listed before are
+  asked for 8 at once, from where each ended then; what they give is joined by the entries in them, never taken from
+  the last listing. Deletes run only when every put landed: the files, 32 at once, then the directories, deepest first. While a directory the computer's user can't read hides
   what the sink holds under it, a sync writes nothing and fails in words. A path whose old entry the sink did not
   remove gets nothing new until a later sync removes it. Modes and links
   come from the listing alone, never as bytes; a link is kept by its target as written, never followed. A path that is
   no plain relative path (absolute, a `.` or `..` segment, a backslash, a NUL) fails the sync in words.
 - A file whose mtime is within 1 s of the newest in its listing is read again at the first sync 1 s later (git's
-  racy rule). Bytes that equal the ones last put are not put again. A write that leaves both the size and the mtime as
+  racy rule). Bytes that equal the ones last put are not put again. Where half or more of a directory's files and bytes
+  are read, the directory is read as one tar. A write that leaves both the size and the mtime as
   they were is not seen.
 - Over `SYNC_MAX_ENTRIES` (20,000) entries or `SYNC_MAX_BYTES` (2 GiB), a sync fails with code `limit`. The entry cap
   is checked as each page arrives, so no listing past it is held. The byte cap holds for what a sync reads too: each

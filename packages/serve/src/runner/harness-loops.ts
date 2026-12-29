@@ -19,6 +19,7 @@ import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js
 import type { SealedKeys, Settings } from "../store/index.js";
 import { hostMemory, neverFits } from "../host.js";
 import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd, runnerHarnessRefusal } from "../harness-allow.js";
+import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
@@ -47,6 +48,8 @@ import { builtInWebOn } from "./monid-run.js";
 import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
+import { ownUserRefusal, type RunsKept, userKept } from "../harness-own-user.js";
+import { IMAGE_ENV } from "../place-offers.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
 /** Whether a revision runs on the workflow loop (the runner's dispatch picks it by the revision's kind): a workflow
@@ -72,10 +75,38 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
   if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY, { failure: "harness_signin" });
 }
 
+/** Refuses at its claim a run whose harness needs a user of its own (harness-own-user.ts) where it would run as `kept`
+ *  says, in AgentRun's image: on every claim, a woken or recovered run's too, before its process, folder or keys. A
+ *  launch that starts no program of its harness here is not refused (checkCliConfinement's: a computer's terminal, a
+ *  media program, a remote session, a backend SDK's, a session's learning, a workflow). */
+export async function refuseSharedUser(deps: Pick<AdapterSpecDeps, "store" | "claimRead" | "env">, harness: string, launch: RunLaunch, runId: string, kept: RunsKept, image = (deps.env ?? process.env)[IMAGE_ENV] === "1"): Promise<void> {
+  const why = ownUserRefusal(harness, kept, image);
+  if (why === undefined || launch.pane !== undefined || launch.mediaProgram || launch.native?.remote || launch.sdk || launch.cli_learning) return;
+  const { revision } = await runAndRevision(deps, runId);
+  if (!revision || !isWorkflowRevision(revision)) throw new ClaimRefused(notAllowedEnd(why));
+}
+
+/** A prefix alone has no way to restrict a CLI's descendants to this claim's ports.
+ * Check both dispatch paths before opening keys, including on a resumed claim. */
+export async function checkCliConfinement(deps: Pick<AdapterSpecDeps, "store" | "claimRead" | "env">, harness: string, launch: RunLaunch, runId: string): Promise<void> {
+  const env = deps.env ?? process.env;
+  // loopOn routes media to its jailed script on every wake, even on an agent that normally runs a CLI.
+  if (!strictProcesses(env) || launch.pane !== undefined || launch.mediaProgram) return;
+  // These launches never reach the local CLI adapter. The native loop checks
+  // the current binding again before it can open any local session.
+  if (launch.native?.remote || launch.sdk || launch.cli_learning) return;
+  const entry = harnessOf(env, harness);
+  if (!entry?.facts || !entry.adapter) return;
+  // A parked workflow can still carry its old CLI label. Only its pinned revision
+  // establishes that loopOn will use the workflow loop instead of a CLI.
+  const { revision } = await runAndRevision(deps, runId);
+  if (!revision || !isWorkflowRevision(revision)) throw new ClaimRefused(CLI_UNCONFINED);
+}
+
 /** Refuses at its claim a run of a harness this runner does not offer (harness-allow.ts): by its own environment's
  *  AGENTRUN_SERVE_HARNESSES, else, unset, by whether its server serves others or it can't prove it doesn't
  *  (AdapterSpecDeps.serverFacts), on every path a claim takes in a runner (run-child-host.ts staysInRunner, and here):
- *  first, before anything of the run is read, made or started. The run fails with harness_not_allowed, for good, in the
+ *  before the run starts or opens credentials. The run fails with harness_not_allowed, for good, in the
  *  runner's words (runnerHarnessRefusal), since its server can still offer the harness. */
 export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts" | "env">, harness: string): Promise<void> {
   let why: string | undefined;
@@ -111,11 +142,17 @@ export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" |
  *  process (run-child-host.ts staysInRunner). The process's store lists no rows (STORE_CALLS has no sealedKeys.all), so
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened.
  *  Nor does it ask again whether its harness is offered (refuseHarnessOff): its runner asked first, with its server's
- *  facts, before it made the process. */
-export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): DispatchDeps["resolve"] {
+ *  facts, before it made the process.
+ *  `notUser`: in a run's own process whose harness needs a user of its own, its runner's user: the user this process
+ *  really has is held against it, whatever the runner meant to give it. */
+export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean; readonly notUser?: number } = {}): DispatchDeps["resolve"] {
   return async (harness, launch, runId, claim) => {
+    await checkCliConfinement(given, harness, launch, runId);
+    if (options.notUser !== undefined) await refuseSharedUser(given, harness, launch, runId, userKept(process.getuid?.(), options.notUser), true);
     if (!options.keysCounted) {
       await refuseHarnessOff(given, harness);
+      // A claim that runs in its runner's process runs as its runner's user.
+      await refuseSharedUser(given, harness, launch, runId, "process");
       // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
       if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);
@@ -225,6 +262,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   // A workflow revision runs on the workflow loop whatever the harness its body names (its default is pi): read the
   // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
   const { run, revision } = await runAndRevision(deps, runId);
+  const shared = await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
   const directTools = directToolsOf(deps);
@@ -249,7 +287,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
     const [{ createWorkflowLoop }, { workflowSpecOf }, { workflowMcpDepsOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js"), import("./workflow-mcp.js")]);
-    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...workflowMcpDepsOf(deps) }), deps.tracing ? { tracing: deps.tracing } : {});
+    return createWorkflowLoop(workflowSpecOf({ shared, ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...workflowMcpDepsOf(deps) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.
@@ -294,7 +332,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     return createAdapterLoop(async (claim, adapterRun) =>
       entry?.facts && entry.adapter
         ? (await import("./cli-run-spec.js")).cliRunSpecFromLaunch(launch, adapterRun, deps, claim)
-        : adapterRunSpecFromLaunch(launch, adapterRun, deps, claim, runner), { ...deps.modelRetry, ...(deps.tracing ? { tracing: deps.tracing } : {}), ...(deps.log ? { log: deps.log } : {}) });
+        : adapterRunSpecFromLaunch(launch, adapterRun, deps, claim, runner), { ...deps.modelRetry, shared, ...(deps.tracing ? { tracing: deps.tracing } : {}), ...(deps.log ? { log: deps.log } : {}) });
   }
   return undefined;
 }

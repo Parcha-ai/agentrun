@@ -7,14 +7,17 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { constants as osConstants } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { WebSocket } from "ws";
 import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../lib/grok.mjs";
 import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leader.mjs";
 import { RUN_PAUSED } from "../lib/pane.mjs";
 import { unseen } from "../lib/run-line.mjs";
-import { BIN, dialed, gone, quiet, said, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
-import { cli, scratch } from "./support.mjs";
+import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { cli, longCache, scratch } from "./support.mjs";
 
 const OWN = "the person's";
 
@@ -84,6 +87,22 @@ test("a run's conversation opens as Grok's session: its past, then the turn it w
   assert.deepEqual(opened.result.models, { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7", name: "grok-4.7" }] });
   assert.deepEqual(drew, ["agent_message agentrun: only the latest part of this run's conversation is shown", "user_message first", "agent_message done]0;x"]);
   assert.deepEqual(grok.drawn(), ["queue >second", "tool_call ls[2J pending"], "its open turn runs on screen");
+});
+
+test("a command that failed, one refused before it ran too, never stands under Grok's own \"Ran\": its row says Failed, in the past and live", async (t) => {
+  const called = (id, name, args) => ({ role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] });
+  const refused = { content: [{ type: "text", text: "Permission denied: it was not run" }], isError: true };
+  const { grok, drew, sockets: [run] } = await led(t, { history: [user("one"), called("c0", "bash", { command: "echo a" }), { role: "toolResult", toolCallId: "c0", ...refused }], open: true, model: "m-1" });
+  const early = grok.drawn();
+  const calls = [["c1", "bash", { command: "echo b" }, refused], ["c2", "read", { path: "b.txt" }, refused], ["c3", "bash", { command: "ls" }, { content: [{ type: "text", text: "b.txt" }], isError: false }]];
+  for (const [toolCallId, toolName, args, { content, isError }] of calls) {
+    run.event({ type: "message_end", message: called(toolCallId, toolName, args) });
+    run.event({ type: "tool_execution_end", toolCallId, toolName, result: { content }, isError });
+  }
+  const ended = () => grok.seen.map(({ params }) => params?.update).filter((row) => row?.sessionUpdate === "tool_call_update" && /failed|completed/.test(row.status)).map(({ status, kind, title }) => [status, kind, title]);
+  await until(() => ended().length === 3, "the rows");
+  assert.deepEqual(ended(), [["failed", "other", "Failed: echo b"], ["failed", "other", "Failed: read b.txt"], ["completed", undefined, undefined]]);
+  assert.ok([...drew, ...early].includes("tool_call_update Failed: echo a failed"), "the past one");
 });
 
 test("the TUI's own message, one queued behind it, and one sent from elsewhere: each a turn, its end answered once", async (t) => {
@@ -227,7 +246,7 @@ test("a machine whose own requirements set Grok's sandbox is refused: they would
  *  ended, when it can start itself  */
 const FAKE_GROK = `
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 const at = (name) => new URL(name, import.meta.url);
 const [self, ...args] = process.argv.slice(2);
@@ -245,21 +264,30 @@ else {
     acp(1, "session/load", { sessionId: args.at(-1) });
   });
   let held = "";
+  let answered = false;
   socket.on("data", (chunk) => {
+    answered = true;
     held += chunk.toString("latin1");
+    if (mode === "stay" && existsSync(at("saw.json"))) appendFileSync(at("drawn"), chunk);
     if (mode === "ask" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(2, "session/prompt", { prompt: [{ type: "text", text: "hello" }] });
-    else if (mode === "stay" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw();
+    else if (mode === "stay" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(3, "initialize", {}); // it asks more once open, and is live from then
     else if (/\\\\"id\\\\":2,/.test(held)) process.exit(0);
   });
-  socket.on("error", () => writeFileSync(at("agent"), "inside")).on("close", () => existsSync(self) && spawnSync(self, ["agent", "leader"]));
+  // As 1.0.116 does when its connection ends, with an error or without: it starts itself again by its path, and, never
+  // answered, goes on as an agent inside itself (its first request to a model comes about 340 ms after the end).
+  socket.on("error", () => {}).on("close", () => {
+    if (existsSync(self)) spawnSync(self, ["agent", "leader"]);
+    else if (!answered) setTimeout(() => writeFileSync(at("agent"), "inside"), 300);
+  });
 }
 `;
 
 /** A scratch HOME whose cache holds the stand-in Grok in the pinned one's place. Its `#!` names the script, never the link
  *  the guard starts it by, which is gone by the time a script would be read. */
-function setUp(mode) {
+function setUp(mode, cacheIn = (dir) => join(dir, ".cache")) {
   const { dir, env } = scratch("grok");
-  const root = join(dir, ".cache", "agentrun", "grok");
+  env.XDG_CACHE_HOME = cacheIn(dir);
+  const root = join(env.XDG_CACHE_HOME, "agentrun", "grok");
   const cache = join(root, `${GROK_VERSION}-${process.platform}-${process.arch}`);
   mkdirSync(cache, { recursive: true, mode: 0o700 });
   mkdirSync(join(dir, "tmp"));
@@ -287,7 +315,7 @@ test("agentrun grok: a new run, Grok started as its client with nothing of the p
   assert.deepEqual(tui.args.filter((arg) => !arg.startsWith("/")), ["--leader", "--leader-socket", "--sandbox", "off", "--resume", "run-7"]);
   assert.ok(tui.cwd.startsWith(join(dir, ".cache", "agentrun", "grok-")) && tui.env.HOME.startsWith(join(dir, ".cache", "agentrun", "grok-")), "a folder and a home of its own");
   assert.deepEqual([tui.env.XAI_API_KEY, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY], [undefined, undefined, "http://127.0.0.1:9"]);
-  assert.match(out.err, /run-7 holds a short while for a client.*\n {2}To continue it later/);
+  assert.match(out.err, /run-7 holds a short while for a client.* To go on with it, now or later: agentrun grok --run run-7/);
   assert.equal(seen.cancels, 0);
   clean();
   const other = await cli(env, ["grok", "--agent", "coder", "--base-url", base], { cwd: dir });
@@ -310,6 +338,42 @@ test("the command killed outright, before Grok connects, as it does, or in the r
   }));
 });
 
+/** The socket Grok was given, in a short folder of its own; its home and its temp folder in the long cache still. */
+function shortSocket({ args, env }, cache) {
+  const sock = args[args.indexOf("--leader-socket") + 1];
+  assert.ok(Buffer.byteLength(sock) <= 103, sock);
+  for (const path of [env.HOME, env.TMPDIR]) assert.ok(path.startsWith(join(cache, "agentrun", "grok-")), path);
+  return dirname(sock);
+}
+
+test("a cache folder too long for a Unix socket: Grok connects through one in a short folder, its home and temp folder stay in the cache, and neither folder is left", { timeout: 60_000 }, async (t) => {
+  const { dir, env, saw, clean } = setUp("ask", longCache);
+  const { seen, base } = await standIn(t, "grok");
+  const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  const short = shortSocket(saw(), env.XDG_CACHE_HOME);
+  assert.deepEqual(seen.messages.map(({ message }) => message), ["hello"], "the socket answers: Grok's message reached the run");
+  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.equal(seen.cancels, 0);
+  assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok", "last"]], "neither folder left, only which run was open");
+  clean();
+});
+
+test("the command killed outright with a cache folder too long for a Unix socket: the short folder goes with Grok too", { timeout: 60_000 }, async (t) => {
+  const { dir, env, saw, clean } = setUp("stay", longCache);
+  const { base } = await standIn(t, "grok");
+  const command = spawn(process.execPath, [BIN, "grok", "--agent", "grok", "--base-url", base], { env, cwd: dir, stdio: "ignore" });
+  t.after(() => command.kill("SIGKILL"));
+  const tui = await until(() => saw() || command.exitCode !== null, "Grok");
+  assert.equal(command.exitCode, null, "the command ended before Grok was up");
+  const short = shortSocket(tui, env.XDG_CACHE_HOME);
+  assert.equal(existsSync(short), true);
+  command.kill("SIGKILL");
+  await until(() => gone(tui.pid) && gone(tui.guard), "Grok's end", 5_000);
+  assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok", "last"]], "neither folder left, only which run was open");
+  clean();
+});
+
 test("the guard killed alone, or the run ended: the command ends Grok, says how it went, and leaves nothing", { timeout: 60_000 }, async (t) => {
   await Promise.all(["guard", "run"].map(async (which) => {
     const { seen, base } = await standIn(t, "grok");
@@ -323,4 +387,61 @@ test("the guard killed alone, or the run ended: the command ends Grok, says how 
     if (which === "run") assert.match(out.err, /run run-7 ended \(completed\): its Grok Build session with it/);
     clean();
   }));
+});
+
+test("a message the run did not take is said in Grok once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const drawn = () => (saw() ? (existsSync(join(dir, "drawn")) ? readFileSync(join(dir, "drawn"), "utf8") : "") : undefined);
+  await saysRefused({ seen, drawn, start: () => cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir }) });
+});
+
+test("a run whose session closes before its end is written is read until it is: its end and the message it did not take are said after Grok", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  await saysRefusedAtClose({ seen, up: saw, start: () => cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir }) });
+});
+
+test("a close that refuses the terminal (4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "the first read, and Grok on its run");
+  // The stand-in's one close (seen.end) is a run's end: here it sends a refusal instead.
+  const { close } = WebSocket.prototype;
+  t.mock.method(WebSocket.prototype, "close", function () {
+    close.call(this, 4403, "this terminal may not attach");
+  });
+  seen.end(0);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.endsWith("agentrun grok: this terminal may not attach\n"), out.err);
+  assert.doesNotMatch(out.err, /To attach again/);
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    const { dir, env, saw, clean } = setUp("stay");
+    let release;
+    const { seen, base } = await standIn(t, "grok", {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const child = spawn(process.execPath, [BIN, "grok", "--agent", "grok", "--base-url", base], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: group });
+    t.after(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const closed = once(child, "close");
+    await until(() => seen.creates.length === 1 && release !== undefined, `${signal}: create in flight`);
+    if (group) process.kill(-child.pid, signal);
+    else child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${err}`);
+    assert.equal(seen.cancels, 1, `${signal}: one cancel`);
+    assert.equal(seen.upgrades.length, 0, `${signal}: no probe started`);
+    assert.equal(saw(), false, `${signal}: no TUI started`);
+    assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
+    clean();
+  }
 });

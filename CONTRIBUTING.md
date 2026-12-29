@@ -30,6 +30,13 @@ built from the daemon source in your checkout; once you change the daemon, you n
 - `pnpm test` runs every workspace's tests, several workspaces at once, with at most one test file per core in all (`AGENTRUN_TEST_TOTAL=<n>` sets that total, `AGENTRUN_TEST_JOBS=<n>` how many workspaces, `1` one by one), and ends with each one's result and time.
 - `pnpm run test:changed` runs only the workspaces changed since `origin/main` (`pnpm run test:changed --base <ref>` for another base), and every workspace that depends on them.
 - `pnpm --filter @parcha/agentrun-dsl test` runs one workspace's tests.
+- One file or one test of `packages/serve`, run from that folder. Keep the `--import`: it loads the guard the package's test script loads, and without it a test can pass by hand and fail in the checks.
+
+  ```sh
+  node --test --import=./test/fixtures/sqlite-guard-register.mjs test/http-list-params.test.mjs
+  node --test --import=./test/fixtures/sqlite-guard-register.mjs --test-name-pattern="empty cursor" test/http-list-params.test.mjs
+  ```
+  The tests read `dist/`: after a change to `src/`, run `pnpm --filter @parcha/agentrun-serve run build` first. Leave out `--test-force-exit` with a name pattern: on Node 24 it can cancel or drop a test registered after a top-level await.
 - `pnpm run test:affected` runs the test files near your change, the selection CI runs on the pull request. Run this one before you push.
 
 `pnpm run test:affected` reads what changed since the merge base with `origin/untangle/cutover` (else `origin/main`; `--base <ref>` for another, or `<path>...` for given paths). It runs:

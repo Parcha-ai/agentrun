@@ -12,6 +12,7 @@ import { INPUT_KEYS, ITEM_KEYS, MANIFEST, memoryFiles, onServerNames, type Packa
 import { isMcpName, isMonidName, mcpToolName, parseToolName } from "./tool-names.js";
 import { isPinKeys, permissionKeys, SHELL_FAMILY } from "./tool-gate.js";
 import { toolOf } from "./tools.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { configSecrets, SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { CATCHUP_WINDOW_S } from "./triggers.js";
 import { isObject, type Json, MODEL_TIER_NAMES, stable } from "./validate.js";
@@ -317,7 +318,9 @@ export function agentPackage(input: ExportInput): AgentPackage {
   // only_listed beside them where the agent holds its fal tool to them: apply writes both back (templates.ts compiled).
   const fal = settings[FAL_TOOL] as { models?: unknown; only_listed?: unknown } | undefined;
   const falModels = plain?.includes(FAL_TOOL) ? falModelsOf(fal?.models) : undefined;
-  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels], ...(fal?.only_listed === true ? { only_listed: true } : {}) } } : {}) };
+  // A tool every agent gets by default and this one denies: without its deny, the agent made from the package would have it.
+  const without = BY_DEFAULT.filter((name) => settings[name]?.permission === "deny" && !plain?.includes(name));
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels], ...(fal?.only_listed === true ? { only_listed: true } : {}) } } : {}), ...Object.fromEntries(without.map((name) => [name, "deny"])) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));

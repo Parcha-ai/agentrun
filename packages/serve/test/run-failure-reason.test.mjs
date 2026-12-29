@@ -2,6 +2,7 @@
 // a row whose journal refused its end keeps only them (runner.ts endRun).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { closedForGood, diedForGood, storeFailedForGood, storeRefused } from "../dist/runner/run-death.js";
 
 const { errorOfRow } = await import("../dist/run-failure.js");
 
@@ -18,8 +19,6 @@ test("a run whose turn lost its runner too many times serves reason platform fro
   // A failed run's own words name no class from here: the end it kept does (end-evidence.ts withFailureReason).
   assert.equal(errorOfRow("The model said no.").details, undefined);
 });
-
-const { closedForGood, diedForGood, storeFailedForGood, storeRefused } = await import("../dist/runner/run-death.js");
 
 test("a run the runner ended past a turn's budget, in its own words, serves the class it gave that end: a store fault platform, a process death child_exit, a Session that closed itself internal", () => {
   const cases = [

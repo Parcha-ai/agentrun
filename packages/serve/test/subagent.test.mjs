@@ -20,6 +20,7 @@ import { NO_WEB, agent, follow, runRecordOf, serve, startInProcessRunner, withEn
 
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { chosenTools } = await import("../dist/runner/subagent.js");
+const { TOO_LONG } = await import("../dist/too-long.js");
 
 const FAUX_SUBAGENT = new URL("./fixtures/faux-subagent.mjs", import.meta.url).pathname;
 /** What each request costs under the fixture: 1,000 input and 100 output tokens at $1 and $10 a million. */
@@ -288,6 +289,36 @@ test("a child mid-turn when its runner goes is the same child on the next claim:
   assert.deepEqual(resultsOf(done.rows).map((row) => row.tool_status), ["success", "success"]);
 });
 
+test("a child's command that its runner's stop cut: the runner closes, the next one finds the same child, which is told the command may still be running, and it ran once", { timeout: 240_000 }, async (t) => {
+  let data;
+  // Letting the computer go takes a while: the run's journal takes its last commits until it has.
+  const computerForClaim = async (launch) => {
+    const got = streamingSandbox(runFolder(data, "child-cut", launch.runId));
+    return { ...got, release: () => new Promise((resolve) => setTimeout(resolve, 1_000)).then(got.release) };
+  };
+  const { start, ended, ...server } = await setup(t, { runner: false, sandbox: computerForClaim });
+  data = server.data;
+  const closeFirst = await startInProcessRunner(data, { faux: FAUX_SUBAGENT, computerForClaim });
+  let firstClosed = false;
+  t.after(() => (firstClosed ? undefined : closeFirst()));
+  const runId = await start("child-cut", { tools: ["bash", "subagent"] }, delegate([{ prompt: 'Call bash with {"command":"echo ran >> times.txt; exec sleep 120"}', tools: ["bash"] }]));
+  const times = join(runFolder(data, "child-cut", runId), "times.txt");
+  await until(() => existsSync(times), "the child's command at work");
+  const from = Date.now();
+  await closeFirst();
+  firstClosed = true;
+  const closedIn = Date.now() - from;
+  assert.ok(closedIn < 15_000, `the held call never keeps the runner: closed in ${closedIn} ms`);
+  const closeSecond = await startInProcessRunner(data, { faux: FAUX_SUBAGENT, computerForClaim });
+  t.after(() => closeSecond());
+  const done = await ended(runId, ["completed", "failed", "cancelled"]);
+  assert.equal(done.last.status, "completed", JSON.stringify(done.view));
+  assert.match(done.answer, /^Results: Tool said: [^|]*may still be running, or may have ended[^|]*$/);
+  assert.equal(readFileSync(times, "utf8"), "ran\n", "the command ran once");
+  assert.equal(done.rows.filter((row) => row.kind === "subagent_started").length, 1, "one child");
+  assert.equal(resultsOf(done.rows).length, 1, "the parent got one answer");
+});
+
 test("cancelling a run stops its children: their requests are aborted and nothing more is asked", { timeout: 240_000 }, async (t) => {
   const { start, ended, lines, api } = await setup(t);
   const runId = await start("cancel", { tools: ["read", "subagent"] }, delegate([{ prompt: "Hold one" }, { prompt: "Hold two" }]));
@@ -309,6 +340,15 @@ test("a child's answer cut at its model's output limit fails its call, saying so
   const [result] = resultsOf(cut.rows);
   assert.equal(result?.tool_status, "failed", JSON.stringify(cut.rows.map((row) => [row.kind, row.tool_name, row.tool_status])));
   assert.match(cut.answer, /^Results: subagent: its answer is unfinished: [^\n]+\nWhat it wrote before the cut:\nhalf an ans$/);
+});
+
+test("a child refused by its provider for its length fails its call in plain words, without the provider's", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t);
+  const done = await run("too-long", { tools: ["read", "subagent"] }, delegate([{ prompt: "Too long" }]));
+  assert.equal(done.answer, `Results: subagent: it stopped before it answered: ${TOO_LONG}`);
+  assert.doesNotMatch(JSON.stringify([resultsOf(done.rows), done.view]), /raw provider detail/, "the agent reads our words alone");
+  const refused = done.rows.find((row) => row.kind === "error");
+  assert.ok(refused?.text.includes(`${TOO_LONG} The provider's words: `), `the child's own row says both: ${JSON.stringify(refused)}`);
 });
 
 test("a tier with no model of its own (no model_tiers, no AGENT_MODEL_STRONG) runs its child on the agent's own model", { timeout: 240_000 }, async (t) => {

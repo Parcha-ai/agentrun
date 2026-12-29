@@ -9,7 +9,7 @@ import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
 import { createHarnessRunner, HOST_CALL_STOP_MS, LET_GO_TEXT, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { foldSession, INTERRUPTED_TEXT, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
-import { transcriptOf } from '@parcha/agentrun-kernel/process';
+import { STOPPED_BEGUN_CALL, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ClaudeAgentThinkingOff, claudeAgentAdapter, thinkingOf } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
@@ -1037,4 +1037,82 @@ for (const [name, covers, more] of [
   await a.close();
   assert.ok(['Write five files.', more ?? ''].every((words) => seen[0]?.includes(words)), 'setup: recovery 2 carried what was unread');
   assert.equal(seen.at(-1), 'and now?', `the next message is its own: ${JSON.stringify(seen)}`);
+});
+
+/** A first-process session of `script` over a `lookup` tool: its events, with each `answerLost` the adapter says in them. */
+async function lostAnswers(t, script, call = async () => ({ text: 'found' })) {
+  const { adapter } = await claude(t, { script });
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call };
+  const spec = { key: 'step:lost', label: 'task', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const events = [];
+  const session = await adapter.open(spec, {
+    store, writer: await store.open(spec.key), signal: new AbortController().signal, models: { beforeRequest: async () => {}, afterRequest: async () => {} },
+    onEvent: (event) => events.push(event), answerLost: (callId) => events.push({ type: 'answer_lost', callId }),
+  });
+  t.after(() => session.close());
+  await session.send('Look it up.');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  return events.filter((e) => e.type === 'answer_lost' || e.type === 'tool_start' || e.type === 'tool_end');
+}
+
+test('a CLI that dies mid-turn: the host is told every answer so far may be lost, before the resumed turn calls anything', async (t) => {
+  let n = 0;
+  const events = await lostAnswers(t, ['exit-during lookup {}', 'call lookup {}'], async () => ({ text: `found ${(n += 1)}` }));
+  const lost = events.findIndex((e) => e.type === 'answer_lost');
+  assert.equal(events.filter((e) => e.type === 'answer_lost').length, 1, JSON.stringify(events));
+  assert.equal(events[lost].callId, undefined);
+  assert.ok(events.slice(lost + 1).some((e) => e.type === 'tool_start'), `the resumed turn's call comes after: ${JSON.stringify(events)}`);
+});
+
+test('a call the CLI cancels runs on and ends as it would, and the host is told its answer did not reach the model', async (t) => {
+  let aborted;
+  const events = await lostAnswers(t, ['cancel-during lookup {}'], async (_args, { signal }) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    aborted = signal.aborted;
+    return { text: 'found' };
+  });
+  assert.equal(aborted, false, 'the cancel does not abort the tool');
+  const end = events.find((e) => e.type === 'tool_end');
+  assert.deepEqual([end.isError, end.result], [false, 'found']);
+  assert.deepEqual(events.filter((e) => e.type === 'answer_lost').map((e) => e.callId), [end.callId]);
+});
+
+test('a joined stop delivers the interrupted call before settlement', async (t) => {
+  const started = Promise.withResolvers();
+  const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', async call(_args, { signal }) {
+    started.resolve();
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    throw new Error('cut');
+  } };
+  const spec = { key: 'step:joined', label: 'chat', system: [], tools: [wait], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { adapter } = await claude(t, { attach: true, script: ['call wait {}'], sdk: { endOnAbort: true } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  const frames = [];
+  session.attach({ send: (frame) => frames.push(frame) }, { submit: (text) => session.send(text), interrupt: () => session.interrupt() });
+  await until(() => frames.some((f) => f.history), 'joined history');
+  await session.send('go');
+  await started.promise;
+  const lines = async () => (await store.read(spec.key)).flatMap((r) => r.data?.input?.streams?.claude?.entries ?? []).map((e) => e.data);
+  const asked = async () => (await lines()).find((line) => line.message?.content?.[0]?.type === 'tool_use');
+  for (let i = 0; i < 100 && !(await asked()); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const call = await asked();
+  assert.ok(call, 'the journal holds the call before the stop');
+  const id = call.message.content[0].id;
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  const before = frames.length;
+  await session.stopCalls();
+  const answers = (await lines()).filter((line) => line.message?.content?.[0]?.tool_use_id === id);
+  assert.equal(answers.length, 1);
+  assert.deepEqual(answers[0].message.content, [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: STOPPED_BEGUN_CALL }], is_error: true }]);
+  const sent = frames.slice(before).map((f) => f.message);
+  assert.deepEqual(sent.map((m) => m.type), ['user', 'result']);
+  assert.equal(sent[0].uuid, answers[0].uuid);
+  assert.deepEqual(sent[0].tool_result_meta, [{ id, non_execution_kind: 'cancelled' }]);
+  await session.settleOpenTurn({ stopped: true });
+  assert.equal(frames.length, before + 2);
 });

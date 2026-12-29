@@ -88,6 +88,7 @@ function expectBytes([view, item], {
     result,
     ...outcome,
     paid_calls_refused: [],
+    after_message_id: null,
     audit_of: null,
     learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
     ...path,

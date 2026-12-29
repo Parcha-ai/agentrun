@@ -22,7 +22,7 @@
 //   await gateway.close();
 // `path` is without its query string, which `query` holds ("" for none): Claude's CLI asks `/v1/messages?beta=true`.
 import { createServer } from "node:http";
-import { chat, gemini, messages, messagesCall, responses, responsesCall } from "./gateway-answers.mjs";
+import { begun, chat, gemini, messages, messagesCall, responses, responsesCall } from "./gateway-answers.mjs";
 import { graderAnswerOfBody } from "./faux-grader.mjs";
 import { stranger } from "./stranger.mjs";
 
@@ -34,10 +34,10 @@ export const RECORDED_HEADERS = Object.freeze(["authorization", "x-api-key", "an
 
 /**
  * Starts the gateway on 127.0.0.1, on a port of its own.
- * @param {{ text?: string | ((request: GatewayRequest) => string), call?: (request: GatewayRequest) => { name: string, input: unknown, id?: string } | undefined, refuse?: (request: GatewayRequest) => { status?: number, message: string } | undefined, usage?: { input?: number, output?: number, cacheRead?: number, cacheWrite?: number }, headers?: Record<string, string>, port?: number, models?: string[], key?: string }} [options]
+ * @param {{ text?: string | ((request: GatewayRequest) => string), call?: (request: GatewayRequest) => { name: string, input: unknown, id?: string } | undefined, refuse?: (request: GatewayRequest) => { status?: number, message: string, type?: string } | undefined, usage?: { input?: number, output?: number, cacheRead?: number, cacheWrite?: number }, headers?: Record<string, string>, port?: number, models?: string[], key?: string }} [options]
  *   `text`: what every answer says (or a function of the request); `call`: a tool call to answer with instead, when it
  *   returns one (Messages' tool_use, Responses' function_call; not on Chat Completions); `refuse`: a refusal to answer
- *   with instead, when it returns one (its status, default 400, and `{ error: { message } }`, as OpenRouter refuses a
+ *   with instead, when it returns one (its status, default 400, and `{ error: { message } }`, with `type` when it gives one, as OpenRouter refuses a
  *   request its model can't take; the request is still recorded); `usage`: the input and output
  *   tokens every answer reports (default 10 in, 2 out), and on Messages the prompt cache's reads and writes
  *   (`cache_read_input_tokens`, `cache_creation_input_tokens`; default 0); `headers`: headers every answer carries beside
@@ -45,7 +45,8 @@ export const RECORDED_HEADERS = Object.freeze(["authorization", "x-api-key", "an
  *   listen on (default: one the system picks); `grader`: what a grader request (learn/promote.ts GRADER_PROMPT) is
  *   answered with, as a function of the request (default: the faux grader's verdict, fixtures/faux-grader.mjs), before
  *   `text`; `hang`: a request it records and never answers, when it returns true (its connection stays open until the
- *   client drops it or close()); `wait`: what a model request waits for before it is answered (a test's step between a
+ *   client drops it or close()); `begin`: a streamed request whose answer
+ *   starts with its text and never ends, when it returns true (Messages and Responses); `wait`: what a model request waits for before it is answered (a test's step between a
  *   request's arrival and its answer); `models`: the model ids GET /v1/models lists (else that GET is 404); `key`: the
  *   bearer token that list takes (else any).
  * @returns {Promise<{ url: string, requests: GatewayRequest[], close(): Promise<void> }>} `url` is the origin
@@ -107,7 +108,8 @@ export async function startFauxGateway(options = {}) {
   const answer = (request, res, body, stream) => {
     const path = request.path;
     const refused = options.refuse?.(request);
-    if (refused) return void res.writeHead(refused.status ?? 400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: refused.message } }));
+    if (refused) return void res.writeHead(refused.status ?? 400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: refused.message, ...(refused.type ? { type: refused.type } : {}) } }));
+    if (options.begin?.(request)) return begun(res, body, textOf(request), path.endsWith(ROUTES.messages) ? "messages" : "responses");
     const call = options.call?.(request);
     if (call && path.endsWith(ROUTES.responses)) return responsesCall(res, body, call, usage, stream);
     if (call && path.endsWith(ROUTES.messages)) return messagesCall(res, body, call, usage, stream);

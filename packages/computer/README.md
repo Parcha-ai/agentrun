@@ -3356,6 +3356,15 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
     off by `requestMs` while `readyMs` has time left is asked again; only `readyMs` itself ends a phone that is slow to
     start. The `timeout` option is the timer (default `AbortSignal.timeout`).
   - Once the phone's id is known, a ledger write that fails ends the phone, and create answers in words.
+- **A connection that fails** says how in `refusal`: `connection` (the adb address took none), `device` (the adb server
+  never listed the phone as one) or `locked`. `renewLine` turns a phone's adb access off and on, once, for one that is
+  ready and whose address refuses: DELETE and then POST of `/sessions/<id>/adb`. Only the link that POST gave is used
+  from then on. Each connect reads which phone it reached (its boot id and when its first program started) before it puts
+  anything there, and one that reads otherwise than the first time gets nothing. A phone whose first connect could not
+  read a boot id gets no new way in.
+- **A phone that owes an answer and sends nothing** for 15 s is pinged once, however many calls wait. phoned answers a
+  ping while other calls run, so a long command is not silence. One that sends nothing for 15 s more loses its
+  connection: its calls answer `gone`, and the next connect makes a new transport. The `silence` option sets both times.
   - The service's refusals keep their words (`limit` for `phones_busy` and `session_limit`, `denied` for the key or
     credit) and never hold the key.
 - **The ledger.** The phone harness keeps no labels on a session, so the provider keeps each phone's labels, image and
@@ -4127,6 +4136,31 @@ own minted token, given on its stdin. Archil's native mount is never used: its c
 box, reaches the disk's other folders. A sandbox Archil stopped (not paused) is gone to attach, so a run's claim starts
 a new one; its folder is on the disk. No `extend` (the janitor moves the deadline label). Archil's errors map by
 status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invalid`, 429 and 503 `limit`.
+
+#### Sandboxes that outlive a run
+
+`ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that lives as long as
+a coding task, over many runs and many runners. Nothing in this package or in serve calls it yet, and a run's own
+computers never go through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
+prefix: that is how the listing above, and the janitor behind it, never see one.
+
+| Call | What it does |
+| --- | --- |
+| `fork` | A sandbox from the disk of a stopped template, with a name that stands for one request, its own labels and its own time limit. A fork starts with its template's outbound rule, so a template is refused unless it is stopped, reads "deny everything", pauses at its limit, mounts no disk and publishes no port |
+| `start`, `stop`, `pause`, `resume` | Read the state first, send the change once, and wait for the state it leads to. A change that is done or under way is not sent |
+| `deny`, `denied` | Set the outbound rule to deny everything and read it back; read it alone. A rule with anything allowed over it, or with a field this package does not know, is not "deny" |
+| `limit` | Has Archil pause the sandbox this long from now, at most 36 hours after its session began, and reads that back |
+| `openPort`, `closePorts` | A token for one port, sent as `X-Archil-Token`; and every token of the sandbox taken back. A request with a good token wakes a paused sandbox, so take them back before a pause |
+| `list`, `delete` | Only sandboxes that carry both the caller's name prefix and its labels |
+
+A call with no clear answer (none at all, a server error, or none in time) is never sent again. Where a read of the state
+or a look by name settles it, the call answers; where not, or where that read fails, it throws an `UnclearAnswer`. The SDK
+repeats most of these calls by itself after a lost answer and has no option against it, so an `UnclearAnswer` has `ended`,
+which settles once the SDK is done. Keep your lock on the sandbox until then, and read its state after.
+
+Archil's API has no call that lists the services made in a sandbox with `archil services create`. Such a service starts by
+itself in a fork, before the outbound rule can be read. `fork` refuses a template whose service publishes a port; it can't
+see one that does not, which starts under the template's rule. Don't make a template with a service.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).

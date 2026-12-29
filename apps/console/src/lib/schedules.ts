@@ -4,6 +4,7 @@ import { ClientError, type FieldIssue } from "./client";
 import { clock } from "./format";
 import { type AgentInput, fieldOfIssue, fieldStartText, inputOf } from "./inputForm";
 import type { ParameterText } from "./templatePackages";
+import { wakeReason } from "./wake";
 import type { Firing, Trigger, TriggerCreate, TriggerInput, TriggerSource, TriggerTarget } from "./v2";
 
 /** A trigger this console shows: a schedule that starts a run (isScheduleTrigger). */
@@ -310,10 +311,11 @@ export const TRIGGER_KINDS: Record<TriggerSource["kind"], { label: string; what:
   composio: { label: "App", what: "On an event in an app a saved Composio server connects, such as a new issue in a GitHub repository." },
   feed: { label: "Feed", what: "On each new item in the feeds you name, read every few minutes: a status page's incidents, a blog, or an API's JSON list such as a repository's pull requests." },
   email: { label: "Email", what: "On each new message in a mailbox of this server's email account." },
+  connection: { label: "Connection", what: "When something happens at a connection a run waits on: the run sets it itself." },
 };
 
 /** A firing's cause, in words: its schedule, a Run now, or a signed request to a webhook. */
-export const FIRED_BY: Record<Firing["by"], string> = { schedule: "On schedule", manual: "Run now", webhook: "On a request", github: "On a GitHub event", composio: "On an app event", email: "On an email", feed: "On a feed item", device: "On a device event" };
+export const FIRED_BY: Record<Firing["by"], string> = { schedule: "On schedule", manual: "Run now", webhook: "On a request", github: "On a GitHub event", composio: "On an app event", email: "On an email", feed: "On a feed item", device: "On a device event", connection: "On an event at a connection" };
 
 /** When a trigger from an app fires, in one line: its event, from the saved Composio server it names. */
 export const composioWhen = (source: Extract<TriggerSource, { kind: "composio" }>): string => `On ${source.event} from ${source.server}`;
@@ -339,27 +341,33 @@ const hostOf = (url: string): string => {
 export const githubWhen = (source: Extract<TriggerSource, { kind: "github" }>): string => `On GitHub ${source.accept.map((a) => acceptWords(a, false)).join(" or ")}`;
 
 /** Why the server turned a trigger off itself (`disabled`): a failure streak, or a source it can't read; null for one that
- *  is on, or that a person paused. The streak is named by the server's threshold (`failuresToPause`, capabilities'
+ *  is on, or that a person paused; a wake a person turned off is named as that. The streak is named by the server's threshold (`failuresToPause`, capabilities'
  *  features.triggers.failures_to_pause), the count that turned it off: the trigger's streak now keeps moving after (a
  *  failed Run now raises it, a successful one resets it). */
 export function disabledWords(t: Pick<Trigger, "disabled">, failuresToPause?: number): string | null {
   const off = t.disabled;
   if (!off) return null;
   if (off.reason === "source_unreadable") return `Turned off: its source can't be read (${off.detail}).`;
+  if (off.reason === "turned_off_by_person") return "Turned off by a person.";
+  if (off.reason === "wake_rests") return `Turned off: ${wakeReason(off.detail)}`;
   // The server's own words for the rest (its agent was archived, its connection was lost).
   if (off.reason !== "auto_paused") return `Turned off: ${off.detail}`;
   return failuresToPause ? `Turned off after ${failuresToPause} failures in a row.` : "Turned off after failures in a row.";
 }
 
-/** What came of a firing. A started one's run is linked beside it. */
-export function firingWords(f: Firing): string {
+/** Whether a trigger is a wake: a run set it on itself. */
+export const isWake = (t: Pick<Trigger, "target">) => "wake" in t.target && !!t.target.wake;
+
+/** What came of a firing. A started one's run is linked beside it. `ofWake`: its trigger is a wake, whose refusal can be
+ *  its host's bare code, which nobody is shown. */
+export function firingWords(f: Firing, ofWake = false): string {
   const why = (head: string, text: string | null | undefined) => (text ? `${head}: ${text}` : head);
   switch (f.status) {
     case "started": return "Started";
-    case "skipped": return why("Skipped", f.reason);
+    case "skipped": return why("Skipped", ofWake && f.reason ? wakeReason(f.reason) : f.reason);
     case "missed": return why(`Missed ${f.count ?? 1} ${f.count === 1 || f.count === undefined ? "time" : "times"}`, f.reason);
     case "failed": return why("Failed", f.error?.message ?? f.reason);
-    case "due": return f.retry_at ? `Due: the server was full, tries again at ${clock(f.retry_at)}` : "Due";
+    case "due": return f.retry_at ? `Due: ${ofWake ? "not woken yet" : "the server was full"}, tries again at ${clock(f.retry_at)}` : "Due";
     case "sent": return "Sent";
     default: return String(f.status);
   }

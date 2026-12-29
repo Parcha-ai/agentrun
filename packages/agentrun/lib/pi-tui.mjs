@@ -20,16 +20,31 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import { RUN_PAUSED, wokenOf } from "./pane.mjs";
-import { inert } from "./run-line.mjs";
+import { inert, inertPlain } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
 export const CWD = "/workspace";
 
 /** The words for a command the run takes from no terminal (the hub's NOT_OFFERED), said here without asking the run. */
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
+const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+
+/** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
+export function parkOf(answer) {
+  if (answer?.idle_paused === true) return { park: "paused" };
+  if (answer?.status === "completed") {
+    const text = typeof answer.result?.final_answer === "string" ? inert(answer.result.final_answer) : undefined;
+    return { park: "completed", notice: COMPLETED_NOTICE, ...(text ? { answer: text } : {}) };
+  }
+  if (answer?.pending?.kind === "question") {
+    const question = inert(String(answer.pending.question ?? "")).trim();
+    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, notice: `agentrun: the run asks you: ${question} Your next message here is the answer.` };
+  }
+  return undefined;
+}
 /** The words for one that would open, fork, name or export a conversation (the hub's NEW_RUN): a run is one conversation. */
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun pi";
-/** pi's built-in commands on a conversation of its own (pi 1.11.0's slash commands), refused in NEW_RUN's words as the hub
+/** pi's built-in commands on a conversation of its own (pi 1.12.0's slash commands), refused in NEW_RUN's words as the hub
  *  refuses their RPC commands. */
 const NEW_RUN_COMMANDS = new Set(["new", "resume", "tree", "fork", "clone", "import", "name", "export", "share"]);
 /** pi's other built-in commands, and the pane TUI's /raise-cap: the run decides each itself (NOT_OFFERED). */
@@ -49,7 +64,7 @@ const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
 
-export { inert };
+export { inert, inertPlain };
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {
@@ -65,6 +80,18 @@ const HELP = [
   "Esc stops the turn. Ctrl+O shows tools' whole output. Ctrl+D or /quit leaves, and the run goes on.",
   "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
 ].join("\n");
+
+/** A tool result's content as a person reads it. pi ends one with its own notes (a call that was stopped, an output cut
+ *  short) as a last text part, in the tags its model reads: `<harness>`, one `[severity] words` line each, `</harness>`.
+ *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. So does the only part of
+ *  a call that worked: it is the tool's output (a file that holds just such lines). */
+export function plainNotes(content, isError) {
+  const last = Array.isArray(content) && (isError || content.length > 1) ? content.at(-1) : undefined;
+  const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn(?:ing)?|info)\](?=\s)[^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
+  if (notes === undefined) return content;
+  const text = notes.replace(/^\[(?:error|warn(?:ing)?|info)\](?: |$)/gm, "");
+  return [...content.slice(0, -1), { ...last, text }];
+}
 
 /** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
  *  Alt+Enter), `{ local }` this TUI's own (help, quit), `{ refused }` the words for a command the run takes from no
@@ -223,7 +250,7 @@ let themed = false;
  *  line, the editor, the footer), fed by `frame` with each frame of the run's after it is made inert. `send` sends a
  *  command to the run and resolves with its ack; `quit` leaves. */
 export class PiScreen {
-  constructor({ terminal, send, quit, runId, wake }) {
+  constructor({ terminal, send, quit, runId, wake, post }) {
     if (!themed) {
       P.initTheme(undefined, false);
       themed = true;
@@ -231,8 +258,8 @@ export class PiScreen {
     this.send = send;
     this.quit = quit;
     this.wake = wake;
-    /** Whether the run is paused and nothing has woken it, and the message typed meanwhile, sent once it is back. */
-    this.asleep = false;
+    this.post = post;
+    /** The message typed while attaching, waking, or reconnecting, sent once the run is back. */
     this.queued = undefined;
     /** How many background commands the run has, as it last said. */
     this.background = 0;
@@ -250,7 +277,7 @@ export class PiScreen {
     this.status = new T.Text("", 1, 0);
     this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
-    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inert(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
 
     /** The conversation's model, as the history named it. */
     this.model = undefined;
@@ -261,6 +288,16 @@ export class PiScreen {
     this.attached = false;
     this.working = false;
     this.expanded = false;
+    this.park = undefined;
+    this.parkId = undefined;
+    this.blocked = false;
+    /** The message whose POST is out, and the last answer drawn. */
+    this.sending = undefined;
+    this.lastAnswer = "";
+    /** A message whose answer was lost (`outgoing`), until it is seen or another is sent; and how often each of the person's
+     *  messages is drawn. */
+    this.lost = undefined;
+    this.mine = new Map();
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
     /** The errors said since the last history was drawn, said again under the next. */
@@ -320,18 +357,67 @@ export class PiScreen {
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
    *  have taken) is said again once one is: the history clears the chat. */
-  say(said, kind = "info") {
-    // Cut as a frame is: the words may be the dial's (an error it threw, a phase), not this file's own.
-    const text = inert(String(said));
+  say(said, kind = "info", cut = inertPlain) {
+    // Cut as a name or refusal is: the words may be the dial's (an error it threw, a phase), not this file's own.
+    const text = cut(String(said));
     if (kind === "error" && !this.synced) this.held.push(text);
     this.chat.addChild(new T.Spacer(1));
     this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
     this.ui.requestRender();
   }
 
+  /** Why a message sent by POST did not go in, or is not known to have. */
+  notSent(said, kind = "error") { this.say(said, kind), (this.saidOf = inertPlain(String(said))); }
+
+  get asleep() { return this.park !== undefined; }
+  /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
+   *  send of it got no answer, so the run may have it. */
+  keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
+  restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
+
+  /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
+   *  still one message. */
+  outgoing(raw, { mode, id, at } = {}) {
+    const text = raw.trim();
+    const { key, asked, had } = this.lost?.text === text ? this.lost : { asked: at, had: this.attached ? this.mine.get(text) ?? 0 : Infinity };
+    // What was said of the last one is over: it is not said again under the next history.
+    this.held = this.held.filter((line) => line !== this.saidOf);
+    this.lost = undefined;
+    this.sending = text;
+    return { text, raw, key, asked, had, park: mode, id, at };
+  }
+
+  /** The lost message sent again while attached: the socket takes no key, so by POST. */
+  async again(raw) {
+    const send = this.outgoing(raw);
+    const why = await this.post(send);
+    if (this.sending === send.text) this.sending = undefined;
+    if (!why) return;
+    this.restore(raw);
+    this.notSent(why.say);
+    if (why.lost) this.lost = send;
+    this.seen();
+  }
+
+  /** The lost message is drawn, once more than before it was sent: its words leave the editor, and are new from here on. */
+  seen() {
+    if (!this.lost || (this.mine.get(this.lost.text) ?? 0) <= this.lost.had) return;
+    const { text } = this.lost;
+    this.lost = undefined;
+    this.held = this.held.filter((line) => line !== this.saidOf);
+    if (this.queued?.text.trim() === text) this.queued = undefined;
+    if (this.editor.getText().trim() === text) this.editor.setText("");
+    this.say("agentrun: the run has your message.");
+  }
+
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
-  setLink(link) {
-    this.link = inert(String(link));
+  setLink(link, { blocked = false, sent = false } = {}) {
+    this.blocked = blocked;
+    // Taken: drawn here, as a turn over before the terminal is back sends no history, and its answer is drawn even when
+    // it reads as the last one did.
+    if (sent && this.sending) this.addMessage({ role: "user", content: this.sending }), (this.sending = undefined), (this.lastAnswer = "");
+    if (blocked && this.queued) this.restore(this.queued.text), (this.queued = undefined);
+    this.link = inertPlain(link);
     this.drawFooter();
   }
 
@@ -353,51 +439,73 @@ export class PiScreen {
     this.setLink(why);
   }
 
-  /** The run paused: the chat stays, and a message still waiting for it goes back to the editor. */
-  pause() {
-    this.asleep = true;
+  /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
+  pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
+    const reply = answer?.trim();
+    if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
+    if (mode === "completed" && this.queued) {
+      const queued = this.queued;
+      this.queued = undefined;
+      this.parkId = id;
+      if (notice) this.say(notice);
+      return queued;
+    }
+    const same = this.parkId === id;
+    this.park = { mode, id, at };
+    this.parkId = id;
     this.working = false;
+    this.sending = undefined;
     this.pending.clear();
-    if (this.queued) this.editor.setText([this.queued.text, this.editor.getText()].filter(Boolean).join("\n"));
+    if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
     this.background = 0;
-    this.detached(PAUSED_LINK);
+    this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
+    // A question is the run's own words: its joiners stay, as in a message.
+    if (!same && notice) this.say(notice, "info", inert);
     this.drawStatus();
   }
 
   submit(text, followUp) {
     const asked = commandFor(text, { working: this.working, followUp });
     // Paused: Enter wakes the run, and a message goes to it once it is back.
-    if (this.asleep && (!asked || asked.send)) {
+    if (this.park?.mode === "paused" && (!asked || asked.send)) {
       if (asked) {
         this.editor.addToHistory?.(text.trim());
         this.queued = { text, followUp };
         this.say("Waking the run: your message is sent once it is back.");
       }
-      return this.wake();
+      return this.wake(true);
+    }
+    // Completed or waiting on a question: a message goes out through POST /runs/{id}/messages.
+    if (this.park && asked?.send) {
+      this.editor.addToHistory?.(text.trim());
+      return this.wake(this.outgoing(text, this.park));
     }
     if (!asked) return;
     this.editor.addToHistory?.(text.trim());
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
-    // Before the first attach nothing can be on the run already: the message goes once the history is drawn, which clears
-    // the chat and any line said here.
-    if (!this.attached && !this.queued) {
+    if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
+    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
+    if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.say("Attaching: your message is sent once the run is there.");
+      return this.say(this.attached ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
     if (!this.synced) {
       this.editor.setText(text);
       return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
     }
     // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
+    if (this.lost?.text === asked.send.message) return void this.again(text);
+    this.lost = undefined;
     this.ask(asked.send);
   }
 
   tool(name, id, args) {
     // No image of a result is drawn: its bytes would be decoded here and written to the terminal in its image protocol.
-    const component = new P.ToolExecutionComponent(name, id, args, { showImages: false }, this.definitions.get(name), this.ui, CWD);
+    const plainName = typeof name === "string" ? inertPlain(name) : name;
+    const component = new P.ToolExecutionComponent(plainName, id, args, { showImages: false }, this.definitions.get(plainName), this.ui, CWD);
     component.setExpanded(this.expanded);
     this.chat.addChild(component);
     this.tools.set(id, component);
@@ -417,10 +525,14 @@ export class PiScreen {
     this.chat.clear();
     this.pending.clear();
     this.tools.clear();
+    this.mine.clear();
     this.synced = true;
     this.attached = true;
+    this.park = this.parkId = undefined;
+    this.blocked = false;
+    this.sending = undefined;
     this.working = frame.open === true;
-    this.model = typeof frame.model === "string" ? frame.model : undefined;
+    this.model = typeof frame.model === "string" ? inertPlain(frame.model) : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
     this.background = 0;
     if (typeof frame.error === "string") this.say(frame.error, "error");
@@ -434,6 +546,9 @@ export class PiScreen {
         }
       }
     }
+    this.seen();
+    // Its first copy may still be on the way: one more than this history has.
+    if (this.lost) this.lost.had = Math.min(this.lost.had, this.mine.get(this.lost.text) ?? 0);
     for (const text of this.held.splice(0)) this.say(text, "error");
     this.setLink("attached");
     this.drawStatus();
@@ -447,12 +562,15 @@ export class PiScreen {
       case "user": {
         const text = userText(message);
         if (!text) return;
+        this.mine.set(text.trim(), (this.mine.get(text.trim()) ?? 0) + 1);
         if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
         this.chat.addChild(new P.UserMessageComponent(text, this.md));
         return;
       }
       case "assistant": {
         this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
+        const reply = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim();
+        if (reply) this.lastAnswer = reply;
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
@@ -462,7 +580,7 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult(message);
+        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -494,14 +612,14 @@ export class PiScreen {
       }
       case "message_end":
         // Any user message is drawn here, this terminal's own among them: it was never drawn as it was typed.
-        if (event.message && typeof event.message === "object") this.addMessage(event.message);
+        if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen();
         return this.ui.requestRender();
       case "tool_execution_start":
         (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
-        tool.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+        tool.updateResult({ ...event.result, content: plainNotes(event.result?.content, event.isError), isError: event.isError, durationMs: event.durationMs });
         this.tools.delete(event.toolCallId);
         return this.ui.requestRender();
       }
@@ -531,11 +649,12 @@ export class PiScreen {
  * test's own); the caller checks both are a TTY. `redialMs`: the first wait before a redial.
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
- * "signal"; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
+ * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
  * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A `left` of a paused run says `paused`, one with a
- * message still waiting for the run `unsent`. The screen is stopped before it resolves.
+ * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
+ * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing }) {
+export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -548,40 +667,60 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
   });
-  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: () => wake(true) });
+  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked), post: (sent) => post(sent, off.signal) });
   let leaving = false;
   const off = new AbortController();
-  /** While paused: the promise of what wakes it (true: Enter, whose dial asks the server to), and its resolver. */
+  /** While parked: the promise of what wakes it (true: Enter to wake, object: message to POST, false: woken elsewhere). */
   let parked;
+  let carried;
   /** Enter's dial is out: a read may still say paused. */
   let waking = false;
   /** Lets go of the open socket, as of one closed for a pause. */
   let drop;
   /** Counts pauses, wakes and connections: a read begun before the latest says nothing. */
   let turn = 0;
-  const pause = () => {
-    if (parked || waking || leaving) return;
+  /** Whether the read before said completed while a connection stood open. */
+  let over = false;
+  const pause = (mode = "paused", info = {}) => {
+    if (waking || leaving) return;
+    if (parked && screen.park?.mode === mode && screen.parkId === (info.id ?? mode) && !info.answer) return;
     turn++;
-    let resolve;
-    parked = { promise: new Promise((settle) => (resolve = settle)) };
-    parked.resolve = resolve;
-    screen.pause();
+    const queued = screen.pause(mode, info);
+    if (queued) {
+      const send = screen.outgoing(queued.text, { mode, id: info.id ?? mode, at: info.at });
+      if (parked) wake(send);
+      else carried = send;
+      return void drop?.();
+    }
+    if (!parked) {
+      let resolve;
+      parked = { promise: new Promise((settle) => (resolve = settle)) };
+      parked.resolve = resolve;
+    }
     drop?.();
   };
   const wake = (asked) => {
     if (!parked) return;
     turn++;
-    screen.asleep = false;
-    screen.setLink(asked ? "waking" : "reconnecting");
+    screen.park = undefined;
+    screen.setLink(asked === true ? "waking" : asked ? "sending" : "reconnecting");
     parked.resolve(asked);
   };
   pausing?.({
     asleep: () => screen.asleep,
+    told: (line) => screen.say(line, "error"),
+    keeping: (line, lost) => screen.keep(line, lost),
     looking: () => {
       const at = turn;
       return (answer) => {
-        if (at !== turn) return;
-        if (answer?.idle_paused === true) pause();
+        if (at !== turn || screen.sending) return;
+        const to = parkOf(answer);
+        // The server closes the connection of a run that ends, which ends the TUI. Still open at the next read, it is a
+        // dead one (a closed laptop, a lost network): let go.
+        const closing = to?.park === "completed" && screen.synced && !over;
+        over = to?.park === "completed" && screen.synced;
+        if (closing) return;
+        if (to) pause(to.park, to);
         else if (wokenOf(answer)) wake(false);
       };
     },
@@ -611,23 +750,28 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
 
   const dial = async () => {
     for (let delay = redialMs; !leaving; ) {
-      const asked = parked ? await parked.promise : false;
+      const asked = carried ?? (parked ? await parked.promise : false);
+      carried = undefined;
       if (leaving) return;
       parked = undefined;
-      waking = asked;
+      waking = Boolean(asked);
       let ws;
       try {
-        ws = await attach({ say: (phase) => screen.asleep || screen.setLink(phase), signal: off.signal, wake: asked });
+        ws = await attach({ say: (phase, opts) => screen.asleep || screen.setLink(phase, opts), signal: off.signal, wake: asked === true, send: typeof asked === "object" ? asked : undefined });
       } catch (error) {
         return void finished({ failed: error });
       }
       waking = false;
       // A leave while it dialed: the new socket goes too, and nothing holds the process open.
-      if (leaving) return void ws?.close(1000);
-      // Paused, as the dial found it or a read did meanwhile.
-      if (!ws || parked) {
-        ws?.close(1000);
-        pause();
+      if (leaving) return void ws?.close?.(1000);
+      // Parked (paused, completed, or pending question), as the dial found it or a read did meanwhile.
+      if (!ws || ws.park || parked) {
+        ws?.close?.(1000);
+        if (ws?.restore) screen.restore(ws.restore);
+        if (ws?.say) screen.notSent(ws.say, ws.kind);
+        if (ws?.lost) screen.lost = asked;
+        // A read parked it while a connection came: its park stands.
+        if (ws?.park || !parked) pause(ws?.park ?? "paused", ws ?? {});
         continue;
       }
       turn++;
@@ -644,7 +788,7 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
       const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
       const again = !leaving && REDIAL.has(code);
       // Detached first, so what the waiting messages are told is said again under the next history.
-      if (paused) pause();
+      if (paused && !parked) pause();
       else if (again) screen.detached("reconnecting");
       for (const resolve of waiting.values()) resolve({ error: { message: LOST } });
       waiting.clear();
@@ -662,16 +806,15 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   };
 
   screen.start();
-  const signals = ["SIGTERM", "SIGHUP"];
-  const onSignal = () => finished({ left: "signal" });
-  for (const signal of signals) process.on(signal, onSignal);
+  const signals = ["SIGTERM", "SIGHUP"].map((signal) => [signal, () => finished({ left: "signal", signal })]);
+  for (const [signal, onSignal] of signals) process.on(signal, onSignal);
   void ended?.then((value) => finished({ ended: value }), () => undefined);
   void dial();
   const result = await done;
   leaving = true;
   off.abort();
-  for (const signal of signals) process.off(signal, onSignal);
+  for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(screen.queued ? { unsent: true } : {}) };
+  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

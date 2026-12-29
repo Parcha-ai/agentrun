@@ -49,7 +49,8 @@ export function stopGrace(endsAt: number, closeEnds: number): { over: Promise<vo
   };
 }
 
-/** One runner's shutdown. Claims stop at the start of close. Commands can still reach
+/** One runner's shutdown. Claims stop at the start of close, but for the runs kept on this runner that are answered while
+ *  it drains (runner.ts keptHere). Commands can still reach
  *  held runs during the drain. A kill stops both, even if close is already in progress.
  *  The runner owns the clock, timers, promises, loop signals and store writes. */
 export class ProcessClose {
@@ -97,6 +98,11 @@ export class ProcessClose {
     if (drainMs > 0 && !this.killed) this.phase = "draining";
     this.recoveryLimit = claimBy;
     return claimBy;
+  }
+
+  /** A claim the drain makes has a recovery window of its own (`by`), never past what the stop sets after it (beginStop). */
+  recoverUntil(by: number): void {
+    if (this.draining) this.recoveryLimit = Math.max(this.recoveryLimit, by);
   }
 
   endDrain(): void {

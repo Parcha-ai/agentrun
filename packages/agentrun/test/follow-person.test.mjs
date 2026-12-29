@@ -237,3 +237,13 @@ test("runs wait on a run paused for funds says so once and keeps waiting through
   assert.match(err.join(""), /Run r1 resumed\./);
   assert.deepEqual(JSON.parse(out.at(-1)).status, "completed");
 });
+
+for (const [kept, words] of [
+  [120000, "(the model got 120,000 of 340,000 characters)"],
+  [0, "(too long for the model: 340,000 characters, not given)"],
+]) {
+  test("a long tool result ends with " + words, () => {
+    const line = rowLine({ kind: "tool_result", tool_result_preview: "x".repeat(500), tool_result_cut: { kept, whole: 340000 } });
+    assert.ok(line.endsWith(" " + words), line);
+  });
+}

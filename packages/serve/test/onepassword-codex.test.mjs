@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,21 +24,18 @@ import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
+import { operatorGithubTokens, paneGetsOperatorToken } from "../dist/runner/operator-github.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { parse as parseToml } from "smol-toml";
 
 const { bridgeConnection, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, runnerCodex, sessionConfig } = await import("../dist/runner/codex-attach.js");
 const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
-const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
+const { codexRelay, GRANT_MS, secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
-/** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
- *  and the pinned Codex is fetched from npm as the runner fetches it. */
-const scratch = (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "onepassword-codex-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
+/** A folder under the process's own temporary folder, removed when it exits. Not support.mjs's scratch: support.mjs
+ *  points npm at no registry, and the pinned Codex is fetched from npm as the runner fetches it. */
+const scratch = () => mkdtempSync(join(tmpdir(), "onepassword-codex-"));
 const LINUX = process.platform === "linux" || "the pinned Codex's exec-server is fetched for linux";
 let pinned;
 const codexBinary = () => (pinned ??= runnerCodex(process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex")));
@@ -276,6 +273,31 @@ test("a Codex pane on a runner with no keys: a command that asks is refused, say
   assert.equal(existsSync(join(codex.folder, "ran")), false);
   writeFileSync(join(codex.folder, "plain.txt"), "nothing to cut here\n");
   assert.equal((await codex.run("cat plain.txt")).output, "nothing to cut here\n");
+});
+
+/** A proxy on loopback that takes no request on: `asked` is each host a program sent through it wanted, `env` names it. */
+async function shutProxy(t) {
+  const asked = [];
+  const server = createHttpServer((request, response) => (asked.push(new URL(request.url, "http://proxy.test").host), response.writeHead(502).end()));
+  server.on("connect", (request, socket) => (asked.push(request.url), socket.on("error", () => {}), socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n")));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return { asked, env: { HTTPS_PROXY: url, HTTP_PROXY: url, https_proxy: url, http_proxy: url } };
+}
+
+test("the exec-server a session's sandbox runs asks no outside address which features to switch on", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const mine = await shutProxy(t);
+  const codex = await relayed(t, undefined, undefined, mine.env);
+  assert.equal((await codex.run("echo ran")).output, "ran\n");
+  // The control, started after it: the same program with its defaults does ask, so the check below can fail.
+  const plain = await shutProxy(t);
+  const home = scratch(t);
+  const child = spawn(await codexBinary(), ["exec-server", "--listen", "stdio"], { cwd: home, env: { PATH: process.env.PATH, HOME: home, ...plain.env }, stdio: ["pipe", "ignore", "ignore"] });
+  t.after(() => child.kill("SIGKILL"));
+  for (const end = Date.now() + 20_000; plain.asked.length === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.notDeepEqual(plain.asked, [], "Codex's defaults ask");
+  assert.deepEqual(mine.asked, []);
 });
 
 // app-server holds the model proxy's key and the pane MCP server's token in its environment. Codex builds a command's
@@ -669,8 +691,6 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
 
 // The run's operator GitHub token (runner/operator-github.ts), as pane-bridge.ts hands it to pi's and Claude Code's
 // commands: here to each command Codex starts through exec-server and each a person runs through the front.
-const { operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
-const { codexRelay, GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
 const TOKEN = "not-a-secret-operator-token-0001";
 const MINUTE = 60_000;
 /** A claim's operator tokens over an ask that always gives TOKEN; `revoked` lists each token the release revoked. */

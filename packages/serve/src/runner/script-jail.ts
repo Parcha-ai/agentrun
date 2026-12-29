@@ -9,15 +9,17 @@
 // that is not one of the host's is a kill, and a JavaScript call's id must be the next one, so it can never pick the key
 // its call is recorded under. A child that ends before its script's end is the script's failure, in words.
 //
-// The setting is off (the default: the script runs in this process, as ever) or required: a script runs jailed or not
-// at all, and a runner whose jail can't start (no binary, a layer this kernel lacks) answers in words that it can't jail
-// scripts, and nothing runs. After a script, one child of the same language is started idle for the next.
+// Shared and strict execution require the jail. On a private runner the setting defaults to off: the local engine runs
+// in process. A required jail that cannot start refuses the script. After a codemode script, one child of the same
+// language is started idle for the next. A workflow job always uses a fresh child.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { type CodemodeRemoteExchange, type CodemodeRemoteMessage, type CodemodeRemoteRequest, MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, RemoteCodemodeSandbox } from "@earendil-works/pi-codemode";
+import { strictProcesses } from "../process-confinement.js";
+import { servesOthersByEnv } from "../serves-others.js";
 import { servePath } from "../serve-file.js";
 
 /** The setting, the binary it names, and the jail's own path in the image. */
@@ -27,12 +29,12 @@ export const SCRIPT_JAIL_BINARY = "/usr/local/bin/agentrun-jail";
 
 export type ScriptJail = { readonly mode: "off" } | { readonly mode: "required"; readonly binary: string } | { readonly mode: "misset"; readonly value: string };
 
-/** What the setting says: off (unset or "off"), required (with the jail's binary), or a value that is neither. */
-export function scriptJailOf(env: NodeJS.ProcessEnv = process.env): ScriptJail {
+/** Only a private runner may select off. An invalid setting refuses the script. */
+export function scriptJailOf(env: NodeJS.ProcessEnv = process.env, shared = false): ScriptJail {
   const value = env[SCRIPT_JAIL_ENV]?.trim() ?? "";
-  if (value === "" || value === "off") return { mode: "off" };
-  if (value === "required") return { mode: "required", binary: env[SCRIPT_JAIL_PATH_ENV]?.trim() || SCRIPT_JAIL_BINARY };
-  return { mode: "misset", value };
+  if (value && value !== "off" && value !== "required") return { mode: "misset", value };
+  if (value !== "required" && !shared && !strictProcesses(env) && !servesOthersByEnv(env)) return { mode: "off" };
+  return { mode: "required", binary: env[SCRIPT_JAIL_PATH_ENV]?.trim() || SCRIPT_JAIL_BINARY };
 }
 
 /** The words of a codemode call that can't run because of the setting or the jail: nothing ran. */
@@ -45,7 +47,8 @@ export const missetWords = (caller: string, value: string) => unjailedWords(call
 export type ScriptLanguage = "javascript" | "python";
 
 /** The engine package each language's host loads. */
-const ENGINES: Record<ScriptLanguage, string> = { javascript: "@earendil-works/pi-codemode", python: "@pydantic/monty" };
+type Engine = ScriptLanguage | "workflow";
+const ENGINES: Record<Engine, string> = { workflow: "quickjs-wasi", javascript: "@earendil-works/pi-codemode", python: "@pydantic/monty" };
 
 /** An engine this install lacks (Python's Monty is opt-in). */
 export class EngineMissing extends Error {}
@@ -54,6 +57,7 @@ export class EngineMissing extends Error {}
 // code in a shared chunk, and the host in a file of its own (ALONE there). tsc's host imports script-values.js beside it;
 // the bundle's holds that code, and no such file is there.
 const HOST = servePath("dist/runner/script-host.js");
+const WORKFLOW_HOST = servePath("dist/runner/code-wasm-worker.js");
 const HOST_FILES = [HOST, fileURLToPath(new URL("./script-values.js", pathToFileURL(HOST)))].filter((file) => existsSync(file));
 
 /** The nearest package.json above `file`: Node reads it for the module's type. */
@@ -112,18 +116,18 @@ function engineRoot(name: string): string {
   }
 }
 
-const readSets = new Map<ScriptLanguage, string[]>();
+const readSets = new Map<Engine, string[]>();
 
 /** What the jail lets the child read and run, for `language`: Node, what its loader and OpenSSL read, the host's files
  *  and its package.json, and the engine with its dependencies. EngineMissing where the engine is not installed. */
-export function readsFor(language: ScriptLanguage): string[] {
+export function readsFor(language: Engine): string[] {
   const known = readSets.get(language);
   if (known) return known;
   const engine = engineRoot(ENGINES[language]);
   const packages = new Set<string>();
   closure(engine, packages);
   const manifest = packageJsonOf(HOST);
-  const reads = [realpathSync(process.execPath), ...sharedObjects(), ...["/etc/ld.so.cache", "/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/usr/local/ssl/openssl.cnf"].filter((path) => existsSync(path)), ...HOST_FILES, ...(manifest ? [manifest] : []), ...packages];
+  const reads = [realpathSync(process.execPath), ...sharedObjects(), ...["/etc/ld.so.cache", "/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/usr/local/ssl/openssl.cnf"].filter((path) => existsSync(path)), ...(language === "workflow" ? [WORKFLOW_HOST] : HOST_FILES), ...(manifest ? [manifest] : []), ...packages];
   const set = [...new Set(reads)];
   readSets.set(language, set);
   return set;
@@ -143,7 +147,7 @@ export type Line = Record<string, unknown>;
 /** One jailed script host: its lines, capped, one handler at a time; its end, once, in words. */
 export class ScriptChild {
   readonly binary: string;
-  readonly language: ScriptLanguage;
+  readonly language: Engine;
   readonly ready: Promise<void>;
   private readonly proc: ChildProcess;
   private chunks: Buffer[] = [];
@@ -152,15 +156,17 @@ export class ScriptChild {
   private stderr = "";
   private handler: ((line: Line) => void) | undefined;
   private endWhy: string | undefined;
+  private own: { readonly signal: NodeJS.Signals | null } | undefined;
+  private whole = false;
   private signalled = false;
   private readonly ends: ((why: string) => void)[] = [];
 
-  constructor(binary: string, language: ScriptLanguage, reads: readonly string[], cpuSeconds: number) {
+  constructor(binary: string, language: Engine, reads: readonly string[], cpuSeconds: number) {
     this.binary = binary;
     this.language = language;
     // --parent: this process, so a jail whose caller is already gone runs nothing. Node spawns on its main thread (the
     // event loop's), the thread whose end the child's parent-death signal follows.
-    const argv = ["exec", "--parent", String(process.pid), ...reads.flatMap((path) => ["--read", path]), "--cpu", String(cpuSeconds), "--threads", String(SCRIPT_THREADS), "--", realpathSync(process.execPath), "--disable-wasm-trap-handler", HOST, language];
+    const argv = ["exec", "--parent", String(process.pid), ...reads.flatMap((path) => ["--read", path]), "--cpu", String(cpuSeconds), "--threads", String(SCRIPT_THREADS), "--", realpathSync(process.execPath), "--disable-wasm-trap-handler", ...(language === "workflow" ? ["--max-old-space-size=512", WORKFLOW_HOST] : [HOST]), language];
     // Its own process group (the jail starts a session too): a stop kills the group, whatever the child started.
     this.proc = spawn(binary, argv, { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
     this.proc.stdin!.on("error", () => {});
@@ -172,6 +178,7 @@ export class ScriptChild {
     this.proc.on("close", (code, signal) => {
       // Its first line and its last: a refusal is one line, and a crash's words lead a traceback that runs past what is kept.
       const lines = this.stderr.trim().split("\n").filter(Boolean);
+      if (this.endWhy === undefined) this.own = { signal };
       const said = lines.length > 1 ? `${lines[0].slice(0, 200)} … ${lines.at(-1)!.slice(0, 200)}` : lines[0]?.slice(0, 400);
       this.end(said ?? `the script's sandbox ended (${code !== null ? `exit code ${code}` : `signal ${signal}`})`);
     });
@@ -196,6 +203,21 @@ export class ScriptChild {
   /** Why the child is gone or was stopped; undefined while it runs. */
   get gone(): string | undefined {
     return this.endWhy;
+  }
+
+  /** Its script's end was read: what it does after cuts nothing. */
+  scriptEnded(): void {
+    this.whole = true;
+  }
+
+  /** Whether it ended by itself or by another's signal, before its script did: never stopped by this process. */
+  get died(): boolean {
+    return this.own !== undefined && !this.whole;
+  }
+
+  /** Whether a signal a machine's stop sends ended it. */
+  get stopSignalled(): boolean {
+    return this.own?.signal === "SIGTERM" || this.own?.signal === "SIGINT" || this.own?.signal === "SIGHUP";
   }
 
   onLine(handler: (line: Line) => void): void {
@@ -306,22 +328,27 @@ export const SCRIPT_READY_MS = 30_000;
 
 /** A jailed host for one `language` script, ready: the idle one if it is that language's and jail's and alive, else a new one. It
  *  rejects, in the jail's or the system's words, when the child ends before it is ready; with `signal`'s reason when the
- *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. */
-export async function scriptChild(binary: string, language: ScriptLanguage, cpuSeconds: number, signal: AbortSignal, readyMs = SCRIPT_READY_MS): Promise<ScriptChild> {
+ *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. A child ended
+ *  before it was ready by a signal a machine's stop sends was handed no script: one more is started, once, in the same time. */
+export async function scriptChild(binary: string, language: Engine, cpuSeconds: number, signal: AbortSignal, readyMs = SCRIPT_READY_MS): Promise<ScriptChild> {
   // A call stopped already starts no child, and leaves the idle one for the next.
   signal.throwIfAborted();
   let child = warm?.language === language && warm.binary === binary && warm.gone === undefined ? warm : undefined;
   if (warm && warm !== child) warm.kill("an idle child of another language or jail");
   warm = undefined;
-  child ??= new ScriptChild(binary, language, readsFor(language), cpuSeconds);
-  child.keepsAlive(true);
-  try {
-    await readyOrNot(child, signal, readyMs);
-  } catch (error) {
-    child.kill(error instanceof Error ? error.message : String(error));
-    throw error;
+  const started = performance.now();
+  for (let again = false; ; again = true) {
+    child ??= new ScriptChild(binary, language, readsFor(language), cpuSeconds);
+    child.keepsAlive(true);
+    try {
+      await readyOrNot(child, signal, again ? Math.max(0, Math.ceil(readyMs - (performance.now() - started))) : readyMs);
+      return child;
+    } catch (error) {
+      child.kill(error instanceof Error ? error.message : String(error));
+      if (again || signal.aborted || !child.stopSignalled) throw error;
+      child = undefined;
+    }
   }
-  return child;
 }
 
 /** `child.ready`, or `signal`'s stop (its reason), or `ms` gone by (in words): whichever comes first. */
@@ -425,7 +452,7 @@ function serveIn(child: ScriptChild, request: CodemodeRemoteRequest, exchange: C
     const check = jsChecks();
     child.onEnd((why) => reject(new Error(why)));
     child.onLine((line) => {
-      if (line.t === "end") return resolve();
+      if (line.t === "end") return child.scriptEnded(), resolve();
       if (line.t !== "x" || !Number.isSafeInteger(line.k) || !Array.isArray(line.m)) return child.kill(PROTOCOL("a line of no kind it has"));
       const bad = check(line.m as unknown[]);
       if (bad) return child.kill(PROTOCOL(bad));

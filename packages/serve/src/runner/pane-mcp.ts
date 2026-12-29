@@ -13,7 +13,7 @@
 //     with a token for that one repository, never to the default branch);
 //   - open_pull_request {title, body, base?}: EXPERIMENTAL, a pull request from the branch this claim last pushed, into
 //     `base` (absent: the repository's default branch), through GitHub's REST API (agent-repo.ts openPullRequest).
-//   - desk_write {path, content}: EXPERIMENTAL, a file of the workspace disk's desk/, or the agent's own AGENTS.md, written
+//   - desk_write {path, content}: EXPERIMENTAL, a shared note on the workspace disk, written
 //     whole by the server (workspace/desk-write.ts), where the pane is on a workspace disk: everything under /ws is
 //     read-only to the pane's commands, so this is how it writes there;
 //   - read, write, edit (and bash, when asked): the agent's sandbox's files and shell, for a CLI whose own file tools would
@@ -74,7 +74,7 @@ export const PANE_MCP_TOOLS = {
     },
   },
   desk_write: {
-    description: "EXPERIMENTAL. Write a file on the workspace disk, through the server: desk/<file> (the workspace's shared notes and instructions; every agent reads desk/AGENTS.md) or your agent's own instructions, agents/<agent>/AGENTS.md. Everything under /ws is read-only to your commands, so this is how you write there. The file is written whole, replacing what was there; every pane reads a desk/ file at /ws/desk/ within a few seconds. Write your own /workspace directly, never through this; nothing else is written.",
+    description: "EXPERIMENTAL. Write a shared note under desk/ on the workspace disk. Only workspace editors can change pane instructions (desk/AGENTS.md, desk/CLAUDE.md and agent instructions). The whole note replaces the previous file. Every pane reads it at /ws/desk/ within a few seconds. Write your own /workspace directly.",
     input: {
       type: "object",
       properties: {

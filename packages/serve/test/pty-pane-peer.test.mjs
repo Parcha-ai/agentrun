@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { endsWith } from "./fixtures/endings.mjs";
 
 const { startPtyPane } = await import("../dist/runner/pty-pane.js");
 const { PTY_WIRE } = await import("../dist/runner/pty-host.js");
@@ -27,7 +28,7 @@ const skip = process.platform !== "linux" ? "the peer check reads Linux's /proc"
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
 async function until(check, what, ms = 30_000) {
@@ -46,10 +47,10 @@ const answerIn = (file) => until(() => existsSync(file) && readFileSync(file, "u
 async function paneWithCaller(t, jail, { serverFacts = () => ({ host: "127.0.0.1" }), proc, beforeAttach } = {}) {
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
-  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  endsWith(t, () => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   const base = scratch(t, "pty-pane-peer");
   const model = await fakeAnthropic({ reply: () => ({ text: "ok" }) });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" } };
   const lines = [];
   let given;
@@ -78,10 +79,10 @@ async function paneWithCaller(t, jail, { serverFacts = () => ({ host: "127.0.0.1
     jail,
     log: (line) => lines.push(line),
   });
-  t.after(() => pane.stop());
+  endsWith(t, () => pane.stop());
   beforeAttach?.();
   const ws = new WebSocket(`ws://127.0.0.1:${pane.host.port}`, { headers: { authorization: `Bearer ${pane.host.token}` } });
-  t.after(() => ws.terminate());
+  endsWith(t, () => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30 }));
   if (beforeAttach) {
@@ -115,7 +116,7 @@ test("a new terminal checks for additional callers since the pane opened", { ski
 async function outsider(t, { base, given }) {
   const out = join(base, "outsider.json");
   const child = spawn(process.execPath, [CALLER], { env: { ...given, CALLER_OUT: out }, stdio: "ignore" });
-  t.after(() => child.kill("SIGKILL"));
+  endsWith(t, () => child.kill("SIGKILL"));
   return answerIn(out);
 }
 

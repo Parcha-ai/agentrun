@@ -157,6 +157,11 @@ describe("the look-back on a run's timeline", () => {
       "Learned 1 workflow: sort-invoice",
     ]);
   });
+  it("marks only a folded call that failed as failed: not one stopped, denied by a person or refused by a rule", () => {
+    const ended = (id: string, seq: number, more: Partial<TimelineRow>) => row(id, seq, { kind: "tool_result", tool_name: "write", agent_label: "learning", summary: `write ${id}`, tool_status: "failed", ...more });
+    const text = learningSteps([ASKED, LOOK, ended("failed", 4, {}), ended("stopped", 5, { interrupted: true }), ended("denied", 6, { refused: true, tool_status: null }), ended("refused", 7, { refused: true }), KEPT], MERGED)[1]!.text!;
+    expect(text.split("\n").filter((line) => line.startsWith("write "))).toEqual(["write failed (failed)", "write stopped", "write denied", "write refused"]);
+  });
   it("says when there was nothing new to keep, and why a draft was not kept", () => {
     expect(learningSteps([LOOK, ...WRITES, ended({ state: "dropped", reason: "empty", detail: "Nothing new to remember from this run." })], { state: "dropped", reason: "empty", detail: null })[0]!.summary).toBe("Looked back: nothing new to keep");
     const refused = { state: "dropped" as const, reason: "checker" as const, detail: "Not kept: the draft did not pass the checks." };

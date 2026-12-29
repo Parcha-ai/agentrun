@@ -378,7 +378,8 @@ class LocalWorkspace implements Workspace {
     }, { make: true });
   }
 
-  async writeNew(path: string, data: Uint8Array | string): Promise<boolean> {
+  /** Workspace.writeNew; `executable` as write's. */
+  async writeNew(path: string, data: Uint8Array | string, options: { readonly executable?: boolean } = {}): Promise<boolean> {
     const bytes = bytesOf(data);
     const segments = LocalWorkspace.#below(path, "a file");
     const name = segments.at(-1)!;
@@ -390,6 +391,10 @@ class LocalWorkspace implements Workspace {
         const handle = await dir.open(temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666);
         let made = false;
         try {
+          if (options.executable) {
+            const mode = (await handle.stat()).mode & 0o777;
+            await handle.chmod(mode | ((mode & 0o444) >> 2));
+          }
           await handle.writeFile(bytes);
           await handle.sync();
           await handle.close();
@@ -719,19 +724,34 @@ export function narrowing(outer: Workspace, inner: Workspace): Workspace {
  *  files no local path reaches. */
 export const localFolderOf = (work: Workspace): string | undefined => LocalWorkspace.folderOf(narrowed.get(work) ?? work);
 
+/** How many times removeFolderHeld starts at most, while something in the folder goes away under it. */
+const REMOVE_STARTS = 5;
+
 /** Folder `folder` of this machine and everything in it removed through its parent's LocalWorkspace (remove, recursive):
  *  no link in it is followed, one a computer sharing a folder in it swaps in while the removal runs included. A folder
  *  that is not there is already gone. One a swap changed under the removal (a folder in it moved, a link in its place)
  *  is not: the removal throws (never `force`, which would take that for a folder already gone), and the next one
- *  finishes it. */
+ *  finishes it. Where something was not there any more, the next one is this call's own, from the look on, up to
+ *  REMOVE_STARTS in all. */
 export async function removeFolderHeld(folder: string): Promise<void> {
-  if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
-  await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+  for (let start = 1; ; start++) {
+    if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
+    try {
+      return await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+    } catch (error) {
+      // What another process removed meanwhile (a run that has just ended clears its own files) is what was asked for.
+      if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND") || start === REMOVE_STARTS) throw error;
+    }
+  }
 }
 
 /** `work`'s write with LocalWorkspace's `executable` option, where `work` is a LocalWorkspace; undefined for any other. */
 export const localWriter = (work: Workspace): ((path: string, data: Uint8Array | string, options?: { readonly executable?: boolean }) => Promise<void>) | undefined =>
   work instanceof LocalWorkspace ? (path, data, options) => work.write(path, data, options) : undefined;
+
+/** `work`'s writeNew with the same option, where `work` is a LocalWorkspace; undefined for any other. */
+export const localMaker = (work: Workspace): ((path: string, data: Uint8Array | string, options?: { readonly executable?: boolean }) => Promise<boolean>) | undefined =>
+  work instanceof LocalWorkspace ? (path, data, options) => work.writeNew(path, data, options) : undefined;
 
 /** `work` as a Workspace: a folder of this machine, by its path, becomes its LocalWorkspace. For the callers that still
  *  hand a run's folder by its path (the run's start and its process), until they hand the run's Workspace. */

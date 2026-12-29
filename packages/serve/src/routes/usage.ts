@@ -17,23 +17,36 @@ interface UsageDeps {
   };
 }
 
+// How many runs' marks one read asks for: well under either store's limit on a statement's parameters.
+const MARKS_A_READ = 1000;
+/** The mark of a run that has none, being purged: no run's list_mark is below zero. */
+const PURGED = -1;
+
 export function usageRoute({ store, ctx, agents }: UsageDeps) {
-  // Each ended run's meters, over the one store (store-reads/cap metersOverStore, cap.ts meterFiguresFrom over A's journal):
-  // kept, as a settled run's journal no longer changes, keyed by its end and its cost, so a run opened again and ended
-  // again is read again: a grade's round ends it again at the same end time (its look-back keeps the end), its cost moved
-  // by the round's spend. A run whose journal cannot be read leaves it all tokens.
-  const endedMeters = new Map<string, Awaited<ReturnType<typeof metersOverStore>>>();
-  const metersOf = async (row: { id: string; endedAt?: string | null; costUsd?: number | null }) => {
-    const key = `${row.id} ${row.endedAt} ${row.costUsd}`;
-    let meters = endedMeters.get(key);
-    if (!meters) {
-      // An ended run's meter figures over the one store: cap.ts meterFiguresFrom over A's journal, its paid tools' charges
-      // folded back from the paid-tools session (store-reads/journal withPaidCosts).
-      meters = await metersOverStore(store, row.id, ctx);
-      // A live run's known subtotal can change while its total stays null.
-      if (row.endedAt) endedMeters.set(key, meters);
-    }
+  // Each ended run's meters, over the one store (store-reads/cap metersOverStore, cap.ts meterFiguresFrom over A's journal),
+  // kept: one entry a run, the newest, used only while the run's mark is the one it was read under. The mark is its row's
+  // list_mark, which every commit to its journal moves in the same transaction, after its end too (a paid call booked or
+  // corrected, a round that ends it again at the same end time and cost). A purged run has no mark: PURGED. A run whose
+  // journal cannot be read leaves it all tokens.
+  const endedMeters = new Map<string, { readonly mark: number; readonly meters: Awaited<ReturnType<typeof metersOverStore>> }>();
+  const metersOf = async (row: { id: string; endedAt?: string | null }, mark: number) => {
+    // A live run's known subtotal can change while its total stays null: it is read each time, and not kept.
+    const kept = row.endedAt ? endedMeters.get(row.id) : undefined;
+    if (kept?.mark === mark) return kept.meters;
+    // An ended run's meter figures over the one store: cap.ts meterFiguresFrom over A's journal, its paid tools' charges
+    // folded back from the paid-tools session (store-reads/journal withPaidCosts).
+    const meters = await metersOverStore(store, row.id, ctx);
+    if (row.endedAt) endedMeters.set(row.id, { mark, meters });
     return meters;
+  };
+  // The marks of the runs `ids`, MARKS_A_READ to a read and no journal read. Read before any of their journals, so a
+  // write that lands meanwhile leaves what is kept under the older mark.
+  const marksOf = async (ids: readonly string[]) => {
+    const marks = new Map<string, number>();
+    for (let from = 0; from < ids.length; from += MARKS_A_READ) {
+      for (const read of await store.runs.listings(ids.slice(from, from + MARKS_A_READ))) marks.set(read.id, read.listMark);
+    }
+    return marks;
   };
 
   async function usage(url: URL) {
@@ -64,9 +77,14 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
     };
     // A line's key for the ledger's entries, as each run's is above: by agent, by day, by meter, or one line.
     const lineKey = (agent: string, at: string, meter: string) => (group === "agent" ? agent : group === "day" ? at.slice(0, 10) : group === "meter" ? meter : "local");
-    for (const row of await agents.request(() => agents.store.listRuns())) {
+    // The runs the caller may see (agents.request), of the window.
+    const rows = (await agents.request(() => agents.store.listRuns())).filter((row) => {
       const at = Date.parse(row.startedAt);
-      if (!(at >= from && at < to)) continue;
+      return at >= from && at < to;
+    });
+    // Only for the ended runs whose meters are read below.
+    const marks = await marksOf(rows.filter((row) => row.endedAt && (group === "meter" || (row.costUsd ?? null) === null)).map((row) => row.id));
+    for (const row of rows) {
       // A running run's cost is its booked-so-far spend (store-reads/runs listRuns reads it over the store with
       // spentOverStore); an ended run's is its stored cost. A null cost (a running run with none yet) counts unpriced.
       const usd = row.costUsd ?? null;
@@ -78,7 +96,7 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
       // An ended run's are its store's figures (metersOf keeps them, never its timeline), read for its lines by meter and,
       // by any group, for what a run of unknown cost is known to have spent. Read once per run (the store read is async): by
       // meter (its lines and its not-metered calls), and for any group of a run of unknown cost (its known so-far).
-      const all = group === "meter" || usd === null ? await metersOf(row) : undefined;
+      const all = group === "meter" || usd === null ? await metersOf(row, marks.get(row.id) ?? PURGED) : undefined;
       const read = (group === "meter" && usd !== 0) || usd === null ? all : undefined;
       // A run whose cost is unknown still spent what is known of it (so_far: each meter's known dollars): that is in the
       // total and its lines, and the run is counted unpriced, so a total is never below a line of its own and reads as

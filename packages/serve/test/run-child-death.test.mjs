@@ -10,7 +10,7 @@ import { ended, model, scratchDir, sleep, started } from "./run-death-support.mj
 import { serve } from "./support.mjs";
 
 // Read apart from the runs below, so a build without it still runs them (each unit test below fails on its own then).
-const { stopDeath, deathOf, deathWords, killTreeNow, RunDeaths, treeNow } = await import("../dist/runner/run-death.js").catch(() => ({}));
+const { stopDeath, deathOf, deathWords, killTreeNow, RunDeaths, stopTreeNow, treeNow } = await import("../dist/runner/run-death.js").catch(() => ({}));
 const { OOM_KILLED } = await import("../dist/runner/run-child-host.js").catch(() => ({}));
 
 
@@ -178,4 +178,16 @@ test("treeNow reads a process's tree by parent, and killTreeNow kills each group
   assert.deepEqual(sent.filter(([pid]) => pid < 0).map(([pid]) => pid).sort((a, b) => a - b), [-12, -10]);
   assert.deepEqual(sent.filter(([pid]) => pid > 0).map(([pid]) => pid).sort(), [10, 11, 12, 13]);
   assert.ok(sent.every(([, signal]) => signal === "SIGKILL"));
+});
+
+test("stopTreeNow stops each process of the tree once, reads again for what started meanwhile, goes past one that is gone, and spares its own", () => {
+  const reads = [[10, 11, process.pid], [10, 11, 12], [10, 11, 12]];
+  const sent = [];
+  let read = 0;
+  stopTreeNow(10, () => reads[read++].map((pid) => ({ pid })), (pid, signal) => {
+    sent.push([pid, signal]);
+    if (pid === 11) throw new Error("ESRCH");
+  });
+  assert.deepEqual(sent, [[10, "SIGSTOP"], [11, "SIGSTOP"], [12, "SIGSTOP"]]);
+  assert.equal(read, 3, "read until nothing is new");
 });

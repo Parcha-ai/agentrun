@@ -24,12 +24,13 @@
 //
 // The proxy asks the session's booking before each paid request and books it once it answers, priced by the host's
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
-import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
+import { messagesBrokenRow, messagesCachedAfter, outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
-import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
+import { deltaBytesOf, deltaTokensOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
+import { STEP_CALLS_UNREAD, STEP_FAILED_CODE, failingStep, type StepApi } from "./failing-step.js";
 
 /** The two tools Grok reaches MCP servers through, the only ones its model is offered. */
 export const GROK_MCP_TOOLS: readonly string[] = Object.freeze(["GetMcpTools", "CallMcpTool"]);
@@ -46,6 +47,15 @@ export const GROK_COMPACTION = "You are an intelligent assistant, tasked with su
 
 /** The name a refused tool call reaches Grok under: no tool of Grok's. */
 export const GROK_REFUSED_TOOL = "agentrun_refused_call";
+/** The name a call whose input came broken off reaches Grok under: no tool of Grok's either, so nothing runs. Grok answers
+ *  it itself ("Tool not found"); the model is told what happened in that result's place (tellUnread). Grok
+ *  2.0.25 ends a turn by itself, in "Invalid params", on the third answer in a row that holds one. */
+export const GROK_UNREAD_TOOL = "agentrun_unread_call";
+/** What the model is told of such a call, and from the second answer in a row that held one. */
+export const GROK_UNREAD = "This tool call ended too early and NOTHING RAN. Send the whole call again. If its command ends in &, put something after it, for example a new line and `echo started`.";
+export const GROK_UNREAD_AGAIN = `${GROK_UNREAD} It has now happened more than once in a row, so write the call another way: shorter, or with its parts in another order.`;
+/** What a turn ends in when Grok ended it itself after calls the session cannot run (GROK_REFUSED_TOOL). */
+export const GROK_REFUSED_ENDED = "The model kept sending tool calls that can't be run. None of these calls was run. Try again in a few minutes.";
 
 /** The variables each Grok start gets from its proxy: the two its model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`,
  *  `env_key = "AGENTRUN_PROXY_KEY"`), the proxy's base, with the API's `/v1`, and the session's key (Grok expands a
@@ -164,7 +174,25 @@ export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<str
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
   if (choice !== undefined && !(only(choice, CHOICE_KEYS) && choice.type === "auto")) refuse(403, "tool_choice is not the one Grok sends, {\"type\":\"auto\"}");
-  return { ...body, max_tokens };
+  return { ...tellUnread(body), max_tokens };
+}
+
+/** `body` with the result of each call that came broken off in our words. Read from the conversation alone, so each later
+ *  request says the same of the same call, a new process's too. */
+function tellUnread(body: Record<string, unknown>): Record<string, unknown> {
+  const unread = (block: Record<string, unknown>) => block.name === GROK_UNREAD_TOOL;
+  let ids = new Set<unknown>();
+  let told = false;
+  const messages = (body.messages as { role: string; content: Record<string, unknown>[] }[]).map((message, at, all) => {
+    if (!Array.isArray(message.content)) return message; // no request of Grok's: refused as such after this
+    if (message.role === "assistant") ids = new Set(message.content.filter((block) => block.type === "tool_use" && unread(block)).map((block) => block.id));
+    const ours = (block: Record<string, unknown>) => block.type === "tool_result" && ids.has(block.tool_use_id);
+    if (message.role === "assistant" || !message.content.some(ours)) return message;
+    told = true;
+    const text = messagesBrokenRow({ messages: all.slice(0, at) }, unread) > 1 ? GROK_UNREAD_AGAIN : GROK_UNREAD;
+    return { ...message, content: message.content.map((block) => (ours(block) ? { ...block, content: [{ type: "text", text }] } : block)) };
+  });
+  return told ? { ...body, messages } : body;
 }
 
 /** What an answer may ask Grok to run: CallMcpTool on `server`, for one of `tools`. */
@@ -182,28 +210,34 @@ export function grokCallAllowed(name: unknown, input: unknown, calls: GrokCalls)
   return input.server === calls.server && typeof input.toolName === "string" && calls.tools.has(input.toolName) && (input.arguments === undefined || isPlain(input.arguments));
 }
 
-/** What the log is told of a refused call: its tool, and the server and tool a CallMcpTool named. Never its arguments.
- *  `over` marks an answer cut at GROK_EVENT_CAP: each call it held, or the answer alone when it held none. */
-export type GrokRefusedCall = { tool: string; server?: string; toolName?: string } | { block: string } | { over: "event" | "input"; tool?: string };
+/** What the log is told of a refused call: its tool, and the server and tool a CallMcpTool named. Never its arguments: of
+ *  one whose input does not parse, `unread` has numbers alone (its characters, and the pieces it came in).
+ *  `over` marks an answer cut at GROK_EVENT_CAP: each call it held, or the answer alone when it held none; `summary` is
+ *  the text held of a summary. */
+export type GrokRefusedCall = { tool: string; server?: string; toolName?: string; unread?: { characters: number; pieces: number } } | { block: string } | { over: "event" | "input" | "summary"; tool?: string };
 
 /** The most characters the stream check keeps of an answer at once: one event not yet ended by its blank line, or the
- *  calls it holds (their starts and input so far). Past it the answer fails, and no call it held reaches Grok. */
+ *  calls it holds (their starts and input so far), and a summary's text. Past it the answer fails, and nothing it held
+ *  reaches Grok. */
 export const GROK_EVENT_CAP = 4 * 1024 * 1024;
+/** The characters from which a held summary's delta takes no more pieces: the next one begins another. */
+const JOINED = 64 * 1024;
 
 const PING = `event: ping\ndata: ${JSON.stringify({ type: "ping" })}\n\n`;
 /** The comment line the check writes on an event of its own in place of content it held or dropped (Grok reads past it,
  *  as every SSE client reads past a comment): the content and reasoning bytes the provider streamed there, as
- *  `deltaBytesOf` reads them. The policy counts an event that has it by it alone (grokWithheld), so a stop, or an answer
+ *  `deltaBytesOf` reads them, and the content's estimated tokens (deltaTokensOf). The policy counts an event that has it by
+ *  it alone (grokWithheld), so a stop, or an answer
  *  that said no usage, counts what the provider streamed, never only what Grok got. No comment of the provider's passes
  *  (each event is written from its data), so every mark is the check's. */
-const MARK = /^: withheld (\d{1,15}) (\d{1,15})$/m;
-const marked = (content: number, reasoning: number, event: string): string => `: withheld ${content} ${reasoning}\n${event}`;
+const MARK = /^: withheld (\d{1,15}) (\d{1,15}) (\d{1,15}(?:\.\d{1,4})?)$/m;
+const marked = (content: number, reasoning: number, tokens: number, event: string): string => `: withheld ${content} ${reasoning} ${tokens}\n${event}`;
 
-/** The content and reasoning bytes the provider streamed in place of an event the check wrote, from its mark; undefined
+/** The content and reasoning bytes, and the content's estimated tokens, the provider streamed in place of an event the check wrote, from its mark; undefined
  *  for an event with none, whose own content is what streamed. */
-export function grokWithheld(event: string): { content: number; reasoning: number } | undefined {
+export function grokWithheld(event: string): { content: number; reasoning: number; tokens: number } | undefined {
   const mark = MARK.exec(event);
-  return mark ? { content: Number(mark[1]), reasoning: Number(mark[2]) } : undefined;
+  return mark ? { content: Number(mark[1]), reasoning: Number(mark[2]), tokens: Number(mark[3]) } : undefined;
 }
 const written = (event: Record<string, unknown>): string => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const cut = (value: unknown): string => String(value).slice(0, 64);
@@ -220,7 +254,7 @@ function carriesData(text: string): boolean {
   const data = text.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5).replace(/^ /, "")).join("\n").trim();
   return data !== "" && data !== "[DONE]";
 }
-type Held = { block: Record<string, unknown>; json: string; bad: boolean; size: number };
+type Held = { block: Record<string, unknown>; json: string; pieces: number; bad: boolean; size: number };
 
 /** A text or thinking block's start as Grok gets it, from the fields that block holds; undefined for any other block. */
 function answerBlock(type: string, block: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -239,10 +273,10 @@ function answerDelta(type: string, delta: unknown): Record<string, unknown> | un
   return undefined;
 }
 
-/** An answer past GROK_EVENT_CAP: in one event (`event`), or in the calls held at once (`input`). */
+/** An answer past GROK_EVENT_CAP: in one event (`event`), in the calls held at once (`input`), or in a summary's text. */
 class Over extends Error {
-  constructor(readonly kind: "event" | "input") {
-    super(`acp: a model answer kept ${kind === "event" ? "one event" : "its held tool calls"} past ${GROK_EVENT_CAP} characters; Grok gets a broken answer, not part of one`);
+  constructor(readonly kind: "event" | "input" | "summary") {
+    super(`acp: a model answer kept ${{ event: "one event", input: "its held tool calls", summary: "a summary's text" }[kind]} past ${GROK_EVENT_CAP} characters; Grok gets a broken answer, not part of one`);
   }
 }
 
@@ -283,8 +317,15 @@ const NO_EVENT = "acp: a model answer sent bytes but no event the check could re
  *  - once a terminal event went on (the provider's error, or message_stop), the check writes a data event only for an
  *    event of the provider's that carries data (as itself, or a ping in its place when it is dropped), and a piece that
  *    brings none gives a bare comment line: the answer's last data event, which the proxy reads for the provider's error,
- *    is the one the provider's own stream ends in. */
-export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void): TransformStream<Uint8Array, Uint8Array> {
+ *    is the one the provider's own stream ends in.
+ *
+ *  `unfinished` is given for the answer to Grok's summary (summarized). Grok puts the text of one cut at its output limit
+ *  in place of the conversation as if it were whole. So nothing of that answer's blocks goes on (a marked ping in each
+ *  piece's place) until the provider says why it ended: at `end_turn`, with a text, they go on, before that event, the
+ *  small pieces of a text joined; at any other end they never do, and `unfinished` is told. Grok takes a summary with no
+ *  text as failed, asks three times, and goes on from its own transcript of the conversation, the middle of long messages
+ *  left out. Any such end is handed on as the output limit's: at a refusal with no text Grok would ask nine times. */
+export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, unfinished?: (stop: string) => void, called?: (whole: boolean) => void): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const held = new Map<number, Held>();
@@ -315,22 +356,27 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   /** Whether a terminal event (the provider's error, a translation's in words too, or message_stop) went on to Grok. */
   let ended = false;
   let holding = 0;
+  /** A summary's block events as Grok would get them, until its end is known; undefined for any other answer, and from
+   *  then on. */
+  let kept: Record<string, unknown>[] | undefined = unfinished ? [] : undefined;
   const release = (call: Held): string[] => {
     holding -= call.size;
     let input: unknown;
+    let unread = false;
     try {
       input = call.json ? JSON.parse(call.json) : {};
     } catch {
-      input = undefined;
+      unread = true;
     }
     const { id, name } = call.block;
     const ok = !call.bad && typeof id === "string" && grokCallAllowed(name, input, calls);
-    if (!ok) refused({ tool: cut(name), ...(name === "CallMcpTool" && isPlain(input) ? { server: cut(input.server), toolName: cut(input.toolName) } : {}) });
-    const block = { type: "tool_use", id: typeof id === "string" ? id : "", name: ok ? name : GROK_REFUSED_TOOL, input: {} };
+    if (!ok) refused({ tool: cut(name), ...(name === "CallMcpTool" && isPlain(input) ? { server: cut(input.server), toolName: cut(input.toolName) } : {}), ...(unread ? { unread: { characters: call.json.length, pieces: call.pieces } } : {}) });
+    called?.(!unread);
+    const block = { type: "tool_use", id: typeof id === "string" ? id : "", name: ok ? name : unread ? GROK_UNREAD_TOOL : GROK_REFUSED_TOOL, input: {} };
     told = true;
     const at = next++;
     // Its input was counted as it was held (each piece's mark): its delta here counts nothing again.
-    return [written({ type: "content_block_start", index: at, content_block: block }), marked(0, 0, written({ type: "content_block_delta", index: at, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index: at })];
+    return [written({ type: "content_block_start", index: at, content_block: block }), marked(0, 0, 0, written({ type: "content_block_delta", index: at, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index: at })];
   };
   const onEvent = (text: string): string[] => {
     if (text.length > GROK_EVENT_CAP) throw new Over("event");
@@ -353,7 +399,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     // ping marked with it, or as nothing when it streamed none.
     const content = deltaBytesOf(event, false);
     const reasoning = deltaBytesOf(event, true);
-    const instead = (): string[] => (content > 0 || reasoning > 0 ? [marked(content, reasoning, PING)] : []);
+    const instead = (): string[] => (content > 0 || reasoning > 0 ? [marked(content, reasoning, deltaTokensOf(event), PING)] : []);
     if (typeof event.type !== "string" || !STREAM_EVENTS.has(event.type)) return instead();
     if (event.type === "message_start") {
       if (started || !isPlain(event.message)) return [];
@@ -387,7 +433,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       }
       used.add(index);
       if (type === "tool_use") {
-        held.set(index, { block: block as Record<string, unknown>, json: "", bad: !isPlain((block as Record<string, unknown>).input) || Object.keys((block as Record<string, unknown>).input as object).length > 0, size: text.length });
+        held.set(index, { block: block as Record<string, unknown>, json: "", pieces: 0, bad: !isPlain((block as Record<string, unknown>).input) || Object.keys((block as Record<string, unknown>).input as object).length > 0, size: text.length });
         hold(text.length);
         return [PING];
       }
@@ -406,6 +452,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
       const delta = event.delta;
       if (isPlain(delta) && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
         call.json += delta.partial_json;
+        call.pieces++;
         call.size += delta.partial_json.length;
         hold(delta.partial_json.length);
       } else call.bad = true;
@@ -424,9 +471,53 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     const delta = answerDelta(block.type, event.delta);
     return delta ? [written({ type: "content_block_delta", index: block.at, delta })] : instead();
   };
-  const hold = (more: number) => {
+  /** What `outs`, an event's, give of a summary: its blocks' events kept, a ping marked with their bytes in their place, and
+   *  the kept ones let go by the end the provider names. */
+  const summarized = (outs: string[]): string[] => outs.flatMap((out) => {
+    // Another event (a ping, an error, one in words too) goes on as it is.
+    if (!/^event: (content_block_|message_delta$)/m.test(out)) return [out];
+    const event = JSON.parse(out.slice(out.lastIndexOf("\ndata: ") + 7)) as Record<string, unknown>;
+    if (String(event.type).startsWith("content_block_")) {
+      const streamed = grokWithheld(out) ?? { content: deltaBytesOf(event, false), reasoning: deltaBytesOf(event, true), tokens: deltaTokensOf(event) };
+      if (kept) keep(kept, event, out.length);
+      told = false;
+      return [marked(streamed.content, streamed.reasoning, streamed.tokens, PING)];
+    }
+    const stop = event.type === "message_delta" && isPlain(event.delta) ? event.delta.stop_reason : null;
+    if (stop === null || !kept) return [out];
+    const whole = kept;
+    kept = undefined;
+    const texted = whole.some(({ delta, content_block: block }) => [delta, block].some((each) => isPlain(each) && typeof each.text === "string" && each.text.trim() !== ""));
+    if (stop === "end_turn" && texted) {
+      told = true;
+      // Their bytes were counted as they streamed (each piece's mark): here they count nothing again.
+      return [...whole.map((each) => marked(0, 0, 0, written(each))), out];
+    }
+    unfinished?.(stop === "end_turn" ? "no text" : cut(stop));
+    lastDelta = written({ ...event, delta: { stop_reason: "max_tokens", stop_sequence: null } });
+    return [lastDelta];
+  });
+  const hold = (more: number, kind: "input" | "summary" = "input") => {
     holding += more;
-    if (holding > GROK_EVENT_CAP) throw new Over("input");
+    if (holding > GROK_EVENT_CAP) throw new Over(kind);
+  };
+  /** Keeps `event` of a summary. A piece of the text or thinking the last one kept is of joins it and counts its own
+   *  characters alone, so a long answer sent a word at a time is held at about its text's size; any other event counts
+   *  whole (`size`). */
+  const keep = (whole: Record<string, unknown>[], event: Record<string, unknown>, size: number) => {
+    const last = whole.at(-1);
+    const [into, more] = [last?.delta, event.delta];
+    if (last?.index === event.index && isPlain(into) && isPlain(more) && into.type === more.type) {
+      const field = more.type === "text_delta" ? "text" : more.type === "thinking_delta" ? "thinking" : undefined;
+      if (field && String(into[field]).length < JOINED) {
+        const piece = String(more[field]);
+        hold(piece.length, "summary");
+        into[field] = String(into[field]) + piece;
+        return;
+      }
+    }
+    hold(size, "summary");
+    whole.push(event);
   };
   // Past the cap (every held call dropped and reported), or the provider's error once its output began where Grok saw
   // none begin: the answer fails, so Grok has a broken answer, not part of one.
@@ -434,6 +525,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     if (error instanceof Over) {
       for (const call of held.values()) refused({ over: error.kind, tool: cut(call.block.name) });
       if (held.size === 0) refused({ over: error.kind });
+      if (error.kind === "summary") unfinished?.("too long");
     }
     held.clear();
     lines = [];
@@ -474,7 +566,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     let pieces = 0;
     try {
       for (const text of texts()) {
-        const outs = onEvent(text);
+        const outs = unfinished ? summarized(onEvent(text)) : onEvent(text);
         // Past a terminal event, an event of the provider's with data goes on, as a ping when it gives nothing: its own
         // stream has a data event there, so the last one is the provider's error in both or in neither.
         if (ended && outs.length === 0 && carriesData(text)) outs.push(PING);
@@ -520,15 +612,26 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   });
 }
 
-/** `base` with each answer's tool calls checked (grokToolCheck): what the proxy forwards with. */
-export function checkGrokCalls(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, base: typeof fetch = fetch): typeof fetch {
+/** What the log is told of a summary that did not end by itself. */
+export const GROK_SUMMARY_UNFINISHED = "model proxy (grok-anthropic): Grok's summary did not finish; none of its text is handed on, so Grok goes on from its own transcript of the conversation";
+
+/** What Grok is answered when it asks again for a summary whose answer was paid and did not finish. */
+export const GROK_SUMMARY_AGAIN = "refused before it was sent: the model's last answer to this same summary did not finish";
+
+/** Whether a request the proxy forwards is Grok's summary: the one it lets through that offers no tools (applyGrok). */
+const summarizes = (body: unknown): boolean => typeof body === "string" && (JSON.parse(body) as { tools?: unknown }).tools === undefined;
+
+/** `base` with each answer's tool calls checked (grokToolCheck), and a summary's text held to its end: what the proxy
+ *  forwards with. `unfinished` is told of each summary that did not end by itself, `called` of each other
+ *  answer's calls: whether its input came whole. */
+export function checkGrokCalls(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, base: typeof fetch = fetch, unfinished: (stop: string) => void = () => {}, called?: (whole: boolean) => void): typeof fetch {
   return async (input, init) => {
     const response = await base(input, init);
     if (!response.ok || !response.body) return response;
     const headers = new Headers(response.headers);
     headers.delete("content-length");
     headers.delete("content-encoding");
-    return new Response(response.body.pipeThrough(grokToolCheck(calls, refused)), { status: response.status, statusText: response.statusText, headers });
+    return new Response(response.body.pipeThrough(summarizes(init?.body) ? grokToolCheck(calls, refused, unfinished) : grokToolCheck(calls, refused, undefined, called)), { status: response.status, statusText: response.statusText, headers });
   };
 }
 
@@ -554,9 +657,15 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
     },
     // Grok's summary offers no tools: no step of the turn, so the host's one-time note waits for the next step.
     answers: (body) => body.tools !== undefined,
+    // Of its input, what the answer before it in the conversation reported cached: a stop counts it at the cache-read rate.
+    cachedAfter: messagesCachedAfter,
+    // Of a follow-up's input in a new process, the share xAI reads from its cache: measured over the first requests of
+    // later turns within the cache's time, those that missed it counted in.
+    cachedAcrossTurns: 0.79,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),
+    contentTokensOf: (event) => grokWithheld(event)?.tokens ?? goose.contentTokensOf!(event),
     reasoningBytesOf: (event) => grokWithheld(event)?.reasoning ?? goose.reasoningBytesOf!(event),
   };
 }
@@ -573,6 +682,35 @@ export function grokUsage(text: string): ProxyUsage | undefined {
   return usage;
 }
 
+/** Grok's steps, for the count of their tries: they offer tools, where its summary offers none. */
+export const GROK_STEPS: StepApi = {
+  isStep: (body) => body.tools !== undefined,
+  inputOf: (body) => [body.system, body.messages],
+  ends: /(?:^|[\r\n])event: ?message_stop[\r\n]|"type": ?"message_stop"/,
+  // Grok asks again after an answer with neither words nor a call (thoughts alone, too), and ends its turn in an error of
+  // its own there and at one cut at its output limit.
+  reads: (_body, limit) => {
+    let said = false;
+    let cut = false;
+    return (event) => {
+      const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n");
+      try {
+        const told: unknown = said && !data.includes("max_tokens") ? undefined : JSON.parse(data);
+        if (isPlain(told)) {
+          const [delta, block] = [told.delta, told.content_block];
+          if (isPlain(delta) && delta.stop_reason === "max_tokens") (cut = true), limit();
+          said ||= (isPlain(block) && block.type === "tool_use") || [block, delta].some((part) => isPlain(part) && typeof part.text === "string" && part.text !== "");
+        }
+      } catch {
+        // No event of ours to read.
+      }
+      return said && !cut;
+    };
+  },
+};
+/** The proxy's log line when a step's next try is refused, as it kept failing (failingStep). */
+export const GROK_STEP_ENDED = "grok proxy: Grok's step kept failing at the provider; its next try is refused, and its turn ends";
+
 export interface GrokProxyOptions {
   /** The run's model, as the provider names it. */
   model: string;
@@ -580,6 +718,8 @@ export interface GrokProxyOptions {
   /** The price of a response; null (or no function) records its cost as unknown. */
   price?: ModelProxyOptions["price"];
   maxOutputTokens?: number;
+  /** How long a step may keep failing before its next try is refused. Default STEP_FAILING_MS. */
+  stepFailingMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** The fetch the proxy forwards with (a test's recorder); absent, the network. */
   fetch?: typeof fetch;
@@ -600,13 +740,45 @@ export interface GrokProxyOptions {
 export function grokProxy(options: GrokProxyOptions): AcpProxy {
   return async (session) => {
     const server = session.server ?? MCP_SERVER;
-    const refused = (call: GrokRefusedCall) => options.log?.("model proxy (grok-anthropic): the model's answer held a call or a block this session does not have; Grok never gets it as written", { ...call });
+    // Why Grok would end its turn itself after the last answer, in our words; nothing with each request.
+    let ended: string | undefined;
+    const refused = (call: GrokRefusedCall) => {
+      if ("tool" in call && !("over" in call)) ended ??= call.unread ? STEP_CALLS_UNREAD : GROK_REFUSED_ENDED;
+      options.log?.("model proxy (grok-anthropic): the model's answer held a call or a block this session does not have; Grok never gets it as written", { ...call });
+    };
     const sockets = `${GROK_SOCKETS}${randomBytes(8).toString("hex")}`;
     await mkdir(sockets, { mode: 0o700 });
     const unmade = () => rm(sockets, { recursive: true, force: true });
+    const steps = failingStep({ api: GROK_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), ...(options.stepFailingMs === undefined ? {} : { failingMs: options.stepFailingMs }) });
+    // Grok asks for a failed summary three times in a message: as it was, then for a shorter one, then for that same one
+    // again. One the model ended unfinished is refused unsent when the same is asked again, so two are paid, not three.
+    // One that failed with no end (an error, a broken stream) may be asked again.
+    let asked: string | undefined;
+    let spent: string | undefined;
+    const unfinished = (stop: string) => {
+      spent = asked;
+      options.log?.(GROK_SUMMARY_UNFINISHED, { stop });
+    };
+    const once = (policy: ProviderPolicy): ProviderPolicy => ({
+      ...policy,
+      apply: async (body, route, context) => {
+        const applied = await policy.apply(body, route, context);
+        if (applied.tools === undefined) {
+          asked = createHash("sha256").update(JSON.stringify([applied.system, applied.messages])).digest("hex");
+          if (asked === spent) refuse(400, GROK_SUMMARY_AGAIN);
+        }
+        const words = steps.refused(applied);
+        ended = undefined;
+        if (words !== undefined) {
+          options.log?.(GROK_STEP_ENDED, {});
+          refuse(400, words);
+        }
+        return applied;
+      },
+    });
     // A proxy that does not start takes its folder with it, whether it throws at once or once listening.
     const start = async () => startModelProxy({
-      policy: grokPolicy({ model: options.model, tools: session.tools, server, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }),
+      policy: once(grokPolicy({ model: options.model, tools: session.tools, server, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) })),
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
@@ -616,7 +788,7 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
-      fetch: checkGrokCalls({ server, tools: new Set(session.tools) }, refused, options.fetch),
+      fetch: steps.fetch(checkGrokCalls({ server, tools: new Set(session.tools) }, refused, options.fetch, unfinished, steps.call)),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // The key is in Grok's environment, which every process of its user can read: the proxy checks that it comes from
@@ -630,7 +802,11 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
     });
     return {
       env: { [GROK_PROXY_ENV.url]: `${proxy.url}/v1`, [GROK_PROXY_ENV.key]: proxy.key, [GROK_PROXY_ENV.socket]: `${sockets}/daemon.sock` },
-      close: () => proxy.close().finally(unmade),
+      close: () => (steps.close(), proxy.close().finally(unmade)),
+      // A turn Grok ends itself after such an answer ends in our words too.
+      failed: () => steps.failed() ?? (ended === undefined ? steps.nothing() : `${STEP_FAILED_CODE}: ${ended}`),
+      nothing: steps.nothing,
+      begin: (kept) => ((ended = undefined), steps.begin(kept)),
       admit: (pid) => proxy.admitProcess(options.caller(pid)),
     };
   };

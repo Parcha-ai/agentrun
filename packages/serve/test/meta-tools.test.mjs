@@ -18,7 +18,7 @@ import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { runnerGate, verdictOf } from "./gate-support.mjs";
 
-const { CODEMODE, META_TOOLS, metaTools, refusedName, searchTools, TOOLS_CALL, TOOLS_SEARCH } = await import("../dist/runner/meta-tools.js");
+const { CODEMODE, META_TOOLS, metaTools, refusedName, SCRIPTS_PARALLEL, searchTools, TOOLS_CALL, TOOLS_SEARCH } = await import("../dist/runner/meta-tools.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -82,6 +82,41 @@ test("a codemode script sees the run's tools and nothing else of the run: no pro
   const answer = await codemode.call({ script }, { signal: new AbortController().signal, nested });
   assert.equal(answer.isError, undefined, answer.text);
   assert.deepEqual(answer.structured, ["undefined", "undefined", "undefined", "undefined", "undefined", "function", false], answer.text);
+});
+
+test("a run has a few scripts open at once: one more waits its turn, runs when one ends, and a stopped wait runs nothing", async () => {
+  const open = [];
+  const answers = new Map();
+  const nested = { call: async (_name, args) => (open.push(args.n), new Promise((answer) => answers.set(args.n, () => answer({ text: `ran ${args.n}`, fresh: true })))), memo: async (_key, value) => value };
+  const [, , codemode] = metaTools({ tools: () => TOOLS, granted: async () => true, codemode: true, discovery: { search: true, call: true } });
+  const until = async (there) => {
+    for (const end = Date.now() + 30_000; !there() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(there(), `open: ${JSON.stringify(open)}`);
+  };
+  const start = (n, signal = new AbortController().signal) => codemode.call(n % 2 ? { script: `return await tools.send_email({ n: ${n} });` } : { script: `await tools.send_email(n=${n})`, language: "python" }, { signal, nested });
+  const running = Array.from({ length: SCRIPTS_PARALLEL }, (_, n) => start(n));
+  await until(() => open.length === SCRIPTS_PARALLEL);
+  const stop = new AbortController();
+  const stopped = start(90, stop.signal);
+  const waiting = [start(91), start(92)];
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual([...open].sort(), Array.from({ length: SCRIPTS_PARALLEL }, (_, n) => n), "none past the bound has started");
+  stop.abort(new Error("the run stopped"));
+  await assert.rejects(stopped, /the run stopped/);
+  answers.get(1)();
+  await until(() => open.includes(91));
+  assert.ok(!open.includes(92), "one place came free, and one script took it");
+  answers.get(0)();
+  await until(() => open.includes(92));
+  for (const n of [2, 3, 91, 92]) answers.get(n)();
+  for (const answer of await Promise.all([...running, ...waiting])) assert.equal(answer.isError, undefined, answer.text);
+  assert.ok(!open.includes(90), "the stopped one never ran");
+  // Every place is free again: one that failed gave its own back.
+  assert.equal((await codemode.call({ script: "throw new Error('no');" }, { signal: new AbortController().signal, nested })).isError, true);
+  const again = Array.from({ length: SCRIPTS_PARALLEL }, (_, n) => start(n + 100));
+  await until(() => again.every((_, n) => open.includes(n + 100)));
+  for (let n = 100; n < 100 + SCRIPTS_PARALLEL; n++) answers.get(n)();
+  await Promise.all(again);
 });
 
 test("a script tests for a tool with typeof: a name the run has no tool by reads \"undefined\"", async () => {

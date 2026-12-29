@@ -18,7 +18,7 @@ const reads = { "mcp:fake/*": { allow_reads: true } };
 const refusal = (code, message, extra) =>
   JSON.stringify({ error: { code, message, retryable: false, request_id: "settings", ...extra } });
 
-async function fixture(t, trace = []) {
+async function fixture(t, trace = [], clock = { ahead: 0 }) {
   const seal = randomBytes(32);
   const pointer = randomBytes(18).toString("hex");
   const hidden = [KEY, pointer, seal.toString("base64")];
@@ -38,7 +38,7 @@ async function fixture(t, trace = []) {
   const server = await serve(t, {
     accounts: true, openSetup: true, runner: false, shed: false,
     fauxBrowserbase: new URL("./fixtures/faux-browserbase-check.mjs", import.meta.url).pathname,
-    openStore: async (options) => (store = await openStore(options)),
+    openStore: async (options) => (store = await openStore({ ...options, now: () => Date.now() + clock.ahead })),
     log: (line) => {
       messages.push(line);
       if (line.includes("event=tool_settings")) trace.push(line.slice(line.indexOf("event=")));
@@ -260,7 +260,8 @@ test("forget checks the agent before decoding the sign-in key exactly once", asy
 });
 
 test("forget refuses a held sign-in, then removes one sign-in at the fake provider", async (t) => {
-  const { request, store, seal, pointer } = await fixture(t);
+  const clock = { ahead: 0 };
+  const { request, store, seal, pointer } = await fixture(t, [], clock);
   await agentWithRevision(store, "alpha", "rev");
   contexts.add(pointer);
   t.after(() => contexts.delete(pointer));
@@ -276,6 +277,7 @@ test("forget refuses a held sign-in, then removes one sign-in at the fake provid
   assert.ok(contexts.has(pointer));
   assert.ok(await store.signIns.get("alpha", "browserbase"));
   await store.runs.update(claim, { state: "ended" });
+  clock.ahead = 10_001; // past Browserbase's settle window
   const removed = await request("DELETE", path, 200);
   assert.equal(removed, '{"key":"team/one","removed":[{"provider":"browserbase","at_vendor":"deleted"}]}');
   assert.ok(!contexts.has(pointer));

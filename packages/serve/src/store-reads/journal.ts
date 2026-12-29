@@ -7,12 +7,17 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, resultCut, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { KERNEL_RECORDS } from "@parcha/agentrun-kernel/kernel";
+import { boundKey } from "@parcha/agentrun-kernel/process";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { heldNumber, redacted, redactedAnswer, redactionWindow, withheldWhole } from "../key-refusal.js";
+import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
+import { type HeldApart, heldApart, type MadeAt } from "../token-made.js";
+import { askedWhether, readChars, type RowCutAsk, rowCutRead } from "../row-cut.js";
+import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
@@ -25,10 +30,11 @@ import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
+import { withTooLongWords } from "../too-long.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
-import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
+import { forgetPaneTranscripts, paneStoresAhead, withPaneTranscripts } from "./pane-transcript.js";
 import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
@@ -36,22 +42,26 @@ import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
  *  ends, LIGHT_STRING_KEEP bytes each (store/journal/light-record.ts). A reader that cuts held values reads by
  *  lightJournalOf instead. So a GET of a run whose tools wrote big files reads in time that follows its calls, not the
  *  bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */
-export const LIGHT_JOURNAL: JournalReadOptions = { light: true, keep: LIGHT_STRING_KEEP };
+export const LIGHT_JOURNAL: JournalReadOptions = { light: true, keep: LIGHT_STRING_KEEP, withoutState: true };
+
+/** How any other reader on the server reads a run's journal: every record as written, but for the state its harness keeps
+ *  to go on from, which stays in the database (store/journal/state-record.ts). A reader that resumes the run never does. */
+export const SERVED_JOURNAL: JournalReadOptions = { withoutState: true };
 
 /** How a reader that cuts `values` from what it shows (a run's view, by the run's cut: run-cut.ts runCutValues) and never
  *  shows a call's input whole reads a run's journal: light, each end of a long string of a call's input sized for the
- *  longest of `values` (lightKeepOf), so each end holds whole every value a whole read would cut there. Undefined (read
- *  whole) when the cut can't be read or holds no value. */
-export function lightJournalOf(cut: { readonly values: readonly string[] } | "unreadable"): JournalReadOptions | undefined {
+ *  longest of `values` (lightKeepOf), so each end holds whole every value a whole read would cut there. SERVED_JOURNAL (no
+ *  string cut) when the cut can't be read or holds no value. */
+export function lightJournalOf(cut: { readonly values: readonly string[] } | "unreadable"): JournalReadOptions {
   const keep = cut === "unreadable" ? undefined : lightKeepOf(cut.values);
-  return keep === undefined ? undefined : { light: true, keep };
+  return keep === undefined ? SERVED_JOURNAL : { light: true, keep, withoutState: true };
 }
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. `options`: Store.readJournal's
  *  (LIGHT_JOURNAL for a reader that needs no call's input whole and cuts no held value). */
 export async function runEntries(store: Store, runId: string, context: Context, options?: JournalReadOptions): Promise<EntryLike[]> {
-  return inLogOrder(await journalEntries(options ? store.readJournal(runId, options) : store.readJournal(runId), context));
+  return inLogOrder(await journalEntries(store.readJournal(runId, options ?? SERVED_JOURNAL), context));
 }
 
 /** `entries` (a journal read's, conversation by conversation) in log order: by id across every conversation. */
@@ -61,7 +71,7 @@ export const inLogOrder = (entries: readonly unknown[]): EntryLike[] => (entries
  *  `after`, the entry before its input, and `until`, the run's end entry once written; `earlier`, each earlier round's (a
  *  follow-up opened the run again after it). Undefined for a run that asked none. */
 export async function runReflect(store: Store, runId: string, context: Context): Promise<Pick<Reflect, "after" | "until" | "earlier"> | undefined> {
-  return reflectOf(await journalRecords(store.readJournal(runId), context));
+  return reflectOf(await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context));
 }
 
 type Records = Awaited<ReturnType<typeof journalRecords>>;
@@ -109,7 +119,7 @@ function childShaped(entry: EntryLike, { first, last, facts, said }: Child, chil
   const at = (entry.data as ChildData).at;
   const timestamp = at === undefined ? {} : { timestamp: at };
   const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
-  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, details: state === "idle" ? { conversationId: conversation } : { [CALL_INTERRUPTED]: true }, ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
   return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
 }
 
@@ -119,6 +129,27 @@ function childShaped(entry: EntryLike, { first, last, facts, said }: Child, chil
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
  *  shaped) pass through unchanged, so a pi run is untouched. */
 export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
+  // The bridge commits the bound in the session conversation, separately from the loop's call end.
+  // Step ids are local to a session. The visible record identifies calls across the run by call id.
+  const starts = new Map<string, string>();
+  const cuts = new Map<string, unknown>();
+  const nested = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind === KINDS.callStart) {
+      // A script receives these results itself, including Codex calls with no slash in their id.
+      const call = entry.data as { parent?: string; callId?: string } | undefined;
+      if (call?.parent && call.callId) nested.add(call.callId);
+    }
+    if (entry.kind !== KERNEL_RECORDS.start && entry.kind !== KERNEL_RECORDS.end) continue;
+    const data = entry.data as { stepId?: string; name?: string; key?: string; status?: string; output?: unknown } | undefined;
+    if (!data?.stepId) continue;
+    const step = entry.conversationId + ":" + data.stepId;
+    if (entry.kind === KERNEL_RECORDS.start && data.name === "bound" && data.key) starts.set(step, data.key);
+    if (entry.kind === KERNEL_RECORDS.end && data.status === "completed") {
+      const key = starts.get(step);
+      if (key) cuts.set(key, data.output);
+    }
+  }
   const children = childrenOf(entries);
   return entries.flatMap((entry) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
@@ -141,7 +172,7 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
     }
     // A call: shown as a model's call, never counted as a model request (the booking counts those: bookedUsage).
     if (entry.kind === KINDS.callStart) {
-      return { ...entry, kind: "pi.assistant", recordedCall: true, ...(typeof data.parent === "string" ? { parentCall: data.parent } : {}), model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: String(data.callId ?? ""), name: String(data.tool ?? "tool"), arguments: data.input ?? {} }], ...timestamp }] };
+      return { ...entry, kind: "pi.assistant", recordedCall: true, ...(typeof data.request === "number" ? { recordedRound: data.request } : {}), ...(typeof data.parent === "string" ? { parentCall: data.parent } : {}), model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: String(data.callId ?? ""), name: String(data.tool ?? "tool"), arguments: data.input ?? {} }], ...timestamp }] };
     }
     if (entry.kind === KINDS.callEnd) {
       // A call that did not finish done is an error result, as a failed pi tool call is; its output is the result's text. One
@@ -154,8 +185,11 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       const refused = data.status === "refused" ? { details: { [CALL_REFUSED]: true } } : {};
       // One the run's end closed, nothing having ended it (`withRun`), carries that mark: it reads interrupted with no
       // outcome, never as a call that failed.
-      const withRun = data.status === "interrupted" && data.withRun === true ? { details: { [CALL_ENDED_WITH_RUN]: true } } : {};
-      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: String(data.callId ?? ""), content, ...(failed ? { isError: true } : {}), ...refused, ...withRun, ...timestamp }] };
+      // Any other cut off before it ended (a stop while it ran, a crash) carries its own: failed, and by no fault of its own.
+      const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true } } : {};
+      const callId = String(data.callId ?? "");
+      const lengths = !nested.has(callId) && !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
+      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: callId, content, ...(lengths ? { details: { agentrunResultCut: lengths } } : {}), ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
     }
     return entry;
   });
@@ -235,7 +269,34 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
  *  run keeps them: a CLI harness's record read as pi's (piShaped), as its Timeline and its view read it, so the runner's
  *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
  *  A sub-agent that starts or rests after the question is no step of that turn's. */
-export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(asShown(entries));
+const asShown = (entries: readonly EntryLike[]): readonly EntryLike[] => (isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+
+/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk. */
+export const turnStandsAtAsk = (entries: readonly EntryLike[]): ReturnType<typeof questionAsked> => questionAsked(asShown(entries));
+
+/** The question a CLI's open turn already asked, by its call, or undefined: the one it stands at (turnStandsAtAsk), whether
+ *  the calls beside it are through or not, where the record names the request it was asked in. The loop cuts the turn there
+ *  (TurnCut), also in the claim that takes the turn over. */
+export function askedInOpenTurn(entries: readonly EntryLike[]): string | undefined {
+  const callId = turnStandsAtAsk(entries)?.callId;
+  const asked = entries.some((entry) => entry.kind === KINDS.callStart && (entry.data as { callId: string; request?: number }).callId === callId && (entry.data as { request?: number }).request !== undefined);
+  return asked ? callId : undefined;
+}
+
+/** The round a CLI's open turn stands in, for the claim that takes the turn over: the program's last main request, by its
+ *  turn in the booking, and the question it already asked (askedInOpenTurn). A question whose runner was gone before its
+ *  end was written has none yet: the program's resume runs it again, and it cuts the turn as it ends (TurnCut). Undefined
+ *  where the record names no request, or something was said after its calls. */
+export function openRound(entries: readonly EntryLike[]): { request: number; asked?: string } | undefined {
+  const requestOf = (entry: EntryLike) => (entry.kind === KINDS.callStart ? (entry.data as { request?: number }).request : undefined);
+  const at = entries.findLastIndex((entry) => requestOf(entry) !== undefined);
+  if (at < 0) return undefined;
+  const request = requestOf(entries[at]!)!;
+  const asked = askedInOpenTurn(entries);
+  if (asked !== undefined) return { request, asked };
+  return entries.slice(at + 1).some((entry) => entry.kind === KINDS.message) ? undefined : { request };
+}
 
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
@@ -294,7 +355,7 @@ export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
  *  read once: `given`, the run's records as its caller read them (a view that says more of the same entries, its cost's
  *  `plan` among them, so both are of one read), else here. */
 export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
-  const records = given ?? (await journalRecords(store.readJournal(runId), context));
+  const records = given ?? (await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context));
   const entries = inLogOrder(records.entries);
   // A pane's run shows the conversation its CLI wrote, read from the transcript (or agy's stores) mirrored into its
   // journal (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
@@ -335,8 +396,8 @@ export async function runTimeline(store: Store, runId: string, context: Context,
       // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
       // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
       const jobs = mediaJobsOf(shown);
-      const made = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
-      return withMediaJobs(made, shown, jobs, asked.redact);
+      const said = withTooLongWords(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))));
+      return cutsSettled(asked, async (cut) => withMediaJobs(feedbackMarked(await timelineOfYielding(said, cut), entries), shown, jobs, cut.redact));
     };
     if (!slot || at === undefined) return make();
     // Join only work eligible for the same memo entry, including the purge generation. Later passes
@@ -374,6 +435,12 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
+}
+
+/** The reads runTimeline makes beside run `runId`'s journal (`entries`) for a pane whose conversation is kept in stores
+ *  (pane-transcript.ts paneStoresAhead), made in a read-ahead. */
+export async function paneReadsAhead(store: Store, runId: string, entries: readonly Pick<EntryLike, "id" | "kind" | "data">[]): Promise<void> {
+  if (entries.some((entry) => entry.kind === PANE_STATE)) await paneStoresAhead(store, runId, entries, await paneOf(store, runId));
 }
 
 /** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */
@@ -522,7 +589,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
     // it did not make, and never silence about why nothing ran.
     if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
-    const last = kept[kept.length - 1]!;
+    const { tool_result_cut: _cut, ...last } = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }
   // Its model requests' and paid tool calls' parts, joined by the kernel's one rule (costWordsOf): a cut request at its
@@ -557,6 +624,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   if (at < 0) {
     delete base.origin;
     delete base.trigger;
+    delete base.tool_result_cut;
   }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
@@ -576,11 +644,19 @@ async function datedRows(store: Store, runId: string, rows: TimelineEvent[]): Pr
 }
 
 /** How a reader serves an answer whole: its redactor over the whole text (key-refusal.ts redactedAnswer with the run's
- *  values), and a key for those values (their digest), so an answer is read once per held value set. */
-export type WholeAnswer = { readonly serve: (text: string) => string; readonly key: string };
-/** The WholeAnswer of a run whose served words are cut of `values` (run-cut.ts runCutValues). */
-export const wholeAnswerFor = (values: readonly string[]): WholeAnswer => ({
+ *  values), the same made off the event loop when the answer is long, and a key for those values (their digest), so an
+ *  answer is read once per held value set. */
+export type WholeAnswer = { readonly serve: (text: string) => string; readonly serveLong?: (text: string) => Promise<string>; readonly key: string };
+/** The WholeAnswer of a run whose served words are cut of `values` (run-cut.ts runCutValues); made on this thread alone
+ *  when the run is `withheld`, whose view is served whatever the worker does. */
+export const wholeAnswerFor = (values: readonly string[], withheld = false): WholeAnswer => ({
   serve: (text) => redactedAnswer(text, values),
+  ...(withheld ? {} : { serveLong: async (text: string) => {
+    if (text.length <= ROW_CUT_INLINE_CHARS) return redactedAnswer(text, values);
+    let served = "[redacted]";
+    await cutRowsOffLoop([{ how: "answer", text }], values, (_, cut) => { served = cut as string; });
+    return served;
+  } }),
   key: createHash("sha256").update(JSON.stringify([...values].sort())).digest("hex"),
 });
 
@@ -635,7 +711,15 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  (AGENTRUN_CUT_CACHE_MB, CUT_CACHE_MIB by default) of kept cuts per open store (a server opens one), whatever a run
  *  wrote: a made text is at most redacted's head (SHOWN plus 6 times the longest held value, and 16), most rows far
  *  less, and a run of 60 web searches keeps about 280 KB. */
-type CutsOf = { readonly sets: Map<string, { readonly texts: Map<string, string | boolean>; bytes: number }>; bytes: number };
+type CutsOf = { readonly sets: Map<string, CutSet>; bytes: number };
+/** One kept run and value set: its texts, and what the set was (CutFacts), so its cuts can be carried (carryCuts). */
+type CutSet = { readonly texts: Map<string, KeptCut>; readonly facts: CutFacts; bytes: number };
+/** What was made of a text, undefined for one to be cut again under this set (carryCuts); when the text was first read; and
+ *  whether nothing of it was cut (key-refusal.ts CutRead). */
+type KeptCut = { readonly made: string | boolean | undefined; readonly readAt: number; readonly whole: boolean; readonly chars: number };
+/** A value set as kept: its census mode, how much of a text its cuts read, the digest of its lasting values in their order,
+ *  and each short-lived one's digest with when it was made (token-made.ts); never a value. */
+type CutFacts = HeldApart & { readonly mode: string; readonly preview: number };
 const cutsKept = new WeakMap<Store, CutsOf>();
 /** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
  *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
@@ -662,8 +746,11 @@ export const CUT_ENTRY = 64;
  *  counted, and 2 bytes per UTF-16 unit of its key. Charged while the set is kept, so many sets of few texts are bounded
  *  too. */
 const CUT_SET_ENTRY = 256;
-const setCost = (set: string): number => CUT_SET_ENTRY + 2 * set.length;
-const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
+const setCost = (set: string, facts: CutFacts): number => CUT_SET_ENTRY + 2 * set.length + DIGEST_ENTRY * facts.tokens.size;
+/** What a kept cut's own record costs, and one token's digest, as counted. */
+const KEPT_CUT = 32;
+const DIGEST_ENTRY = 128;
+const cutCost = (slot: string, made: string | boolean | undefined): number => CUT_ENTRY + KEPT_CUT + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
 /** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
  *  reference to the text it was sliced from; a boolean as it is. */
 const cutCopy = <T extends string | boolean>(made: T): T => (typeof made === "string" ? (Buffer.from(made, "utf16le").toString("utf16le") as T) : made);
@@ -681,81 +768,253 @@ function forgetCuts(origin: Store, runId: string): void {
 
 /** A run's cut as a reader holds it (run-cut.ts runCutValues): its held values and the census its files are cut by, or
  *  "unreadable" (its rows withheld, read under no values). */
-export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string } | "unreadable";
+export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string; readonly madeAt?: MadeAt } | "unreadable";
 
-/** The row redactor (`redact`), the whole-text check (`holds`) and the held-number check (`held`) of run `runId`'s rows
+/** The row redactor (`redact`), the whole-text check (`holds`), a web call's (`webHolds`) and the held-number check (`held`) of run `runId`'s rows
  *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
  *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
  *  before the read began). */
-export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean; held: (value: number | bigint) => boolean } {
-  const origin = store.origin;
-  const values = cut === "unreadable" ? [] : cut.values;
-  const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
-  const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
-  const once = <T extends string | boolean>(how: string, text: string, cut: () => T): T => {
-    const slot = `${how}\0${createHash("sha256").update(text, "utf16le").digest("base64")}`;
-    const held = cutsKept.get(origin);
-    const heldSet = held?.sets.get(set);
-    const kept = heldSet?.texts.get(slot);
-    if (kept !== undefined) {
-      // Read again: the most recently used, its set and itself.
-      held!.sets.delete(set);
-      held!.sets.set(set, heldSet!);
-      heldSet!.texts.delete(slot);
-      heldSet!.texts.set(slot, kept);
-      return kept as T;
-    }
-    const made = cut();
-    const cost = cutCost(slot, made);
-    // A set not kept yet costs its own entry too (setCost).
-    const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
-    if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return made;
-    const keep = cutCopy(made);
-    let cuts = cutsKept.get(origin);
-    if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
-    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
-    cuts.sets.delete(set);
-    cuts.sets.set(set, texts);
-    texts.texts.set(slot, keep);
-    texts.bytes += cost;
-    cuts.bytes += cost + opened;
-    // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
-    // and a set left empty with them, its own entry's cost given back.
-    for (const [oldSet, old] of cuts.sets) {
-      if (cuts.bytes <= cutBudget.bytes) break;
-      for (const [oldSlot, oldMade] of old.texts) {
-        if (cuts.bytes <= cutBudget.bytes) break;
-        const freed = cutCost(oldSlot, oldMade);
-        old.texts.delete(oldSlot);
-        old.bytes -= freed;
-        cuts.bytes -= freed;
-      }
-      if (old.texts.size === 0) {
-        cuts.sets.delete(oldSet);
-        cuts.bytes -= old.bytes;
-      }
-    }
-    return made;
-  };
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Pick<Cutters, "redact" | "holds" | "webHolds" | "held"> {
+  const { redact, holds, webHolds, held } = cuttersOnce(store, runId, cut, since);
+  return { redact, holds, webHolds, held };
+}
+
+/** rowCutsOnce, with `calls` beside them for a read that shows each call whole (TimelineOptions.calls): its output and
+ *  each string of its arguments, to CALL_RESULT_CHARS, cut once per cut and length left too, so a reader that follows a
+ *  run's calls cuts only what an earlier read had not. */
+export function callCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Cutters {
+  return cuttersOnce(store, runId, cut, since);
+}
+
+/** A run's redactors as TimelineOptions takes them. */
+type Cutters = Required<Pick<TimelineOptions, "redact" | "holds" | "webHolds" | "held" | "calls">>;
+
+/** The cutters whose every text is answered by `cutOf`. */
+function cuttersOf(values: readonly string[], cutOf: (ask: RowCutAsk) => string | boolean): Cutters {
   // One extra unit distinguishes a complete text from a longer one that redacted clips at the same window.
   // Only the preview has this bound. A held value anywhere in the text can change holds.
   const preview = redactionWindow(values) + 1;
-  const cutters = {
-    redact: (text: string) => once("redact", text.slice(0, preview), () => redacted(text, values)),
-    holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
-    held: (value: number | bigint) => heldNumber(value, values),
+  const held = (value: number | bigint) => heldNumber(value, values);
+  return {
+    redact: (text) => cutOf({ how: "redact", text: text.slice(0, preview) }) as string,
+    holds: (text) => cutOf({ how: "holds", text }) as boolean,
+    webHolds: (tool, text) => cutOf({ how: "web", tool, text }) as boolean,
+    held,
+    calls: {
+      result: CALL_RESULT_CHARS,
+      redact: (text) => cutOf({ how: "call", text, shown: CALL_RESULT_CHARS }) as string,
+      input: (text, shown) => cutOf({ how: "input", text, shown }) as string,
+      held,
+    },
   };
-  // Each names the set it cuts by (cutOfRedactor), so a render by these three alone is kept under that set (rendersKept).
-  const named = { set, since };
-  cutOfRedactor.set(cutters.redact, named);
-  cutOfRedactor.set(cutters.holds, named);
-  cutOfRedactor.set(cutters.held, named);
+}
+
+function cuttersOnce(store: Store, runId: string, cut: RowCut, since: number): Cutters {
+  const values = cut === "unreadable" ? [] : cut.values;
+  const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
+  const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
+  const facts = factsOf(mode, values, cut === "unreadable" ? undefined : cut.madeAt);
+  if (cut !== "unreadable") carryCuts(store, runId, set, since, facts);
+  // Each names the set it cuts by (cutOfRedactor), so a render by these alone is kept under that set (rendersKept) and
+  // sends its long texts to the worker (cutsSettled). A withheld run's are cut here, under no values: nothing of them is
+  // shown, and its view is served whatever the worker does.
+  const named: NamedCut = { store, set, facts, since, values, here: cut === "unreadable" };
+  const cutters = cuttersOf(values, (ask) => {
+    const slot = slotOf(ask);
+    const kept = cutKept(store.origin, set, slot);
+    if (kept !== undefined) return kept;
+    const { made, whole } = rowCutRead(ask, values);
+    keepCut(named, slot, ask, made, whole);
+    return made;
+  });
+  for (const cutter of [cutters.redact, cutters.holds, cutters.webHolds, cutters.held, cutters.calls.redact!]) cutOfRedactor.set(cutter, named);
   return cutters;
+}
+
+/** A kept cut's slot: which cut it is, and the digest of the text it read. A web call's tool is not in it: both tools'
+ *  outputs are read alike (web-calls.ts webHeld). */
+const slotOf = (ask: RowCutAsk): string => `${ask.how}${"shown" in ask ? ` ${ask.shown}` : ""}\0${createHash("sha256").update(ask.text, "utf16le").digest("base64")}`;
+
+/** What is kept for `slot` of `set`, now the most recently used, its set and itself. */
+function cutKept(origin: Store, set: string, slot: string): string | boolean | undefined {
+  const held = cutsKept.get(origin);
+  const heldSet = held?.sets.get(set);
+  const kept = heldSet?.texts.get(slot);
+  if (kept?.made === undefined) return undefined;
+  held!.sets.delete(set);
+  held!.sets.set(set, heldSet!);
+  heldSet!.texts.delete(slot);
+  heldSet!.texts.set(slot, kept);
+  return kept.made;
+}
+
+/** The facts of a set of `values`, read once and only when a set is opened or carried to. */
+function factsOf(mode: string, values: readonly string[], madeAt: MadeAt = () => undefined): () => CutFacts {
+  let facts: CutFacts | undefined;
+  return () => (facts ??= { mode, preview: redactionWindow(values) + 1, ...heldApart(values, madeAt) });
+}
+
+/** The cuts run `runId` has under the set it was last read by, moved to `set` where they are the same under it, so a token
+ *  made or gone while the run works does not have every text of it cut again. A cut moves only when
+ *  - nothing was cut of its text (`whole`): no value of the old set and no shape stands in it, so a token that is gone
+ *    changes nothing;
+ *  - where the two sets read previews of other lengths (their longest values differ), its text is shorter than both, so
+ *    each reads all of it;
+ *  - and every token `set` holds beside the old set's was made after the text was read (token-made.ts), so none can stand
+ *    in it.
+ *  Any other text is cut again, and keeps the time it was first read: tokens made one after another would else each find
+ *  every text just read. So is every text where a lasting value was saved, changed or removed (any whose time is not
+ *  known), and where the census is another. */
+function carryCuts(store: Store, runId: string, set: string, since: number, factsNow: () => CutFacts): void {
+  const cuts = cutsKept.get(store.origin);
+  if (!cuts || cuts.sets.has(set) || servedSince(store) !== since) return;
+  // The most recently read is the last in the map.
+  const last = [...cuts.sets].findLast(([key]) => key.startsWith(`${runId}\0`));
+  if (!last) return;
+  const [from, old] = last;
+  const facts = factsNow();
+  if (old.facts.mode !== facts.mode || old.facts.lasting !== facts.lasting) return;
+  const preview = old.facts.preview === facts.preview ? Number.POSITIVE_INFINITY : Math.min(old.facts.preview, facts.preview);
+  let before = Number.POSITIVE_INFINITY;
+  for (const [token, madeAt] of facts.tokens) if (!old.facts.tokens.has(token)) before = Math.min(before, madeAt);
+  const next: CutSet = { texts: new Map(), facts, bytes: setCost(set, facts) };
+  for (const [slot, kept] of old.texts) {
+    const now = kept.whole && kept.readAt < before && kept.chars < preview ? kept : { ...kept, made: undefined, whole: false };
+    next.texts.set(slot, now);
+    next.bytes += cutCost(slot, now.made);
+  }
+  cuts.sets.delete(from);
+  cuts.sets.set(set, next);
+  cuts.bytes += next.bytes - old.bytes;
+  withinBudget(cuts);
+}
+
+/** `made` of `ask` kept for `slot` of the named set, unless a run's text was forgotten since its `since` or it alone costs
+ *  more than the bound. */
+function keepCut({ store, set, facts, since }: NamedCut, slot: string, ask: RowCutAsk, made: string | boolean, whole: boolean): void {
+  const origin = store.origin;
+  const cost = cutCost(slot, made);
+  // A set not kept yet costs its own entry too (setCost).
+  const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set, facts());
+  if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return;
+  const keep = cutCopy(made);
+  let cuts = cutsKept.get(origin);
+  if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
+  const texts = cuts.sets.get(set) ?? { texts: new Map<string, KeptCut>(), facts: facts(), bytes: opened };
+  cuts.sets.delete(set);
+  cuts.sets.set(set, texts);
+  // Two reads that cut one text at once keep it once.
+  const before = texts.texts.get(slot);
+  const freedBefore = before === undefined ? 0 : cutCost(slot, before.made);
+  texts.texts.delete(slot);
+  texts.texts.set(slot, { made: keep, readAt: before?.readAt ?? Date.now(), whole, chars: ask.how === "redact" ? ask.text.length : 0 });
+  texts.bytes += cost - freedBefore;
+  cuts.bytes += cost - freedBefore + opened;
+  withinBudget(cuts);
+}
+
+/** The cuts read longest ago dropped until `cuts` is within its bound. */
+function withinBudget(cuts: CutsOf): void {
+  // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
+  // and a set left empty with them, its own entry's cost given back.
+  for (const [oldSet, old] of cuts.sets) {
+    if (cuts.bytes <= cutBudget.bytes) break;
+    for (const [oldSlot, oldMade] of old.texts) {
+      if (cuts.bytes <= cutBudget.bytes) break;
+      const freed = cutCost(oldSlot, oldMade.made);
+      old.texts.delete(oldSlot);
+      old.bytes -= freed;
+      cuts.bytes -= freed;
+    }
+    if (old.texts.size === 0) {
+      cuts.sets.delete(oldSet);
+      cuts.bytes -= old.bytes;
+    }
+  }
+}
+
+/** The texts being cut in the worker for each store's readers, by set and slot: a second read of a text waits for the
+ *  first's cut, never asks for its own. */
+const cutting = new WeakMap<Store, Map<string, Promise<string | boolean>>>();
+
+/** `make(options)`'s rows, its long texts cut off the event loop when `options`' redactors are one set's of cuttersOnce;
+ *  any other options' as `make` gives them. A text not kept is cut here while there is room in this turn of the loop
+ *  (row-cut-pool.ts inlineRoom); past it, it is noted, and answered for this pass alone by a stand-in that holds none of
+ *  it (standIn). A pass that used a stand-in is dropped whole. The noted texts are cut in the worker and `make` runs
+ *  again with them, until a pass used none: only that pass's rows are given. A cut the worker refuses is thrown
+ *  (RowCutUnserved), so nothing uncut is ever in a row. `make` must be pure; each pass answers at least one more of the
+ *  texts the rows are made of, so the passes end. */
+async function cutsSettled<T>(options: TimelineOptions, make: (options: TimelineOptions) => Promise<T>): Promise<T> {
+  const named = options.redact && cutOfRedactor.get(options.redact);
+  const ours = (cutter: object | undefined) => cutter !== undefined && cutOfRedactor.get(cutter) === named;
+  if (!named || named.here || !ours(options.holds) || (options.webHolds && !ours(options.webHolds)) || !ours(options.held) || (options.calls && !ours(options.calls.redact))) return make(options);
+  const { store, set, values } = named;
+  // What the worker made for these rows, whether or not it could be kept for the next read too.
+  const answers = new Map<string, string | boolean>();
+  for (;;) {
+    const missing = new Map<string, RowCutAsk>();
+    const { redact, holds, webHolds, held, calls } = cuttersOf(values, (ask) => {
+      const slot = slotOf(ask);
+      const known = answers.get(slot) ?? cutKept(store.origin, set, slot);
+      if (known !== undefined) return known;
+      if (inlineRoom(readChars(ask))) {
+        const { made, whole } = rowCutRead(ask, values);
+        keepCut(named, slot, ask, made, whole);
+        return made;
+      }
+      missing.set(slot, ask);
+      return standIn(ask);
+    });
+    const made = await make({ ...options, redact, holds, webHolds, held, questionRedact: calls.redact, ...(options.calls ? { calls: { ...calls, ...(options.calls.noOutput ? { noOutput: true } : {}) } } : {}) });
+    if (!missing.size) return made;
+    await cutMissing(named, missing, answers);
+  }
+}
+
+/** What a text not cut yet reads as in a pass that is dropped: nothing of the text, as long as its cut most often is, so
+ *  the pass asks for the texts after it at the lengths the last pass will (timeline.ts inputShown shares its room in
+ *  order). */
+const standIn = (ask: RowCutAsk): string | boolean =>
+  askedWhether(ask) ? false : "x".repeat(Math.min(ask.text.length, "shown" in ask ? ask.shown + 1 : ask.text.length));
+
+/** Each of `missing` cut in the worker, or taken from the read already waiting for it, into `answers` and kept. */
+async function cutMissing(named: NamedCut, missing: ReadonlyMap<string, RowCutAsk>, answers: Map<string, string | boolean>): Promise<void> {
+  const { store, set, since, values } = named;
+  let under = cutting.get(store.origin);
+  if (!under) cutting.set(store.origin, (under = new Map()));
+  const theirs: Promise<unknown>[] = [];
+  const mine = new Map<RowCutAsk, { slot: string; resolve: (cut: string | boolean) => void; reject: (error: unknown) => void }>();
+  for (const [slot, ask] of missing) {
+    const key = `${since}\0${set}\0${slot}`;
+    const other = under.get(key);
+    if (other) {
+      theirs.push(other.then((cut) => answers.set(slot, cut)));
+      continue;
+    }
+    const waited = new Promise<string | boolean>((resolve, reject) => mine.set(ask, { slot, resolve, reject }));
+    const over = () => void (under.get(key) === waited && under.delete(key));
+    waited.then(over, over);
+    under.set(key, waited);
+  }
+  const own = cutRowsOffLoop([...mine.keys()], values, (ask, made, whole) => {
+    const { slot, resolve } = mine.get(ask)!;
+    keepCut(named, slot, ask, made, whole);
+    // As kept: a copy that holds no reference to the text it was cut from.
+    const copy = cutCopy(made);
+    answers.set(slot, copy);
+    resolve(copy);
+  }).catch((error: unknown) => {
+    // The reads waiting for one of these are refused with it; one already told stays told.
+    for (const { reject } of mine.values()) reject(error);
+    throw error;
+  });
+  await Promise.all([own, ...theirs]);
 }
 
 /** The value set (rowCutsOnce's `set`: the run and its whole cut's digest) and the `since` each of rowCutsOnce's redactors
  *  was made for, by the function: a render's options name the set they cut by only through these, never a caller's own. */
-const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since: number }>();
+type NamedCut = { readonly store: Store; readonly set: string; readonly facts: () => CutFacts; readonly since: number; readonly values: readonly string[]; readonly here: boolean };
+const cutOfRedactor = new WeakMap<object, NamedCut>();
 
 /** What each store's readers last rendered of a run's rows (runTimeline's render, its rows before the passes after it),
  *  one slot per run, cut and options: the journal revision it was rendered at (journalRevisionOf) and its rows. A read
@@ -794,9 +1053,9 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
  *  options, or undefined when it is not kept (rendersKept). */
 function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, keep: number | undefined): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
-  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
+  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || (given.webHolds && cutOfRedactor.get(given.webHolds) !== cut) || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
+    if (name === "redact" || name === "holds" || name === "webHolds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;
@@ -824,7 +1083,7 @@ async function renderCost(key: string, at: string, rows: readonly TimelineEvent[
  *  each kept text (its set, its slot and what was made of it), so a test can read that nothing a run wrote is kept. */
 export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: number; kept: { set: string; slot: string; made: string | boolean }[] } {
   const cuts = cutsKept.get(store.origin);
-  const kept = [...(cuts?.sets ?? [])].flatMap(([set, of]) => [...of.texts].map(([slot, made]) => ({ set, slot, made })));
+  const kept = [...(cuts?.sets ?? [])].flatMap(([set, of]) => [...of.texts].flatMap(([slot, { made }]) => (made === undefined ? [] : [{ set, slot, made }])));
   return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
 }
 
@@ -892,6 +1151,17 @@ export function wholeOfRecords(store: Store, runId: string, context: Context, re
   };
 }
 
+/** The answers being cut for each store's readers, by run, row, held value set and `since`: a second view of an answer
+ *  waits for the first's cut, never asks for its own. */
+const answering = new WeakMap<Store, Map<string, Promise<string>>>();
+function answerOnce(origin: Store, key: string, cut: () => Promise<string>): Promise<string> {
+  let under = answering.get(origin);
+  if (!under) answering.set(origin, (under = new Map()));
+  let made = under.get(key);
+  if (!made) under.set(key, (made = cut().finally(() => under.delete(key))));
+  return made;
+}
+
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
  *  shows and cuts the rest, ending what it cut in "..." (short of the cap when it replaced a held value there), or giving
@@ -925,7 +1195,7 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
         out.push(row);
         continue;
       }
-      served = whole.serve(text);
+      served = whole.serveLong ? await answerOnce(store.origin, `${since}\0${key}`, () => whole.serveLong!(text)) : whole.serve(text);
       if (servedSince(store) === since) kept.set(key, served);
     }
     out.push({ ...row, text: served });

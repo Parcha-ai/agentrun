@@ -1,7 +1,7 @@
 // The kernel the harness code runs on: the slice of a durable driver's interface it calls, implemented over AgentRun's
 // own SessionStore (drive.ts). Written for AgentRun; no longer pinned to vercel-labs/durable-harness's types (its
 // process files, now AgentRun's own, read EffectRecord's fields as that file named them; see NOTICE).
-import type { JsonValue, NestedCalls, SessionWriter, ToolImage } from "../types.js";
+import type { EditHunk, JsonValue, NestedCalls, SessionWriter, ToolImage } from "../types.js";
 
 export type ReplayPolicy = "safe" | "never";
 export type SubmissionKind = "prompt" | "steer" | "followUp" | "withdraw";
@@ -130,11 +130,13 @@ export interface HostTool<Input = any> {
   execute(input: Input, io: HostToolIO): Promise<string | ToolOutput>;
 }
 
-/** A tool's answer with images, and its value where it gives one (a computer tool's: what a script reads). */
+/** A tool's answer with images, its value where it gives one (a computer tool's: what a script reads), and an edit's
+ *  hunks (HostTool `hunks`). */
 export interface ToolOutput {
   text: string;
   images?: readonly ToolImage[];
   structured?: JsonValue;
+  hunks?: EditHunk[];
 }
 
 export interface HostToolIO {

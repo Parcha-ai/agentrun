@@ -53,7 +53,7 @@ async function followUp(t, { split = false, keyed = false, unscanned = false, re
 
   const runId = await started(api, "walk", ASK, extra);
   await ended(api, runId);
-  if (unscanned) assert.equal((await store.runs.launch(runId)).census, JSON.stringify("unscanned"), "the first end wrote no census");
+  if (unscanned) assert.equal((await store.runs.launchWithCensus(runId)).census, JSON.stringify("unscanned"), "the first end wrote no census");
   const sent = await api("POST", `/runs/${runId}/messages`, { content: CORRECTION, ...(keyed ? { model_key: "fake-test-key-message" } : {}) });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const second = await ended(api, runId);

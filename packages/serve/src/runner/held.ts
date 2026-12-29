@@ -17,6 +17,8 @@ import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { ServerKind } from "../email/names.js";
 import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { UploadedFile } from "../uploads.js";
+import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
@@ -96,17 +98,26 @@ export interface HeldComputerAsk {
   readonly onImageWait?: (making: boolean, image: string) => void;
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
+  readonly onSandbox?: import("../sandbox-policy.js").SandboxReport;
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
+  /** The claim's sandbox was found lost (ComputerForClaimDeps.onSandboxLost): its background commands end with it. */
+  readonly onSandboxLost?: () => void;
   /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
   readonly startNow?: true;
 }
 
+export interface HeldProjectCheckpoint {
+  readonly checkpoint: ProjectCheckpoint;
+  readonly backgroundEnded: number;
+}
+
 export interface Held {
-  /** The host captures this claim's placed project once after draining its exported capabilities. No child-selected
-   * identifiers, paths, callbacks, workspace or secret values cross this boundary. */
-  projectCheckpoint(signal?: AbortSignal): Promise<ProjectCheckpoint>;
+  /** The host captures this claim's placed project once after draining its exported capabilities, returning the
+   * checkpoint alongside how many background commands its own tools ended while settling and cleaning up. No
+   * child-selected identifiers, paths, callbacks, workspace or secret values cross this boundary. */
+  projectCheckpoint(signal?: AbortSignal): Promise<HeldProjectCheckpoint>;
   /** The ChatGPT sign-in's reader (chatgpt-plan.ts planReaderOf), for a run whose models reach the plan; else none. */
   plan(): Promise<PlanReader | undefined>;
   /** Claude Code's login on this machine, for a claim of a run that goes on it (claude-login.ts loginForRun, the
@@ -155,7 +166,7 @@ export interface Held {
   githubAppAccess(): Promise<GithubAppAccessAt | undefined>;
   /** The claim's GitHub token from its operator's launch hook (operator-github.ts), for a run started with
    *  `github: "operator"`: the runner's own claim's tokens, asked, held in its redactor and revoked at its release by the
-   *  runner. None for any other run, or when the operator gave none. */
+   *  runner. None when command grants are disabled, the launch omits GitHub or the operator gave none. */
   githubToken(): Promise<OperatorToken | undefined>;
   /** The saved model keys of the models of the claim's subagent tiers (claim-secrets.ts subagentTierKeys asks): an agentic
    *  run granted the subagent tool gets its routed tiers' keys; a replay's or an audit's grader, its fast tier's key alone
@@ -171,7 +182,7 @@ export interface Held {
    *  key (ClaimModelKey.fresh). */
   runModelKey(): Promise<RunModelKey | undefined>;
   /** The run's own 1Password service account token, opened from the claim's run's launch (claim-secrets.ts
-   *  openRunOnePassword) and held in the runner's redactor for the run: none where it holds none; throws, in words, where
+   *  openRunOnePassword) and held in the runner's redactor for the run. Withheld when command grants are disabled. Throws where
    *  the launch does not open under the runner's seal key. */
   runOnePassword(): Promise<string | undefined>;
   /** Whether the server has a gateway and holds no key for it (claim-secrets.ts serverKeyless): a boolean, never a key. */
@@ -199,7 +210,7 @@ export interface Held {
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. */
-  codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
    *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
    *  text to run and record, cut once. Nothing is written. */
@@ -230,6 +241,10 @@ export interface Held {
   emailMode(): Promise<EmailMode>;
   /** The bounded, scrubbed result of one calendar window. */
   calendarEvents(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
+  /** One call of the wake tool, for the claim's own run (wake-rows.ts). */
+  wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
+  /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
+  wakeStands(): Promise<boolean>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts
@@ -257,6 +272,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
+  /** The files the run's message of row `commandId` names (message-files.ts), and a piece of its file `index`: read by
+   *  the runner off that row, so the process reaches no other upload. */
+  messageFiles(commandId: number): Promise<Answered<readonly UploadedFile[]>>;
+  messageFile(commandId: number, index: number, offset: number): Promise<Answered<Uint8Array>>;
   /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
    *  (liveForRun): the claim's own HMAC proof key, or the server's public keys (each SPKI PEM) where the runner has
    *  them, and then no HMAC key. None on a runner on its server's machine. */

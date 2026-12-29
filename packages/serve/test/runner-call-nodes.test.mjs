@@ -221,6 +221,13 @@ test("only raised Particle routes get the tool limit as their default llm hold",
   assert.equal(hold("other-model", 128_000).usd, 0.128);
 });
 
+test("an llm call's default hold is its model's listed output limit, and 32,000 tokens only when none is listed", () => {
+  const hold = (outputCeiling) => callHoldOf("llm", { prompt: "ok" }, {}, () => ({
+    id: "other-model", outputCeiling, price: { input: 0, output: 1 },
+  })).usd;
+  assert.deepEqual([hold(8_192), hold(48_000), hold(null)], [0.008192, 0.048, 0.032]);
+});
+
 test("a $0.20 Particle workflow holds and asks for the llm tool's 64k maximum when maxTokens is omitted", async (t) => {
   const endpoint = await responsesEndpoint(t, "ok", 10);
   const row = await runOn(t, { workflow: llmCalls("CALL-ONE"), providerOf: particleGateway(endpoint), capUsd: 0.20 });
@@ -229,6 +236,18 @@ test("a $0.20 Particle workflow holds and asks for the llm tool's 64k maximum wh
   const holds = await row.paidRequests();
   assert.deepEqual(holds.map((hold) => hold.heldUsd), [0.064], JSON.stringify(holds));
   assert.equal(eight(row.costUsd), eight(10 / 1e6));
+});
+
+test("an llm call that names no maxTokens is held at its model's own output limit, and its request asks for no more", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const gateway = routeProviderOf({
+    AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`,
+    AGENT_MODEL: "qwen-3.8-27b", AGENT_MODEL_PRICE: "0,1",
+  });
+  const row = await runOn(t, { workflow: llmCalls("CALL-ONE"), providerOf: gateway, capUsd: 0.02 });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(endpoint.bodies.map((body) => [body.model, body.max_output_tokens]), [["qwen-3.8-27b", 16_384]]);
+  assert.deepEqual((await row.paidRequests()).map((hold) => hold.heldUsd), [0.016384]);
 });
 
 test("a Particle workflow holds and sends the smaller explicit llm maxTokens", async (t) => {

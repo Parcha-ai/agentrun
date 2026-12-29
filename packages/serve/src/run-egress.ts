@@ -38,7 +38,7 @@ export function runEgressIssues(value: unknown): InputIssue[] {
  *  no network (computer-deps.ts networkOf), and a provider set up here (`view`, the computers' view: ready, and no run here
  *  refused it, `runs_refused`) makes an open network (`providers`, the registry: "open" among its networks) for a kind whose
  *  computer the list would not leave open already (computer-network.ts claimNetwork). That leaves out a vendor's own
- *  network, open with or without the field, and a desktop or Local Chrome under the default list, open already. */
+ *  network, unavailable under an operator list, and a desktop or Local Chrome under the default list, open already. */
 export function egressOpenHere(
   boxAllow: readonly string[] | "none" | undefined,
   boxAllowSet: boolean,
@@ -49,6 +49,6 @@ export function egressOpenHere(
   const forms = new Map(providers.map((one) => [one.id, one.network]));
   return view.kinds.some((kind) => kind.providers.some((one) => {
     const network = forms.get(one.id);
-    return one.ready && !one.runs_refused && network?.includes("open") === true && claimNetwork(kind.kind, network, boxAllow, boxAllowSet) !== "open";
+    return one.ready && !one.runs_refused && network?.includes("open") === true && typeof claimNetwork(kind.kind, network, boxAllow, boxAllowSet) === "object";
   }));
 }

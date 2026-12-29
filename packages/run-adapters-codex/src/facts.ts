@@ -15,11 +15,15 @@ export { RAN_UNLISTED, withDefaultsAsBefore } from "./catalog.js";
  *  policy, read without loading the adapter. */
 export { excludedName, SHELL_ENVIRONMENT_POLICY } from "./config.js";
 
+/** The jail's flags for a Codex whose network is held (CodexProvider.egress), for a host that asks its jail first. */
+export { CODEX_PANE_FLAGS } from "./host/egress.js";
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
   wire: "openai-responses",
-  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`).
+  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`). One that
+  // comes while an answer streams stops that answer, and Codex asks again; the host's own words wait for its end.
   steer: true,
   // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
   // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is

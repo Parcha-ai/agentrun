@@ -52,7 +52,7 @@ test("Esc a few deltas into a Claude answer with 100,000 tokens of context read 
     + lines.map((text) => sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text } })).join('');
   const { usage, ended } = await escAfter(stream);
   const content = lines.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: content, input: { input: FRESH, cacheRead: CACHED, cacheWrite: 0 } });
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: content, writtenTokens: 29, input: { input: FRESH, cacheRead: CACHED, cacheWrite: 0 } });
   // What the cap holds and counts for it: its 101,200-token input bound, at most 32,000 tokens out.
   const { heldUsd, stoppedUsd } = capRule.judge({ kind: 'model', id: 'r1', model: { id: MODEL, api: 'anthropic-messages', price: OPUS, outputCeiling: 128_000 }, inputTokens: FRESH + CACHED, outputAsked: 32_000 }, { capUsd: 50, spentUsd: 0, heldUsd: 0 });
   const store = memorySessionStore();
@@ -70,7 +70,7 @@ test("a translation's own message_start, its usage 0, reports no input: the stop
     + sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
     + sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'The ledger.' } });
   const { ended } = await escAfter(stream);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The ledger.') });
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The ledger.'), writtenTokens: 3 });
 });
 
 test("the input a message_start reports, read by the Anthropic policy: a cache count that is not a count makes the reading none, never 0", async () => {

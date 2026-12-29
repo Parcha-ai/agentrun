@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
 import { toolSchemaProblems } from '@parcha/agentrun-kernel';
+import { hostToolDefs } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore, SCHEMA_CHECK_CASES } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, codexSchemaProblems as codexSchemaProblemsOfPackage } from '@parcha/agentrun-harness-codex';
 import { argumentsChecked } from '../dist/adapter.js';
@@ -120,6 +121,8 @@ test('an array with no items and a position with no type are offered to Codex in
     'a type list with no array': P({ type: ['string', 'null'] }),
   };
   for (const [name, schema] of Object.entries(carried)) assert.equal(codexOffered(schema), schema, `${name}: offered as it is, the host's own object`);
+  const read = hostToolDefs({ shell: 'none', maxExecS: 60 }).find((def) => def.name === 'read');
+  assert.strictEqual(codexOffered(read.parameters), read.parameters, 'the bridge identifies reads by schema identity to give the next line offset');
   // A schema object with its own toJSON (a function no clone copies) is offered as it serializes, not refused at open.
   const hooked = { type: 'object', properties: { list: { type: 'array' } }, toJSON() { return { type: this.type, properties: this.properties }; } };
   assert.deepEqual(codexOffered(hooked), { type: 'object', properties: { list: { type: 'array', items: {} } } }, 'a schema with a toJSON of its own is offered in its JSON form');
@@ -301,13 +304,13 @@ test("on the pinned binary, for a classic model, the constraints Codex strips re
   assert.deepEqual(offered.parameters, stripDescribed(RATE), 'Codex forwarded the original less exactly the described keywords');
 });
 
-test("on the pinned binary, for a code-mode model (gpt-6-luna), the constraints Codex strips reach the model in the tool's section of exec, above a declaration that carries none of them", { skip, timeout: 60_000 }, async () => {
+test("on the pinned binary, for a code-mode model (gpt-6-luna), the constraints Codex strips reach the model in the tool's section of exec, above a declaration that carries only the minimum and maximum, as a comment", { skip, timeout: 60_000 }, async () => {
   const seen = await turn('gpt-6-luna', 'described', [rateTool()], [exec('call_rate', 'text(await tools.rate({ score: 3 }));')]);
   const section = codeModeOffer(seen[0]).nested.get('rate');
   assert.ok(section?.startsWith('Rate a thing.'), String(section));
   for (const line of RATE_LINES) assert.ok(section.includes(line), `${line} in ${JSON.stringify(section)}`);
   const declaration = /```ts\n([\s\S]*?)```/.exec(section)?.[1] ?? '';
-  assert.equal(declaration, 'declare const tools: { rate(args: {\n  id?: string;\n  // A score.\n  score: number;\n}): Promise<unknown>; };\n', 'the arguments, less every described keyword');
+  assert.equal(declaration, 'declare const tools: { rate(args: {\n  id?: string;\n  // A score.\n  score: number /* minimum: 0, maximum: 4 */;\n}): Promise<unknown>; };\n', 'the arguments, less every described keyword but the minimum and maximum');
 });
 
 test("on the pinned binary, a tool with propertyNames, contains or dependentRequired is offered as the original less those keywords, the rules said in its description, and a call that breaks one is refused unrun, classic and code mode", { skip, timeout: 120_000 }, async () => {
@@ -363,7 +366,7 @@ test("on the pinned binary, an array with no items and a position with no type r
       const any = 'string | number | boolean | { [key: string]: unknown; } | Array<unknown> | null';
       assert.match(declaration, /\/\/ Any values\.\n  list: Array<unknown>;/, declaration);
       assert.ok(declaration.includes(`// Any JSON value.\n  value?: ${any};`), declaration);
-      assert.ok(declaration.includes(`top?: ${any};`), declaration);
+      assert.ok(declaration.includes(`top?: ${any.replace('number', 'number /* maximum: 3 */')};`), declaration);
     }
   }
 });

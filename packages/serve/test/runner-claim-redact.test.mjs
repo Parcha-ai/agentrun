@@ -19,7 +19,6 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 after(closeOpenSessions);
@@ -88,7 +87,7 @@ test("a key a claim opens from the store is cut by the runner's one redactor: a 
   const env = { AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_MONID: ECHO_MONID };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
@@ -100,8 +99,8 @@ test("a key a claim opens from the store is cut by the runner's one redactor: a 
   const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   const journal = JSON.stringify(entries);
 
-  // The call reads the endpoint's price first (/v1/inspect), which the fake refuses with the key echoed.
-  assert.ok(monidCalls.includes("/v1/inspect"), `the run's call reached monid: ${JSON.stringify(monidCalls)}`);
+  // The call reads the endpoint's price (/v1/inspect), then runs it (/v1/run), which the fake refuses with the key echoed.
+  assert.ok(monidCalls.includes("/v1/run"), `the run's call reached monid: ${JSON.stringify(monidCalls)}`);
   assert.ok(requests.length >= 2, `the provider was asked again after the tool, and refused: ${requests.length}`);
   assert.match(journal, /Invalid API key: \[redacted\]/, "the tool's error is in the journal, its key cut");
   assert.ok(!journal.includes(STORED), "the journal holds no stored key");

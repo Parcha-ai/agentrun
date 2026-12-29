@@ -1,6 +1,6 @@
 // The daemon's methods: the one shared definition on the TypeScript side (daemon/internal/methods is the Go side).
 // JSON-RPC 2.0, one UTF-8 JSON object per line, in both directions.
-import type { Result } from "./result.js";
+import type { Result, UnaskedSent } from "./result.js";
 
 /** The longest line, in bytes without its newline, either side reads or writes. */
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -356,12 +356,15 @@ export interface FilesListParams {
 	depth?: number;
 	/** Skip this many entries: pass the count already read to get the next page. */
 	offset?: number;
+	/** Skip every entry up to and with this one: pass the last entry's path to get the next page. The daemon walks nothing
+	 *  before it again, as it does for an offset. A daemon from before it answers invalid. */
+	after?: string;
 }
 
 export interface FilesListResult {
 	/** In walk order: each directory's entries by name, a directory before what it holds. */
 	entries: FileEntry[];
-	/** More entries follow: list again with offset + entries.length. */
+	/** More entries follow: list again after the last one, or with offset + entries.length. */
 	truncated: boolean;
 }
 
@@ -1082,6 +1085,9 @@ export const DAEMON_METHODS = {
  */
 export interface ComputerClient {
 	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
+	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
+	 *  A caller that leaves a connection still up reads it here: no error says it. */
+	brought?(): UnaskedSent | undefined;
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void;
 }

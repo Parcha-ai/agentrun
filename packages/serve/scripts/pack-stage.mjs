@@ -28,6 +28,7 @@ export const ENTRIES = {
   cli: "launcher/agentrun-serve runs it",
   "runner/bin": "the runner on its own: `agentrun-serve -- node dist/runner/bin.js --data D`",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
+  "census-cut-worker": "serveFile",
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
@@ -36,7 +37,7 @@ export const ENTRIES = {
   "learn/dry-run-worker": "serveFile",
   "mcp-listing-worker": "serveFile",
   "pattern-worker": "serveFile",
-  "runner/code-wasm-worker": "serveFile",
+  "row-cut-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/renew-keeper-worker": "serveFile",
   "runner/run-child": "serveFile",
@@ -72,6 +73,7 @@ export const ENTRIES = {
 /** Each path under dist/ (no extension) bundled alone: one file holding all of its own code, sharing no chunk, so a process
  *  that runs it reads no other file of the package. */
 export const ALONE = {
+  "runner/code-wasm-worker": "serveFile and the workflow jail both start this worker by path",
   "runner/script-host": "the script jail execs it by path, in a child that may read the host and the manifest of the package alone",
 };
 

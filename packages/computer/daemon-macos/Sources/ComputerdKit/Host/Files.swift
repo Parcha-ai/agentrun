@@ -193,6 +193,7 @@ public enum Files {
 		let offset = p.offset ?? 0
 		guard (1...Limits.maxListDepth).contains(depth) else { throw RPCError.invalid("depth must be from 1 to \(Limits.maxListDepth)") }
 		guard offset >= 0 else { throw RPCError.invalid("offset must be 0 or more") }
+		guard p.after == nil else { throw RPCError.invalid("a listing here is paged by offset, not by after") }
 		let resolved = (path as NSString).resolvingSymlinksInPath
 		let top = try describe(resolved, follow: true)
 		guard top.type == .dir else { throw RPCError(.notDir, "\(path) is not a directory") }

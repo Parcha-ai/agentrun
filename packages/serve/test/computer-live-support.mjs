@@ -152,7 +152,7 @@ export function solidPng(w, h, [r, g, b]) {
  * every input. `record` holds what it was asked. With `holdShot: n`, the n-th screenshot waits inside the shot until
  * `letGo()` (`inShot` resolves once it is there), so an agent's look is in flight for as long as the test likes.
  */
-export function fakeDesktopProvider({ holdShot } = {}) {
+export function fakeDesktopProvider({ holdShot, resources } = {}) {
   const shotPng = solidPng(64, 40, [200, 200, 200]);
   const record = { created: [], released: [], watched: 0, acks: 0, inputs: [], closed: 0, shots: 0 };
   const inputWaiters = [];
@@ -184,10 +184,11 @@ export function fakeDesktopProvider({ holdShot } = {}) {
     list: async () => ({ ok: true, value: [] }),
     async create(spec) {
       record.created.push(spec);
-      return { ok: true, value: { id: "desk-1", name: "desk-1" } };
+      const id = `desk-${record.created.length}`;
+      return { ok: true, value: { id, name: id, ...(resources ? { resources } : {}) } };
     },
     connect: async () => ({ ok: true, value: { client, hello: { version: "0", os: "linux", kind: "desktop", arch: "amd64", groups: ["screen", "input.pointer", "input.keys"] }, close: async () => {} } }),
-    attach: async () => ({ ok: true, value: { id: "desk-1", name: "desk-1", spec: { image: "desktop", user: "1000:1000", network: "open" } } }),
+    attach: async ({ id }) => ({ ok: true, value: { id, name: id, spec: { image: "desktop", user: "1000:1000", network: "open" } } }),
     async watch(_ref, handlers) {
       record.watched += 1;
       setImmediate(() => handlers.frame({ seq: 1, format: "png", bytes: solidPng(64, 40, [30, 120, 200]), width: 1280, height: 800, frameWidth: 64, frameHeight: 40 }, () => (record.acks += 1)));

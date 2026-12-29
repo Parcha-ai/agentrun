@@ -80,14 +80,15 @@ test("a pane's rollout commit, cut as the runner's fenced journal cuts it, holds
 
 test("the wiring: every loop's journal is the fenced one, whose commit is cut of the run's carried values off the loop; the pane loop gets it and commits through it; a pane's granted values are carried", () => {
   const runner = src("runner/runner.ts");
-  assert.match(runner, /journal: \(forClaim\) => fenced\(store\.journal\(forClaim\), fence, forClaim\.runId,/);
+  assert.match(runner, /journal: \(forClaim\) => fenced\(store\.journal\(forClaim\), fence, forClaim, /);
   assert.match(runner, /const sent = \[await carriedOffLoop\(args\[0\]\), \.\.\.args\.slice\(1\)\];/);
   // The cut is of what THIS run carried (the fenced journal's own runId, the claim's), not another run's.
+  assert.match(runner, /const fenced = \(journal: Journal, fence: Fence, claim: [^\n]+\): Journal => \{\s+const \{ runId \} = claim;/);
   assert.match(runner, /const carriedOffLoop = async <T>\(given: T\): Promise<T> => \{\s+const carried = redact\.carried\(runId\);\s+return carried \? cutOffLoop\(\[carriedUse\(carried\)\], \(\[cut\]\) => cutCarriedWrites\(given, cut!\)\) : given;/);
   // One redactor: the one the fenced journal reads is the one the loops are given, which the pane carries into.
   assert.match(runner, /const redact = heldRedactor\(given\);/);
   const loops = /const loop = loopsOf\(\{([\s\S]*?)\n {4}\}\);/.exec(runner)?.[1] ?? "";
-  assert.match(loops, /journal: \(forClaim\) => fenced\(store\.journal\(forClaim\), fence, forClaim\.runId,/);
+  assert.match(loops, /journal: \(forClaim\) => fenced\(store\.journal\(forClaim\), fence, forClaim, /);
   assert.match(loops, /^\s+redact,$/m, "the loops get the runner's own redactor");
   assert.match(src("runner/harness-loops.ts"), /if \(launch\.pane\) return \(await import\("\.\/pane-loop\.js"\)\)\.createPaneLoop\(launch, deps\);/);
   const pane = src("runner/pane-loop.ts");

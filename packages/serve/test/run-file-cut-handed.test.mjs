@@ -156,7 +156,7 @@ test("a run's own model_key is cut from its files by a cut read while it runs, a
   assert.deepEqual(await cutRead(run, "out/deep.md"), [200, "# ñandú\n\n→ [redacted] ✓\n"]);
 
   await run.ended();
-  const launch = await run.store.runs.launch(run.runId);
+  const launch = await run.store.runs.launchWithCensus(run.runId);
   assert.equal(launch.census && Object.keys(JSON.parse(launch.census).files).length, 5, `its census in the erased key's place, each of its 5 files counted (inputs/message.md too): ${launch.census}`);
   assert.equal(launch.census.includes(KEY), false, "the census holds no key");
   assert.deepEqual(await cutRead(run, "notes.txt"), [200, "key=[redacted]\nthe rest stays.\n"], "ended: cut by its census");
@@ -246,7 +246,7 @@ test("a run never handed a secret has no census and its files read cut by the se
   await plain.release();
   const { last } = await follow(plain.api, plain.runId, ["completed", "failed"], { deadlineMs: 90_000 });
   assert.equal(last.status, "completed");
-  assert.equal((await plain.store.runs.launch(plain.runId)).census, null, "never handed one: no census");
+  assert.equal((await plain.store.runs.launchWithCensus(plain.runId)).census, null, "never handed one: no census");
   await writeFile(join(plain.work, "later.txt"), `server=${SERVER_KEY}\n`);
   assert.deepEqual(await cutRead(plain, "later.txt"), [200, "server=[redacted]\n"], "a file written after its end reads as before");
 });
@@ -357,7 +357,7 @@ test("a message that hands a new model_key mid-turn keeps the one it replaced cu
   assert.deepEqual(await cutRead(run, "notes.txt"), [200, "first=[redacted]\n"], "live: the replaced key is still cut");
   assert.deepEqual(await cutRead(run, "both.txt"), [200, "first=[redacted]\nsecond=[redacted]\n"], "and the new one");
   await run.ended();
-  assert.equal((await run.store.runs.launch(run.runId)).census.includes(KEY), false, "the census holds no key");
+  assert.equal((await run.store.runs.launchWithCensus(run.runId)).census.includes(KEY), false, "the census holds no key");
   assert.deepEqual(await cutRead(run, "notes.txt"), [200, "first=[redacted]\n"], "ended: its census counted the replaced key");
   assert.deepEqual(await cutRead(run, "both.txt"), [200, "first=[redacted]\nsecond=[redacted]\n"]);
 });

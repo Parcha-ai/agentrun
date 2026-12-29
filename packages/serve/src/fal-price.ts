@@ -36,6 +36,7 @@ import { RATE_TABLES } from "./fal-rate-tables.js";
 import { isGatewayPath } from "./mcp-probe.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
+import { falModelIdIssue } from "./fal-gateway-models.js";
 
 /** The host of fal's hosted MCP server (its key endpoint /mcp and its sign-in endpoint /mcp-relay). */
 export const FAL_MCP_HOST = "mcp.fal.ai";
@@ -64,6 +65,8 @@ export type FalBatchItem = {
   index: number;
   holdUsd: number | null;
   basis: string;
+  /** Set for a job with no exact quote (logUnpricedFal). */
+  unpriced?: FalUnpriced;
   unitUsd?: number;
   /** Held at an estimated length (Priced.estimated): what its units are priced within (estimatedUnitsUsd). */
   limits?: EstimatedLimits;
@@ -103,9 +106,24 @@ export function falAdmission(priced: number, basis: string, jobs = 0) {
   };
 }
 
-/** A missing local quote at admission. A gateway can still return a charge. Never log input or upstream text. */
-export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", jobs: number): void {
-  errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs }), "info", run);
+/** Why a job has no quote:
+ *  - `no_price_read`: fal's price for the model was not read;
+ *  - `no_table`: no rate, count or length rule is decided here for the model;
+ *  - `unit_unknown`: fal states a unit that can't be counted before the job, or another than the model's rule counts;
+ *  - `input_not_countable`: anything else, so the model is priced here and this job's input is not. */
+export type FalGap = "no_price_read" | "no_table" | "unit_unknown" | "input_not_countable";
+export type FalUnpriced = { model: string; reason: FalGap };
+
+/** A missing local quote at admission, one line for each model and reason. A gateway can still return a charge.
+ *  Never log input or upstream text: a model that is no fal model id is logged as "unknown". */
+export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", unpriced: readonly FalUnpriced[]): void {
+  const lines = new Map<string, FalUnpriced & { jobs: number }>();
+  for (const { model: id, reason } of unpriced) {
+    const model = falModelIdIssue(id) ? "unknown" : id;
+    const key = `${reason} ${model}`;
+    lines.set(key, { model, reason, jobs: (lines.get(key)?.jobs ?? 0) + 1 });
+  }
+  for (const { jobs, model, reason } of lines.values()) errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs, model, reason }), "info", run);
 }
 
 /** The endpoints, by their exact fal ids, whose billed units (fal's `billable_units`, x-fal-billable-units) are verified
@@ -260,7 +278,7 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 /** A job's billed units before it runs: `units` and where the number came from (`from`); `media`, the audio and video
  *  URLs whose length it is billed by (the longest); `voice`, a talking head's voice URL, whose length in whole seconds
  *  it is billed by (TALKING_HEADS); or `unknown`, why they can't be known, in words. */
-export type Units = { units: number; from: string } | { media: string[] } | { voice: string } | { unknown: string };
+export type Units = { units: number; from: string } | { media: string[] } | { voice: string } | { unknown: string; gap?: FalGap };
 
 /** How many outputs the input asks for (num_images, else num_outputs, else 1), or undefined for a count that is none. */
 function countOf(input: Record<string, unknown>, unit: string): { n: number; from: string } | undefined {
@@ -1072,21 +1090,21 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing states (RATE_TIERS), `perUnitUsd` a charge added to each unit's price, and `words` the settings they came from (none at
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
-export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string; gap?: FalGap } {
   const byName = refusedByName(endpoint);
-  if (byName) return { unknown: byName };
+  if (byName) return { unknown: byName, gap: "no_table" };
   if (TOKEN_BILLED.has(endpoint)) {
-    return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
+    return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}`, gap: "unit_unknown" };
   }
   const tiers = RATE_TIERS.get(endpoint);
   if (!tiers) {
     const family = TIERED_FAMILIES.find((id) => endpoint === id || endpoint.startsWith(`${id}/`));
     // A variant fal adds to a family is refused until its rate is decided here, never held at get_pricing's one rate.
-    if (family && !ONE_RATE.has(endpoint)) return { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` };
+    if (family && !ONE_RATE.has(endpoint)) return { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here`, gap: "no_table" };
     return { ratio: 1, perUnitUsd: 0, words: [] };
   }
   // The ratios and the model page's rates hold only in the unit they were decided in: per second, minute or image.
-  if (unit !== tiers.unit) return { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and its rates were decided per ${oneOf(tiers.unit)}` };
+  if (unit !== tiers.unit) return { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and its rates were decided per ${oneOf(tiers.unit)}`, gap: "unit_unknown" };
   if (!isObject(input)) return { ratio: 1, perUnitUsd: 0, words: [] };
   const bills = `fal bills ${endpoint} per ${oneOf(unit)} at a rate`;
   const tier = tiers.rate(input);
@@ -2750,9 +2768,9 @@ function spokenCharacters(spoken: SpokenText, input: Record<string, unknown>): {
  *  such an endpoint's length is not read. */
 export function unitsBefore(endpoint: string, unit: string, input: unknown, derived?: FalDerived): Units {
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
-  if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
+  if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs`, gap: "unit_unknown" };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
-  if (endpoint === MUSIC_V25) return unit === "minutes" ? musicV25Minutes(input) : { unknown: `${bills}, but Music v2.5 is priced in whole minutes` };
+  if (endpoint === MUSIC_V25) return unit === "minutes" ? musicV25Minutes(input) : { unknown: `${bills}, but Music v2.5 is priced in whole minutes`, gap: "unit_unknown" };
   const tokens = TOKEN_BILLED.get(endpoint);
   if (tokens && unit === TOKEN_UNIT) {
     const refused = (why: string): Units => ({ unknown: `fal bills ${endpoint} by its token usage, and this job ${why}` });
@@ -2806,8 +2824,8 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   }
   if (PER_CALL_UNITS.includes(unit)) {
     const count = CALL_COUNTS.get(endpoint);
-    if (!count) return { unknown: `${bills}, and how many one job makes is not decided here` };
-    if (count.unit !== unit) return { unknown: `${bills}, and how many one job makes was decided per ${oneOf(count.unit)}` };
+    if (!count) return { unknown: `${bills}, and how many one job makes is not decided here`, gap: "no_table" };
+    if (count.unit !== unit) return { unknown: `${bills}, and how many one job makes was decided per ${oneOf(count.unit)}`, gap: "unit_unknown" };
     if (!count.field) return { units: 1, from: `one ${oneOf(unit)} a call` };
     const times = count.times?.(input) ?? { n: 1, from: "" };
     if ("why" in times) return { unknown: `${bills}, and this job ${times.why}` };
@@ -2819,7 +2837,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   }
   if (unit === "1000 characters") {
     const spoken = SPOKEN_TEXT.get(endpoint);
-    if (!spoken) return { unknown: `${bills}, and no counted field named for this endpoint: which of its fields fal counts is not decided here` };
+    if (!spoken) return { unknown: `${bills}, and no counted field named for this endpoint: which of its fields fal counts is not decided here`, gap: "no_table" };
     const characters = spokenCharacters(spoken, input);
     if ("why" in characters) return { unknown: `${bills}, and this job ${characters.why}` };
     // Whole thousands begun: no page states how a part of 1000 is billed (SPOKEN_TEXT).
@@ -2853,8 +2871,8 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
       const named = derivedSeconds(input, derived.rule);
       return "why" in named ? { unknown: `${bills}, and this job's input ${named.why}` } : { units: named.seconds / per, from: named.from };
     }
-    if (!field && derived && "why" in derived) return { unknown: `${bills}, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it ${derived.why}, so a length it names is not read` };
-    if (!field) return { unknown: `${bills}, and no input of this endpoint is known to set the length fal bills, so a length it names is not read` };
+    if (!field && derived && "why" in derived) return { unknown: `${bills}, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it ${derived.why}, so a length it names is not read`, gap: "no_table" };
+    if (!field) return { unknown: `${bills}, and no input of this endpoint is known to set the length fal bills, so a length it names is not read`, gap: "no_table" };
     if (MULTI_SHOT.has(endpoint) && Array.isArray(input.multi_prompt) && input.multi_prompt.length > 0) {
       return { unknown: `${bills}, and this job's multi_prompt splits it into ${input.multi_prompt.length} shots, each with its own duration: fal's OpenAPI does not say whether such a video is billed at its duration or at its shots' sum, so it is priced only as one shot (multi_prompt left out)` };
     }
@@ -2863,7 +2881,8 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     if (named && "why" in named) return { unknown: `${bills}, and this job's input ${named.why}` };
     return named ? { units: named.seconds / per, from: named.from } : { unknown: `${bills}, and this job's input names no length (its ${field === "music_length_ms" ? "music_length_ms or composition_plan" : field})` };
   }
-  return { unknown: `${bills}, a unit this server can't count` };
+  // fal's generic unit means another thing on each model, so only a table says how to count it.
+  return { unknown: `${bills}, a unit this server can't count`, gap: unit === TOKEN_UNIT ? "no_table" : "unit_unknown" };
 }
 
 /** The units a completed job's `output` states, in `unit`: its images, their megapixels, a duration in seconds (its own,
@@ -2972,7 +2991,11 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
  *  the cost fal reports ($0 included), else, for "auto", to the length its output states (book), else to the units fal
  *  billed priced within `limits` (estimatedUnitsUsd); never raised past it (estimatedJobCharge). */
 type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; listedUsd?: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
-type Unpriced = { job: FalJob; why: string; unitUsd?: number };
+type Unpriced = { job: FalJob; why: string; gap?: FalGap; unitUsd?: number };
+
+/** What a job with no exact quote is logged as, one held at an estimate of its settings (admissionOnly) included. */
+const unpricedOf = (quote: Priced | Unpriced): FalUnpriced | undefined =>
+  "why" in quote || quote.admissionOnly ? { model: quote.job.endpoint ?? "", reason: ("gap" in quote ? quote.gap : undefined) ?? "input_not_countable" } : undefined;
 
 /** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
  *  figure or output-sized booking), what a report of the units fal billed it is matched against; else none. */
@@ -3581,7 +3604,7 @@ async function worstJob(unpriced: Unpriced, endpoint: string, price: { unitPrice
   const { job } = unpriced;
   if (BOUNDED.has(endpoint) || TOKEN_BILLED.has(endpoint) || !(price.unitPrice > 0) || !isObject(job.input)) return unpriced;
   const why = unpriced.why.length > 300 ? `${unpriced.why.slice(0, 300)}...` : unpriced.why;
-  const refused = (because: string): Unpriced => ({ job, why: `${unpriced.why}; nor can a job of it be held at its worst case: ${because}` });
+  const refused = (because: string): Unpriced => ({ ...unpriced, why: `${unpriced.why}; nor can a job of it be held at its worst case: ${because}` });
   const per = secondsIn(price.unit);
   if (per === undefined && price.unit !== "megapixels" && !OUTPUT_COUNTS.has(price.unit)) {
     const generic = price.unit === TOKEN_UNIT ? " (fal's generic unit, which means another thing on each model)" : "";
@@ -3664,7 +3687,7 @@ async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: numb
   // Refused by name (a session, an endpoint whose cost nothing bounds, a job missing the field its price needs): never
   // priced, and never held at a worst case, which could miss it by a whole job.
   const byName = refusedByName(endpoint, { input: job.input, unit: price.unit });
-  if (byName) return { job, why: byName };
+  if (byName) return { job, why: byName, ...(refusedByName(endpoint) ? { gap: "no_table" } : {}) };
   const exact = await exactJob(job, endpoint, price, reads);
   if (!("why" in exact)) return exact;
   if (reads.admission) {
@@ -3734,7 +3757,7 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   if (bound) return boundedJob(job, endpoint, bound, price, reads);
   // The rate its settings are billed at, before any media is read for a job that can't be priced.
   const rate = rateOf(endpoint, price.unit, job.input);
-  if ("unknown" in rate) return { job, why: rate.unknown };
+  if ("unknown" in rate) return { job, why: rate.unknown, ...(rate.gap ? { gap: rate.gap } : {}) };
   // An endpoint billed per second whose length no rule here reads has it read from fal's OpenAPI (derivesLength).
   const derived = derivesLength(endpoint, price.unit) && isObject(job.input) ? await reads.lengthRule(endpoint) : undefined;
   let units = unitsBefore(endpoint, price.unit, job.input, derived);
@@ -3765,7 +3788,7 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
     // Its video's last frame can run past the voice: held at the next whole second past the voice's length.
     units = { units: pastEnd(seconds) / (price.unit === "minutes" ? 60 : 1), from: `its voice at audio_url, ${micro(seconds)} s read before the call, to the next whole second past it` };
   }
-  if ("unknown" in units) return { job, why: units.unknown };
+  if ("unknown" in units) return { job, why: units.unknown, ...(units.gap ? { gap: units.gap } : {}) };
   const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;
   if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
   const { rated, drift } = ratedOf(endpoint, price, rate);
@@ -3846,7 +3869,7 @@ async function heardOf(endpoint: string, bound: Bound, wanted: NonNullable<Bound
  *  A bound that reads its media (`heard`: its audio's length, its images' sizes) reads it through heardOf, settings
  *  first, on fal's own media (onlyFalMedia) or copied there, the call leaving naming the copy. */
 async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
-  if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}` };
+  if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}`, gap: "unit_unknown" };
   if (!isObject(job.input)) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job has no input to bound them from` };
   const refused = (why: string): Unpriced => ({ job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${why}` });
   let heard: Heard | undefined;
@@ -4008,7 +4031,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   const quoteJob = async (job: FalJob, ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<Priced | Unpriced> => {
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
     const price = await unitPrice(job.endpoint, ask, signal);
-    if ("why" in price) return { job, why: price.why };
+    if ("why" in price) return { job, why: price.why, gap: "no_price_read" };
     const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls, m4a) => played(urls, { media, upload, copied, ask }, signal, m4a),
       seen: (urls) => seenImages(urls, { media, upload, copied, ask }, signal),
@@ -4073,6 +4096,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       // A reply lost after the call left: each job at what it is booked at with no answer (atHoldOf).
       const atHold = micro(priced.reduce((sum, quote) => sum + (atHoldOf(quote) ?? 0), 0));
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
+      const unquoted = quotes.map(unpricedOf);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
       // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): each of that job's fields
@@ -4114,6 +4138,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
             index: quote.job.index ?? at,
             holdUsd: "holdUsd" in quote ? quote.holdUsd : null,
             basis: "words" in quote ? quote.words : "a reservation for a job without a known price",
+            ...(unquoted[at] ? { unpriced: unquoted[at] } : {}),
             ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }),
             ...("limits" in quote && quote.limits ? { limits: quote.limits } : {}),
             estimate: "admissionOnly" in quote && !!quote.admissionOnly,
@@ -4135,6 +4160,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         ...(estimates ? { estimates } : {}),
         ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
+        ...(unpriced || estimates ? { unquoted: unquoted.filter((one) => one !== undefined) } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price or was

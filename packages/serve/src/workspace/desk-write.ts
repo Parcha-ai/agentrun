@@ -1,8 +1,7 @@
 // EXPERIMENTAL: desk_write, a pane's one way to write the workspace disk outside its own workspace (workspace-disk.ts). A
 // pane mounts its agent's workspace at /workspace, and the disk's desk/ and repos/ read-only at /ws (pane-folder.ts), so
 // its commands write nothing else there. The server writes for it, through the disk's file API, which a pane never holds:
-//   desk/<file>               the workspace's notes and instructions (desk/AGENTS.md, which every agent reads)
-//   agents/<agent>/AGENTS.md  that pane's own agent's instructions
+//   desk/<file>               shared notes, except the two instruction files read by instructionLayersRead
 // and nothing else: not the rest of the agent's folder (runs/ holds each run's files, which are its own person's), not the
 // pane's own workspace (agents/<agent>/workspace: its box holds that folder, and the pane writes it directly at
 // /workspace), not another agent's folder, wt/, repos/ or the disk's root. The path's rules are the API's for a
@@ -13,7 +12,8 @@ import { ApiError } from "../errors.js";
 import { diskFilePath } from "../workspace-disk-files.js";
 import { archilWorkspace } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
-import { agentFolderKey, agentInstructionsKey } from "./workspace-disk.js";
+import { foldedName } from "./folded.js";
+import { agentFolderKey } from "./workspace-disk.js";
 
 /** The most bytes one desk_write writes: small enough that its MCP request fits the pane server's body limit
  *  (pane-mcp.ts BODY_MAX, 1 MiB) even when JSON escapes every byte as \uXXXX (6 bytes each), path and wrapper included. */
@@ -33,10 +33,13 @@ function onDisk(path: string): string {
 /** Why agent `agentId`'s pane may not write `rel` (a path diskFilePath took), or undefined when it may. */
 export function deskRefusal(rel: string, agentId: string): string | undefined {
   const own = agentFolderKey(agentId);
-  if (rel.startsWith("desk/")) return undefined;
+  const [folder, name] = rel.split("/");
+  if (folder === "desk") {
+    if (["agents.md", "claude.md"].includes(foldedName(name ?? ""))) return "only a workspace editor can change pane instructions";
+    return undefined;
+  }
   if (rel === `${own}/workspace` || rel.startsWith(`${own}/workspace/`)) return `${own}/workspace is this pane's own /workspace: write it there directly`;
-  if (rel === agentInstructionsKey(agentId)) return undefined;
-  const writes = `a pane writes desk/ and its own agent's instructions, ${agentInstructionsKey(agentId)}`;
+  const writes = "a pane writes shared notes under desk/ only. Ask a workspace editor to change instructions";
   if (rel.startsWith("agents/") && !rel.startsWith(`${own}/`)) return `another agent's folder is that agent's own: ${writes}`;
   return writes;
 }
@@ -59,7 +62,6 @@ export function deskWriter(disk: ArchilDisk, agentId: string): (path: string, co
     if (signal?.aborted) return { ok: false, text: `Nothing was written to ${rel}: the call was stopped before its write ran.` };
     const cut = rel.indexOf("/");
     await archilWorkspace(disk, rel.slice(0, cut)).write(rel.slice(cut + 1), bytes);
-    const read = rel.startsWith("desk/") ? `Every pane reads it at ${WORKSPACE_VIEW_PREFIX}${rel} within a few seconds.` : "This agent's next pane is told it at its start.";
-    return { ok: true, text: `Wrote ${rel} (${bytes.length} bytes). ${read}` };
+    return { ok: true, text: `Wrote ${rel} (${bytes.length} bytes). Every pane reads it at ${WORKSPACE_VIEW_PREFIX}${rel} within a few seconds.` };
   };
 }

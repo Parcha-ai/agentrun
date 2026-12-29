@@ -15,7 +15,7 @@ export type ToolsAs = "native" | "text";
  *  `_VERTEX_PRICE` is what Vertex bills on any other endpoint (regional or multi-region), 10% over it
  *  (https://cloud.google.com/vertex-ai/generative-ai/pricing, "Non-global", read 2026-12-02). The google-vertex
  *  provider calls the location it is given, so its entries carry the non-global price: a hold on a `global` call errs
- *  10% high, never low. Argon and Carbon cost this from 2026-12-01; before, both were at a promotional $2 / $10. pi-ai 1.11.0
+ *  10% high, never low. Argon and Carbon cost this from 2026-12-01; before, both were at a promotional $2 / $10. pi-ai 1.12.0
  *  lists the list price under every provider, google-vertex's included, so Vertex's non-global price is set over it
  *  (PRICE_OVERRIDES). */
 const GEMINI_4_NEON_VERTEX_PRICE = { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 };
@@ -29,7 +29,7 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  Hydrogen's exactly. Vertex lists a cache write from 2027-01-12 (VERTEX_GEMINI_WRITES). */
 const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 
-/** Google's prices through 2026-12-31 of the models pi-ai 1.11.0 already lists at their price from 2027-01-01, twice
+/** Google's prices through 2026-12-31 of the models pi-ai 1.12.0 already lists at their price from 2027-01-01, twice
  *  these (https://ai.google.dev/gemini-api/docs/pricing, read 2026-12-23): Gemini 3.6, 3.7 and 3.8 Flash, and Gemini
  *  Robotics ER 2. Gemini 2.5 Pro, which pi-ai moved with them and that page does not list, keeps the same price. */
 const GEMINI_FLASH_PRICE = { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 };
@@ -57,12 +57,12 @@ export const VERTEX_GEMINI_WRITES_FROM = Date.parse("2027-01-12T00:00:00Z");
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
  *  (https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-03). The model gateway bills it at this
  *  price on both of its routes (OpenAI's and Azure AI Foundry's). A cache write is input, at the input price, as OpenAI
- *  bills it. pi-ai 1.11.0 still lists $4 / $20 / $0.40 on OpenAI's and Azure's providers, OpenAI's price cut, which ran at
+ *  bills it. pi-ai 1.12.0 still lists $4 / $20 / $0.40 on OpenAI's and Azure's providers, OpenAI's price cut, which ran at
  *  least to 2026-11-21 and is over (its OpenRouter entry has the current price, with a cache write at 1.25x input). */
 export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 10 }] };
 
 /** Fireworks' price of Qwen4 Max, USD per million tokens: $1.50 input, $0.075 cached input, $4.50 output (pi-ai
- *  1.11.0's Fireworks entry). Fireworks charges no cache-write premium: a token written to the cache is billed as input,
+ *  1.12.0's Fireworks entry). Fireworks charges no cache-write premium: a token written to the cache is billed as input,
  *  and a LiteLLM gateway prices it so. pi-ai lists the cache write at $0, but a gateway's Messages answer for this model
  *  counts the uncached prompt as cache-creation tokens, which at $0 a run's figure would leave out; at the input price
  *  the figure equals the gateway's own bill. */
@@ -89,13 +89,13 @@ export function gatewayToolsAs(id: string): ToolsAs {
   return id.split("/").pop()?.toLowerCase() === "particle-1" ? "text" : "native";
 }
 
-/** pi-ai 1.8.0's prices, USD per million tokens, of models 1.11.0 lists at another: a model gateway serves them, or they
- *  are GPT-5.6 Sol on Amazon Bedrock, so moving pi changes no price they are held or booked at
+/** An earlier pi-ai's prices, USD per million tokens, of models 1.12.0 lists at another: a model gateway serves them, or
+ *  they are GPT-5.6 Sol on Amazon Bedrock, so moving pi changes no price they are held or booked at
  *  (pi-1-11-prices.test.mjs). A row goes when its new price is taken on purpose. Cloudflare's GPT-5.5 row keeps a
  *  gateway's `gpt-5-5` unpriced: that spelling takes a price only when every provider's entry has the same one. */
 const BEDROCK_SOL_PRICE = { input: 4.4, output: 22, cacheRead: 0.44, cacheWrite: 5.5, tiers: [{ inputTokensAbove: 272_000, input: 8.8, output: 33, cacheRead: 0.88, cacheWrite: 11 }] };
 const CLAUDE_SONNET_4_5_PRICE = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, tiers: [{ inputTokensAbove: 200_000, input: 6, output: 22.5, cacheRead: 0.6, cacheWrite: 7.5 }] };
-const PI_1_8_0_PRICES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"] }[] = [
+const EARLIER_PRICES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"] }[] = [
   { provider: "amazon-bedrock", id: "global.openai.gpt-5.6-sol", cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 8, output: 30, cacheRead: 0.8, cacheWrite: 10 }] } },
   { provider: "amazon-bedrock", id: "openai.gpt-5.6-sol", cost: BEDROCK_SOL_PRICE },
   { provider: "amazon-bedrock", id: "us.openai.gpt-5.6-sol", cost: BEDROCK_SOL_PRICE },
@@ -109,24 +109,25 @@ const PI_1_8_0_PRICES: readonly { readonly provider: string; readonly id: string
   { provider: "openrouter", id: "openai/gpt-5-mini", cost: { input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0 } },
   { provider: "openrouter", id: "thinkingmachines/inkling", cost: { input: 1, output: 4.05, cacheRead: 0.17, cacheWrite: 0 } },
   { provider: "openrouter", id: "z-ai/glm-5.1", cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 } },
+  { provider: "vercel-ai-gateway", id: "moonshotai/kimi-k2.6", cost: { input: 0.95, output: 4, cacheRead: 0.16, cacheWrite: 0 } },
 ];
 
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
- *  tools (`toolsAs`, absent: native). pi-ai 1.11.0 lists particle-ai/particle-1 at
+ *  tools (`toolsAs`, absent: native). pi-ai 1.12.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
  *  at its worst case, priced from the catalog, before it is sent, and a hold must never price below what can be billed:
  *  the promotion can end before the catalog follows. So the hold takes Particle's list price. The booking does not: a
  *  request that answers is booked at what OpenRouter states it charged in the answer's usage (its usage accounting, the
  *  model proxy's usageCostOf), during the promotion its promotional price. Only an answer that states no cost is booked
  *  at this list price, as an estimate. */
-export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
+export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number; readonly contextWindow?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,
   // and 0-30% of it is cached); with its tools as text, 76-92% of a review's input is read from the cache. OpenRouter has a separate
   // output limit from the direct Particle route.
   { provider: "openrouter", id: "particle-ai/particle-1", cost: { ...PARTICLE_1_PRICE }, toolsAs: "text", maxTokens: 131_072 },
   // Gemini 4 Argon: the promotional price that ended 2026-11-30 ($2 / $10) was half of what Google bills since; Google's
-  // own providers and OpenRouter (which bills Google's price) take the current one, as pi-ai 1.11.0 lists it too.
+  // own providers and OpenRouter (which bills Google's price) take the current one, as pi-ai 1.12.0 lists it too.
   // On google-vertex each Gemini 4 model takes Vertex's non-global price, 10% over the list price pi-ai gives it.
   { provider: "google", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_PRICE } },
   { provider: "google-vertex", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_VERTEX_PRICE } },
@@ -146,8 +147,10 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
     { provider, id: "gemini-robotics-er-2-preview", cost: GEMINI_ROBOTICS_ER_2_PRICE },
   ]),
   { provider: "google", id: "gemini-2.5-pro", cost: GEMINI_FLASH_PRICE },
-  // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE.
-  { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
+  // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE. Its window stays at the 262,144 tokens a run on it is
+  // summarised within: pi-ai 1.12.0 and Fireworks' page (read 2026-12-26) say about a million, four times as much
+  // conversation for each request to pay for, which is a decision of its own (model.ts RAISED_WINDOWS).
+  { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE, contextWindow: 262_144 },
   // Muse Spark Open on Fireworks: see FIREWORKS_MUSE_SPARK_OPEN_PRICE.
   { provider: "fireworks", id: FIREWORKS_MUSE_SPARK_OPEN, cost: FIREWORKS_MUSE_SPARK_OPEN_PRICE },
   // Muse Glimmer 1.5 on OpenRouter: pi-ai's price, with the most output every provider serving it there takes. pi-ai lists
@@ -155,7 +158,7 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "openrouter", id: "meta/muse-glimmer-1.5", cost: { input: 0.3, output: 1.2, cacheRead: 0.04, cacheWrite: 0 }, maxTokens: 65_536 },
   // DeepSeek V4.1 Flash 1214 on Fireworks: see FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE.
   { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE },
-  ...PI_1_8_0_PRICES,
+  ...EARLIER_PRICES,
 ];
 
 /** Gateway ids priced as a provider's catalog entry that pi-ai lists under another id, by price only (model.ts
@@ -180,7 +183,7 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "muse-spark-open", of: FIREWORKS_MUSE_SPARK_OPEN },
 ];
 
-/** Entries pi-ai 1.8.0 listed and 1.11.0 does not, for models a model gateway still serves: listed in the catalog a
+/** Entries pi-ai 1.8.0 listed and no version since 1.11.0 does, for models a model gateway still serves: listed in the catalog a
  *  gateway id is read from (model.ts catalogPrices), so each keeps its price, output ceiling and thinking levels there,
  *  and a capped run on one is not refused for having no price. As with GATEWAY_PRICE_IDS, no request on a provider's own
  *  key and no picker finds a model here. */
@@ -205,22 +208,27 @@ export const GATEWAY_KEPT: readonly { readonly provider: string; readonly id: st
  *  read 2026-12-21), so it keeps 32,000.
  *
  *  Muse Spark Open and Muse Glimmer 1.5: no entry is under either bare id, so each would be cut at 32,000. Fireworks lists
- *  131,072 for Spark Open, and every provider serving Glimmer 1.5 on OpenRouter at least 65,536 (read 2026-12-23). */
+ *  131,072 for Spark Open, and every provider serving Glimmer 1.5 on OpenRouter at least 65,536 (read 2026-12-23).
+ *
+ *  Gemini 4 Argon and Carbon: pi-ai 1.12.0 lists 65,536 where it listed 32,768. They keep the earlier figure: a higher
+ *  one makes a cap hold more for each request, a change to take on purpose. */
 export const GATEWAY_OUTPUTS: readonly { readonly id: RegExp; readonly maxTokens: number }[] = [
   { id: /^qwen-?3[.-]8-27b$/i, maxTokens: 16_384 },
   { id: /^kimi-k2[.p-]7-code$/i, maxTokens: 32_000 },
   { id: /^muse-spark-open$/i, maxTokens: 131_072 },
   { id: /^muse-glimmer-1[.-]5$/i, maxTokens: 65_536 },
+  { id: /^gemini-4-(argon|carbon)$/i, maxTokens: 32_768 },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
  *  does not name (its price `tiers`, which pi-ai's calculateCost prices a request at once its input passes one) never
  *  survives, so a later catalog's promotional tier cannot price a hold below the list price. An override's `toolsAs` and
- *  `maxTokens` (the model's own output ceiling, where the catalog's is a default) ride on the entry beside it. */
+ *  `maxTokens` (the model's own output ceiling, where the catalog's is a default) ride on the entry beside it, as its
+ *  `contextWindow` does. */
 const priced = <M extends { id: string }>(list: readonly M[], overrides: typeof PRICE_OVERRIDES): readonly M[] =>
   list.map((model) => {
     const override = overrides.find((entry) => entry.id === model.id);
-    return override ? { ...model, cost: { ...override.cost }, ...(override.toolsAs ? { toolsAs: override.toolsAs } : {}), ...(override.maxTokens ? { maxTokens: override.maxTokens } : {}) } : model;
+    return override ? { ...model, cost: { ...override.cost }, ...(override.toolsAs ? { toolsAs: override.toolsAs } : {}), ...(override.maxTokens ? { maxTokens: override.maxTokens } : {}), ...(override.contextWindow ? { contextWindow: override.contextWindow } : {}) } : model;
   });
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
@@ -247,7 +255,7 @@ const GPT_6_3_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.
  *  run on it is not refused for having none. Its rows are `unreleased` (priced, never offered): OpenAI has not launched
  *  it. Its window and output ceiling are GPT-6.2 Sol's until OpenAI publishes its own.
  *
- *  Gemini Helium on google-vertex, which pi-ai 1.11.0 lists on Google's own provider and OpenRouter's alone: a copy of
+ *  Gemini Helium on google-vertex, which pi-ai 1.12.0 lists on Google's own provider and OpenRouter's alone: a copy of
  *  Gemini 4 Hydrogen there (its wire and thinking levels), at Google's limits and Vertex's non-global price. A gateway id
  *  names no provider, so it takes the higher of the prices listed (model.ts listedPrice), what a gateway calling Vertex
  *  off `global` is billed.

@@ -2,10 +2,10 @@ import type { EntryLike } from "./timeline.js";
 import { obj, str, type Obj } from "./util.js";
 
 /** What fired a trigger: its definition's kind, never what its payload says. */
-export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"] as const;
+export const TRIGGER_SOURCES = ["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device", "connection"] as const;
 export type TriggerSource = (typeof TRIGGER_SOURCES)[number];
 /** How a trigger's Timeline row names its source: "<label> <trigger>: <its first line>". */
-export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed", device: "Device" };
+export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedule: "Schedule", webhook: "Webhook", slack: "Slack", github: "GitHub", composio: "Composio", email: "Email", feed: "Feed", device: "Device", connection: "Connection" };
 
 /** Who wrote a user-role message that the person did not type. The model reads the message as it reads any; only its
  *  attribution differs, so the Timeline never shows it as "You".
@@ -23,8 +23,10 @@ export type MessageOrigin =
   | { kind: "server"; reason: ServerReason }
   | { kind: "server"; reason: "approval_declined"; said: string }
   | { kind: "trigger"; trigger_id: string; source: TriggerSource; owner: boolean };
-type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended";
-const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended"]);
+/** Why the server writes a message of its own (above), but for a declined approval's, which holds the person's words. */
+export const SERVER_REASONS = ["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended"] as const;
+type ServerReason = (typeof SERVER_REASONS)[number];
+const REASONS: ReadonlySet<string> = new Set(SERVER_REASONS);
 const SOURCES: ReadonlySet<string> = new Set(TRIGGER_SOURCES);
 
 /** An entry kind that names the origin of the next user entry in its conversation whose text is exactly `text`: written
@@ -50,9 +52,17 @@ const textOf = (message: Obj | undefined): string => {
   return blocks.filter((block) => block.type === "text").map((block) => str(block.text) ?? "").join("\n").trim();
 };
 
-/** Whether `entry` is a user-role message the Timeline shows (a pi user entry, or a host's user entry). */
+/** The run's model was told of its computer by the server: that this claim's stands in place of an earlier one, gone with
+ *  what was on it; how far it reaches (`reach`); where the run's files are (`files`); that a person stopped a background
+ *  command there (`stopped`, its key). `words`: what it was told after the
+ *  label, as the wrap-up's. `placed`: the conversation holds it from there on (on pi this entry is that message). A row
+ *  of its own, the server's, as the wrap-up's, never a person's message; no request, no cost. */
+export const COMPUTER_NOTE = "agentrun.computer_note";
+
+/** Whether `entry` is a user-role message the Timeline shows (a pi user entry, or a host's user entry), never the
+ *  server's own note. */
 export const isUserEntry = (entry: EntryLike): boolean =>
-  obj(entry.model?.[0])?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."));
+  entry.kind !== COMPUTER_NOTE && obj(entry.model?.[0])?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."));
 
 /** Reads entries in order and says, for each user entry, its origin: its own `data.origin` (a host that writes the entry),
  *  else the first marker (MESSAGE_ORIGIN) still open in its conversation whose text is exactly the entry's. Each marker

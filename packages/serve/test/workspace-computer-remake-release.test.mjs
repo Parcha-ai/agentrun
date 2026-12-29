@@ -162,10 +162,11 @@ async function scenario(t, row) {
 // Literal store and ledger fixtures. The journal clock stays fixed while the meter clock advances.
 const at = "2026-11-08T05:00:00.000Z";
 const model = "paid:modal's computer time";
+// The clock stands still while a computer is made, so its first connection stands at its start.
 function interval(providerId, start, end, bookedMs) {
   return {
     runId: "run-1", provider: "modal", providerId, kind: "sandbox", gpuType: null, gpuCount: null,
-    cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0 + start, kept: false, endedAt: end === null ? null : T0 + end, bookedMs,
+    cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0 + start, connectedAt: T0 + start, kept: false, endedAt: end === null ? null : T0 + end, bookedMs,
   };
 }
 function hold(turn, owed = false) {

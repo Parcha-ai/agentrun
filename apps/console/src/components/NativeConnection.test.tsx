@@ -108,3 +108,20 @@ it("heads the page with the shared top bar, a back arrow and its name, and scrol
   await act(async () => bar.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!.click());
   expect(location.hash).toBe("#/agents");
 });
+
+it("labels the coding-agent setup hand-off 'Connect a coding agent' on every connection tab", async () => {
+  const v2 = createClient({ fetch: (async (url) => {
+    if (new URL(String(url), "https://console.example.test").pathname === "/v2/connectors") return json({ connectors: [] });
+    throw new Error(String(url));
+  }) as typeof fetch });
+  const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
+  for (const source of ["server", "remote", "observe"] as const) {
+    await act(async () => host.querySelector<HTMLInputElement>(`input[type="radio"][value="${source}"]`)!.click());
+    const group = host.querySelector('[role="group"][aria-label="Connect a coding agent options"]');
+    expect(group, `${source}: group aria-label`).not.toBeNull();
+    expect(group!.querySelector('[aria-label="Choose coding agent for Connect a coding agent"]'), `${source}: menu trigger aria-label`).not.toBeNull();
+    expect(group!.textContent, `${source}: visible label`).toContain("Connect a coding agent");
+    expect(host.textContent, `${source}: old label`).not.toContain("Connect your agents");
+  }
+});

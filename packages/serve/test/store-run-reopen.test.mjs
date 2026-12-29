@@ -5,8 +5,8 @@
 // unknown one are refused in the store (RunFinal), and nothing is written. A store over another database (Postgres) runs
 // this same case.
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const { RunFinal, endedReason } = await import("../dist/store/index.js");
@@ -65,10 +65,10 @@ test("a person's message racing a completed run's end lands on exactly one path:
   // marker the end's ended_at) as main does before it opens the run again (runs.ts reopen: the end's run.ended first). The
   // log is SQLite's (a trigger on the store's file); on Postgres (`file` is pg:<schema>) the rest of the case runs without it.
   const sqlite = !String(file).startsWith("pg:");
-  const db = sqlite ? new DatabaseSync(file) : undefined;
-  db?.exec("CREATE TABLE test_state_log (n INTEGER PRIMARY KEY, run_id TEXT, state TEXT, ended_at INTEGER)");
-  db?.exec("CREATE TRIGGER test_state_log_t AFTER UPDATE OF state ON runs BEGIN INSERT INTO test_state_log (run_id, state, ended_at) VALUES (NEW.id, NEW.state, NEW.ended_at); END");
+  const db = sqlite ? await raw(file) : undefined;
   t.after(() => db?.close());
+  await db?.exec("CREATE TABLE test_state_log (n INTEGER PRIMARY KEY, run_id TEXT, state TEXT, ended_at INTEGER)");
+  await db?.exec("CREATE TRIGGER test_state_log_t AFTER UPDATE OF state ON runs BEGIN INSERT INTO test_state_log (run_id, state, ended_at) VALUES (NEW.id, NEW.state, NEW.ended_at); END");
   // In before the end: the message waits untaken at the end commit, which opens the run again with it (main's: a message
   // that waited for the end opens the completed run again), its other leftovers refused as before.
   await queued(store);
@@ -79,7 +79,7 @@ test("a person's message racing a completed run's end lands on exactly one path:
   const row = await store.runs.get("run-1");
   assert.deepEqual({ state: row.state, runner: row.runner, endedAt: row.endedAt, summary: row.summary }, { state: "running", runner: null, endedAt: null, summary: null }, "opened again in the end's commit");
   if (db) {
-    const writes = db.prepare("SELECT state, ended_at FROM test_state_log WHERE run_id = 'run-1' ORDER BY n").all().map((one) => [one.state, one.ended_at !== null]);
+    const writes = (await db.all("SELECT state, ended_at FROM test_state_log WHERE run_id = 'run-1' ORDER BY n")).map((one) => [one.state, one.ended_at !== null]);
     assert.deepEqual(writes.slice(-2), [["ended", true], ["running", false]], `the end's final write, its ended_at set, then the reopen: ${JSON.stringify(writes)}`);
   }
   assert.ok((await store.runs.claimable()).includes("run-1"), "a runner claims it at once");

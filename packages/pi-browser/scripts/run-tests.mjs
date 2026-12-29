@@ -5,9 +5,11 @@
 // Test files given (paths from the package, as --list prints them) run alone; one the mode would not run is refused.
 // The files run in parallel, as many as node's test runner picks for the machine; --concurrency N (or TEST_CONCURRENCY=N, the flag wins)
 // passes --test-concurrency=N to it, for a shared or busy machine. Neither given: node's default, which is what CI runs.
+// AGENTRUN_TEST_RESULTS, set by this repository's CI, names a folder to keep each test's name, result and time in (results.ndjson, no other
+// text), and a run that passed fails when a test file has no end there: node's runner counts a file that exits with 0 before its last test as passed.
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,12 +29,26 @@ const files = given.length ? given : every;
 if (!files.length) { console.error(`no ${chromeMode ? "real-Chrome " : ""}test files found`); process.exit(1); }
 if (process.argv.includes("--list")) { console.log(files.join("\n")); process.exit(0); }
 if (chromeMode && !process.env.CHROME_PATH) { console.error("test:chrome needs CHROME_PATH, the Chrome for Testing binary to drive"); process.exit(1); }
-const env = chromeMode ? { ...process.env, AGENTRUN_REQUIRE_LOCAL_CHROME: "1" } : process.env;
+// A test does not get the folder: one that runs a test runner itself keeps nothing in it.
+const { AGENTRUN_TEST_RESULTS: folder, ...inherited } = process.env;
+const env = chromeMode ? { ...inherited, AGENTRUN_REQUIRE_LOCAL_CHROME: "1" } : inherited;
 // The package's own test/preload.mjs, when it has one, is imported into each test file's process, as the harness's runner does: it gives a file
 // a short private TMPDIR (Chrome aborts a singleton socket path past 107 bytes) and fails a file that leaves a process or a directory behind.
 const preload = existsSync(join(ROOT, "test", "preload.mjs")) ? ["--import", join(ROOT, "test", "preload.mjs")] : [];
 const wanted = flagAt >= 0 ? process.argv[flagAt + 1] : process.env.TEST_CONCURRENCY;
 if (wanted !== undefined && wanted !== "" && !/^[1-9]\d*$/.test(wanted)) { console.error(`--concurrency / TEST_CONCURRENCY must be a positive integer, got "${wanted}"`); process.exit(2); }
 const concurrency = wanted ? [`--test-concurrency=${wanted}`] : [];
-const run = spawnSync(process.execPath, [...preload, "--test", ...concurrency, ...files], { cwd: ROOT, stdio: "inherit", env });
-process.exit(run.status ?? 1);
+// CI's own runner and its reader, loaded for CI alone.
+const [{ reporterFlags }, { describeResults, readResults }] = folder
+  ? await Promise.all(["test-run.mjs", "test-run-results.mjs"].map((name) => import(`../../serve/scripts/${name}`))) : [{}, {}];
+const kept = folder && resolve(folder, "results.ndjson");
+if (kept) { mkdirSync(dirname(kept), { recursive: true }); writeFileSync(kept, ""); }
+const run = spawnSync(process.execPath, [...preload, "--test", ...concurrency, ...(kept ? reporterFlags("stdout", kept) : []), ...files], { cwd: ROOT, stdio: "inherit", env });
+let status = run.status ?? 1;
+if (kept) {
+  const paths = files.map((file) => join(ROOT, file)), read = readResults(readFileSync(kept, "utf8"), paths);
+  process.stdout.write(describeResults(read, paths));
+  if (status === 0 && read.missing.length) status = 1;
+}
+// Not process.exit: that would drop what stdout has not written yet.
+process.exitCode = status;

@@ -21,7 +21,7 @@
 // once it answers, priced by the host's `price`: the same hooks every proxy-billed harness's proxy takes, so the run's
 // cap and books hold for Goose as for the others.
 import { randomBytes } from "node:crypto";
-import { peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 
@@ -186,12 +186,23 @@ function deltaBytes(event: string, thinkingOnly: boolean): number {
   return deltaBytesOf(eventData(event), thinkingOnly);
 }
 
+/** The text of a delta's piece in an event's data: of thinking alone (`thinkingOnly`), or of text, thinking and tool
+ *  input; "" for every other event. */
+function deltaText(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): string {
+  const delta = parsed?.type === "content_block_delta" && isPlain(parsed.delta) ? parsed.delta : undefined;
+  if (!delta) return "";
+  const piece = delta.type === "thinking_delta" ? delta.thinking : thinkingOnly ? undefined : delta.type === "text_delta" ? delta.text : delta.type === "input_json_delta" ? delta.partial_json : undefined;
+  return typeof piece === "string" ? piece : "";
+}
+
 /** deltaBytes of an event's data, parsed. */
 export function deltaBytesOf(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): number {
-  const delta = parsed?.type === "content_block_delta" && isPlain(parsed.delta) ? parsed.delta : undefined;
-  if (!delta) return 0;
-  const piece = delta.type === "thinking_delta" ? delta.thinking : thinkingOnly ? undefined : delta.type === "text_delta" ? delta.text : delta.type === "input_json_delta" ? delta.partial_json : undefined;
-  return typeof piece === "string" ? Buffer.byteLength(piece, "utf8") : 0;
+  return Buffer.byteLength(deltaText(parsed, thinkingOnly), "utf8");
+}
+
+/** The estimated tokens of an event's content (ProviderPolicy.contentTokensOf), its data parsed. */
+export function deltaTokensOf(parsed: Record<string, unknown> | undefined): number {
+  return estimatedTokens(deltaText(parsed, false));
 }
 
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
@@ -308,6 +319,7 @@ export function goosePolicy(options: GoosePolicyOptions): ProviderPolicy {
     reasoningHidden,
     reasoningBytesOf: (event) => deltaBytes(event, true),
     contentBytesOf: (event) => deltaBytes(event, false),
+    contentTokensOf: (event) => deltaTokensOf(eventData(event)),
     limitOutput: limitGooseOutput,
     addNote,
     usageOf: gooseUsage,

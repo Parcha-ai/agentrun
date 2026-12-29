@@ -38,22 +38,26 @@ function ends(t) {
 }
 
 /** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials.
- *  `onActions` is what the computer does with a run's input before it answers. */
-async function pair(t, onActions) {
+ *  `onActions` is what the computer does with a run's input before it answers; `onPersonStop` is told each run a Stop
+ *  pressed at the computer stops. */
+async function pair(t, onActions, onPersonStop) {
   const after = ends(t);
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite") });
   after(() => store.close());
   const sealKey = randomBytes(32);
   const names = ["a", "b"];
+  /** The servers' clock, `ahead` ms past this one. */
+  const clock = { ahead: 0 };
   const servers = Object.fromEntries(names.map((name) => {
     const hub = new AttachHub();
     const presence = new PairedPresence(store.settings, name);
-    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) } });
+    const events = [];
+    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) }, onPersonStop, now: () => Date.now() + clock.ahead, log: (event) => void events.push(event) });
     let tick = Promise.resolve();
     const ticks = setInterval(() => void (tick = tick.then(() => routes.tick())), 50);
     let closed;
     const close = () => (closed ??= (clearInterval(ticks), tick.then(() => routes.close())));
-    return [name, { hub, routes, presence, dials: 0, close }];
+    return [name, { hub, routes, presence, events, dials: 0, close }];
   }));
   const next = { to: undefined };
   let turn = 0;
@@ -76,7 +80,7 @@ async function pair(t, onActions) {
   const { computer, token } = await servers.b.routes.pair({ code, name: "desk-1", hello: DRIVER_HELLO }, "127.0.0.1");
   const driver = attachDriver({ address, token, scale: 0.02, onActions });
   after(() => driver.stop());
-  return { after, store, sealKey, address, ...servers, next, computer, driver };
+  return { after, store, sealKey, address, ...servers, clock, next, computer, driver };
 }
 
 /** A runner's relay over `store`, as a runner apart has one. */
@@ -138,6 +142,168 @@ test("a run takes a paired computer whichever server its dials land on: its rout
   watching = false;
   await watch;
   assert.deepEqual(notes, [], "no server called it missing");
+});
+
+test("Stop pressed at a computer whose run moved to a runner reached through the other server stops that run once, a stop that fails tried again; the runner's hub knows it as stopped, and the run's route says so", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const all = await pair(t, undefined, async (run, held) => {
+    stops.push([run, held]);
+    if (stops.length === 1) throw new Error("the store did not answer");
+  });
+  const { store, a, b, next, computer, driver } = all;
+  const first = await runnerOf(all, "runner-a");
+  const second = await runnerOf(all, "runner-b");
+  next.to = "a";
+  driver.start();
+  const take = async (relay, runner) => assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner, incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  await take(first, "runner-a");
+  await until("the first runner has the computer", () => first.dial.hub.online(computer));
+  next.to = "b";
+  await take(second, "runner-b");
+  await until("the second runner has it, through b", () => second.dial.hub.online(computer) && b.routes.relayedTo(computer) === "runner-b");
+  driver.pressStop();
+  await until("the run is stopped", () => stops.length === 2);
+  assert.deepEqual(stops, [["run-1", true], ["run-1", true]]);
+  await until("the runner's hub has it stopped", () => second.dial.hub.stopped(computer) && !second.dial.hub.online(computer));
+  await until("the route says why", async () => /pressed Stop there/.test((await readRoute(store.settings, computer)).refused ?? ""));
+  await until("no server has it", async () => (await a.routes.elsewhere(computer)) === undefined && b.routes.relayedTo(computer) === undefined);
+  assert.equal(stops.length, 2);
+});
+
+test("Stop pressed while the run is between two runners: its first runner gone and its route dropped, the Stop still names that run, as one that no longer holds the computer; with no run it names none", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const all = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
+  const { store, a, next, computer, driver } = all;
+  next.to = "a";
+  driver.start();
+  await until("the computer on a", () => a.hub.online(computer));
+  // The route of a runner that is not running: the box is moved for it, its dial is refused, and it comes back to the hub.
+  const { seen } = await seeRoute(store.settings, computer);
+  assert.equal(await replaceRoute(store.settings, computer, seen, { runner: "runner-gone", incarnation: "inc-1", run: "run-1", until: Date.now() + 3_600_000, refused: null }), true);
+  await until("the route is dropped, and the computer is back on a", async () => (await readRoute(store.settings, computer)).runner === null && a.hub.online(computer));
+  driver.pressStop();
+  await until("the run is stopped", () => stops.length === 1);
+  assert.deepEqual(stops, [["run-1", false]]);
+  await until("a let it go", () => !a.hub.online(computer));
+
+  driver.start();
+  await until("the person allowed it again", () => a.hub.online(computer) && !a.hub.stopped(computer));
+  driver.stop();
+  await until("it quit", () => !a.hub.online(computer));
+  await until("its note is gone", async () => (await store.settings.get(`paired_route:${computer}`)) === undefined);
+  driver.start();
+  await until("attached with no note", () => a.hub.online(computer));
+  driver.pressStop();
+  await until("it stopped", () => a.hub.stopped(computer));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(stops.length, 1, "no run to stop");
+});
+
+for (const back of ["a", "b"]) test(`a Stop that lands only once the person has let the computer in again, on server ${back}, leaves no word of it`, { timeout: 60_000 }, async (t) => {
+  const [asked, landed] = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => landed.resolve());
+  const all = await pair(t, undefined, async () => (asked.resolve(), await landed.promise));
+  const { store, a, next, computer, driver } = all;
+  next.to = "a";
+  driver.start();
+  await until("the computer on a", () => a.hub.online(computer));
+  // The note a route leaves once its runner went.
+  await store.settings.put(`paired_route:${computer}`, { runner: null, incarnation: null, run: "run-1", until: Date.now() + 60_000, refused: null });
+  driver.pressStop();
+  await asked.promise;
+  await until("a let it go", () => !a.hub.online(computer));
+  next.to = back;
+  driver.start();
+  await until("the person let it in again", async () => all[back].hub.online(computer) && !all[back].hub.stopped(computer) && (await rowOf(store, computer))?.server === back);
+  landed.resolve();
+  await until("the Stop is told", () => a.events.includes("computer_stopped_by_person"));
+  await until("no note of it is left", async () => (await store.settings.get(`paired_route:${computer}`)) === undefined, 5_000);
+  assert.ok(all[back].hub.online(computer));
+});
+
+test("a Stop pressed after the run between two runners is no longer the computer's names no run: another run took it and let it go, or the row's time was over; within it, the box dialing twice changes nothing", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const { store, a, next, computer, driver } = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
+  next.to = "a";
+  let told = 0;
+  /** Starts the driver, waits for its socket on a, and presses Stop once `before` is done. */
+  const pressed = async (before) => {
+    driver.start();
+    await until("the computer on a", () => a.hub.online(computer) && !a.hub.stopped(computer));
+    await before?.();
+    told += 1;
+    driver.pressStop();
+    await until("a let it go", () => !a.hub.online(computer) && a.hub.stopped(computer));
+    await until("the Stop is told", () => a.events.filter((event) => event === "computer_stopped_by_person").length === told);
+  };
+  /** The note a route leaves once its runner went, naming run-1 until `until`. */
+  const dropped = async (until) => {
+    await store.settings.remove(`paired_route:${computer}`);
+    assert.equal(await replaceRoute(store.settings, computer, undefined, { runner: null, incarnation: null, run: "run-1", until, refused: "runner runner-gone is gone" }), true);
+  };
+
+  await dropped(Date.now() + 60_000);
+  await pressed();
+  assert.deepEqual(stops, [["run-1", false]], "in the note's time, and no other run had it: run-1 is stopped");
+
+  await dropped(Date.now() + 60_000);
+  driver.start();
+  await until("the row's words gone, its run kept", async () => a.hub.online(computer) && (await readRoute(store.settings, computer)).refused === null);
+  assert.equal((await readRoute(store.settings, computer)).run, "run-1");
+  driver.stop();
+  await until("it quit", () => !a.hub.online(computer));
+  await pressed();
+  assert.deepEqual(stops, [["run-1", false], ["run-1", false]], "it dialed twice since: run-1 is stopped");
+
+  await dropped(Date.now() + 60_000);
+  await pressed(async () => {
+    const mine = { runner: "runner-b", incarnation: "inc-b", run: "run-2" };
+    assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { ...mine, until: Date.now() + 3_600_000 })).taken, true);
+    assert.equal(await dropRoute(store.settings, computer, mine), true);
+    await until("the computer on a, after any move", () => a.hub.online(computer));
+  });
+  assert.equal(stops.length, 2, "run-2 took it and let it go: run-1 goes on");
+
+  await dropped(Date.now() - 1);
+  await pressed();
+  assert.equal(stops.length, 2, "the row's time was over: run-1 goes on");
+  await dropped(Date.now() + 200);
+  driver.start();
+  await until("the row goes once its time is over", async () => a.hub.online(computer) && (await store.settings.get(`paired_route:${computer}`)) === undefined);
+});
+
+test("a runner gone, the computer dials back, its line drops and it dials again: a Stop then names the run within its two minutes, and none after them", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const { store, a, clock, next, computer, driver } = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
+  next.to = "a";
+  const twice = async (run) => {
+    const { seen } = await seeRoute(store.settings, computer);
+    assert.equal(await replaceRoute(store.settings, computer, seen, { runner: "runner-gone", incarnation: "inc-1", run, until: Date.now() + 3_600_000, refused: null }), true);
+    driver.start();
+    await until("first dial: the route dropped, its words gone, the run kept", async () => {
+      const route = await readRoute(store.settings, computer);
+      return a.hub.online(computer) && route.runner === null && route.refused === null && route.run === run;
+    });
+    const dials = a.dials;
+    a.socket.destroy();
+    await until("second dial", () => a.dials > dials && a.hub.online(computer));
+    assert.equal((await readRoute(store.settings, computer)).run, run);
+  };
+  const press = async (nth) => {
+    driver.pressStop();
+    await until("the Stop is told", () => a.events.filter((event) => event === "computer_stopped_by_person").length === nth);
+  };
+
+  await twice("run-1");
+  clock.ahead = 100_000;
+  await press(1);
+  assert.deepEqual(stops, [["run-1", false]], "100 s after the runner went");
+
+  clock.ahead = 0;
+  await twice("run-2");
+  clock.ahead = 121_000;
+  await press(2);
+  assert.equal(stops.length, 1, "two minutes and a second after: run-2 goes on");
 });
 
 test("a paired computer removed through one server is closed on the other, and its driver stops", { timeout: 60_000 }, async (t) => {

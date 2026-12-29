@@ -112,8 +112,8 @@ const external = { source: "fixture", kind: "expert", id: "reader", version: 1 }
 const definition = { name: "Reader", instructions: "Answer.", tools: [] };
 
 for (const [path, day, hash] of [
-  [named, 1, "1975b04e40253b2a41c29bcf8f06137135574fbf6df1c6f1d147c7e238287769"],
-  [inline, 2, "bc180848f66174ff332ae3d2950b3cde8ecfc0b073849d821f290da5fa32e221"],
+  [named, 1, "c650d50bb1cef5bf732aa9ac6d47d566b1753d3d673c28cef1db6cefabbf27f1"],
+  [inline, 2, "aa9235684b12e8406664683c6c990dee77a78553b6c195453870037b5beba944"],
 ]) {
   test(`${path} keeps the full 202 across replay and recovery, including cost, input and warning`, async (t) => {
     const f = fixture(t, day);
@@ -141,8 +141,8 @@ for (const [path, day, hash] of [
 }
 
 for (const [path, day, hash] of [
-  [named, 3, "c1205a1814072c1c6a25a5c80d95dad97608e15b9ec779e74bbdcbc74d584450"],
-  [inline, 4, "ac28477a39f99686d6b9c9b637203a20cbfef4b7945e5006e3ae6c7f320b29bd"],
+  [named, 3, "9a1b83edd8e2106a7156e01f4888ea76ee27d16bb38d0fd6ca88e3a5c99a71fd"],
+  [inline, 4, "44a57a1394d317d724e6787811802bb77d0bde691686f03e65f0d8c29f327862"],
 ]) {
   test(`${path} withholds all of an input changed by the cut, including on retry`, async (t) => {
     const f = fixture(t, day);

@@ -31,6 +31,8 @@ const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
 after(closeOpenSessions);
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
+/** What the model is told of the call a loss cut, after the file or folder the tool names first. */
+const LOST_IN_CALL = /: The computer was lost while this call ran\. The call may have run in part, and it was not run again\. The next call gets a new computer\. Check what was done before you run it again\. Check your files\. What lay outside your folder or ran in the background is gone\.$/m;
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
 
 const until = async (done, what, ms = 60_000) => {
@@ -131,7 +133,13 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
+    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (claim, store, deps) => {
+      const { onSandboxLost } = deps;
+      return claimComputer(claim, store, { ...deps, onSandboxLost: () => {
+        docker.forwarded = typeof onSandboxLost === "function";
+        onSandboxLost?.();
+      } });
+    }, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);
     runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   };
@@ -170,7 +178,8 @@ test("a sandbox its provider deletes mid-call: that call fails, the next starts 
   assert.deepEqual(run.docker.requests, [`${whose}#1`, `${whose}#1#lost-1`], "the new one's create is the claim's own request: a retry of it under this epoch finds it");
   const results = toolResults(requests);
   assert.deepEqual(results.map((one) => one.error), [false, true, false], "the write, the read the loss cut, the read on the new sandbox");
-  assert.match(results[1].text, /Docker refused the sandbox, or no longer has it\. Try again, and a new one starts\./, "the cut read says why, in serve's words");
+  assert.match(results[1].text, LOST_IN_CALL, "the cut read says it may have run");
+  assert.doesNotMatch(results[1].text, /try again/i, "what may have run is never told to be tried again");
   assert.doesNotMatch(results[1].text, /the connection to c1 ended/, "the provider's own words are the runner log's");
   assert.match(results[2].text, /kept across sandboxes/, "the run's folder survived its sandbox: the new one mounts it");
   const said = await run.summaries();
@@ -240,9 +249,9 @@ test("a sandbox deleted while a bash command runs: that command ends failed sayi
   assert.deepEqual(loops.map(([id]) => id), ["c1"], `the loop ran once, on the lost sandbox, never again on the new one: ${JSON.stringify(run.docker.starts)}`);
   const results = toolResults(requests);
   assert.deepEqual(results.map((one) => one.error), [true, false], "the cut command failed; the next ran");
-  assert.match(results[0].text, /the computer c1 was lost while this call ran, and it was not run again/, results[0].text);
+  assert.match(results[0].text, LOST_IN_CALL);
+  assert.doesNotMatch(results[0].text, /try again/i);
   assert.doesNotMatch(results[0].text, /instance has been withdrawn/, "the provider's words are the runner log's");
-  assert.match(results[0].text, /Docker refused the sandbox, or no longer has it\. Try again, and a new one starts\./);
   const next = run.docker.starts.filter(([, argv]) => argv.at(-1).endsWith("echo next"));
   assert.deepEqual(next.map(([id]) => id), ["c2"], "the next call ran on the new sandbox");
   assert.deepEqual(run.docker.made, ["c1", "c2"], "one new sandbox");
@@ -329,4 +338,12 @@ test("a desktop its provider deletes is not started again: the run's later calls
   assert.deepEqual(toolResults(requests).map((one) => one.error), [false, true, true], "the loss cut the first read, and the read after it fails too");
   assert.deepEqual(run.docker.made, ["c1"], "no new desktop");
   assert.ok(!(await run.summaries()).some((summary) => summary?.startsWith("Its computer was lost")), "nothing said lost");
+});
+
+test("the adapter supplies a listener for a confirmed sandbox loss", async (t) => {
+  const run = await opened(t);
+  run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
+  await run.start(scriptedOrigin([WRITE, READ, { say: "done" }], []));
+  await run.settled(["ended"]);
+  assert.equal(run.docker.forwarded, true);
 });

@@ -23,7 +23,7 @@ import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProx
 import { EgressRefused, type Forwarder, jailRefused, type LoginEgress, startForwarder } from "./egress.js";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
+import { anthropicPolicy, type AnthropicPolicyOptions, CLAUDE_REFUSAL_CREDIT_BETA, withWebSearches } from "./policy.js";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -58,6 +58,8 @@ export interface LocalMachineOptions {
     hooks: ModelProxyHooks;
     /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
+    /** Its sub-agents' own (ChildTurns). */
+    childTurns?: ModelProxyOptions["childTurns"];
     tools: readonly string[];
     /** The CLI's own tools the session has (`Skill`, with skills; `WebSearch`), offered beside its tools. */
     builtins?: readonly string[];
@@ -223,6 +225,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(po.webSearch ? { webSearch: true, ...(po.webSearchAllowance !== undefined ? { webSearchAllowance: po.webSearchAllowance } : {}) } : {}),
         ...(po.auth ? { auth: po.auth } : {}),
         ...(po.toolSearch ? { toolSearch: true } : {}),
+        betas: [CLAUDE_REFUSAL_CREDIT_BETA],
         ...(po.subagents ? { subagents: true } : {}),
         ...(po.day ? { day: po.day } : {}),
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),
@@ -230,9 +233,12 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       // Every other hook stays the host's own, read from it at each use: a copy would lose what its class or getters hold.
       hooks: Object.create(po.hooks, { beforeRequest: { value: async (request: ProxyRequest) => {
         if (request.conversation !== undefined) await route.childRecorded?.(request.conversation);
+        // The drive has ended and its CLI is killed: a request already on its way here is not admitted, sent or booked.
+        ctx.signal.throwIfAborted();
         return po.hooks.beforeRequest(request);
       } } }) as ModelProxyHooks,
       ...(po.turn ? { turn: po.turn } : {}),
+      ...(po.childTurns ? { childTurns: po.childTurns } : {}),
       model: route.models.model,
       origin: route.target,
       credential: async () => (await route.credential()) ?? "",
@@ -288,7 +294,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       root,
       dirs,
       signal: lost.signal,
-      ...(proxy ? { modelUrl: proxy.url, modelKey: key } : {}),
+      ...(proxy ? { modelUrl: proxy.url, modelKey: key, message: (conversation?: string) => proxy.message(conversation) } : {}),
       notes: [],
       from,
       start,

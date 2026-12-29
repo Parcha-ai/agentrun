@@ -513,14 +513,18 @@ export const CORRECTED_HOLD = "a correction merged after it was promoted";
  *  claim held it meanwhile, this hold included), nothing serves this run either. Its promotion is the
  *  start of its digest's newest run of promote records (learn/promote.ts promotionStartOf: an owner's replay that
  *  promotes it again starts a new one); a correction merged at or before it was there when it was checked, and holds
- *  nothing. A correction is a run's or a person's save that changed corrections.md (learning-end.ts correctedSince). The
- *  hold is a promotion record of its digest, `hold` by its reason alone (CORRECTED_HOLD), written as holdRefused writes
- *  its own: only while the digest's newest record is still the promotion this claim read, so of two claims at once one
- *  writes it and a later claim finds it. Nothing serves this run: the agent takes it and reads the correction under
- *  # Learned, its learned_workflow tool runs none of it (toolFlowsFor: no champion), and the run's end asks the hold's one
- *  revise (learn/compile.ts heldNamesOf, runner/learning-end.ts compileAskOf) under the run's own cap; a run whose cap
- *  can't cover the revise asks none, and the hold stays for the next. The revision is checked before it serves, as the
- *  compile's second check (attemptOf). A correction is the only evidence this hold reads: it asks no person's OK. */
+ *  nothing. Which came first is the saves' own order: the promotion names the newest save its decision read
+ *  (PromotionRecord.decided_save), and a correction saved after that one holds it, whatever the clocks said. A save it
+ *  names that is no longer there cannot say, so it holds too. A record that names none (written before the field was) is
+ *  judged by its time. A correction is a run's or a person's save that changed corrections.md (learning-end.ts
+ *  correctedSince). The hold is a promotion record of its digest, `hold` by its reason alone (CORRECTED_HOLD), written as
+ *  holdRefused writes its own: only while the digest's newest record is still the promotion this claim read, so of two
+ *  claims at once one writes it and a later claim finds it. Nothing serves this run: the agent takes it and reads the
+ *  correction under # Learned, its learned_workflow tool runs none of it (toolFlowsFor: no champion), and the run's end
+ *  asks the hold's one revise (learn/compile.ts heldNamesOf, runner/learning-end.ts compileAskOf) under the run's own cap;
+ *  a run whose cap can't cover the revise asks none, and the hold stays for the next. The revision is checked before it
+ *  serves, as the compile's second check (attemptOf). A correction is the only evidence this hold reads: it asks no
+ *  person's OK. */
 async function holdCorrected(deps: PromotionDeps, read: ServingRead): Promise<Serving | undefined> {
   const { serving, champion } = read;
   if (!serving || !champion) return serving;
@@ -534,11 +538,15 @@ async function holdCorrected(deps: PromotionDeps, read: ServingRead): Promise<Se
   }
   const promoted = promotionStartOf(records, name, digest);
   if (!promoted) return serving;
-  if (!(await correctedSince(deps.store, deps.agentId, Date.parse(promoted.at)))) return serving;
-  const reason = `${CORRECTED_HOLD}; change it so it follows every one of your owner's corrections under # Learned that applies to it`;
+  const { decided_save: save } = promoted;
+  // By the named save's version, not its id: a purge of the run that made it hides it from the saves read, its place kept.
+  const since = save === undefined ? Date.parse(promoted.at) : save === null ? { version: 0 } : await deps.store.learning.saveOf(deps.agentId, { id: save });
+  if (since !== undefined && !(await correctedSince(deps.store, deps.agentId, since))) return serving;
+  const why = since === undefined ? `${CORRECTED_HOLD} cannot be ruled out: the learning save it was decided on is no longer there` : CORRECTED_HOLD;
+  const reason = `${why}; change it so it follows every one of your owner's corrections under # Learned that applies to it`;
   const record: PromotionRecord = { workflow: name, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason, ...(current.commit ? { commit: current.commit } : {}) };
   const kept = await recordPromotion(deps.store.learning, deps.agentId, record, (was) => was?.decided === "promote" && was.at === current.at);
-  deps.log(`workflow-first: ${name} at ${digest} ${kept.won ? "is held" : "was held by another claim"}: ${CORRECTED_HOLD}; the agent takes this run, and its end asks the revise`);
+  deps.log(`workflow-first: ${name} at ${digest} ${kept.won ? "is held" : "was held by another claim"}: ${why}; the agent takes this run, and its end asks the revise`);
   return undefined;
 }
 
@@ -1106,10 +1114,12 @@ async function handedBackOf(store: PromotionDeps["store"], runId: string, contex
 /** A replaying check's decision, once its replay runs ended (checkRows); undefined while one is at work. */
 async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, record: PromotionRecord): Promise<PromotionRecord | undefined> {
   const { name } = workflow;
+  // Before any row is read: a correction saved while they are read, or judged, is after this save.
+  const newest = await newestSaveOf(deps);
   const read = await checkRows(deps, record);
   if (!read) return undefined;
   const bar: CheckBar = record.check ?? { ...(await loopOfRevision(deps)).loop, attempt: 1 };
-  const decided = await decideCheck(deps, name, digest, bar, read, (was) => sameReplay(was, record), { ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
+  const decided = await decideCheck(deps, name, digest, bar, { ...read, newest }, (was) => sameReplay(was, record), { ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
   if (decided.won) {
     const cancelled = await cancelUnended(deps, record);
     if (cancelled) deps.log(`workflow-first: ${name} at ${digest}: ${plural(cancelled, "replay run")} still at work past the check's deadline cancelled`);
@@ -1161,6 +1171,11 @@ async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: r
   return { verdict, disagreements, grader, own };
 }
 
+/** The id of the agent's newest learning save, null before its first: read before a decision's evidence, so what is saved
+ *  while it reads comes after (PromotionRecord.decided_save). */
+const newestSaveOf = async (deps: Pick<DecideDeps, "store" | "agentId">): Promise<string | null> =>
+  (await deps.store.learning.saves(deps.agentId, { limit: 1 })).saves[0]?.id ?? null;
+
 /** Two outcome counts added. */
 const outcomesAdded = (a: ReplayOutcomes, b: ReplayOutcomes | undefined): ReplayOutcomes =>
   b ? { answered: a.answered + b.answered, handed_back: a.handed_back + b.handed_back, failed: a.failed + b.failed, skipped_write: a.skipped_write + b.skipped_write } : a;
@@ -1172,8 +1187,9 @@ const outcomesAdded = (a: ReplayOutcomes, b: ReplayOutcomes | undefined): Replay
  *  second replay. Kept only while `still` holds of the digest's record (the one write: of two claims at once, one
  *  decides). A step-down's (`extra.step_down`, learn/step-down.ts) is decided on the same bar, promoted only while the
  *  revision it stepped down from is the champion (read in the same write), and held, never stopped and asking no
- *  recompile: that revision serves again. */
-export async function decideCheck(deps: DecideDeps, name: string, digest: string, bar: CheckBar, read: { rows: readonly CheckRow[]; cost: number | null; outcomes: ReplayOutcomes; unstarted: number; exactMismatchReason?: string; fresh_reads?: number; before?: CheckTurns }, still: Parameters<typeof recordPromotion>[3], extra: Partial<PromotionRecord>) {
+ *  recompile: that revision serves again. A promote names `read.newest`, the agent's newest learning save when the caller
+ *  began to read what it decides on (PromotionRecord.decided_save). */
+export async function decideCheck(deps: DecideDeps, name: string, digest: string, bar: CheckBar, read: { rows: readonly CheckRow[]; cost: number | null; outcomes: ReplayOutcomes; unstarted: number; exactMismatchReason?: string; fresh_reads?: number; before?: CheckTurns; newest: string | null }, still: Parameters<typeof recordPromotion>[3], extra: Partial<PromotionRecord>) {
   const now = deps.now ?? Date.now;
   const { before } = read;
   const down = extra.step_down;
@@ -1227,7 +1243,7 @@ export async function decideCheck(deps: DecideDeps, name: string, digest: string
     ? ok ? `${said}: promoted, its answer on the fast tier serving in place of ${down.from}` : gone ? `${said}, but ${STEP_DOWN_GONE}: held, never promoted in its place` : `${said}: ${heldOn}; ${STEP_DOWN_BACK}`
     : ok ? `${said}: promoted` : stopped ? `${said}: ${heldOn}, and this was the recompile's check, so it stops: ${STOP_RESTARTS}` : `${said}: ${heldOn}; the agent's next run recompiles it once with the inputs it did not agree on`;
   const check: CheckRecord = { ...bar, ...score, agent_agreed: tally.agent_agreed, joint: joint.pass, ...(fieldCount ? { fields } : {}), ...numbers, ...(disagreements.length ? { disagreements } : {}), ...(unread ? { unread } : {}), ...(undecided ? { undecided: true as const } : {}), ...(stopped ? { stopped: true as const } : {}), ...(grader ? { grader } : {}) };
-  const record: PromotionRecord = { workflow: name, digest, at: iso(now()), decided: ok ? "promote" : "hold", reason, check, ...seedOf(deps), ...extra };
+  const record: PromotionRecord = { workflow: name, digest, at: iso(now()), decided: ok ? "promote" : "hold", reason, check, ...seedOf(deps), ...extra, ...(ok ? { decided_save: read.newest } : {}) };
   // A check that outlives its revision's run: the run's purge never stops it (it replays other runs' inputs), and the
   // purge deletes the revision's rows and records. No version of the workflow holds the digest then: nothing is written
   // (recordPromotion), no hold and no promote of the purged run's text. Read in the record's own write, so no purge goes
@@ -1375,7 +1391,7 @@ export async function sdkCheckTurn(deps: DecideDeps, record: PromotionRecord & {
   // the turn off it, so the second finds it gone (heldTurn) and never adds the turn twice or replaces the first's row.
   const turnStill: typeof still = (was, current) => still(was, current) && heldTurn(was, record);
   if ((before?.n ?? 0) + 1 >= bar.compile_after)
-    return decideCheck(deps, record.workflow, record.digest, bar, { rows: [row], cost: null, outcomes, unstarted: 0, ...read, ...(before ? { before } : {}) }, turnStill, sdkExtra(record));
+    return decideCheck(deps, record.workflow, record.digest, bar, { rows: [row], cost: null, outcomes, unstarted: 0, newest: await newestSaveOf(deps), ...read, ...(before ? { before } : {}) }, turnStill, sdkExtra(record));
   if (overtaken(await promotionsOf(deps.store.learning, deps.agentId), record)) {
     deps.log(`workflow-first: ${record.workflow} at ${record.digest} checked a native turn; a newer revision has a record since, so it is left as it is`);
     return;

@@ -27,7 +27,7 @@ async function record(version, data, backup) {
   let rows;
   try {
     if (!backup) await db.exec(await readFile(join(fixtures, `store-v${version}.sql`), "utf8"));
-    rows = await db.all("SELECT id, purged_at FROM runs ORDER BY id");
+    rows = await db.all("SELECT runs.id, runs.purged_at, agents.name AS agent_name FROM runs LEFT JOIN agents ON agents.id = runs.agent_id ORDER BY runs.id");
   } finally {
     await db.close();
   }
@@ -42,7 +42,13 @@ async function record(version, data, backup) {
     const list = await get(server, "/runs?limit=100");
     assert.equal(list.status, 200, list.body);
     const page = JSON.parse(list.body);
-    const items = new Map(page.runs.map((row) => [row.run_id, JSON.stringify(row)]));
+    // A row names its agent (agent_name) since these answers were recorded. That one field is held to the agent's name here
+    // and left out, so every other byte is still compared with what the release answered.
+    const names = new Map(rows.map((row) => [row.id, row.agent_name]));
+    const items = new Map(page.runs.map(({ agent_name: name, ...row }) => {
+      assert.equal(name, names.get(row.run_id), `${version}: ${row.run_id} names its agent`);
+      return [row.run_id, JSON.stringify(row)];
+    }));
     assert.ok(items.size > 0, `${version}: listed runs`);
     const answers = [];
     for (const { id, purged_at: purgedAt } of rows) {

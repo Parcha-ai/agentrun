@@ -174,7 +174,7 @@ function bare(script, sessionsDir) {
 const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
 const until = async (done, what, ms = 15_000) => {
   const end = Date.now() + ms;
-  while (!done()) {
+  while (!(await done())) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -786,6 +786,90 @@ test("an interrupt that lands after the prompt was placed and before Codex was s
   assert.match(modelSaw[0], /go[\s\S]*stopped before any work[\s\S]*and now\?/, "the follow-up's turn has the stopped prompt, then the stopped line, then the follow-up");
 });
 
+for (const ends of ['stopped', 'closed']) test(`a message that comes while the turn is stopping waits for its end: ${ends === 'stopped' ? "it is kept, and the turn that goes on has it once" : 'a session closed by then refuses it'}`, { timeout: 30_000 }, async (t) => {
+  const spec = { key: `step:while-stopping-${ends}`, label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), placing('go'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  // The stopped turn cannot end while its write is held, so the message comes while it is stopping.
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late').then(() => 'taken', (error) => error.message);
+  const closing = ends === 'closed' ? a.close() : undefined;
+  release();
+  await stopping;
+  if (closing) {
+    await closing;
+    assert.match(await steered, /the session is closed/);
+    return;
+  }
+  assert.equal(await steered, 'taken');
+  assert.equal((await a.turnEnd()).status, 'interrupted', 'the message starts nothing by itself');
+  assert.equal(a.state, 'open_turn');
+  assert.equal(model.seen.length, 0);
+  await a.recover();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const saw = seenBy(model);
+  assert.equal(saw.at(-1).split('and this?').length - 1, 1, `the model has the message, once: ${JSON.stringify(saw)}`);
+});
+
+test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), placing('go'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late');
+  release();
+  await Promise.all([stopping, steered]);
+  assert.equal(a.state, 'open_turn');
+  assert.equal(model.seen.length, 0);
+
+  await a.settleOpenTurn();
+  assert.equal(model.seen.length, 0);
+  await a.send('and this?', { id: 'said-late' });
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const saw = seenBy(model);
+  assert.equal(saw.length, 1);
+  assert.equal(saw[0].split('and this?').length - 1, 1, JSON.stringify(saw));
+});
+
+test("a message that comes while a turn that had just ended is stopping begins nothing by itself; given again, it is the next turn, once", { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:while-stopping-ended', label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), (r) => JSON.stringify(r.data ?? {}).includes('"type":"turn"'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late');
+  release();
+  await stopping;
+  await steered;
+  assert.equal(a.state, 'idle', 'setup: the turn had ended');
+  for (let i = 0; i < 40 && model.seen.length === 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(model.seen.length, 1, 'nothing begins after the stop');
+  await a.steer('and this?', 'said-late');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  assert.equal(model.seen.length, 2);
+  assert.equal(seenBy(model).at(-1).split('and this?').length - 1, 1);
+});
+
 test("an interrupt that lands after Codex recorded the prompt (mid-turn, in a tool call, where the rollout is mirrored): its rollout as the session keeps it holds the prompt, so the settle carries nothing and the next message's turn is its own", async () => {
   let inside;
   const reached = new Promise((resolve) => { inside = resolve; });
@@ -857,21 +941,50 @@ test("an interrupt that lands after Codex answered turn/start and before its rol
   assert.match(modelSaw.at(-1), /go[\s\S]*stopped before any work[\s\S]*and now\?/);
 });
 
-// The settle decides a placed prompt's carry by Codex's rollout as the session's log keeps it (mirrored every 2 s and at
-// each barrier). The next drive restores that same mirror, so the two must agree: a prompt is carried exactly when the
+/** Whether Codex's own rollout file, under `sessionsDir`, holds the user message of submission `id`. */
+async function codexHolds(sessionsDir, id) {
+  const { summarizeRollout } = await import('../dist/rollout.js');
+  if (!existsSync(sessionsDir)) return false;
+  return readdirSync(sessionsDir, { recursive: true }).filter((f) => /rollout-.*\.jsonl$/.test(String(f)))
+    // Whole lines only: the last may still be being written.
+    .some((f) => summarizeRollout(readFileSync(join(sessionsDir, String(f)), 'utf8').split('\n').slice(0, -1).filter(Boolean)).clientIds.has(id));
+}
+
+/** Whether the session's mirror of that rollout holds it, read from the log (no drive opened). */
+async function mirrorHolds(store, key, id) {
+  const { summarizeRollout } = await import('../dist/rollout.js');
+  return summarizeRollout(await mirroredLines(store, key)).clientIds.has(id);
+}
+
+/** Holds the mirror's timed look at Codex's rollout (every 200 ms) in a drive opened before the answer is called: in a turn
+ *  that asks for nothing, nothing else reads the file until a stop does. */
+function holdMirrorLook(t) {
+  const real = globalThis.setInterval;
+  const held = t.mock.method(globalThis, 'setInterval', (run, ms, ...args) => real(ms === 200 ? () => {} : run, ms, ...args));
+  return () => held.mock.restore();
+}
+
+// The settle decides a placed prompt's carry by Codex's rollout as the session's log keeps it (mirrored as Codex writes it
+// and at each barrier). The next drive restores that same mirror, so the two must agree: a prompt is carried exactly when the
 // rollout the next Codex is resumed from lacks it. A stop while Codex's rollout holds the message and the mirror has not
-// taken it yet must not leave it both (a later write) or neither; a stopped drive mirrors nothing more.
-test("a stop while Codex's rollout holds the message and the session's mirror has not taken it, and one after the mirror did: the settle carries the prompt exactly when the rollout the next Codex restores lacks it, so the model has it once, never twice and never none", async () => {
+// taken it yet must not leave it both (a later write) or neither.
+test("a stop while Codex's rollout holds the message and the session's mirror has not taken it, and one after the mirror did: the settle carries the prompt exactly when the rollout the next Codex restores lacks it, so the model has it once, never twice and never none", async (t) => {
   const outcomes = [];
-  for (const [label, stopMs] of [['before the mirror', 300], ['after it', 3_000]]) {
-    const spec = { key: `step:mirror-${stopMs}`, label: 'mirror', system: [], tools: [], context: 'fresh' };
+  for (const [label, mirrored] of [['before the mirror', false], ['after it', true]]) {
+    const spec = { key: `step:mirror-${mirrored}`, label: 'mirror', system: [], tools: [], context: 'fresh' };
     const store = memorySessionStore();
     const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
-    const { adapter: codex } = adapter([], { fetch: holdingFirst().fetch });
+    const sessionsDir = join(scratch(), 'sessions');
+    const { adapter: codex } = adapter([], { fetch: holdingFirst().fetch, sessionsDir });
+    const lookAgain = mirrored ? undefined : holdMirrorLook(t);
     const a = await codex.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+    // A row that fails leaves no turn open: an open one keeps the test's process alive.
+    t.after(async () => { await a.interrupt(); await a.close(); });
     await a.send('go');
-    for (const end = Date.now() + 10_000; !(await store.read(spec.key)).some((r) => r.kind === 'kernel.start' && Array.isArray(r.data?.placed) && r.data.placed.length); await new Promise((r) => setTimeout(r, 20))) if (Date.now() > end) throw new Error('timed out waiting for the placement');
-    await new Promise((r) => setTimeout(r, stopMs));
+    const { id } = foldSession(spec.key, await store.read(spec.key)).submissions.find((s) => s.text === 'go');
+    await until(() => (mirrored ? mirrorHolds(store, spec.key, id) : codexHolds(sessionsDir, id)), `the message in ${mirrored ? "the session's mirror" : "Codex's rollout"}`);
+    lookAgain?.();
+    assert.deepEqual({ codex: await codexHolds(sessionsDir, id), mirror: await mirrorHolds(store, spec.key, id) }, { codex: true, mirror: mirrored }, `the state to stop in, ${label}`);
     await a.interrupt();
     await a.turnEnd();
     if (a.state === 'open_turn') await a.settleOpenTurn();
@@ -907,11 +1020,16 @@ test("a follow-up's own prompt the host names to the settle (`opening`) is withd
 
 /** The records of the session's mirrored rollout, read from the log (no drive opened: the session's own stays live). */
 async function rolloutRecords(store, key) {
+  return (await mirroredLines(store, key)).length;
+}
+
+/** Their lines, in order. */
+async function mirroredLines(store, key) {
   const { THREAD_STREAM, rolloutStream } = await import('../dist/rollout.js');
   const { journalRecords } = await import('@parcha/agentrun-kernel/process');
   const state = foldSession(key, await store.read(key));
   const thread = journalRecords(state, THREAD_STREAM).at(-1)?.data;
-  return thread ? journalRecords(state, rolloutStream(thread.threadId)).length : 0;
+  return thread ? journalRecords(state, rolloutStream(thread.threadId)).map((record) => record.data) : [];
 }
 
 test("a stopped codex drive mirrors nothing more: after interrupt() resolves, the session's mirrored rollout does not grow, past the mirror's 2 s poll", async () => {

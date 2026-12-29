@@ -42,7 +42,7 @@ const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connecti
 const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
 /** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
  *  provider's own are the runner log's). */
-const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
+const LOST = (provider = "Modal") => ({ ok: false, error: { code: "gone", message: `The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
 /** What a loss adds where the run's folder is copied from the computer (here Daytona's, synced). */
 const MISSING = "Files written in it since the run's folder was last saved may be missing.";
 
@@ -71,11 +71,12 @@ function syncedComputer() {
   const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-synced-")));
   dirs.push(root);
   const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: 3 }, exec: () => (writeFileSync(join(root, "out.txt"), "made by the exec\n"), undefined) });
-  const tar = [];
-  computer.overrides["tar.push.begin"] = () => ({ id: "push-1" });
-  computer.overrides["tar.push.write"] = ({ data }) => (tar.push(Buffer.from(data, "base64")), {});
-  computer.overrides["tar.push.end"] = () => {
-    const extracted = spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(tar.splice(0)) });
+  const pushes = [];
+  computer.overrides["tar.push.begin"] = () => ({ id: `push-${pushes.push([])}` });
+  const of = (id) => pushes[Number(id.slice("push-".length)) - 1];
+  computer.overrides["tar.push.write"] = ({ id, data }) => (of(id).push(Buffer.from(data, "base64")), {});
+  computer.overrides["tar.push.end"] = ({ id }) => {
+    const extracted = spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(of(id).splice(0)) });
     if (extracted.status !== 0) throw new Error(`tar: ${extracted.stderr}`);
     return { entries: readdirSync(root).length };
   };
@@ -97,7 +98,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, image, pins = {} } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -116,10 +117,11 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // The image pins the store holds before the claim (image-builds.ts), by key.
   for (const [key, pin] of Object.entries(pins)) await store.settings.put(key, pin);
-  // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
+  // `gate`: a promise each create waits on before it answers (a create held open), or, given the create's signal, what it
+  // answers. `sent`: each call with its params.
   // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
   // build of a spec, which answers img-<n>.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, releaseGate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -140,7 +142,8 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     hasImage: async (image) => ({ ok: true, value: !record.gone.has(image) }),
     async create(spec, context) {
       record.requests.push(context.requestId);
-      await record.gate;
+      const refused = await (typeof record.gate === "function" ? record.gate(context.signal) : record.gate);
+      if (refused) return { ok: false, error: refused };
       if (record.gone.has(spec.image)) return { ok: false, error: { code: "invalid", message: `Snapshot ${spec.image} not found` } };
       if (record.refuse > 0) {
         record.refuse -= 1;
@@ -153,11 +156,11 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async connect(ref) {
       const client = {
-        async call(method, params) {
+        async call(method, params, options) {
           record.calls.push(method);
           record.sent.push([method, params]);
           if (!held.has(ref.id)) return record.lostAnswer(ref.id);
-          const failed = await record.fail(ref.id, method);
+          const failed = await record.fail(ref.id, method, options?.signal);
           if (failed) return { ok: false, error: failed };
           if (record.lose(ref.id, method)) {
             held.delete(ref.id);
@@ -178,6 +181,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async release(ref, how) {
       record.released.push([ref.id, how]);
+      await record.releaseGate;
       if (record.releaseFails) return { ok: false, error: { code: "vendor", message: "the delete failed" } };
       held.delete(ref.id);
       return { ok: true, value: undefined };
@@ -226,12 +230,14 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     ...(noExec === undefined ? {} : { noExec }),
     ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
+    ...(onSandboxLost === undefined ? {} : { onSandboxLost }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
   const paused = [];
-  /** `body` inside a tool call of the run's (its ledger, whose pause the run stops through). */
-  const inTool = (body) => bookedIn({ call: "toolu_1", pause: async (refusal) => void paused.push(refusal) }, body);
+  /** `body` inside a tool call of the run's, each with an id of its own (its ledger, whose pause the run stops through). */
+  let calls = 0;
+  const inTool = (body) => bookedIn({ call: `toolu_${++calls}`, pause: async (refusal) => void paused.push(refusal) }, body);
   /** One call of the computer's, inside a tool call of the run's. */
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
@@ -245,7 +251,7 @@ test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one
   assert.equal(record.minted, 1, "the claim's first mount");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
   const cut = await inCall(...STAT);
-  assert.deepEqual(cut, LOST("c1"), "the call the loss cut fails, saying it was lost and not run again");
+  assert.deepEqual(cut, LOST(), "the call the loss cut fails, saying it was lost and not run again");
   assert.equal(record.created.length, 1, "nothing made on the cut call itself");
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the next call ran on the new sandbox");
@@ -270,7 +276,7 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   const disk = new FakeArchilDisk();
   const { record, answer, inCall } = await claim({ archil: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "c2 serves the next call");
   const before = disk.calls.length;
   await answer.release();
@@ -353,7 +359,7 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${SYNCED}/${name}`, Buffer.from(name));
   const { record, answer, inCall } = await claim({ synced: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...STAT), LOST("Daytona"));
   const before = disk.calls.length;
   const ran = await inCall("exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 });
   assert.equal(ran.ok, true, JSON.stringify(ran));
@@ -372,7 +378,7 @@ test("a sandbox whose stale image pin its start healed, then lost: the new one s
   assert.equal((await inCall(...STAT)).ok, true, `made at the first call: ${record.lines.join("\n")}`);
   assert.deepEqual([record.built.length, record.created.map((one) => one.image)], [1, ["img-1"]], "the gone pin built again once, started from");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...STAT), LOST("Daytona"));
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
   assert.deepEqual(record.created.map((one) => one.image), ["img-1", "img-1"], "the new one from the rebuilt image");
   assert.equal(record.built.length, 1, "built once");
@@ -386,7 +392,7 @@ test("a lost synced sandbox found by an exec, which syncs after it: that sync st
   record.lose = (id, method) => id === "c1" && method === "exec.run";
   const before = disk.calls.length;
   const exec = ["exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 }];
-  assert.deepEqual(await inCall(...exec), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...exec), LOST("Daytona"));
   const ran = await inCall(...exec);
   assert.equal(ran.ok, true, JSON.stringify(ran));
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
@@ -427,7 +433,7 @@ test("confirmed deletion cuts both calls and replaces the sandbox once under eit
     };
     const before = record.sent.length;
     const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
-    assert.deepEqual(both, [LOST("c1"), LOST("c1")], "confirmed loss survives a change of words and a failed recheck");
+    assert.deepEqual(both, [LOST(), LOST()], "confirmed loss survives a change of words and a failed recheck");
     assert.equal(probes, 0, "the hosted adapter already confirmed deletion");
     assert.deepEqual(record.sent.slice(before), [STAT, STAT], "each interrupted call was sent once");
     assert.equal(record.created.length, 1, "nothing made while they ran");
@@ -483,10 +489,23 @@ test("a loss found outside the run's tool calls tells onLost once, in serve's wo
   await answer.release();
 });
 
+test("a run told of its sandbox's loss for its background commands still has its next tool call say it", async () => {
+  const told = [];
+  const { record, client, inCall, answer } = await claim({ onSandboxLost: () => void told.push(1) });
+  record.lose = (id) => id === "c1";
+  await client.call(...STAT); // Found outside a tool call, for example by the owner's channel.
+  assert.equal(told.length, 1);
+  const next = await inCall(...STAT);
+  assert.equal(next.ok, false);
+  assert.match(next.error.message, /^The computer was lost before this call ran\. It did not run\./);
+  assert.equal((await inCall(...STAT)).ok, true, "the call after it runs on the new one");
+  await answer.release();
+});
+
 test("the loss once `recreates` new sandboxes were started stops the run at once, in the call that found it, and every later call answers the same", async () => {
   const { record, inCall, paused, answer } = await claim({ recreates: 1 });
   record.lose = () => true;
-  assert.deepEqual(await inCall(...STAT), LOST("c1"), "the first loss: a new one may still be started");
+  assert.deepEqual(await inCall(...STAT), LOST(), "the first loss: a new one may still be started");
   assert.deepEqual(paused, []);
   const words = `computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: ${MACHINE("Modal")}`;
   const stopped = await inCall(...STAT);
@@ -508,7 +527,7 @@ test("a start that fails answers its words and counts for nothing: the next call
     const refused = await inCall(...STAT);
     assert.equal(refused.ok, false);
     // "Modal answered 503", by the one text table: down; Modal's own words are the runner log's.
-    assert.equal(refused.error.message, "the computer c1 was lost, and a new one could not be started: Modal couldn't be reached. Try again, or pick another place in Settings.");
+    assert.equal(refused.error.message, "The computer was lost, and a new one could not be started. This call did not run. Why: Modal couldn't be reached. Try again, or pick another place in Settings.");
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
@@ -557,7 +576,7 @@ test("two calls cut by one loss share one read of the provider: one new sandbox 
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(reads, 1, "two calls share one wait, and one read");
   letRead();
-  assert.deepEqual([await slow, await fast], [LOST("c1"), LOST("c1")], "both are cut by the one loss");
+  assert.deepEqual([await slow, await fast], [LOST(), LOST()], "both are cut by the one loss");
   record.attachOf = undefined;
   assert.equal((await inCall(...STAT)).ok, true, "a new one, c2, serves");
   assert.equal((await inCall(...STAT)).ok, true, "c2 still serves");
@@ -573,7 +592,7 @@ test("a sandbox taken back from the run's park and then lost is started again un
   assert.equal(record.inherited, 1);
   assert.equal(record.minted, 0, "its mount is the one it was made with");
   record.lose = (id) => id === "c0";
-  assert.deepEqual(await inCall(...STAT), LOST("c0"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
   assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
   assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
@@ -670,7 +689,7 @@ test("a sandbox made at its first call and then lost is started again as any is:
   const { record, answer, inCall } = await claim({ lazy: true });
   assert.equal((await inCall(...STAT)).ok, true, "made at the first call");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
   assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
   assert.deepEqual(record.created[1].labels, record.created[0].labels);
@@ -765,6 +784,265 @@ test("a Mode 2 filing made while the run's first start is underway waits for it 
   await answer.release();
 });
 
+/** Rejects with `promise`'s error within `ms`, or fails the test if `promise` does not settle in time. */
+async function rejectsWithin(promise, ms, message) {
+  let timer;
+  const outcome = await Promise.race([
+    promise.then(() => ({ settled: "resolved" }), (error) => ({ settled: "rejected", error })),
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ settled: "timed_out" }), ms); }),
+  ]).finally(() => clearTimeout(timer));
+  assert.equal(outcome.settled, "rejected", `${message} (${outcome.settled})`);
+  return outcome.error;
+}
+
+/** Minimal ExecOptions for a command on a Workspace. */
+const EXEC = { env: {}, timeoutMs: 10_000 };
+
+test("a stopped command does not wait for a sandbox still being made: it rejects with its signal's reason at once, sends no process.start when the create finishes, and the next command uses that same sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("turn stopped");
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo stopped-cmd"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    const t0 = Date.now();
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.ok(Date.now() - t0 < 1_000, "rejected within a second");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const second = await inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo second-cmd"], EXEC));
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    assert.equal(second.code, 0);
+    assert.equal(Buffer.from(second.stdout).toString("utf8"), "out");
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("stopped-cmd")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("second-cmd")), true, "the second command ran in that sandbox");
+  } finally {
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("two commands wait for the same sandbox start and one is stopped: the stopped one rejects at once and the other runs in that sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("first command stopped");
+  let second;
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-one"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    second = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo cmd-two"], EXEC));
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.equal(record.created.length, 0, "the create is still held");
+    open();
+    const ran = await second;
+    assert.equal(ran.code, 0);
+    assert.equal(Buffer.from(ran.stdout).toString("utf8"), "out");
+    assert.equal(record.created.length, 1, "one sandbox was made");
+    const starts = record.sent.filter(([method]) => method === "process.start");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-one")), false, "no process.start for the stopped command");
+    assert.equal(starts.some(([, params]) => JSON.stringify(params ?? {}).includes("cmd-two")), true, "the other command ran in that sandbox");
+  } finally {
+    second?.catch(() => {});
+    open?.();
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a command called with a signal already aborted rejects with its reason and starts no sandbox", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  const stop = new AbortController();
+  const reason = new Error("already aborted");
+  stop.abort(reason);
+  try {
+    const error = await rejectsWithin(inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal })), 1_000, "aborted beforehand");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    assert.deepEqual(record.requests, [], "no create asked for");
+    assert.equal(await answer.computer.lazy.made(), false);
+  } finally {
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a sandbox create that fails after its command was stopped ends the run in the start's words once, with no unhandled rejection", async () => {
+  const { record, answer, inTool, paused, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  record.refuse = 3;
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const stop = new AbortController();
+  const reason = new Error("stopped before create failed");
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: stop.signal }));
+    await until(() => record.requests.length === 1);
+    stop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the stopped command rejects while the create is still held");
+    assert.equal(error, reason, "rejected with the signal's reason");
+    open();
+    await until(() => paused.length > 0);
+    await answer.computer.lazy.starting();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(paused.length, 1, "the run was stopped once");
+    assert.match(paused[0].refuse, /Modal couldn't be reached/, paused[0].refuse);
+    assert.equal(paused[0].forGood, true, "stopped for good");
+    assert.deepEqual(unhandled, [], "no unhandled rejection");
+  } finally {
+    open?.();
+    process.off("unhandledRejection", onUnhandled);
+    hands.ending();
+    await answer.release();
+  }
+});
+
+test("a run that ends while its sandbox is being made lets that sandbox go once the create answers", async () => {
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], EXEC)).then(() => undefined, (error) => error);
+    await until(() => record.requests.length === 1);
+    hands.ending();
+    const released = answer.release();
+    open();
+    await released;
+    await first;
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was released");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its time ended");
+  } finally {
+    open?.();
+  }
+});
+
+test("releasing a claim while a lazy sandbox start's clean-up is underway waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Hang the sandbox's set-up on its scratch mkdir until its call signal aborts, as a real daemon call cut by claimCutClient does.
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: claimStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    claimStop.abort(new Error("runner closing"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on close");
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval has not ended before the gate opens");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
+  }
+});
+
+test("a person's stop leaves a hung lazy start at once, and a claim release right after still waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const reason = new Error("person stopped the turn");
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    // Person stops first: the command leaves immediately while the claim is still open.
+    personStop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    assert.equal(error, reason, "rejected with the person's stop reason");
+    // Runner closes right after: claim aborts and release must wait until clean-up ends the interval.
+    claimStop.abort(new Error("runner closing"));
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
+  }
+});
+
+for (const step of ["create", "set-up"]) test(`a claim released while a stopped command's sandbox start hangs in its ${step} cuts that start, and stops no run`, async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const { record, answer, inTool, paused, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Never answered: only its signal ends it.
+  const hung = (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: "aborted", message: "aborted" }), { once: true }));
+  let begun = false;
+  if (step === "create") record.gate = (signal) => ((begun = true), hung(signal));
+  else record.fail = (_id, method, signal) => (method === "files.mkdir" ? ((begun = true), hung(signal)) : undefined);
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => begun);
+    personStop.abort(new Error("person stopped the turn"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    hands.ending();
+    const late = new Promise((resolve) => setTimeout(() => resolve("late"), 5_000).unref());
+    assert.equal(await Promise.race([answer.release().then(() => "released"), late]), "released", "the claim's own signal was never cut");
+    assert.deepEqual(record.released, step === "create" ? [] : [["c1", "delete"]], "a sandbox that was made is let go");
+    assert.deepEqual(await intervalsOf(store), step === "create" ? [] : [["c1", true]], "its interval ended");
+    assert.deepEqual([paused, record.notes], [[], []], "no run is stopped and nothing is said of it");
+  } finally {
+    claimStop.abort(new Error("the test ended"));
+  }
+});
+
 /** A lazy synced claim's first start, its first sandbox answering `error` to a push's write, as `options` set the claim. */
 async function firstPush(error, { on = "tar.push.write", releaseFails = false, before, setUp, diskFails = false, ...options } = {}) {
   const disk = new FakeArchilDisk();
@@ -797,6 +1075,54 @@ test("a first synced sandbox that stops answering while the folder is pushed int
     assert.deepEqual(paused, []);
     assert.deepEqual((await intervalsOf(store)).map(([id, ended]) => [id, ended]).sort(), [["c1", true], ["c2", false]]);
     await answer.release();
+  }
+});
+
+/** A first start whose folder has four large files, so four pushes are open at once, each stuck in its second write until
+ *  `ends(id)` says what they answer. */
+async function stuckPushes(ends, options = {}) {
+  const disk = new FakeArchilDisk();
+  for (let i = 0; i < 4; i++) disk.files.set(`${SYNCED}/large${i}.bin`, Buffer.alloc(17 * 1024 * 1024, i));
+  const made = await claim({ synced: disk, lazy: true, ...options });
+  let writes = 0;
+  let stuck = 0;
+  let all;
+  const allStuck = new Promise((resolve) => (all = resolve));
+  const over = allStuck.then(ends);
+  made.record.fail = (id, method) => {
+    if (id !== "c1" || method !== "tar.push.write" || ++writes <= 5) return undefined;
+    if (++stuck === 4) all();
+    return over;
+  };
+  return { ...made, stat: await made.inCall(...STAT), stuck: () => stuck };
+}
+
+test("a computer that goes silent under four pushes at once ends by what ends one: its stream lost, the opening fails once, it is let go once and its time ends once, and another serves the call", async () => {
+  const { record, answer, stat, paused, store, stuck } = await stuckPushes(() => NO_ANSWER, { runs: { get: async () => ({ epoch: 3 }), workspace: async () => null } });
+  assert.equal(stat.ok, true, JSON.stringify(stat));
+  assert.equal(stuck(), 4);
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#push-2`]);
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  assert.deepEqual(paused, []);
+  assert.deepEqual((await intervalsOf(store)).sort(), [["c1", true], ["c2", false]]);
+  await answer.release();
+  assert.deepEqual((await intervalsOf(store)).sort(), [["c1", true], ["c2", true]]);
+});
+
+test("a stop, or a refused write, under four pushes at once: the opening ends, the computer is let go once and its time ends once, and no push is asked for more after it", async () => {
+  for (const [what, end] of [["stopped", (stop) => { stop.abort(); return { code: "aborted", message: "aborted" }; }], ["refused", () => ({ code: "refused", message: "no room" })]]) {
+    const stop = new AbortController();
+    const { record, answer, stat, store } = await stuckPushes(() => end(stop), { signal: stop.signal });
+    assert.equal(stat.ok, false, what);
+    assert.deepEqual(record.requests, [CLAIM], what);
+    assert.deepEqual(record.released, [["c1", "delete"]], what);
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], what);
+    const calls = record.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(record.calls.length, calls, `${what}: nothing after its end`);
+    await answer.release().catch(() => {});
+    assert.deepEqual(record.released, [["c1", "delete"]], `${what}: the claim's release lets nothing go again`);
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], what);
   }
 });
 

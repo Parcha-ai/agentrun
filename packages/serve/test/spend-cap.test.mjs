@@ -3,9 +3,11 @@
 // within the cap, or the request is not sent. The server's check after each response stays as a backstop, and keeps
 // the answer it stopped. A run's cost and /usage are never null for a run that made no request.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { until } from "./runner-support.mjs";
 import { NO_WEB, agent, follow, journalOf, responsesEndpoint, scratch, serve, storeRun, withEnv } from "./support.mjs";
 
 const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY"];
@@ -114,9 +116,11 @@ test("a run cancelled while its request answers costs unknown (the request may h
   const { api, data } = await serve(t, { faux: OUTPUT_PRICED });
   const paid = await ended(api, (await start(api, "paid", "What is six times seven?")).run_id);
   assert.ok(paid.cost.usd > 0);
-  // Cancelled while its first request is still answering: the request is cut, and may have been billed.
-  const slow = await start(api, "slow", "Take your time.");
-  await follow(api, slow.run_id, ["working"]);
+  // Cancelled while its first request is still answering: the request is cut, and may have been billed. The model's mark
+  // says the request is out: a run reads working before that, and one cancelled so early has sent nothing and costs $0.
+  const asked = join(await scratch(t), "asked");
+  const slow = await start(api, "slow", `Take your time, and mark ${asked} as you start.`);
+  await until(() => existsSync(asked), "the run's first request is out", 30_000);
   assert.equal((await api("GET", `/runs/${slow.run_id}`)).body.cost.usd, 0, "$0 until its first response, not null");
   await api("POST", `/runs/${slow.run_id}/cancel`);
   const run = await ended(api, slow.run_id, ["cancelled"]);

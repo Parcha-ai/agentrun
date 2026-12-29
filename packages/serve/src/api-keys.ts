@@ -228,6 +228,11 @@ export class ApiKeys {
     });
   }
 
+  /** Whether key `id` still opens this server. */
+  has(id: string): boolean {
+    return !this.#dormant && this.#keys.has(id);
+  }
+
   /** The id of the key whose `Bearer` line `header` is, else undefined. Every key is compared on every call, with no
    *  early return, so the time taken says neither whether one matched nor which. A match is the key's last use. */
   used(header: string | undefined): string | undefined {

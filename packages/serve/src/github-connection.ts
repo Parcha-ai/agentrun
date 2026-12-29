@@ -3,6 +3,7 @@
 // and webhook secret, which are, and the installations it has. The owner's console asks for a manifest (start), posts it
 // to GitHub, and GitHub sends the browser back with a code (callback), which is converted into the App's credentials,
 // then again once the App is installed (installed). Every github trigger, and every GitHub template, uses this one App.
+import { tokenMadeAt } from "./token-made.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { ApiError, invalid } from "./errors.js";
 import { appJwt, GITHUB_FIELDS, GITHUB_SCOPE, GITHUB_WEB, githubCall, githubTargetOf, mintInstallationToken } from "./github.js";
@@ -202,7 +203,7 @@ export class GitHubConnect {
   readonly installStates: ManifestStates;
   constructor(
     private readonly connection: GitHubConnection,
-    private readonly options: { publicUrl?: string; api: string; say: (fields: Record<string, string>) => void; now?: () => number },
+    private readonly options: { publicUrl?: string; api: string; say: (fields: Record<string, string>) => void; now?: () => number; wakes?: boolean },
   ) {
     this.states = new ManifestStates(options.now);
     this.installStates = new ManifestStates(options.now);
@@ -234,10 +235,11 @@ export class GitHubConnect {
       setup_on_update: true,
       public: false,
       // Contents write only when the owner asked for it (suggested agents' pull requests add files): never by default.
-      default_permissions: { ...APP_PERMISSIONS, ...(body.contents === "write" ? { contents: "write" } : {}) },
+      default_permissions: { ...APP_PERMISSIONS, ...(this.options.wakes ? { checks: "read" } : {}), ...(body.contents === "write" ? { contents: "write" } : {}) },
       // The events the templates' github triggers take: code-review's pull requests and comments, release-notes'
-      // published releases. A trigger takes only what the App is subscribed to.
-      default_events: ["pull_request", "issue_comment", "release"],
+      // published releases. A trigger takes only what the App is subscribed to. Where runs are woken, also what a run
+      // that waits for its pull request hears of it: its reviews and its checks.
+      default_events: ["pull_request", "issue_comment", "release", ...(this.options.wakes ? ["pull_request_review", "check_run"] : [])],
     };
     // GitHub reads the state from the form's URL; the form posts only the manifest.
     return { action: `${page}?state=${encodeURIComponent(state)}`, manifest, state };
@@ -506,6 +508,12 @@ export class GitHubConnect {
     const now = this.options.now?.() ?? Date.now();
     for (const [token, expires] of this.live) if (expires + 10 * 60_000 < now) this.live.delete(token);
     return [...this.live.keys()];
+  }
+
+  /** When a live token was made (token-made.ts). */
+  tokenMadeAt(token: string): number | undefined {
+    const expires = this.live.get(token);
+    return expires === undefined ? undefined : tokenMadeAt(token, expires, this.options.now?.() ?? Date.now());
   }
 
   /** An installation token for one run, narrowed to the one repository `target` names (github.ts

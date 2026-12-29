@@ -14,6 +14,7 @@ import { WebSocket } from "ws";
 import { tuiConfig } from "../../agentrun/lib/codex.mjs";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { computerShell } from "../dist/runner/cli-run-spec.js";
 import { ALTERED, attachCheck, NO_COMPUTER, startRunFront } from "../dist/runner/codex-run-front.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { runFolder } from "../dist/workspace/index.js";
@@ -105,6 +106,18 @@ test("a person's !command runs in the run's computer, is told the client as Code
   await until(() => records.length === 1, "the record");
   assert.match(records[0], /^<user_shell_command>\n<command>\necho bang-out\n<\/command>\n<result>\nExit code: 0\n[\s\S]*Output:\nbang-out\n/);
   assert.ok(!reached.includes("thread/shellCommand"), "the session never sees it: Codex would run it on the runner's own shell");
+});
+
+test("a !command past its limit whose end is not known has the exit code \"unknown\" in its record, and is not said to be ended by a signal; one a signal is known to have ended keeps that signal's code", async (t) => {
+  for (const [signal, words] of [[null, "unknown"], ["SIGKILL", "137"]]) {
+    const hands = { maxExecS: 1800, exec: async () => ({ exitCode: null, signal, timedOut: true, stdout: "", stderr: "" }) };
+    const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), redact, () => []);
+    const { send, records } = await front(t, { shell, check: async (text) => text });
+    send("thread/shellCommand", { threadId: "th-1", command: "sleep 9999" });
+    await until(() => records.length === 1, "the record");
+    assert.equal(/\nExit code: (.*)\n/.exec(records[0])?.[1], words);
+    assert.doesNotMatch(records[0], /ended by a signal/);
+  }
 });
 
 test("a person's first !command on the run's timeline tells their client once, as Codex's warning line, that every reader of the run can see it; a second does not, and the line is in no record, row or turn", async (t) => {

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { addAuditLines } from "../dist/learn/audit.js";
-import { learningCommit } from "../dist/learn/commit.js";
+import { learningCommit, purgedSinceRead } from "../dist/learn/commit.js";
 import { learningOf } from "../dist/learn/rows.js";
 import { settleAudits } from "../dist/runner/audit.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -544,6 +544,27 @@ test("a run seeded before another run's DELETE has its merge refused: nothing of
   assert.doesNotMatch(before.text, new RegExp(`${mark}|LIVEWORD`));
   const after = (await store.learning.newest("seeded")).save.id;
   await learned(store, "seeded", (learning) => learningCommit(learning, { runId: "seeded-after", reason: "It learned answer.", seed: after, files: filesOf("in whole numbers") }));
+});
+
+// The same question asked before the run's compile turn (runner/reflect-hook.ts): the merge's own answer, nothing written.
+test("purgedSinceRead answers as the merge would: false before a purge, true after one of a save the run read (its seed, or a revised workflow's base), false for a run seeded after, a round that merged already and a save a reset removed", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await endedRuns(api, store, "asked", ["asked-gone", "asked-live", "asked-merged"]);
+  const learning = learningOf(store, "asked");
+  const first = (await store.learning.seed("asked")).save.id;
+  const base = await learned(store, "asked", (rows) => learningCommit(rows, { runId: "asked-gone", reason: "It learned answer.", files: filesOf("v1") }));
+  await learned(store, "asked", (rows) => learningCommit(rows, { runId: "asked-merged", reason: "It learned other.", files: [readmeOf("other")] }));
+  const asks = (read) => purgedSinceRead(learning, { runId: "asked-live", ...read });
+  assert.deepEqual([await asks({ seed: first }), await asks({ seed: base, mustHold: base })], [false, false], "no purge yet");
+  assert.equal((await api("DELETE", "/runs/asked-gone")).status, 204);
+  const before = await heldOf(store, "asked");
+  const after = before.main;
+  assert.deepEqual([await asks({ seed: first }), await asks({ seed: base, mustHold: base }), await asks({ seed: after, bases: [base] })], [true, true, true]);
+  assert.equal(await asks({ seed: after }), false, "seeded at the purge");
+  assert.equal(await purgedSinceRead(learning, { runId: "asked-merged", seed: first }), false, "its round merged before the purge");
+  assert.equal(await purgedSinceRead(learning, { runId: "asked-merged", round: 2, seed: first }), true, "its next round did not");
+  assert.equal(await asks({ seed: "f".repeat(40) }), false, "a save the learning does not hold");
+  assert.deepEqual(await heldOf(store, "asked"), before, "nothing written");
 });
 
 // The production path's scoping: DELETE /v2/runs/{id} (Runs.purge, its agent read from the run's row) takes the run's

@@ -27,10 +27,11 @@ import { runRevision } from "../default-tools.js";
 import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailure, inspectWorkflow, type LoadImage, type Workflow, type WorkflowDeps } from "@parcha/agentrun-dsl";
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
+import { scriptJailOf } from "./script-jail.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
@@ -139,7 +140,7 @@ export interface WorkflowProvider {
   /** The route as the run's GenAI trace names it (adapter-run-spec.ts traceOfRoute). Absent: read from the fields above. */
   readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
-  readonly refused?: (credential: string) => Promise<void>;
+  readonly refused?: ModelProxyOptions["credentialRefused"];
   /** The server's own key the route sends (model-route.ts ModelRoute.provider.key): what its provider says of it, the
    *  claim's proxy tells the runner (WorkflowSpecDeps.keyHeardFor). */
   readonly key?: string;
@@ -184,6 +185,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 
 /** What the claim-time builder reads and wires. */
 export interface WorkflowSpecDeps extends DirectDeps, WorkflowMcpDeps {
+  readonly shared?: boolean;
   readonly webResult?: import("../web-result.js").WebResult;
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
@@ -574,7 +576,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
           // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
           // the run in its words (code_node_failed).
-          runCode: codeRunner({ seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
+          runCode: codeRunner({ jail: scriptJailOf(deps.env, deps.shared), seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the
@@ -879,7 +881,7 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
  *  stop cut short is booked only once its proxy sees the provider's side end, which can be after its node ended, and the
  *  run's end waits for it (bookingsSettled), as the pi adapter's loop does. */
 function deferredHooks() {
-  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; cutRequest?(text: string): string } | undefined;
+  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; cutRequest?(text: string): string } | undefined;
   let loop: WorkflowHostHooks | undefined;
   let unbooked = 0;
   const bookedAll: (() => void)[] = [];
@@ -901,6 +903,7 @@ function deferredHooks() {
       responded: (ids: never, ticket?: never) => (port ?? missing()).responded?.(ids, ticket) ?? Promise.resolve(),
       note: (model: never, request?: never) => (port ?? missing()).note?.(model, request),
       noteReturned: (note: never) => (port ?? missing()).noteReturned?.(note),
+      outputMost: (model: never, of: never) => (port ?? missing()).outputMost?.(model, of),
       // A booking with no cut throws, and the proxy refuses the request unsent: a model node's body never leaves uncut.
       cutRequest: (text: string): string => {
         const cut = (port ?? missing()).cutRequest;
@@ -965,7 +968,7 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     // limit holds and sends at most the tool's own maximum, even on a small run.
     const ceiling = model.outputCeiling ?? 0;
     const defaultMaxTokens = input.maxTokens === undefined && ceiling > LLM_MAX_TOKENS && raisedWindowModel(model.id)?.vendor === "particle" ? LLM_MAX_TOKENS : undefined;
-    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? Math.max(LLM_DEFAULT_OUTPUT, ceiling);
+    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? (ceiling || LLM_DEFAULT_OUTPUT);
     const usd = requestPrice(pricingOf(model.price), bound)(output);
     return { usd, name: `the ${model.id} answer`, basis: `${model.id}'s worst price for ${bound} input and ${output} output tokens`, llm: { price: model.price, ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }) } };
   }

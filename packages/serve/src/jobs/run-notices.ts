@@ -1,20 +1,24 @@
 // Run notices for the change feed and catch-up. The outboxes own durable delivery.
+import { LateReads, ReadLater } from "../late-reads.js";
 import { COMPUTER_LABEL, type computerEnd } from "../computers-held.js";
 import type { runComputerRead } from "../computer-held-routes.js";
 import { type WaitSubscriber, Waits, type WaitsDeps } from "../held-waits.js";
 import { isShadowRun } from "../learn/audit.js";
+import { LEARNING_LABEL } from "../learning.js";
 import { loopDoing } from "../loop-doing.js";
 import { logLine } from "../print.js";
+import type { Push } from "../push.js";
 import type { SlackPosts } from "../slack.js";
 import type { RunRow, Store } from "../store/index.js";
 import { isStopCandidate } from "../store/run-life.js";
 import { FINAL_STATES } from "../store/store.js";
-import type { RunNotice, Webhooks } from "../webhooks.js";
+import { type RunNotice, waitMarkerOf, type Webhooks } from "../webhooks.js";
 
 type NoticeDeps = Pick<WaitsDeps, "view" | "timeline" | "rereadMs"> & {
   store: Pick<Store, "runs" | "agents" | "readJournal" | "commands">;
   webhooks: Pick<Webhooks, "emit" | "emitComputer" | "hears">;
   slack: Pick<SlackPosts, "emit" | "hears">;
+  push: Pick<Push, "emit" | "hears">;
   summary: WaitsDeps["view"];
   computer(id: string, summary: Record<string, unknown>): ReturnType<typeof runComputerRead>;
   endComputer(run: Parameters<typeof computerEnd>[1]): ReturnType<typeof computerEnd>;
@@ -22,7 +26,7 @@ type NoticeDeps = Pick<WaitsDeps, "view" | "timeline" | "rereadMs"> & {
 };
 
 export function createRunNotices(deps: NoticeDeps) {
-  const { store, webhooks, slack, log } = deps;
+  const { store, webhooks, slack, push, log } = deps;
   const final = (row: { state: string }) => (FINAL_STATES as readonly string[]).includes(row.state);
   /** A row its stop ended (stopEnd), which may stand at the person's stop (store.ts stoppedByPerson: an agentic run, its
    *  status input_required and idle, a message continues it) and not have ended: its view says which. */
@@ -30,12 +34,15 @@ export function createRunNotices(deps: NoticeDeps) {
   const endOf = (row: RunRow) => ({ id: row.id, state: final(row) ? row.state : "running", ...(final(row) && row.endedAt !== null ? { endedAt: new Date(row.endedAt).toISOString() } : {}), ...(stopRow(row) ? { stop: true } : {}) });
   /** Agent `agentId`'s name as the store holds it now, for a webhook notice: its id when it has none, or is gone. */
   const agentNameOf = async (agentId: string): Promise<string> => (await store.agents.get(agentId))?.name || agentId;
+  /** The reads of the runs that ended, so a late one holds back no other run's notice (late-reads.ts). */
+  const lateEnds = new LateReads((id, error) => sayUnread(id, error));
   /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run.
    *  Work `notice <run>` while it builds, for every caller (a change the feed read, a start's catch-up), so a stall during
    *  its view's build names it (loop-doing.ts). */
   const endNotice = (id: string) => loopDoing.around(`notice ${id}`, async () => {
     const row = await store.runs.get(id);
-    const summary = row && (await deps.summary(id));
+    // An ended run's summary stays true, so one that comes late is told from on a later round (late-reads.ts).
+    const summary = row && (await lateEnds.of(id, () => deps.summary(id), row.endedAt === null ? undefined : `${row.epoch} ${row.endedAt}`));
     if (!row || !summary) return null;
     // This read also runs during webhook catch-up. Save the computer's notices before run.ended
     // so an interrupted write is retried on the next read, including after a restart.
@@ -78,6 +85,21 @@ export function createRunNotices(deps: NoticeDeps) {
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await slack.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its Slack run.needs_input is not saved yet");
   }, () => slack.hears("run.needs_input"));
+  // A phone hears of a question alone (push.ts).
+  runNotices.onWaits(async (run, wait, marker) => {
+    if ((await push.emit(run, wait, marker)) === "unsaved") throw new Error("its push notification is not saved yet");
+  }, () => push.hears());
+  /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push
+   *  drops a message whose question was answered before it was sent. */
+  const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | "unreadable" | undefined> => {
+    const view = await deps.view(id);
+    const pending = view?.pending as { kind?: unknown; asked_at?: unknown } | null | undefined;
+    // A run whose words cannot be read says that it waits, not on what (store-view.ts runViewOverStore).
+    if (view?.status === "input_required" && view.state === "waiting" && !pending) return "unreadable";
+    if (view?.status !== "input_required" || pending?.kind !== "question" || typeof pending.asked_at !== "string") return undefined;
+    const marker = waitMarkerOf((await deps.timeline(id)) ?? [], view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    return { marker, askedAt: pending.asked_at };
+  };
   /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
    *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
   const waits = new Waits({
@@ -117,7 +139,7 @@ export function createRunNotices(deps: NoticeDeps) {
     // An audit's shadow run is no host's run (learn/audit.ts): it sends no notice of any kind; its cost reaches a host as
     // the audited run's cost.learning_usd alone.
     if (isShadowRun(id)) return true;
-    const now = await endNotice(id).catch((error: Error) => (sayUnread(id, error.message), undefined));
+    const now = await endNotice(id).catch((error: Error) => (error instanceof ReadLater || sayUnread(id, error.message), undefined));
     if (now === undefined) return false;
     // A person's stop of an agentic run ends its row but not the run: it reads input_required (pending kind stopped), so
     // it is told as that wait, run.needs_input, never as an end.
@@ -150,5 +172,5 @@ export function createRunNotices(deps: NoticeDeps) {
     return told;
   };
 
-  return { final, stopRow, endOf, endNotice, tellEnd, tellWait, letGo, tellLetGo, waits, sayUnread };
+  return { final, stopRow, endOf, endNotice, tellEnd, tellWait, letGo, tellLetGo, waits, sayUnread, asking };
 }

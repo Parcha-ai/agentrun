@@ -233,6 +233,45 @@ final class UiTest {
 		yes(list2 == null, "");
 	}
 
+	/** Settings' list as an Android 15 RecyclerView lists it, ACTION_SCROLL_DOWN and UP beside FORWARD and BACKWARD. */
+	private static String listRef(Check.Phone phone) throws Exception {
+		phone.device.list.extra.add("ACTION_SCROLL_DOWN");
+		phone.device.list.extra.add("ACTION_SCROLL_UP");
+		for (Object n : list(phone.call("ui.observe", "{}"), "nodes")) if ("scrollarea".equals(map(n).get("role"))) return (String) map(n).get("ref");
+		throw new AssertionError("no list");
+	}
+
+	static void testAScrollThatMovedNothingTriesTheOtherActionForItsDirection() throws Exception {
+		Check.Phone phone = new Check.Phone();
+		String list = listRef(phone);
+		// The list accepts ACTION_SCROLL_DOWN and stays where it is; ACTION_SCROLL_FORWARD moves it.
+		Map<String, Object> acted = phone.call("ui.act", "{\"steps\":[{\"scroll\":\"" + list + "\",\"dy\":300}]}");
+		eq(Json.obj("route", "semantic", "verified", true), step(acted, 0));
+		eq(Arrays.asList("ACTION_SCROLL_DOWN", "ACTION_SCROLL_FORWARD"), phone.device.list.performed);
+		eq(Arrays.asList(), phone.device.log);
+	}
+
+	static void testAListAtItsEndGetsAtMostBothActionsAndStaysUnverified() throws Exception {
+		Check.Phone phone = new Check.Phone();
+		// The list is at its top, so there is no further up: neither action moves it, and the screen is not touched.
+		String list = listRef(phone);
+		Map<String, Object> acted = phone.call("ui.act", "{\"steps\":[{\"scroll\":\"" + list + "\",\"dy\":-300}]}");
+		eq(Json.obj("route", "semantic", "verified", false), step(acted, 0));
+		yes(phone.device.list.performed.size() <= 2, "performed " + phone.device.list.performed);
+		for (String action : phone.device.list.performed) yes(action.equals("ACTION_SCROLL_UP") || action.equals("ACTION_SCROLL_BACKWARD"), "another direction: " + action);
+		eq(Arrays.asList(), phone.device.log);
+	}
+
+	static void testAListThatScrollsBothWaysGetsNoSecondAction() throws Exception {
+		Check.Phone phone = new Check.Phone();
+		// Beside ACTION_SCROLL_RIGHT, FORWARD may move the other axis: it is not tried after DOWN moved nothing.
+		phone.device.list.extra.add("ACTION_SCROLL_RIGHT");
+		String list = listRef(phone);
+		Map<String, Object> acted = phone.call("ui.act", "{\"steps\":[{\"scroll\":\"" + list + "\",\"dy\":300}]}");
+		eq(Json.obj("route", "semantic", "verified", false), step(acted, 0));
+		eq(Arrays.asList("ACTION_SCROLL_DOWN"), phone.device.list.performed);
+	}
+
 	static void testActChecksTheWholeCallFirst() throws Exception {
 		Check.Phone phone = new Check.Phone();
 		phone.call("ui.observe", "{}");
@@ -587,6 +626,31 @@ final class UiTest {
 		// A terminate takes the launch that has not shown yet with it.
 		phone.call("apps.terminate", "{\"id\":\"" + FakeDevice.SETTINGS + "\"}");
 		eq(FakeDevice.FIXTURE, map(phone.call("apps.list", "{}")).get("foreground"));
+	}
+
+	static void testALaunchThatAsksAPermissionSaysAQuestionIsInFront() throws Exception {
+		Check.Phone phone = new Check.Phone();
+		phone.device.asksFirst = FakeDevice.FIXTURE;
+		long before = phone.device.clock().now();
+		String late = refuses("timeout", () -> phone.call("apps.launch", "{\"id\":\"" + FakeDevice.FIXTURE + "\"}"));
+		long waited = phone.device.clock().now() - before;
+		yes(waited >= UiDriver.LAUNCH_WINDOW_MS && waited < UiDriver.LAUNCH_WINDOW_MS + 200, "waited " + waited + " ms");
+		yes(late.startsWith("apps.launch: UI fixture was started, and a question of the system is in front of it: look with ui.observe and answer it"), late);
+		// The question is left for the caller: nothing was touched or pressed.
+		eq(Arrays.asList("launch " + FakeDevice.FIXTURE), phone.device.log);
+		for (FakeNode n : phone.device.windows.get(0).root.children) eq(Arrays.asList(), n.performed);
+	}
+
+	static void testOnlyTheWindowInFrontMakesALaunchAQuestion() throws Exception {
+		Check.Phone phone = new Check.Phone();
+		// A permission screen behind Settings, which is the window in front, and an app that opens nothing.
+		FakeNode root = FakeNode.of("android.widget.FrameLayout").at(0, 0, 1080, 2400).pkg(FakeDevice.PERMISSIONS);
+		FakeDevice.FakeWindow behind = new FakeDevice.FakeWindow(99, null, new Rect(0, 0, 1080, 2400), root);
+		behind.active = false;
+		phone.device.windows.add(behind);
+		phone.device.windowLagMs = 60_000;
+		String late = refuses("timeout", () -> phone.call("apps.launch", "{\"id\":\"" + FakeDevice.FIXTURE + "\"}"));
+		yes(late.startsWith("apps.launch: UI fixture opened no window within 10000 ms ("), late);
 	}
 
 	static void testAppsLaunchWithTheTreeOffWaitsForTheAppInFront() throws Exception {

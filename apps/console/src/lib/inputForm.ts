@@ -87,11 +87,14 @@ export function agentInputOf(schema: unknown): AgentInput {
 /** A field's label: its title, else its key. */
 export const fieldLabel = (key: string, f: FieldSpec) => f.title || key;
 
-/** The hint in a field before anything is typed: its first example, else its default. A list's is one item a line. */
+/** The hint in a field before anything is typed: its first example, after "e.g. " so it isn't read as typed text, else
+ *  its default as it is. A list's is one item a line, "e.g. " before the first only. */
 export function placeholderOf(f: FieldSpec): string | undefined {
-  const given = f.examples?.length ? f.examples[0] : f.default;
+  const isExample = !!f.examples?.length;
+  const given = isExample ? f.examples![0] : f.default;
   if (given === undefined || given === null) return undefined;
-  return Array.isArray(given) ? given.map(String).join("\n") : typeof given === "object" ? JSON.stringify(given) : String(given);
+  const text = Array.isArray(given) ? given.map(String).join("\n") : typeof given === "object" ? JSON.stringify(given) : String(given);
+  return isExample && text ? `e.g. ${text}` : text;
 }
 
 /** One field's text as the input types it: a number or an integer as a number (text that is no number as typed, for the

@@ -79,13 +79,15 @@ const policy = {
 };
 
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
- *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
- *  the test's. `answerMs`: how long the provider takes to answer. */
+ *  and its headers); when each peer line was logged; when the provider's credential was read; the requests put to the
+ *  host's booking (`admitted`, `settled`). `own`: the policy, when not the test's. `answerMs`: how long the provider takes to answer. */
 async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
   const credentialAt = [];
+  const admitted = [];
+  const settled = [];
   const p = await startModelProxy({
     policy: own, model: 'session-model', origin: 'https://provider.invalid', price: () => 0,
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
@@ -96,7 +98,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
         onPeerLine?.();
       }
     },
-    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hooks: { beforeRequest: async (request) => (admitted.push(request), {}), afterRequest: async (usage) => void settled.push(usage) },
     fetch: async (url, init) => {
       sent.push({ at: Date.now(), url: String(url), headers: { ...(init?.headers ?? {}) } });
       if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
@@ -107,7 +109,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
-  return { p, sent, logs, peerLines, peerAt, credentialAt, port: Number(new URL(p.url).port) };
+  return { p, sent, logs, peerLines, peerAt, credentialAt, admitted, settled, port: Number(new URL(p.url).port) };
 }
 
 /** A node caller: waits for a line on stdin, then asks the proxy with `key`, reads the whole answer, prints the status and
@@ -253,6 +255,30 @@ test("a process the host names by a promise (the harness a wrapper it started fo
   assert.equal(await status(outsider), '403');
   assert.equal(none.sent.length, 0);
 });
+
+for (const gone of ['the proxy closes', 'its client leaves']) {
+  test(`${gone} while the check runs: the provider's credential is never read, nothing is sent, and nothing is booked or held`, { skip }, async (t) => {
+    const read = Promise.withResolvers();
+    const judged = Promise.withResolvers();
+    const own = { ...policy, apply: (body) => (read.resolve(), policy.apply(body)) };
+    const { p, sent, peerLines, credentialAt, admitted, settled } = await proxyFor(t, { policy: own, onPeerLine: judged.resolve });
+    // The session's own process asks, as an agent that runs in the host's process does.
+    let tell;
+    p.admitProcess(new Promise((resolve) => (tell = resolve)));
+    const client = new AbortController();
+    const asked = fetch(`${p.url}/v1/test`, { method: 'POST', signal: client.signal, headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: '{}' }).then((r) => r.status, () => 'none');
+    // The proxy has the whole request, and its check waits for the process it may come from.
+    await read.promise;
+    if (gone === 'the proxy closes') await p.close();
+    else client.abort();
+    assert.equal(await asked, 'none', 'no answer came');
+    tell(process.pid);
+    await judged.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(peerLines().map(([, line]) => [line.verdict, line.reason]), [['refused', 'inode-not-found']], 'its connection is gone, so it has no caller');
+    assert.deepEqual([credentialAt.length, sent.length, admitted.length, settled.length], [0, 0, 0, 0]);
+  });
+}
 
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
@@ -538,6 +564,41 @@ test("a socket the pinned process's child keeps across exec is refused at the fi
   assert.equal(sent.length, 0);
   assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
   assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+/** Whether the first thread of `pid` has ended while another lives on, from /proc/<pid>/stat: its state and its threads. */
+const firstThreadEnded = (pid) => { try { const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' '); return fields[0] === 'Z' && Number(fields[17]) > 1; } catch { return false; } };
+const untilFirstThreadEnded = async (pid) => {
+  for (let i = 0; i < 1000 && !firstThreadEnded(pid); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(firstThreadEnded(pid), `the first thread of ${pid} has ended and another lives on`);
+};
+
+test("a socket the pinned process's child keeps across exec is refused at the first look also once the child's first thread has ended and another lives on", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const child = Number((await harness.run('exec-keep-threaded')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  await untilFirstThreadEnded(child);
+  assert.equal(await status(harness), '403', 'the pinned process asks while a thread of its child holds the socket');
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+test('a pin whose first thread has ended is read by the threads that live on', { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const child = spawn('python3', ['-c', `import ctypes, socket, threading, time
+sock = socket.create_connection(("127.0.0.1", ${server.port}))
+threading.Thread(target=time.sleep, args=(120,)).start()
+ctypes.CDLL(None).pthread_exit(None)`], { stdio: 'inherit' });
+  t.after(() => child.kill('SIGKILL'));
+  const { inode, ends } = await server.next(1);
+  await untilFirstThreadEnded(child.pid);
+  const pin = await pinned(child.pid);
+  const verdict = await peerOf({ socket: inode, ...ends }, [pin], uid);
+  assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [true, 'pinned', [pin]]);
 });
 
 /** Whether `pid`'s descriptor `fd` is close-on-exec, from its flags in /proc. */

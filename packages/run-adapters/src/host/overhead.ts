@@ -363,22 +363,73 @@ export function responsesInputOverhead(body: Record<string, unknown>): number {
  *  - `perRequest`, 256 tokens: the system message the provider writes itself (harmony's identity, dates, reasoning level
  *    and channels, some 60 tokens), the tools' namespace header and the reply's priming.
  * The count is of the body as sent, its JSON keys, ids, quotes and escapes included, which the provider bills none of as
- * text: that slack is on top of the margin. What the tokenizer cannot see is counted as the byte bound counts it: an
- * encrypted reasoning or compaction item's `encrypted_content` at its bytes (its plaintext is billed, and a byte bounds a
- * token), and each image at the most its provider bills it as (`imageTokens`), never at its base64.
+ * text: that slack is on top of the margin. What the tokenizer cannot see is counted apart: each image at the most its
+ * provider bills it as (`imageTokens`), never at its base64, and an item's `encrypted_content` at its bytes (its plaintext
+ * is billed, and a byte bounds a token), but for a reasoning item whose answer is known (`sealedMemory`).
  */
 export const LOCAL_COUNT_MARGIN = Object.freeze({ share: 0.1, perItem: 16, perRequest: 256 });
 
 /** `tokens` counted over a body of `items` items, with `opaque` tokens counted apart, as `LOCAL_COUNT_MARGIN` adds them. */
 const withMargin = (tokens: number, items: number, opaque: number): number => Math.ceil(tokens * (1 + LOCAL_COUNT_MARGIN.share)) + LOCAL_COUNT_MARGIN.perItem * items + LOCAL_COUNT_MARGIN.perRequest + opaque;
 
+/** The output tokens the provider billed for one answer: one object for all the sealed reasoning that answer made. */
+export interface SealedAnswer { readonly outputTokens: number }
+
+/** What one local count says of the reasoning items with `encrypted_content` its body carried: how many there were
+ *  (`sealed`), and how many of them it counted at their answer's output (`matched`). */
+export interface SealedTally { sealed?: number; matched?: number }
+
+/** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
+const SEALED_KEPT = 4_096;
+
+/**
+ * What a proxy remembers of the sealed reasoning its answers made: for each item, by a hash of its `encrypted_content`
+ * (never the text), the answer that made it. A later request that carries the item back unchanged counts it at that
+ * answer's output tokens, never past its bytes, and the items of one answer together at that figure once.
+ *
+ * Why that is not under the bill: an answer's reasoning tokens are part of the output tokens it is billed for
+ * (https://developers.openai.com/api/docs/guides/reasoning), and a reasoning item seals that reasoning. That what is
+ * billed for carrying it back is no more than those tokens is taken from this: OpenAI's documentation states no figure
+ * for it. Only a `reasoning` item is counted so: a compaction item carries earlier state too, which no one answer's
+ * output covers. An item not remembered (another process made it, its answer reported no usage, its content changed)
+ * counts at its bytes.
+ */
+export function sealedMemory() {
+  const items = new Map<string, SealedAnswer>();
+  const hash = (content: string) => createHash("sha256").update(content).digest("base64");
+  return {
+    hash,
+    keep(hashes: readonly string[], outputTokens: number): void {
+      if (!Number.isSafeInteger(outputTokens) || outputTokens <= 0) return;
+      const answer: SealedAnswer = { outputTokens };
+      for (const each of hashes) items.set(each, answer);
+      while (items.size > SEALED_KEPT) items.delete(items.keys().next().value as string);
+    },
+    of: (content: string): SealedAnswer | undefined => items.get(hash(content)),
+  };
+}
+
+/** The `encrypted_content` of the reasoning item one event of a Responses stream ends, by the event's data: the item as
+ *  a client carries it back (`response.output_item.done`). Undefined for any other event. */
+export function responsesSealedIn(data: string): string | undefined {
+  if (!data.includes("encrypted_content") || !data.includes("response.output_item.done")) return undefined;
+  try {
+    const event = JSON.parse(data) as unknown;
+    if (!plain(event) || event.type !== "response.output_item.done" || !plain(event.item) || event.item.type !== "reasoning") return undefined;
+    return typeof event.item.encrypted_content === "string" ? event.item.encrypted_content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The local count of a Responses `body`'s input tokens, margin included (`LOCAL_COUNT_MARGIN`): its JSON as sent, counted
- * with o200k_base, with each `encrypted_content` at its bytes and each image at what it is billed as in place of their
- * text. Undefined (the body keeps its byte bound) for a model whose tokenizer is not o200k_base (`o200kModel`), for a body
- * with a file input (billed by its pages, with no stated bound), and for a body that is not an object.
+ * with o200k_base, with each `encrypted_content` at its bytes (a reasoning item's at its answer's output where `sealedOf`
+ * knows it: `sealedMemory`) and each image at what it is billed as in place of their text. Undefined (the body keeps its byte bound) for a model whose tokenizer is not o200k_base (`o200kModel`), for a body
+ * with a file input (billed by its pages, with no stated bound), and for a body that is not an object. A `tally` given
+ * is filled with the numbers of its sealed reasoning items.
  */
-export async function responsesLocalInputTokens(body: Record<string, unknown>): Promise<number | undefined> {
+export async function responsesLocalInputTokens(body: Record<string, unknown>, sealedOf?: (content: string) => SealedAnswer | undefined, tally: SealedTally = {}): Promise<number | undefined> {
   if (!plain(body) || !o200kModel(body.model)) return undefined;
   const model = body.model as string;
   if (itemsIn(body.input, "input_file") > 0) return undefined;
@@ -391,10 +442,22 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>): 
     const { image_url: url, detail } = part as { image_url?: unknown; detail?: unknown };
     opaque += imageTokens(model, { ...imageInputOf(url), ...(typeof detail === "string" ? { detail } : {}) });
   }
+  // The known items carried, and the bytes of each answer's among them. An item carried twice is billed twice: the second
+  // counts at its bytes.
+  const carried = new Set<string>();
+  const answers = new Map<SealedAnswer, number>();
+  let sealed = 0;
   // The body as sent, with what the tokenizer cannot count left out of the text and counted on its own.
   const text = JSON.stringify(body, function (this: unknown, key: string, value: unknown) {
     if (key === "encrypted_content" && typeof value === "string") {
-      opaque += Buffer.byteLength(value, "utf8");
+      const reasoning = (this as { type?: unknown }).type === "reasoning";
+      if (reasoning) sealed += 1;
+      const answer = reasoning && !carried.has(value) ? sealedOf?.(value) : undefined;
+      if (answer === undefined) opaque += Buffer.byteLength(value, "utf8");
+      else {
+        carried.add(value);
+        answers.set(answer, (answers.get(answer) ?? 0) + Buffer.byteLength(value, "utf8"));
+      }
       return "";
     }
     if (key === "image_url" && typeof value === "string" && typeof this === "object" && this !== null && images.has(this)) return "";
@@ -404,6 +467,9 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>): 
   // Messages tool_result's blocks), each tool and the instructions.
   const outputParts = list(body.input).reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
   const items = list(body.input).length + outputParts + list(body.tools).length + (typeof body.instructions === "string" && body.instructions !== "" ? 1 : 0);
+  for (const [answer, bytes] of answers) opaque += Math.min(answer.outputTokens, bytes);
+  tally.sealed = sealed;
+  tally.matched = carried.size;
   return withMargin(await o200kTokens(text), items, opaque);
 }
 
@@ -447,7 +513,8 @@ export async function messagesLocalInputTokens(body: Record<string, unknown>): P
 /** An earlier request of a session and the input tokens its provider billed for it (input, cache reads and cache writes
  *  together), as its answer reported them. `cacheRead` and `cacheWrite`: the parts of them its answer reported read from
  *  and written to its provider's cache; `at`: when its answer was read, in ms since the epoch (the proxy's clock). Each
- *  absent where it was not kept: a later request reads no cache from it (`messagesCachedAfter`, `responsesCachedAfter`). */
+ *  absent where it was not kept: a later request reads no cache from it (`messagesCachedAfter`, `responsesCachedAfter`,
+ *  `responsesReportedCachedAfter`). */
 export interface BilledRequest {
   readonly body: Record<string, unknown>;
   readonly inputTokens: number;
@@ -567,9 +634,15 @@ const tokens = (count: unknown): count is number => Number.isSafeInteger(count) 
  */
 export function messagesCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body)) return undefined;
+  return reportedCached(earlier, (before) => messagesShared(before, body) === list(before.messages).length);
+}
+
+/** What a request that carries `earlier` whole is expected to read from the cache, by what `earlier`'s answer reported:
+ *  what it read and wrote, or, where the request carries only the client's body of it (`clientBody`), what it read.
+ *  `carries`: whether the request holds that body whole. */
+function reportedCached(earlier: BilledRequest, carries: (before: Record<string, unknown>) => boolean): number | undefined {
   const read = tokens(earlier.cacheRead) ? earlier.cacheRead : 0;
   const cached = read + (tokens(earlier.cacheWrite) ? earlier.cacheWrite : 0);
-  const carries = (before: Record<string, unknown>) => messagesShared(before, body) === list(before.messages).length;
   if (cached > 0 && carries(earlier.body)) return cached;
   // The earlier request carried the host's note in its last user message (clientBody): its cache write ends past the
   // note, which this one does not carry. What it read came from the request before it, ending before its own last
@@ -603,6 +676,21 @@ export function responsesCachedAfter(earlier: BilledRequest, body: Record<string
   }
   if (prefix === undefined || prefix < OPENAI_CACHE_LEAST_TOKENS) return undefined;
   return Math.floor(prefix / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
+}
+
+/**
+ * Of a Responses `body`'s input, the tokens its provider is expected to read from its cache after `earlier`, the session's
+ * last request on the same model that the provider billed: what `earlier`'s answer reported read from and written to the
+ * cache, when `body` is `earlier` with input items appended (as `responsesInputAfter` reads it). Where `earlier` carried
+ * the host's note (`clientBody`) and `body` carries the client's own body whole, what `earlier` read alone, as
+ * `messagesCachedAfter` reads it. Undefined (none of it priced as cached) otherwise, or when `earlier` reported none.
+ *
+ * For a route that need not cache a prompt whole, as OpenAI does (`responsesCachedAfter`): a Responses client may reach
+ * any provider through a gateway, and only what an answer reported says what that provider cached.
+ */
+export function responsesReportedCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
+  if (!plain(earlier?.body) || !plain(body)) return undefined;
+  return reportedCached(earlier, (before) => responsesAppended(before, body) !== undefined);
 }
 
 /** The fields of a Responses body that bill no input, as `UNBILLED_FIELDS` for a Messages body: how much it may answer,

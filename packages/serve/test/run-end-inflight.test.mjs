@@ -15,14 +15,20 @@
 //     word of why;
 //   - the compaction answers while the cut reads the bookings: it is booked once, at what it reported, never cut too;
 //   - a cut that cannot finish (its read stalls) holds the end no longer than its bound;
-//   - the same with no cap (no hold): the cost is unknown, and says why (`cut_at_end`).
+//   - the same with no cap (no hold): the cost is unknown, and says why (`cut_at_end`);
+//   - the end comes while the proxy still checks who sent the compaction's request, or the check refuses it: it was never
+//     sent, so it is not booked, holds nothing, and the run's cost is known.
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { promisify } from "node:util";
 import { modelPortFor, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -367,7 +373,10 @@ test("with no cap the cut compaction has no hold: the run's cost is unknown and 
 });
 
 
-/** Delay the claim's flush after the fourth request was recorded. The flush returns normally once released. */
+/** Delay the claim's flush after the fourth request was recorded. The flush returns normally once released. A row that
+ *  ends the run in that moment holds the last answer until then (`beforeLast`): the compaction's request goes out on a
+ *  connection of its own, whose caller the proxy checks first, and an answer that takes no time would end the run before
+ *  that request is recorded. */
 function delayCompactionFlush(t, withdrew, refuseWithdrawal = false) {
   let written = false;
   let waiting = false;
@@ -411,7 +420,7 @@ for (const cap of [undefined, 5]) {
     const departed = Promise.withResolvers();
     const flush = delayCompactionFlush(t, departed.resolve);
     const got = await endedRun(t, {
-      cap, storeOf: flush.storeOf, afterEnd: flush.release, waitForCompaction: false,
+      cap, storeOf: flush.storeOf, afterEnd: flush.release, waitForCompaction: false, beforeLast: () => withinAdmissionTest(flush.flushing),
       answer: () => { departed.resolve(); return never(); },
       over: (spec) => ({
         ...shortBound(spec),
@@ -450,11 +459,94 @@ async function withinAdmissionTest(promise, what = "the late compaction to reach
   await until(() => reached, what, 15_000);
 }
 
+const noProc = process.platform === "linux" ? false : "the proxy's check of who calls reads Linux's /proc";
+
+/** pi's own summary request on its way to the session's proxy: `send` sends it on, called once the final turn's request
+ *  is at the origin (`beforeLast`), so that turn's connection is checked and busy and the summary's is a new one. */
+function summaryRequest(t, send) {
+  const real = globalThis.fetch;
+  const last = Promise.withResolvers();
+  const sent = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (!request.url.startsWith("http://127.0.0.1:") || !(await request.clone().text()).includes(SUMMARY)) return real(input, init);
+    await last.promise;
+    return send(() => real(input, init), request, sent);
+  };
+  t.after(() => void (globalThis.fetch = real));
+  return { lastAtOrigin: last.resolve, sent };
+}
+
+/** The run ended with its three turns booked and its cost known; of its summary nothing was sent, booked or held. */
+function endedWithoutSummary(got) {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+  assert.equal(got.requests.length, 3);
+  assert.equal(got.summaries.length, 0, "the summary never reached the origin");
+  assert.equal(got.row.costUsd, 3 * REQUEST_USD);
+  assert.equal(got.view.cost.usd, 3 * REQUEST_USD);
+  for (const field of ["unpriced", "cut_at_end", "upper_bound"]) assert.equal(got.view.cost[field], undefined, field);
+  for (const entries of [got.entries, got.closedEntries]) {
+    const booked = bookingOf(entries);
+    assert.deepEqual(booked.map((one) => [one.request?.turn, one.turns.length, one.turns[0]?.usd]), [1, 2, 3].map((turn) => [turn, 1, REQUEST_USD]), "three requests on record, each booked once");
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.request_started").length, 3);
+  }
+}
+
+for (const cap of [undefined, 5]) {
+  const capped = cap === undefined ? "no cap" : "with cap";
+  test(`the end comes while the proxy still checks who sent the compaction's request: it is neither sent nor booked (${capped})`, { skip: noProc, timeout: 120_000 }, async (t) => {
+    // The check reads the host's table of connections first: held there, from the summary's request on.
+    const checking = Promise.withResolvers();
+    const ended = Promise.withResolvers();
+    t.after(ended.resolve);
+    let held = false;
+    const readFile = fsp.readFile;
+    t.mock.method(fsp, "readFile", async (path, ...rest) => {
+      if (held && path === "/proc/self/net/tcp") {
+        checking.resolve();
+        await ended.promise;
+      }
+      return readFile(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const summary = summaryRequest(t, async (send) => ((held = true), send()));
+    const got = await endedRun(t, {
+      cap, answer: never, waitForCompaction: false, over: shortBound,
+      beforeLast: () => (summary.lastAtOrigin(), withinAdmissionTest(checking.promise, "the check of who sent the compaction's request")),
+      afterEnd: ended.resolve,
+    });
+    endedWithoutSummary(got);
+  });
+
+  test(`a compaction's request from another process is refused: the turn goes on, and nothing of the compaction is sent or booked (${capped})`, { skip: noProc, timeout: 120_000 }, async (t) => {
+    const refused = Promise.withResolvers();
+    const ask = `fetch(process.env.AT, { method: "POST", headers: JSON.parse(process.env.HEADERS), body: process.env.BODY }).then(async (r) => console.log(JSON.stringify([r.status, await r.text()])))`;
+    // pi's own request, sent on by a process that isn't the run's, with the session's key.
+    const summary = summaryRequest(t, async (_send, request, sent) => {
+      const { stdout } = await promisify(execFile)(process.execPath, ["-e", ask], { env: { AT: request.url, HEADERS: JSON.stringify(Object.fromEntries(request.headers)), BODY: await request.text() }, timeout: 30_000 });
+      const [status, text] = JSON.parse(stdout);
+      sent.push([status, text]);
+      refused.resolve();
+      return new Response(text, { status, headers: { "content-type": "application/json" } });
+    });
+    const got = await endedRun(t, {
+      cap, answer: never, waitForCompaction: false, afterEnd: () => {},
+      beforeLast: () => (summary.lastAtOrigin(), withinAdmissionTest(refused.promise, "the refusal of the compaction's request")),
+    });
+    assert.ok(summary.sent.length > 0, "pi asked for its summary");
+    for (const [status, text] of summary.sent) {
+      assert.equal(status, 403, text);
+      assert.match(text, /admitted only from the session's own process/);
+    }
+    endedWithoutSummary(got);
+  });
+}
 
 test("an admission past the end's wait is withdrawn before a follow-up can charge its hold", { timeout: 120_000 }, async (t) => {
   const flush = delayCompactionFlush(t, () => {});
   const got = await endedRun(t, {
-    cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false,
+    cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false, beforeLast: () => withinAdmissionTest(flush.flushing),
     over: (spec) => ({
       ...shortBound(spec),
       // Expire only the admission wait. The withdrawal that follows needs its full store write bound.
@@ -521,7 +613,7 @@ test("withdrawing a request waits for its pending start mark before marking it u
     return harness;
   });
   const got = await endedRun(t, {
-    answer: never, waitForCompaction: false,
+    answer: never, waitForCompaction: false, beforeLast: () => withinAdmissionTest(started.promise, "the compaction's start mark to be written"),
     over: (spec) => ({
       ...shortBound(spec), bookingWriteMs: 300,
       endCheckout: () => withinAdmissionTest(started.promise, "the compaction's start mark to be written"),
@@ -538,7 +630,7 @@ test("withdrawing a request waits for its pending start mark before marking it u
 test("a refused withdrawal leaves an unknown cost and retains the hold on the failed run", { timeout: 120_000 }, async (t) => {
   const flush = delayCompactionFlush(t, () => {}, true);
   const got = await endedRun(t, {
-    cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false,
+    cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false, beforeLast: () => withinAdmissionTest(flush.flushing),
     over: (spec) => ({ ...shortBound(spec), bookingWriteMs: 300, endCheckout: () => withinAdmissionTest(flush.flushing) }),
   }).finally(flush.release);
   assert.equal(got.row.state, "failed", JSON.stringify(got.row.summary));

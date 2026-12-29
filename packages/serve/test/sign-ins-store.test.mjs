@@ -141,7 +141,7 @@ test("a vendor that refuses the delete is reported, and this server forgets it a
 });
 
 test("forget is refused while a running run was handed the sign-in's pointer; it goes once that run is no longer running", async (t) => {
-  const { store } = await storeOn(t);
+  const { store, clock } = await storeOn(t);
   await agentWithRevision(store, "alpha", "alpha-rev");
   await saveSignIn(store, KEY, { agentId: "alpha", provider: "browserbase", pointer: "ctx-1" });
   const hash = pointerHash("ctx-1");
@@ -153,6 +153,7 @@ test("forget is refused while a running run was handed the sign-in's pointer; it
   // The run ends (its runner releases the claim it holds); the hold is gone, and forget succeeds.
   await store.runs.update(claim, { state: "ended" });
   assert.equal(await handedTo(store, hash), undefined);
+  clock.now += 10_001; // past Browserbase's settle window
   const out = await forgetSignIn(store, KEY, fakeVendors(), "alpha", "browserbase");
   assert.equal(out.at_vendor, "deleted");
 });
@@ -254,7 +255,7 @@ test("signInsOverStore.view: an unreadable sign-in reads unreadable with held_by
 });
 
 test("signInsOverStore.forget: the old {key, removed} shape; 404 for an unknown key; 409 sign_in_held while handed; forgotten lists the tombstone", async (t) => {
-  const { store } = await storeOn(t);
+  const { store, clock } = await storeOn(t);
   await agentWithRevision(store, "alpha", "alpha-rev");
   await saveSignIn(store, KEY, { agentId: "alpha", provider: "browserbase", pointer: "ctx-1" });
   const vendors = fakeVendors();
@@ -266,6 +267,7 @@ test("signInsOverStore.forget: the old {key, removed} shape; 404 for an unknown 
   assert.deepEqual(vendors.removed, [], "nothing removed while held");
   // The run ends; forget returns the old shape and the vendor object is deleted.
   await store.runs.update(held.claim, { state: "ended" });
+  clock.now += 10_001; // past Browserbase's settle window
   assert.deepEqual(await bridge.forget("alpha", "default"), { key: "default", removed: [{ provider: "browserbase", at_vendor: "deleted" }] });
   assert.deepEqual(vendors.removed, [["browserbase", "ctx-1"]]);
   assert.deepEqual(await bridge.forgotten("alpha", "browserbase"), { refs: ["ctx-1"], unreadable: false });

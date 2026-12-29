@@ -94,8 +94,8 @@ test("run workspace (Mode 2): a run's folder that can't be made fails the claim 
   };
   const logged = [];
   await assert.rejects(
-    openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) }),
-    (error) => /^the run's folder on its Archil disk could not be made: .*Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\.$/.test(error.message) && !error.message.includes("try later"),
+    openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message), firstWrite: { budgetMs: 0 } }),
+    (error) => /^the run's folder on its Archil disk could not be made: .*was unavailable \(1 try in 0 s\)\. Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\.$/.test(error.message) && !error.message.includes("try later"),
   );
   assert.equal(logged.length, 1);
   assert.match(logged[0], /^run [^ ]+ files: down: mkdir ".": Error: 503 SlowDown: try later \| status 503$/);

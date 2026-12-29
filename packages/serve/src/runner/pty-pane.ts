@@ -37,7 +37,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { checkPaneFiles, holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneAccount, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { checkPaneFiles, requiresPaneJail, holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneAccount, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -151,7 +151,7 @@ export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: {
 }
 
 /** What a terminal's CLI reaches in the jail (ptyReach). */
-export type PtyReach = { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[]; readonly listens?: number };
+export type PtyReach = { readonly requireLoopback?: boolean; readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[]; readonly listens?: number };
 
 export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; readonly host: PtyHost; readonly isolation: PaneIsolation };
 
@@ -246,7 +246,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     // handing over the directory. Probe under that account before opening the host.
     const jail = opts.jail ?? PANE_JAIL;
     const check = async (terminal?: { account: PaneAccount; session: string }) => {
-      const probe = { ...(terminal ? { account: terminal.account, terminalSession: terminal.session } : {}), program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
+      const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(terminal ? { account: terminal.account, terminalSession: terminal.session } : {}), program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
       const files = ptyIsolation(await paneIsolation(jail, probe), opts.jailed);
       await checkPaneFiles(files, opts.serverFacts);
       const isolation = await holdNetwork(files, jail, probe);
@@ -308,8 +308,8 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const host = await startPtyHost({
       program: async (ask) => {
         const next = await program(ask);
-        await checkPaneFiles(isolation, opts.serverFacts);
-        return ptyProgramIn(next, isolation, jail, reach, terminal);
+        const requireLoopback = await checkPaneFiles(isolation, opts.serverFacts);
+        return ptyProgramIn(next, isolation, jail, { ...reach, requireLoopback }, terminal);
       },
       ...(opts.paneSlot ? { stopProcesses: opts.paneSlot.stopProcesses } : {}),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.

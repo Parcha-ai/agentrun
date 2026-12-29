@@ -22,6 +22,8 @@ export const ERROR_STATUS = {
   idempotency_in_progress: 409,
   not_continuable: 409,
   quote_invalid: 409,
+  // A raise of a run whose cap a message lowered, which does not name the message that opened its newest turn.
+  raise_superseded: 409,
   precondition_failed: 412,
   payload_too_large: 413,
   request_timeout: 408,
@@ -120,6 +122,8 @@ export const ERROR_STATUS = {
   runner_refused: 503,
   // POST /settings/api-keys (api-keys.ts) while the server keeps as many API keys as it takes: one is revoked first.
   api_keys_full: 409,
+  /** PUT /push/devices/{device_id}: the server keeps as many push devices as it takes. */
+  push_devices_full: 409,
   // POST /settings/local-model/pull while a pull is under way here (local-model.ts): one at a time.
   local_model_pulling: 409,
   // A run create whose `run_id` names a run already made (runs-over-store.ts runExists), under another Idempotency-Key or

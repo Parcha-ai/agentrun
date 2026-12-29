@@ -624,8 +624,10 @@ export function personHands(options: {
       poll = undefined;
       for (const ask of open.values()) ask.drop();
       open.clear();
-      for (const ledger of ledgers.values()) {
+      for (const [tag, ledger] of ledgers) {
         if (ledger.timer !== undefined) timers.clear(ledger.timer);
+        // As any time a person had (release): held until booked, before what was held up front goes.
+        if (ledger.holds.length) options.carry?.(tag, (now() - ledger.since) / 1000);
         for (const hold of ledger.holds) hold.drop();
       }
       ledgers.clear();

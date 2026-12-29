@@ -370,18 +370,19 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
 }
 
 /** What a waiting run waits on its person for: its pending's kind. */
-export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer";
+export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer" | "model_key_spent";
 const WAITING: Record<WaitsFor, string> = {
   approval: "Waiting for your approval.",
   question: "Waiting for your answer.",
   budget: "Waiting for you to raise the spend cap.",
   browser: "Waiting for you.",
   computer: "Waiting for you.",
+  model_key_spent: "Waiting: the model key's budget is spent.",
 };
 
 /** The row a park writes on the run's timeline when it keeps its desktop or phone for the resume (the server's
- *  computerKeptWords): its kind and how many minutes. */
-const KEPT_ROW = /^The (desktop|phone) is kept for (\d+) minutes while you decide\.$/;
+ *  computerKeptWords): its kind and how many minutes. The second form is the one earlier runs' timelines hold. */
+const KEPT_ROW = /^The (desktop|phone) is kept for (?:up to (\d+) minutes while the run waits|(\d+) minutes while you decide)\.$/;
 
 /** Until when a run's desktop or phone of `kind` is kept for its resume, from its newest park's row (`rows`, the run's
  *  timeline): that row's time and the minutes it says; undefined with none, or with the computer ready again after it. */
@@ -394,7 +395,7 @@ export function keptUntilOf(rows: readonly TimelineRow[], kind: Kind): string | 
     const kept = KEPT_ROW.exec(text);
     if (!kept || kept[1] !== kind) continue;
     const at = Date.parse(row.timestamp);
-    return Number.isNaN(at) ? undefined : new Date(at + Number(kept[2]) * 60_000).toISOString();
+    return Number.isNaN(at) ? undefined : new Date(at + Number(kept[2] ?? kept[3]) * 60_000).toISOString();
   }
   return undefined;
 }

@@ -132,6 +132,7 @@ test("(h) served runs over v2 read like any run: the answer text, documented tim
     // then the answer and the usage; a hand-back puts a phase row and the agent's own rows between the two.
     // First the row naming the runner that claimed it (llms.txt, "Which runner worked a run").
     assert.match(rows[0].kind === "phase" ? rows[0].summary : JSON.stringify(rows[0]), /^Run by runner \S+ \(agentrun [^)]+\)$/, "it opens with the row naming its runner");
+    assert.equal(rows[0].sandbox?.evidence, "launch", "launch evidence belongs on the named runner row");
     const after = rows.slice(1);
     const kinds = after.map((row) => row.kind);
     assert.deepEqual(kinds.slice(0, 3), ["user_message", "tool_use", "tool_result"], JSON.stringify(kinds));

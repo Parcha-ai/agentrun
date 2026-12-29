@@ -249,6 +249,91 @@ test('a helper that ended while the walk read it (a short git), its file not rea
   assert.deepEqual([700, 699, undefined].map((start) => readAgain(50, start, proc, read)?.argv), [['sleep'], undefined, undefined]);
 });
 
+/** The tree as a look reads it while the daemon is on its way out: no file, environment or arguments left to read. */
+const GOING = { exe: undefined, file: undefined, environ: undefined, argv: [], pending: true, ageMs: 60_000 };
+const STARTED = TREE.processes.map((p) => ({ ...p, start: p.pid }));
+const going = (leaving, change = {}) => STARTED.map((p) => (p.pid === DAEMON.pid ? { ...p, ...GOING, leaving, ...change } : p));
+/** The stray a look finds in `below`, `origins` what the looks before it kept. */
+const strayAt = (below, origins) => {
+  const found = helpersAmong(walked(below).map((p, i) => ('file' in below[i] ? { ...p, file: below[i].file, environ: below[i].environ } : p)), WAY, AGENT, RESOLVED, TREE.home, readsOf(below), origins);
+  return strayOf(below, WAY, (p) => found.has(p.pid))?.pid;
+};
+
+test('a helper matched while it ran stays that helper on its way out, before the kernel calls it ended; one never matched, or another process at its pid, is a stray', () => {
+  const matched = () => {
+    const origins = new Map();
+    assert.equal(strayAt(STARTED, origins), undefined, 'the whole tree, each a helper');
+    return origins;
+  };
+  for (const leaving of ['alone', 'threads']) {
+    assert.equal(strayAt(going(leaving), matched()), undefined, `${leaving}: what it was`);
+    assert.equal(strayAt(going(leaving), new Map()), DAEMON.pid, `${leaving}: never matched`);
+    assert.equal(strayAt(going(leaving, { start: 999_999 }), matched()), DAEMON.pid, `${leaving}: another process at its pid`);
+  }
+  assert.equal(strayAt(going(undefined), matched()), DAEMON.pid, 'nothing of it can be read, and it is not on its way out');
+  const other = STARTED.map((p) => (p.pid === DAEMON.pid ? { ...p, exe: '/usr/bin/dash', argv: ['sh', '-c', 'x'] } : p));
+  assert.equal(strayAt(other, matched()), DAEMON.pid, 'another program in the same process, alive');
+});
+
+test('a helper on its way out with other threads still there is let be for EXEC_GRACE_MS from the first look that reads it so, then judged; with none it runs nothing more, however long it takes', (t) => {
+  let now = 5_000;
+  t.mock.method(performance, 'now', () => now);
+  const origins = new Map();
+  strayAt(STARTED, origins);
+  assert.equal(strayAt(going('threads'), origins), undefined);
+  now += EXEC_GRACE_MS - 1;
+  assert.equal(strayAt(going('threads'), origins), undefined, 'within its grace');
+  now += 1;
+  assert.equal(strayAt(going('threads'), origins), DAEMON.pid, 'its grace spent');
+  assert.equal(strayAt(going('alone'), origins), undefined, 'its last thread');
+  // Read running again between: a later way out has its own grace.
+  assert.equal(strayAt(STARTED, origins), undefined);
+  assert.equal(strayAt(going('threads'), origins), undefined);
+});
+
+test('ownProcesses: a process on its way out is read as leaving, by its flags or as a zombie, with whether other threads of it are still there, and the name the kernel shows', () => {
+  const proc = scratch();
+  for (const pid of [10, 11]) mkdirSync(join(proc, String(pid), 'task', String(pid)), { recursive: true });
+  writeFileSync(join(proc, '10', 'task', '10', 'children'), '11 ');
+  writeFileSync(join(proc, '11', 'task', '11', 'children'), '');
+  writeFileSync(join(proc, '11', 'cmdline'), '');
+  writeFileSync(join(proc, 'uptime'), '1000.00 1.00\n');
+  const read = (state, flags, threads) => {
+    const [p] = ownProcesses(10, { proc, read: (path) => (path.endsWith('/11/stat') ? `11 (a (b) c) ${state} 10 11 11 0 -1 ${flags} 0 0 0 0 0 0 0 0 20 0 ${threads} 0 90000 0 0` : readFileSync(path, 'utf8')) });
+    assert.deepEqual([p.pending, p.called], [true, 'a (b) c']);
+    return p.leaving;
+  };
+  assert.deepEqual([read('R', 0x40000c, 1), read('R', 0x400004, 7), read('Z', 0x40800c, 7), read('Z', 0x40800c, 1), read('R', 0x400000, 1), read('R', 0x400040, 1)], ['alone', 'threads', 'threads', 'alone', undefined, undefined]);
+});
+
+test('a helper the kernel is still taking down when a look reads it (its memory large) is no stray, though it is older than a fork\'s grace', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/usr/bin/python3') && 'needs /usr/bin/python3'), timeout: 60_000 }, async (t) => {
+  // Its memory is given back page by page once its file and arguments are gone: hundreds of ms in which it still runs, for the kernel.
+  const program = realpathSync('/usr/bin/python3');
+  const code = 'import sys\nb = bytearray(600 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\nprint("up", flush=True)\nsys.stdin.read()';
+  const child = spawn(program, ['-c', code], { argv0: 'python3', stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((done) => child.stdout.once('data', done));
+  await new Promise((done) => setTimeout(done, EXEC_GRACE_MS));
+  const helpers = resolveHelpers([{ name: 'large', parent: 'agent', program, argv: ['python3', '-c', code] }]);
+  const origins = new Map();
+  const look = () => {
+    const below = ownProcesses(process.pid).filter((p) => p.pid === child.pid);
+    const found = helpersAmong(below, new Set([process.pid]), process.pid, helpers, '/', undefined, origins);
+    return { read: below[0], stray: strayOf(below, new Set([process.pid]), (p) => found.has(p.pid)) };
+  };
+  assert.equal(look().stray, undefined, 'matched while it runs');
+  child.kill('SIGKILL');
+  const between = [];
+  for (let one = look(); one.read; one = look()) {
+    assert.equal(one.stray, undefined, JSON.stringify({ ...one.read, environ: undefined }));
+    // Its files are read before its state: a look its end falls into may still hold them.
+    if (one.read.leaving && one.read.exe === undefined) between.push(one.read);
+    await new Promise((done) => setImmediate(done));
+  }
+  if (!between.length) return t.skip('no look fell in its way out on this machine');
+  t.diagnostic(`${between.length} looks read it on its way out, with no file`);
+});
+
 test('a helper\'s program replaced at its path after the adapter resolved it is no helper: its process runs another file', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/bin/sleep') && 'needs /bin/sleep') }, async (t) => {
   const dir = scratch();
   const program = join(dir, 'sleep');

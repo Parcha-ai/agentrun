@@ -116,7 +116,7 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, onComputerNote, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onSandbox, onConnected, onStarting, onComputerNote, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
   const root = scratch();
   // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent). `runWorkspace`: the
   // run's own workspace (null: none), and the store has the run's row, its workspace read as Runs.workspace reads it:
@@ -133,7 +133,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(onComputerNote ? { onComputerNote } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onSandbox ? { onSandbox } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(onComputerNote ? { onComputerNote } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
     if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -767,9 +767,11 @@ test("a computer made with no network opens no port: refused before its provider
   ]) {
     const asked = [];
     const port = async (ref, number) => (asked.push(number), { ok: true, value: { url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: "port-token-not-a-secret" } } });
-    const { run } = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "ek-test" }, groups: DESKTOP_GROUPS, networks, ...(boxAllow ? { boxAllow } : {}), spec: computerSpecOf({}), port });
+    const reports = [];
+    const { run } = await claim({ kind: "desktop", provider: "e2b" }, { onSandbox: event => reports.push(event), keys: { E2B_API_KEY: "ek-test" }, groups: DESKTOP_GROUPS, networks, ...(boxAllow ? { boxAllow } : {}), spec: computerSpecOf({}), port });
     const answer = await run();
     const opened = await answer.port(8000);
+    assert.deepEqual(reports.filter(event => event.reason).map(event => [event.reason, event.dispatch]), opens ? [] : [["network_disabled", "not_sent"]]);
     if (opens) {
       assert.equal(opened.ok, true, `${what}: ${JSON.stringify(opened)}`);
       assert.deepEqual(asked, [8000], `${what}: its provider asked`);
@@ -781,4 +783,121 @@ test("a computer made with no network opens no port: refused before its provider
     }
     await answer.release();
   }
+});
+
+test("a vendor-only open network never implies server enforcement of the requested list", async () => {
+  const PHONE = ["screen", "input.touch", "input.keys", "apps", "ui"];
+  const events = [];
+  const { run } = await claim({ kind: "phone", provider: "phone-harness" }, {
+    keys: { PHONE_HARNESS_API_KEY: "pk-test" }, groups: PHONE, machine: "android", networks: ["open"],
+    boxAllow: ["private.example.org"], spec: computerSpecOf({}), onSandbox: event => events.push(event),
+  });
+  const answer = await run();
+  await answer.release();
+  assert.deepEqual(events.map(event => [event.requested, event.selected, event.managed_by, event.enforced]),
+    [["allow", "open", "vendor", "unknown"]]);
+  assert.doesNotMatch(JSON.stringify(events), /private|pk-test/);
+});
+
+test("a phone under none reports the runner's denial before create", async () => {
+  const reports = [];
+  const { run, record } = await claim({ kind: "phone", provider: "phone-harness" }, {
+    keys: { PHONE_HARNESS_API_KEY: "pk-test" }, groups: ["screen", "input.touch", "input.keys", "apps", "ui"],
+    machine: "android", networks: ["open"], boxAllow: "none", spec: computerSpecOf({}), onSandbox: event => reports.push(event),
+  });
+  await assert.rejects(run(), /network/i);
+  assert.deepEqual(record.created, []);
+  assert.deepEqual(reports.filter(row => row.reason).map(row => [row.reason, row.dispatch]), [["network_required", "not_sent"]]);
+});
+
+test("a later sandbox in one claim (again) gets a distinct requestId while the first keeps claimRequestId, retries keep their requestId, and labels stay unchanged", async () => {
+  const root = scratch();
+  const store = memoryStore();
+  const sealKey = randomBytes(32);
+  const workspace = localWorkspace(root);
+  const requests = [];
+  const createdIds = [];
+  const labels = [];
+  const live = new Map();
+  const byId = new Map();
+  const released = new Set();
+  let seq = 0;
+  const computer = fakeComputer(root);
+  const provider = {
+    id: "docker",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    async list() { return { ok: true, value: [] }; },
+    async create(spec, context) {
+      const requestId = context?.requestId;
+      requests.push(requestId);
+      labels.push(spec.labels);
+      if (requestId && released.has(requestId)) {
+        return { ok: false, error: { code: "exists", message: `computer for ${requestId} was made for this request and has ended: create with a new request id` } };
+      }
+      if (requestId && live.has(requestId)) {
+        const existing = live.get(requestId);
+        createdIds.push(existing.id);
+        return { ok: true, value: existing };
+      }
+      const id = `c${++seq}`;
+      const ref = { id, name: id };
+      createdIds.push(id);
+      if (requestId) {
+        live.set(requestId, ref);
+        byId.set(id, requestId);
+      }
+      return { ok: true, value: ref };
+    },
+    async connect() {
+      return { ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
+    },
+    async attach(ref) {
+      const read = await computer.readBack();
+      return { ok: true, value: { id: ref.id ?? "c1", name: ref.name ?? "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      const requestId = byId.get(ref.id);
+      if (requestId) {
+        live.delete(requestId);
+        released.add(requestId);
+      }
+      return { ok: true, value: undefined };
+    },
+  };
+  const start = (again) => computerForClaim(
+    { runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "sandbox", provider: "docker" }, ...(again === undefined ? {} : { again }) },
+    store,
+    { mode: 1, kinds: KINDS, sealKey, providers: { docker: () => provider }, spec: SPEC, workspace, check: { readBackOf, epoch: 3 }, startNow: true },
+  );
+
+  // First sandbox keeps the claim's base requestId; retrying the same start keeps the same requestId.
+  const first = await start(undefined);
+  const firstRetry = await start(0);
+  assert.equal(requests[0], `${SERVER}:${STARTED}:run-1#3`, "first sandbox keeps claimRequestId");
+  assert.equal(requests[1], requests[0], "retry of the first start keeps the same requestId");
+  assert.equal(createdIds[1], createdIds[0], "idempotent retry returns the same computer");
+  await first.release();
+
+  // Second sandbox in the same claim gets a requestId of its own; provider does not refuse exists or return the first.
+  const second = await start(1);
+  assert.notEqual(requests[2], requests[0], "second sandbox has its own requestId");
+  assert.notEqual(createdIds[2], createdIds[0], "second sandbox is a new computer");
+  assert.deepEqual(labels[2], labels[0], "labels stay unchanged");
+
+  // Retry of the second start keeps the second start's requestId.
+  const secondRetry = await start(1);
+  assert.equal(requests[3], requests[2], "retry of the second start keeps the same requestId");
+  assert.equal(createdIds[3], createdIds[2], "idempotent retry of second start returns the second computer");
+  await second.release();
+
+  // Third sandbox gets yet another distinct requestId.
+  const third = await start(2);
+  assert.notEqual(requests[4], requests[0]);
+  assert.notEqual(requests[4], requests[2]);
+  assert.notEqual(createdIds[4], createdIds[2]);
+  assert.deepEqual(labels[4], labels[0], "labels stay unchanged");
+  await third.release();
 });
