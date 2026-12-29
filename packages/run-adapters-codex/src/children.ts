@@ -18,7 +18,7 @@ import type { Drive } from '@parcha/agentrun-kernel/kernel';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges, toolKey } from './host/process.js';
 import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
-import { NESTED_CALL, type NestedTie, parkedKey } from './scripts.js';
+import { completedNested, NESTED_CALL, type NestedTie, parkedKey } from './scripts.js';
 import { danglingCalls, itemLine, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 
 /** The stream naming each sub-agent's thread: a `ChildRecord`, the last one of a thread wins. */
@@ -661,9 +661,11 @@ async function* childLogs(journal: NativeJournal, root: string): AsyncGenerator<
 
 type NoticeDeps = Pick<ChildrenDeps, 'ctx' | 'journal' | 'guard' | 'rpc'>;
 
-/** The same accounting with or without live children. Only a live session can offer to continue their work. */
 const CUT_OUTCOME = 'interrupted and may have taken effect';
+/** A tool's name comes from the log, where a model may have written any text as one: only a plain name goes into the note. */
+const PLAIN_NAME = /^[A-Za-z0-9.:_-]{1,64}$/;
 
+/** The same accounting with or without live children. Only a live session can offer to continue their work. */
 export class ChildNotice {
   constructor(
     private readonly deps: NoticeDeps,
@@ -687,7 +689,9 @@ export class ChildNotice {
     const out = new Map<string, number>();
     for (const { record, lines } of children) {
       const turn = lastTurn(lines)!;
-      const { calls } = summarizeRollout(lines.slice(turn.start));
+      const own = lines.slice(turn.start);
+      const { calls } = summarizeRollout(own);
+      const finished = completedNested(own);
       const report = (id: string, name: string, answered = false) => {
         const effect = effects.get(toolKey(id));
         const outcome = effects.has(parkedKey(id)) ? CUT_OUTCOME
@@ -696,7 +700,7 @@ export class ChildNotice {
           // A refused call leaves no effect, only its answer.
           : !effect && answered ? 'answered, but it may have been refused or have failed; its result is not here'
           : CUT_OUTCOME;
-        const line = `${record.agentPath} — ${name}: ${outcome}`;
+        const line = `${record.agentPath} — ${PLAIN_NAME.test(name) ? name : 'a tool'}: ${outcome}`;
         out.set(line, (out.get(line) ?? 0) + 1);
       };
       const scripts = new Set(calls.filter((c) => c.name === 'exec' && c.type === 'custom_tool_call').map((c) => c.callId));
@@ -706,7 +710,7 @@ export class ChildNotice {
         if (data.exec === null ? data.turn !== turn.id : !scripts.has(data.exec)) continue;
         const name = data.tool ?? effects.get(toolKey(data.callId))?.name.replace(/^tool\./, '');
         if (!name) continue;
-        report(data.callId, name);
+        report(data.callId, name, finished.has(data.callId));
         if (data.exec) covered.add(data.exec);
       }
       // For a script with host calls, report those calls instead of the wrapper's output (which may only be a yield).
