@@ -6,12 +6,11 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
 import { FakeWorld, fakeBackend } from "../dist/fake-world.js";
 import { loadSuite, loadTask, resolveTask, runBench, runChecks, Store, stage1Of, TaskError } from "../dist/index.js";
-import { arm, ROOT, tmp } from "./support.mjs";
+import { arm, freePort, ROOT, tmp } from "./support.mjs";
 
 const OSW = join(ROOT, "image", "osw", "osw.py");
 const FIXTURE = join(ROOT, "test", "fixtures", "osworld-port");
@@ -220,16 +219,6 @@ async function portedCalc(t) {
 	writeSuite(await portFixture(), out);
 	return { out, task: loadSuite(out).find((task) => task.spec.id.endsWith("1273e544")) };
 }
-
-const freePort = () =>
-	new Promise((resolve, reject) => {
-		const server = createTcpServer();
-		server.on("error", reject);
-		server.listen(0, "127.0.0.1", () => {
-			const { port } = server.address();
-			server.close(() => resolve(port));
-		});
-	});
 
 /**
  * The calc task's check, run by a real `sh` as the desktop would run it, with `osw` on PATH as given. With `osworld`

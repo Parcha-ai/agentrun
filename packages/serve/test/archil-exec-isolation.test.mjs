@@ -43,7 +43,7 @@ test("a small stdin is in the line alone: hex, decoded into the container's priv
   assert.match(line, /<"\$d\/in"/);
   assert.ok(!/\.in'/.test(line), "no spill file is read");
   assert.match(line, /rm -rf -- "\$d"; exit 0; \}/, "a refusal removes the private folder");
-  assert.match(line.split("\n").at(-1), /^rm -rf -- "\$d"$/, "so does the end");
+  assert.deepEqual(line.split("\n").slice(-2), ['rm -rf -- "$d"', "exit 0"], "so does the end, which exits 0 whatever the removal did");
   assert.throws(() => execLine({ ...job, stdinBytes: Buffer.alloc(INLINE_STDIN_MAX + 1) }, "MARK"), /at most/);
 });
 

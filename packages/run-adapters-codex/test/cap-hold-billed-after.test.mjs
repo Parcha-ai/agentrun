@@ -28,13 +28,13 @@ const ROUNDTRIP_ANSWERS = [1, 2, 3].map((n) => fixture(`roundtrip-stream-${n}.ss
 
 /** A proxy under the Codex policy (`options`) answering each request with the next of `answers`: what each request asked
  *  the host, what the proxy was told of a cut, and a way to send a body. `ticket(k, asked)`: request `k`'s admission. */
-async function proxyOn(t, options, answers, ticket = (k) => ({ turn: k })) {
+async function proxyOn(t, options, answers, ticket = (k) => ({ turn: k }), more = {}) {
   const asked = [];
   const cuts = [];
   let k = 0;
   const p = await startModelProxy({
     policy: codexPolicy(options), model: options.model, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, log: () => {},
-    hooks: { beforeRequest: async (r) => { asked.push(r); return ticket(asked.length, r); }, afterRequest: async () => {} },
+    hooks: { beforeRequest: async (r) => { asked.push(r); return ticket(asked.length, r); }, afterRequest: async () => {}, ...more },
     onCut: (stop) => cuts.push(stop),
     fetch: async () => new Response(answers[k++] ?? '', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
   }, KEY);
@@ -135,6 +135,15 @@ test("a request's least output: its effort's whole allowance until the run has s
   assert.equal(responsesOutputLeast(medium, { most: 6_000 }), 1_024 + 8_192, 'never past the allowance');
   assert.equal(responsesOutputLeast(medium, { most: 0 }), 1_024, 'a run whose answers reasoned none');
   assert.equal(responsesOutputLeast({ model: SOL.id }, { most: 900 }), 1_024, 'a request that does not reason keeps the answer alone');
+});
+
+test("a request's least output is taken from what the records say the model wrote until the process has read more itself, the greater of the two from then on", async (t) => {
+  const answered = (reasoning) => `data: ${JSON.stringify({ type: 'response.completed', response: { usage: { input_tokens: 900, output_tokens: reasoning, output_tokens_details: { reasoning_tokens: reasoning } } } })}\n\n`;
+  const of = [];
+  const { asked, send } = await proxyOn(t, { model: SOL.id, tools: TOOL_NAMES }, [answered(10), answered(3_000), answered(10)], undefined, { outputMost: (model, where) => { of.push([model, where]); return 900; } });
+  for (const k of [1, 2, 3]) assert.equal((await send(requestOf(k))).status, 200, `request ${k}`);
+  assert.deepEqual(asked.map((r) => r.outputTokensLeast), [1_024 + 1_800, 1_024 + 1_800, 1_024 + 6_000]);
+  assert.equal(of[0][0], SOL.id);
 });
 
 test("the rebuilt walk (a reconstruction): the sixth request, refused at $0.17 of its $0.50 cap with $0.36 needed, now fits in the $0.331 left", { timeout: 120_000 }, async (t) => {

@@ -79,6 +79,7 @@ export const TREE_WIDE = {
   'test:release': [
     'scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs',
     'scripts/store-sql-guard.test.mjs', 'scripts/store-stray-files.test.mjs', 'scripts/commit-observers.test.mjs', 'scripts/watch-events-p5.test.mjs', 'scripts/build-workspaces.test.mjs', 'scripts/pi-ranges.test.mjs',
+    'scripts/package-allowlist.test.mjs',
   ],
   // The server image's stages against what they are cut from: every file the console imports from outside its folder,
   // the console's and the computer package's build scripts, the build context's allowlist. An edit to the console or to

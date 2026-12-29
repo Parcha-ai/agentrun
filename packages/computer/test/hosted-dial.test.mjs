@@ -165,7 +165,7 @@ test("delete revokes the machine's token before it closes the socket, and closes
 	const dial = {
 		url: PUBLIC_URL,
 		tokens: { mint: (machine, mint) => tokens.mint(machine, mint), revoke: async (machine) => (order.push("token"), fails ? Promise.reject(new Error("the store is down")) : tokens.revoke(machine)), refused: (machine) => tokens.refused(machine) },
-		hub: { online: (id) => hub.online(id), connection: (id) => hub.connection(id), revoke: (id, why) => (order.push("socket"), hub.revoke(id, why)) },
+		hub: { online: (id) => hub.online(id), refused: (id) => hub.refused(id), connection: (id) => hub.connection(id), revoke: (id, why) => (order.push("socket"), hub.revoke(id, why)) },
 	};
 	const notes = [];
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, dial, onNote: (note) => notes.push(note.note) });
@@ -263,7 +263,7 @@ test("a machine that attaches while the token store stalls on its refusal read i
 		return new Promise(() => {});
 	};
 	// The hub as the provider sees it: the machine's socket is there 200 ms into the first read, which never answers.
-	const seen = { connection: (name) => (attached ? hub.connection(name) : undefined), revoke: (name, why) => hub.revoke(name, why) };
+	const seen = { refused: (name) => hub.refused(name), connection: (name) => (attached ? hub.connection(name) : undefined), revoke: (name, why) => hub.revoke(name, why) };
 	const createMs = 3_000;
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, requestMs: 6_000, createMs }, dial: { url: PUBLIC_URL, tokens: stalling(tokens, refused), hub: seen } });
 	const started = Date.now();

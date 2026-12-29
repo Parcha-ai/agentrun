@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const HELPERS = /from "\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs"/;
+const HELPERS = /from (["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
 
 /** Every test file under `root`'s test/ that opens the store through the tests' helpers, as `test/<name>`, sorted by name. */
 export function pgTestFiles(root) {

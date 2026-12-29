@@ -7,9 +7,9 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, failureText, journalTurn, Mutex, NativeJournal, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, toolKey, transcriptOf, unstartedCalls,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls, withoutHunks,
 } from "@parcha/agentrun-kernel/process";
-export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry } from "@parcha/agentrun-kernel/process";
+export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 
 /** What a call answered beside its text: its images, and its value (a computer tool's, its images' data left out). */
 export type CallExtras = { readonly images?: readonly ToolImage[]; readonly structured?: JsonValue };
@@ -123,20 +123,32 @@ export interface SessionMachine {
    *  `exec` the answer carries as it passes, both before Codex has them. The harness tells the model's words of one answer
    *  from the next by it. */
   onAnswer?(listener: (exec?: string) => void): void;
+  /** Told as the model proxy reads a message with words in an answer, before Codex has it: the id Codex's own message item
+   *  carries too. */
+  onWords?(listener: (id: string) => void): void;
   /** Told as the model proxy reads one of Codex's requests, before it goes on: the call ids of the custom tool outputs it
    *  carries, each a call Codex answered before it asked the model again. */
   onAnswered?(listener: (callIds: readonly string[]) => void): void;
+  /** Whether Codex's code-mode host is known to have exited: the Codex this machine runs has no process under it any more.
+   *  False when one still runs or it cannot be told. Absent: never known here. */
+  hostGone?(): Promise<boolean>;
+  /** Asked by the model proxy, before it sends a request on, of each answer in it that leaves open whether its host exited
+   *  (scripts.ts unclearEnd), by the answer's call id: true, the script was lost with its host, and the model is told so. */
+  onUnclear?(ask: (answer: string) => Promise<boolean>): void;
   /** Told each line the rollout's tail reads, as it reads it: the harness's view of code mode follows the log from here. */
   onRolloutLine?(listener: (line: string) => void): void;
   /** Told how many of Codex's requests the model proxy has forwarded and not yet finished, each time that changes: the
-   *  harness counts a request the model is still on as Codex at work, never as its silence (CODEX_IDLE_MS). */
-  onModelInflight?(listener: (open: number) => void): void;
+   *  harness counts a request the model is still on as Codex at work, never as its silence (CODEX_IDLE_MS). `own`: how many
+   *  are the main thread's, which a `turn/steer` would stop (`CodexHarnessOptions.waits`). */
+  onModelInflight?(listener: (open: number, own: number) => void): void;
   /** Told when the model proxy reads that the provider cut the turn's answer at its output limit, before Codex has the
    *  piece that carries the stop (its output tokens, when the answer said them): the harness ends the turn there. */
   onCut?(listener: (stop: { outputTokens?: number; capCut?: CapCut }) => void): void;
   /** The harness opens a turn: the model proxy, which refuses answer requests once it has told the harness a turn's answer
    *  stopped, admits them again (ModelProxy.openTurn). */
   openTurn?(): void;
+  /** The harness gave Codex a message in the turn it is in (ModelProxy.message). */
+  message?(): void;
   /** Given Codex's `config.toml` settings before the harness writes them, to set what the session's own options decide
    *  and the harness does not (its web search, a key reserved from callers). */
   configure?(config: Record<string, TomlValue>): void;

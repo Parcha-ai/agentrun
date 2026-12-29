@@ -58,6 +58,11 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
     if (req.method === "POST" && (m = path.match(/^\/agents\/([^/]+)\/runs$/))) {
       const agentId = decodeURIComponent(m[1]);
       const key = req.headers["idempotency-key"];
+      // control.gone: that agent was read, then went before its start.
+      if (control.gone === agentId) {
+        delete agents[agentId];
+        return send(404, { error: { code: "not_found", message: "Nothing here has that id." } });
+      }
       if (!limited) {
         limited = true;
         return send(429, { error: { code: "rate_limited", message: "at the limit", retryable: true, retry_after_ms: 50, details: { reason: "concurrency_limit_exceeded", in_flight: 4, limit: 4 } } });
@@ -307,6 +312,20 @@ test("a string line is the run's content; an agent with no input form takes it; 
   assert.deepEqual(seen.starts.slice(0, 2).map((s) => s.input), [{ content: "Summarize Acme." }, { content: "Summarize Initech." }]);
   const structured = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify("Acme")]), "--reduce", "reducer"]);
   assert.equal(structured.code, 2, "a string is content, which mapper's form does not take");
+});
+
+test("an agent gone between its read and its start is named as missing, for a map line and for the reducer, with --wait or not", { timeout: 60_000 }, async (t) => {
+  const line = (agent) => new RegExp(`agentrun team run: there is no agent ${agent} on this server, so no run was started\\. \`agentrun agents list --base-url http://127\\.0\\.0\\.1:\\d+/v2\` shows the ids: give one of them instead\\.$`, "gm");
+  for (const [gone, wait] of [["plain", []], ["reducer", []], ["reducer", ["--wait"]]]) {
+    const { seen, agentrun, inputs, control } = await fake(t);
+    control.gone = gone;
+    const out = await agentrun(["--map", "plain", "--inputs", inputs([JSON.stringify("Summarize Acme.")]), "--reduce", "reducer", ...wait]);
+    assert.equal(out.code, 1, out.err);
+    assert.equal(out.err.match(line(gone))?.length, 1, out.err);
+    assert.ok(out.err.includes("Nothing here has that id."), out.err);
+    assert.equal(seen.requests.filter((one) => one === `POST /agents/${gone}/runs`).length, 1);
+    assert.equal(seen.requests.filter((one) => one === `GET /agents/${gone}`).length, 2, "the command's own read, then one after the 404");
+  }
 });
 
 test("a start at the concurrency limit is waited out and sent again under the same key: one run", { timeout: 60_000 }, async (t) => {

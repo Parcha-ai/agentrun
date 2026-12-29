@@ -17,6 +17,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { queuedInRun } from "./queued-in-run.mjs";
 import { openRunLaunch } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { learner, made } from "./learn-support.mjs";
@@ -65,17 +66,18 @@ async function assertNowhere(server, runId, keys, logs) {
   }
 }
 
-/** A front for gateway `gw` on loopback: it records the bearer each request carried (`seen`, in order) and holds the
+/** A front for gateway `gw` on loopback: it records the bearer (`seen`) and body (`asked`) of each request, in order, and holds the
  *  first POST until `release()`, so a test acts while a run's turn is in flight. */
 async function heldFront(t, gw) {
   let release;
   const held = new Promise((resolve) => (release = resolve));
   let first = true;
   const seen = [];
+  const asked = [];
   const front = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    if (req.method === "POST") seen.push(req.headers.authorization);
+    if (req.method === "POST") (seen.push(req.headers.authorization), asked.push(Buffer.concat(chunks).toString()));
     if (req.method === "POST" && first) {
       first = false;
       await held;
@@ -90,10 +92,10 @@ async function heldFront(t, gw) {
   });
   await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => (front.closeAllConnections(), front.close(resolve))));
-  return { url: `http://127.0.0.1:${front.address().port}`, seen, release: () => release() };
+  return { url: `http://127.0.0.1:${front.address().port}`, seen, asked, release: () => release() };
 }
 
-/** A message with `model_key` sent while the run's first request is held, then let go once the runner took the message:
+/** A message with `model_key` sent while the run's first request is held, then let go once the message is queued in the program:
  *  the bearer of every request, in order. `start`: the start body's extra fields. */
 async function keyMidTurn(t, { serverKey, start = {}, key }) {
   const gw = await startFauxGateway({ text: "Answered." });
@@ -110,11 +112,14 @@ async function keyMidTurn(t, { serverKey, start = {}, key }) {
   await until(() => front.seen.length >= 1, "the turn's first request reached the gateway's front");
   const sent = await api("POST", `/runs/${runId}/messages`, { content: "And then?", model_key: key });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  await until(async () => (await store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null), "the runner took the message");
+  await until(async () => (await queuedInRun(store, runId, "And then?")), "the message is queued in the program");
+  assert.equal(front.seen.length, 1, "the first request is still the only one");
   front.release();
   const { last, rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
   assert.equal(last.status, "completed", JSON.stringify(rows.slice(-3)));
   assert.ok(front.seen.length >= 2, `a request after the message: ${front.seen.length}`);
+  assert.deepEqual(front.asked.slice(0, 2).map((body) => body.split("And then?").length - 1), [0, 1], "the very next request holds the message, once");
+  assert.equal(front.seen[1], `Bearer ${key}`, "and carries its key");
   return { seen: front.seen, server, runId, logs };
 }
 

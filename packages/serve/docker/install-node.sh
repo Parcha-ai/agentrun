@@ -20,8 +20,10 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 base="https://nodejs.org/dist/v$version"
 tarball="node-v$version-linux-$arch.tar.xz"
-for file in "$tarball" SHASUMS256.txt SHASUMS256.txt.sig SHASUMS256.txt.asc; do curl -fsSLO "$base/$file"; done
-curl -fsSL -o signer.asc "https://raw.githubusercontent.com/nodejs/release-keys/$keys/keys/$signer.asc"
+# A 503 (or 429, 500, 502, 504) or a timeout is asked for again, five times over about half a minute; each try writes the file anew.
+fetch() { curl -fsSL --retry 5 -o "$2" "$1" || { echo "install-node: could not download $1" >&2; exit 1; }; }
+for file in "$tarball" SHASUMS256.txt SHASUMS256.txt.sig SHASUMS256.txt.asc; do fetch "$base/$file" "$file"; done
+fetch "https://raw.githubusercontent.com/nodejs/release-keys/$keys/keys/$signer.asc" signer.asc
 export GNUPGHOME="$work/gnupg"
 mkdir -m 0700 "$GNUPGHOME"
 gpg -q --batch --import signer.asc

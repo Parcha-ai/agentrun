@@ -204,7 +204,7 @@ for (const [body, stated, expected, replyKind = "intact"] of [
     if (charges.length) assert.equal(charges[0].data.usd, expected);
     if (expected > cap) assert.ok(Math.abs(charges[0].data.overHoldUsd - (expected - cap)) < 1e-12);
     assert.equal(f.events.filter((e) => e === "submit").length, 1);
-    assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
+    assert.deepEqual(lines, [`event=fal_unpriced run=example route=gateway jobs=1 model=${model} reason=no_price_read`]);
   });
 }
 

@@ -1,6 +1,7 @@
 // A scripted OpenAI Responses origin on plain-http loopback, as Muse Code's proxy forwards to one: it records every
-// request (method, path, headers, body) and answers each `POST /v1/responses` with a stream of the script's next step,
-// shaped as the Responses API streams one. No real model, no spend. The default script reads the request:
+// request (method, path, headers, body), but not one outside /v1/ without a credential, and answers each
+// `POST /v1/responses` with a stream of the script's next step, shaped as the Responses API streams one. No real model,
+// no spend. The default script reads the request:
 //   - a function_call_output last in its input        -> text "TOOL_RESULT_SEEN: <its first 80 characters>"
 //   - "CALL_ECHO" in its last user message             -> a call of the offered tool whose name ends in "echo",
 //                                                         named `<namespace>.<tool>` as Muse's model names it
@@ -65,6 +66,9 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
     req.on('end', async () => {
       let body = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { /* kept raw */ }
+      // A request outside the API's paths that carries no credential is not the proxy's, so it is not counted. One that
+      // carries one is: a test sees what the proxy should not have forwarded.
+      if (!req.url?.startsWith('/v1/') && req.headers.authorization === undefined) { res.writeHead(404); res.end(); return; }
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body, raw });
       if (req.method !== 'POST' || req.url !== '/v1/responses') { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}'); return; }
       const id = String(++n).padStart(3, '0');
@@ -73,7 +77,7 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       // A step may be refused by the provider (`refused`: its status and error).
       if (plan.refused) { res.writeHead(plan.refused.status, { 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: plan.refused.error })); }
       if (body.stream !== true) {
-        const text = JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })).at(-1).response);
+        const text = JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status: plan.status ?? status, model: body.model })).at(-1).response);
         res.writeHead(200, { 'content-type': 'application/json' });
         // An answer that breaks off half way (`broken`): its connection ends there.
         if (plan.broken) return void res.write(text.slice(0, text.length / 2), () => res.destroy());
@@ -82,6 +86,22 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       // A step may hold its stream open after its events (`open`), until its client leaves.
       if (plan.open) return void res.write(sse(plan.events));
+      // Or say its first words and then nothing (`silent`), its connection open until its client leaves: half of a call's
+      // arguments, where it is a call.
+      if (plan.silent) {
+        const first = answerEvents(id, plan, { usage, model: body.model }).slice(0, 3);
+        if (plan.call) first[2].delta = first[2].delta.slice(0, -4);
+        return void res.write(sse(first));
+      }
+      // Or go on for `slow` ms, a word at a time, and break off then.
+      if (plan.slow) {
+        const first = answerEvents(id, plan, { usage, model: body.model }).slice(0, 3);
+        res.write(sse(first));
+        const each = setInterval(() => res.write(sse(first.slice(2))), 250);
+        return void setTimeout(() => (clearInterval(each), res.destroy()), plan.slow);
+      }
+      // Or break off after its first words (`broken`): its connection ends there, no terminal event sent.
+      if (plan.broken) return void res.write(sse(answerEvents(id, plan, { usage, model: body.model }).slice(0, 3)), () => res.destroy());
       res.end(plan.raw ?? sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));
     });
   });

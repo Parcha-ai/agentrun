@@ -254,3 +254,28 @@ test("a run cancelled as the server stops has its end in the store once the stop
   const view = (await two.api("GET", `/runs/${run.run_id}`)).body;
   assert.deepEqual([view.status, storeRun(one.data, run.run_id).state], ["cancelled", "stopped"], JSON.stringify(view));
 });
+
+test("a run stopped while it waits for a place goes on when it is sent a message, with its first message and the new one", { timeout: 90_000 }, async (t) => {
+  const dir = await scratch(t);
+  const { api, data } = await serve(t, { maxRuns: 1, runnerTiming: FAST_BEATS });
+  assert.equal((await api("POST", "/agents", agent("calc"))).status, 201);
+  const { body: holder } = await api("POST", "/agents/calc/runs", { input: { content: busy(dir, "go") } });
+  await follow(api, holder.run_id, ["working"]);
+  const { body: waiting } = await api("POST", "/agents/calc/runs", { input: { content: "First words." } });
+  const stopped = await api("POST", `/runs/${waiting.run_id}/stop`);
+  assert.deepEqual([stopped.status, stopped.body.stopped, stopped.body.status], [200, true, "queued"], `stopped as it waited: ${JSON.stringify(stopped.body)}`);
+  // The place frees, and the run ends stopped, with nothing of it answered.
+  await writeFile(join(dir, "go"), "");
+  await follow(api, holder.run_id, ["completed"]);
+  for (let i = 0; storeRun(data, waiting.run_id).state !== "stopped"; i++) {
+    assert.ok(i < 400, `the run ends stopped: ${JSON.stringify(storeRun(data, waiting.run_id))}`);
+    await sleep(50);
+  }
+  const { rows: early } = (await api("GET", `/runs/${waiting.run_id}/timeline`)).body;
+  assert.deepEqual(early.filter((r) => ["text_block", "tool_use", "final_answer"].includes(r.kind)), [], "stopped before any turn");
+  const sent = await api("POST", `/runs/${waiting.run_id}/messages`, { content: "Go on." });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const { rows } = await follow(api, waiting.run_id, ["completed", "failed"], { after: early.at(-1)?.seq });
+  const answer = rows.find((r) => r.kind === "final_answer")?.text ?? "";
+  assert.ok(answer.includes("First words.") && answer.indexOf("Go on.") > answer.indexOf("First words."), `the answer is to both messages: ${JSON.stringify(rows)}`);
+});

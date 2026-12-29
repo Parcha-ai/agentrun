@@ -175,6 +175,10 @@ function refusedIn(asked, words, who) {
 /** An installed SDK as claudeOf loads it (harness-install.ts loadSdk): a test's, which no adapter here runs. */
 const loadedSdk = async (version) => ({ sdk: { query() {} }, sdkVersion: version, cliPath: "/nowhere/claude", mcp: { server: {}, types: {} } });
 
+/** The look a runner hands cliClaim's claim where its image holds no OpenCode (harness-look.ts runnerHarnessLook): it always
+ *  hands one, which names the claim. */
+const NO_IMAGE_INSTALL = { claim: { runId: "run-1", epoch: 1 } };
+
 /** A claim of an opencode run of the revision model `openai/gpt-6.1-sol` on a runner with no model key, its spec built as
  *  the runner builds a CLI harness's (cli-run-spec.ts cliRunSpecFromLaunch) on the opencode stand-in and no computer (a
  *  runner place). `hold`: the launch's; `extra`: more of its launch (a replay's); `host`: more of the runner's environment,
@@ -796,9 +800,9 @@ test("per-run process (run-child-host staysInRunner), Claude login: a held run i
 
 test("CLI (cli-run-spec), Claude login: a held run its model kept from running, in a run's own process, never asks its runner for the login; the same run not held asks", async (t) => {
   withEnv(t, {}, KEYLESS);
-  // The runner's answers (held.ts), each ask counted by name: learnedFirst's lays no learned workflow, and no other answers
-  // anything.
-  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }) };
+  // The runner's answers (held.ts), each ask counted by name: learnedFirst's lays no learned workflow, harnessLook's finds
+  // nothing in the image, and no other answers anything.
+  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }), harnessLook: async () => NO_IMAGE_INSTALL };
   const runner = (asked) => new Proxy(answers, { get: (target, name) => (name === "then" || typeof name !== "string" ? undefined : async (...args) => (asked.push(name), target[name]?.(...args))) });
   const unheldAsked = [];
   await cliClaim(t, undefined, {}, { env: { OPENAI_API_KEY: HOST_MODEL_KEY }, runner: runner(unheldAsked) });
@@ -810,7 +814,7 @@ test("CLI (cli-run-spec), Claude login: a held run its model kept from running, 
 
 test("CLI (cli-run-spec), Claude login: a run that sends no model key (on a --faux runner, faux-pinned), in a run's own process, never asks its runner for the login; a run on the host's model key asks", async (t) => {
   withEnv(t, {}, KEYLESS);
-  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }) };
+  const answers = { learnedFirst: async () => ({ choice: {}, workflows: [] }), harnessLook: async () => NO_IMAGE_INSTALL };
   const runner = (asked) => new Proxy(answers, { get: (target, name) => (name === "then" || typeof name !== "string" ? undefined : async (...args) => (asked.push(name), target[name]?.(...args))) });
   const keyedAsked = [];
   await cliClaim(t, undefined, {}, { env: { OPENAI_API_KEY: HOST_MODEL_KEY }, runner: runner(keyedAsked) });

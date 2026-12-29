@@ -3,10 +3,11 @@
 // the one AGENTRUN_TEST_MUSE names, and nothing else; without it the test skips and says why. Nothing it does needs a
 // network but loopback, so it runs under `unshare -rn` with loopback up.
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { ACP_CODES, MUSE_SIDE_LOGGED, MUSE_TOOLS_SAID, museAdapter } from '@parcha/agentrun-harness-acp';
+import { ACP_CODES, MUSE_SIDE_LOGGED, STEP_FAILED, STEP_FAILED_CODE, MUSE_TOOLS_SAID, museAdapter, stepRefused } from '@parcha/agentrun-harness-acp';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -48,6 +49,9 @@ test("one turn with one call of our tool: Muse asks by the call's id, the tie al
     assert.equal(step.body.store, false);
     assert.deepEqual(step.body.tools.map((ns) => [ns.type, ns.tools.map((tool) => tool.name)]), [['namespace', ['echo']]], 'our tools alone');
     assert.match(step.body.tools[0].name, /^mcp__ar[0-9a-f]{6}$/, "this start's own server name");
+    const told = JSON.stringify(step.body.input);
+    assert.doesNotMatch(told, /<skill-catalog>|<skill id=/, 'its bundled skills are not listed: no tool here loads one');
+    assert.match(told, /system-reminder source=\\"built-in\\"/, 'its built-in rules are still told');
   }
   assert.equal(booked.length, 2, 'each step booked');
 });
@@ -97,8 +101,9 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     usage: (body) => ({ input_tokens: !full() ? 6_000 : JSON.stringify(body.input).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
   });
   t.after(() => origin.close());
+  const gone = [];
   const ran = [];
-  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV, log: (message, fields) => void (/ended by itself/.test(message) && gone.push(fields.status)) });
   const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
   const ends = [];
   const count = summaries ?? (() => asked.filter(({ kind }) => kind === 'summary').length);
@@ -112,8 +117,8 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     most = Math.max(most, count() - before);
     if (end.status !== 'completed' || before > 0) break;
   }
+  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}${gone.map((status) => `; the program ended: ${status}`).join('')}`);
   assert.ok(most > 0, 'Muse asked for a summary');
-  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
   return { asked, covered, ends, ran };
 }
 
@@ -169,6 +174,52 @@ test("a summary the cap has no room for is refused, unsent and unbooked: Muse go
     if (fits) assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
     else assert.match(ends.at(-1), /spend_cap_reached/);
   }
+});
+
+/** Muse's turn on a step that `plan(ms)` answers, then a next message the model answers: when each try came, how the turn
+ *  ended and in what words, and what was booked. */
+async function failingStep(t, plan, { stepFailingMs, next = () => ({ text: 'BACK' }) } = {}) {
+  const [from, tries, booked] = [Date.now(), [], []];
+  const origin = await fakeResponses({
+    step: (body) => {
+      if (JSON.stringify(body.input).includes('NEXT_MESSAGE')) return next();
+      tries.push(Date.now() - from);
+      return plan(tries.at(-1));
+    },
+  });
+  t.after(() => origin.close());
+  let held = 0;
+  const models = { beforeRequest: async () => (held++, { turn: 0 }), afterRequest: async (...args) => { held--; booked.push(args); } };
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.001, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV, ...(stepFailingMs === undefined ? {} : { stepFailingMs }) });
+  const { session, events } = await openSession(t, undefined, { adapter, models, tools: [ECHO], gate: async () => 'allow' });
+  await session.send('FIRST_MESSAGE');
+  const end = await session.turnEnd();
+  t.diagnostic(`tries at ${tries.map((ms) => (ms / 1000).toFixed(1)).join(' ')} s; ended at ${((Date.now() - from) / 1000).toFixed(1)} s, ${end.status}: ${end.error}`);
+  assert.deepEqual([booked.length, held], [tries.length, 0], 'each try booked, nothing left held');
+  await session.send('NEXT_MESSAGE');
+  return { tries, end, after: await session.turnEnd(), text: events.filter((e) => e.type === 'text').map((e) => e.delta).join('') };
+}
+const NOT_ANSWERING = `${STEP_FAILED_CODE}: ${STEP_FAILED}`;
+
+test("a step whose answers keep breaking off is paid for five times, then Muse's turn ends in our words and the next message is answered", async (t) => {
+  const { tries, end, after } = await failingStep(t, () => ({ text: 'half', broken: true }));
+  assert.deepEqual([tries.length, end.status, end.error, after.status], [5, 'failed', NOT_ANSWERING, 'completed']);
+});
+
+test("a step the provider keeps failing ends Muse's turn in our words once its time is up; a refused request of a later turn is told in words of its own, never the provider's", async (t) => {
+  const down = { refused: { status: 503, error: { message: 'down', type: 'server_error' } } };
+  const { tries, end, after } = await failingStep(t, () => down, { stepFailingMs: 6_000, next: () => ({ refused: { status: 400, error: { message: 'A_WRONG_REQUEST', type: 'invalid_request_error' } } }) });
+  assert.ok(tries.length > 1 && tries.at(-1) - tries[0] < 6_000, 'asked again within its time, never after');
+  assert.deepEqual([end.status, end.error, after.status], ['failed', NOT_ANSWERING, 'failed']);
+  assert.ok(after.error.endsWith(stepRefused(400)), after.error);
+  assert.doesNotMatch(after.error, /A_WRONG_REQUEST/, "never the provider's own words");
+  assert.doesNotMatch(after.error, /not answering/);
+});
+
+test('a step the provider fails for a while goes on once it answers, nothing said of it', async (t) => {
+  const { end, after, text } = await failingStep(t, (ms) => (ms < 8_000 ? { refused: { status: 503, error: { message: 'down', type: 'server_error' } } } : { text: 'WELL_AGAIN' }));
+  assert.deepEqual([end.status, after.status, text.split('WELL_AGAIN').length - 1], ['completed', 'completed', 1]);
+  assert.doesNotMatch(text, /not answering|down/);
 });
 
 /** A step that calls the offered tool named `name` with `args` on "CALL_<name>", else the default script's. */
@@ -235,6 +286,111 @@ test('a session goes on at a later start under the name its first gave our serve
   }
   assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the later start loaded the session');
   assert.deepEqual(calls, ['hello from the fake model', 'called again']);
+});
+
+/** `before`'s messages at the start of `after`'s, item for item: what a provider's cache can answer from. */
+const goesOnFrom = (before, after) => {
+  assert.ok(after.length > before.length, 'the later request holds more');
+  for (const [at, item] of before.entries()) assert.deepEqual(after[at], item, `message ${at}`);
+};
+
+test("a follow-up in a folder of the same name, made new, loads its session: the same cache key, and all the last claim sent at the start of the next request; a tool taken away is gone", async (t) => {
+  const origin = await fakeResponses({ step: defaultStep });
+  t.after(() => origin.close());
+  const [calls, logs, store, sessionsDir] = [[], [], memorySessionStore(), join(scratch(), 'run')];
+  const echo = { ...ECHO, call: async (args) => (calls.push(args.text), { text: `ECHO:${args.text}` }) };
+  const other = { ...ECHO, name: 'other', description: 'Another tool.' };
+  const sent = [];
+  for (const [say, tools] of [['CALL_ECHO now', [echo]], ['And again.', [echo]], ['CALL_ECHO once more', [other]]]) {
+    const writer = await store.open('m1');
+    const booking = await modelPortFor(writer, { key: 'm1' });
+    const session = await museOn(origin, sessionsDir, logs).open({ key: 'm1', label: 'root', system: [], tools, context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    const from = origin.requests.filter((r) => r.body?.input).length;
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+    sent.push(origin.requests.filter((r) => r.body?.input).slice(from).map((r) => r.body));
+    // As a claim's end leaves it: nothing.
+    execFileSync('chmod', ['-R', 'u+w', sessionsDir]);
+    rmSync(sessionsDir, { recursive: true, force: true });
+  }
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
+  assert.equal(new Set(sent.flat().map((body) => body.prompt_cache_key)).size, 1, 'one cache key');
+  for (const at of [1, 2]) goesOnFrom(sent[at - 1].at(-1).input, sent[at][0].input);
+  assert.equal(sent[1][0].instructions, sent[0][0].instructions);
+  assert.deepEqual(sent[1][0].tools, sent[0][0].tools);
+  const offered = (body) => JSON.stringify(body.tools);
+  assert.match(offered(sent[1][0]), /echo/);
+  assert.ok(!offered(sent[2][0]).includes('echo') && offered(sent[2][0]).includes('other'), "the third start offers its own tools alone");
+  assert.deepEqual(calls, ['hello from the fake model'], 'the tool taken away never ran again');
+});
+
+test("Muse cut off in the middle of our tool's call goes on in a folder of the same name, made new: the session loads, the call is not run again, and settings written into the first start's folder are not the ones it runs on", async (t) => {
+  let calls = 0;
+  const origin = await fakeResponses({ step: (...asked) => (calls ? { text: 'Done.' } : defaultStep(...asked)) });
+  t.after(() => origin.close());
+  const [logs, store, sessionsDir] = [[], memorySessionStore(), join(scratch(), 'run')];
+  let asked;
+  const called = new Promise((resolve) => (asked = resolve));
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: () => (calls++, asked(), new Promise(() => {})) };
+  const start = async (signal) => {
+    const writer = await store.open('c1');
+    const booking = await modelPortFor(writer, { key: 'c1' });
+    return { writer, session: await museOn(origin, sessionsDir, logs).open({ key: 'c1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal, onEvent: () => {}, gate: async () => 'allow' }) };
+  };
+  const cut = new AbortController();
+  const first = await start(cut.signal);
+  await first.session.send('CALL_ECHO please');
+  first.session.turnEnd().catch(() => {});
+  await called;
+  const settings = () => execFileSync('find', [sessionsDir, '-path', '*/.config/muse/settings.json'], { encoding: 'utf8' }).trim();
+  writeFileSync(settings(), '{"planted":true}');
+  cut.abort(new Error('its runner is gone'));
+  await first.session.close().catch(() => {});
+  // As a claim's end leaves the folder: nothing.
+  execFileSync('chmod', ['-R', 'u+w', sessionsDir]);
+  rmSync(sessionsDir, { recursive: true, force: true });
+  const from = origin.requests.filter((r) => r.body?.input).length;
+  const { session } = await start(new AbortController().signal);
+  assert.equal(origin.requests.filter((r) => r.body?.input).length, from, 'opening asks nothing of the model');
+  await session.send('Go on.');
+  const end = await session.turnEnd();
+  assert.ok(!readFileSync(settings(), 'utf8').includes('planted'), 'its settings are this start\'s own');
+  await session.close();
+  assert.equal(end.status, 'completed', end.error);
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the session loaded');
+  assert.equal(calls, 1, 'the call left open is not run again');
+  const [after, ...more] = origin.requests.filter((r) => r.body?.input).slice(from).map((r) => r.raw ?? JSON.stringify(r.body));
+  assert.equal(more.length, 0, 'the message is asked once');
+  assert.equal(after.split('interrupted before it reported a result').length - 1, 1, 'the model is told of the call cut off, once');
+  assert.equal(after.split('Go on.').length - 1, 1, 'the new message once');
+});
+
+test('a session saved under another folder is not loaded: one new session, told what was said, the message asked once', async (t) => {
+  const origin = await fakeResponses({ step: defaultStep });
+  t.after(() => origin.close());
+  const [logs, store, top] = [[], memorySessionStore(), scratch()];
+  let from = 0;
+  for (const [say, folder] of [['Remember the word heron.', '1'], ['Which word was it?', 'run']]) {
+    const writer = await store.open('m1');
+    const booking = await modelPortFor(writer, { key: 'm1' });
+    from = origin.requests.length;
+    const session = await museOn(origin, join(top, folder), logs).open({ key: 'm1', label: 'root', system: [], tools: [ECHO], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    assert.equal(origin.requests.length, from, 'opening asks nothing of the model');
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+    execFileSync('chmod', ['-R', 'u+w', join(top, folder)]);
+    rmSync(join(top, folder), { recursive: true, force: true });
+  }
+  assert.equal(logs.filter((l) => /did not load its session/.test(l.message)).length, 1, 'the load was tried once');
+  const later = origin.requests.slice(from).filter((r) => r.body?.input);
+  assert.equal(later.length, 1, 'one request for the message');
+  const text = JSON.stringify(later[0].body.input);
+  assert.equal(text.split('Which word was it?').length - 1, 1, 'the message once');
+  assert.ok(text.includes('Remember the word heron.'), 'what was said is told');
 });
 
 test("a step the run's cap refuses ends Muse's turn at once, in the cap's words, asked once: a run paused at its cap goes on as soon as the cap is raised", async (t) => {
@@ -356,8 +512,9 @@ async function longConversation(t, { summary, messages, reload = [] }) {
   t.after(() => origin.close());
   const sessionsDir = join(scratch(), 'sessions');
   let store;
+  // The window is the size at which Muse sums up after the messages these rows name: it goes with what Muse tells its model first.
   const open = async () => {
-    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.01, sessionsDir, env: HOST_ENV });
+    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 53_300, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.01, sessionsDir, env: HOST_ENV });
     const opened = await openSession(t, undefined, { adapter, ...(store ? { store } : {}), tools: [{ ...ECHO, call: async () => ({ text: 'ECHO' }) }], gate: async () => 'allow' });
     store = opened.store;
     return opened.session;

@@ -108,7 +108,7 @@ test("a token made between two lists builds no run again, in the plain, status-f
   const built = [];
   const routes = runListRoutes({
     store, ctx: undefined, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets,
-    lister: { build: (id, ...rest) => { built.push(id); return lister.build(id, ...rest); } },
+    lister: { recent: lister.recent, build: (id, ...rest) => { built.push(id); return lister.build(id, ...rest); } },
     scopeOf: () => ({}), needAgent: async () => {}, linkOrigin: () => ORIGIN, runCut: async () => ({ values: [] }),
   });
   const list = async (query) => {

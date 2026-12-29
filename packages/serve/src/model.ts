@@ -277,6 +277,8 @@ export type ModelNeeds = "key" | "model";
 /** A run's model as its start pinned it (`pinned`: what chooseModel chose then, runs-over-store StartDeps.modelOf), with
  *  the revision's own ref (`ref`, absent for the host's model): what the runner routes a claimed run on. */
 export type PinnedModel = { readonly pinned: ModelRef; readonly ref?: string | undefined };
+/** A model that can't run here, in the words of why: a key it needs, or another model (chooseModel). */
+export class NoModelHere extends Error {}
 type Choice = { model: ModelRef; namedProvider?: string } | { why: string; host: boolean; needs: ModelNeeds };
 
 /**
@@ -491,7 +493,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   const namedBy = new Map<Tier, string>();
   for (const tier of new Set(tiers)) {
     const chosen = await chooseModel(env, tier === "default" ? ref : tierRefs[tier], tier, harness);
-    if ("why" in chosen) throw new Error(chosen.why);
+    if ("why" in chosen) throw new NoModelHere(chosen.why);
     byTier.set(tier, chosen.model);
     if (chosen.namedProvider) namedBy.set(tier, chosen.namedProvider);
   }
@@ -600,7 +602,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
     // Its output ceiling (gatewayOutputCeiling): what pi asks each request for and what the cap holds it at, at most.
     const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: gatewayOutputCeiling(catalog, id, namedOf.get(id)), ...(thinking ? { thinkingLevelMap: thinking } : {}), ...(gatewayToolsAs(id) === "text" ? { toolsAs: "text" as const } : {}) };
-    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
+    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base, ...(catalogAdaptive(catalog, id) ? { compat: { forceAdaptiveThinking: true } } : {}) } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
   models.setProvider(createProvider({
@@ -709,7 +711,7 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
-  if ("why" in choice) throw new Error(choice.why);
+  if ("why" in choice) throw new NoModelHere(choice.why);
   // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
   // prices the gateway's models, pinned to the id chosen here.
   if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);
@@ -975,7 +977,7 @@ function answersOf<A extends ProviderStreams>(api: A, ai: typeof import("@earend
   return { ...api, stream: touchedOf(api.stream.bind(api)), streamSimple: touchedOf(api.streamSimple.bind(api)) };
 }
 
-export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number; maxTokens?: number };
+export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; adaptiveThinking?: boolean; contextWindow?: number; maxTokens?: number };
 
 /** pi-ai's catalog list prices by model id: every provider's entry for it, in the catalog's order, with the effort each
  *  thinking level asks for where the entry says. */
@@ -992,7 +994,7 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
     const window = (model as { contextWindow?: unknown }).contextWindow;
     const most = backup && model.provider === backup.provider && model.id === backup.id ? backup.maxTokens : (model as { maxTokens?: unknown }).maxTokens;
     const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(whole(window) ? { contextWindow: window } : {}), ...(whole(most) ? { maxTokens: most } : {}) });
+    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...((model.compat as { forceAdaptiveThinking?: boolean } | undefined)?.forceAdaptiveThinking ? { adaptiveThinking: true } : {}), ...(whole(window) ? { contextWindow: window } : {}), ...(whole(most) ? { maxTokens: most } : {}) });
   }
   return withGatewayPriceIds(out);
 }
@@ -1057,10 +1059,10 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 const GATEWAY_WINDOW = 128_000;
 
 /** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
- *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
- *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
- *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
- *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
+ *  models, Particle's own route, and Qwen4 Max on Fireworks, at the 262,144 tokens local-models.ts PRICE_OVERRIDES
+ *  holds it to, billed at one price. Every other model keeps
+ *  GATEWAY_WINDOW. Claude's 1M would let a conversation grow several times larger before pi compacts it, each request
+ *  paying for all of it; a harness that summarises at a window of its own takes it (vendorWindow). Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
 const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/], ["fireworks", /^qwen4-max$/]]);
 
@@ -1093,10 +1095,24 @@ function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string
  *  threshold (OpenAI bills 2x input and 1.5x output above it, and serves more), not the model's whole window. Undefined
  *  for any other model: GATEWAY_WINDOW. */
 export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
-  const entry = raisedEntry(catalog, id, named);
+  return windowUnderTier(raisedEntry(catalog, id, named));
+}
+
+/** A listed model's window, never past the input where its price first rises. */
+export function windowUnderTier(entry: { contextWindow?: number; cost?: { tiers?: ModelCost["tiers"] } } | undefined): number | undefined {
   if (!entry?.contextWindow) return undefined;
-  const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  const tiers = (entry.cost?.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
   return Math.min(entry.contextWindow, ...tiers);
+}
+
+/** The window of `vendor`'s own model that the gateway's `id` names, under its first price tier, for a harness that
+ *  summarises at a window of its own (AdapterFacts.vendorWindow). Undefined for an id that names another vendor's route or
+ *  none the catalog lists under `vendor`. */
+export function vendorWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, vendor: string): number | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  if (segments.length > 1 && segments.at(-2) !== vendor) return undefined;
+  return windowUnderTier([own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow));
 }
 
 /** The output ceiling of a gateway model nothing lists an output max for (gatewayOutputCeiling). */
@@ -1155,6 +1171,13 @@ export function gatewayEffortEntry<T>(id: string, lookup: (provider: string, key
     }
   }
   return undefined;
+}
+
+/** Whether Anthropic's own entry for a gateway's Claude model says it takes its effort by name (pi-ai's
+ *  `forceAdaptiveThinking`), by the model's own id in either version form. */
+function catalogAdaptive(catalog: ReadonlyMap<string, readonly Listed[]>, id: string): boolean {
+  const own = id.split("/").at(-1)!;
+  return [own, ...flippedForms(own)].some((form) => catalog.get(form)?.some((entry) => entry.provider === "anthropic" && entry.adaptiveThinking));
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by provider route first, then by its own id in either

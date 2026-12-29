@@ -15,16 +15,20 @@ export type FoldSpec = {
 const labels = new Map<string, LabelFn>();
 const folds = new Map<string, FoldSpec>();
 const names = new Map<string, string>();
+const atWork = new Map<string, LabelFn>();
 const saying = new Map<string, (result: ToolResultView) => boolean>();
 
 /** Registers the label of one tool, in the past tense, and with `name` what the tool is called where calls are counted
  *  (a run's analytics). `saysFailure`: the label of a call that errored says so itself ("Could not take a screenshot"),
  *  so its row adds only why; `true` for every error, or a test of the errored result for the errors whose label says so.
- *  A host adds its own tools here. */
-export function registerLabel(tool: string, label: LabelFn, fold?: FoldSpec, { name, saysFailure }: { name?: string; saysFailure?: true | ((result: ToolResultView) => boolean) } = {}): void {
+ *  `running`: what the call's row says until its result is in, for a tool that can take minutes. A host adds its own
+ *  tools here. */
+export function registerLabel(tool: string, label: LabelFn, fold?: FoldSpec, { name, saysFailure, running }: { name?: string; saysFailure?: true | ((result: ToolResultView) => boolean); running?: LabelFn } = {}): void {
   labels.set(tool, label);
   if (fold) folds.set(tool, fold);
   if (name) names.set(tool, name);
+  if (running) atWork.set(tool, running);
+  else atWork.delete(tool);
   if (saysFailure) saying.set(tool, saysFailure === true ? () => true : saysFailure);
 }
 
@@ -82,6 +86,12 @@ export const endsTurn = (tool: string): boolean => turnEnding.has(tool);
 export function labelOf(tool: string, args: Obj, result?: ToolResultView, extra?: Record<string, LabelFn>): string {
   const own = extra && Object.hasOwn(extra, tool) ? extra[tool] : undefined;
   return (own ?? labels.get(tool))?.(args, result) ?? mcpLabel(tool) ?? `Using tool: ${tool}`;
+}
+
+/** The label of a call at work, its result not in yet (registerLabel's `running`); else its label (labelOf). */
+export function runningLabelOf(tool: string, args: Obj, extra?: Record<string, LabelFn>): string {
+  const own = extra !== undefined && Object.hasOwn(extra, tool);
+  return (own ? undefined : atWork.get(tool)?.(args)) ?? labelOf(tool, args, undefined, extra);
 }
 
 /** One line for several calls of one tool: `Read 4 pages: a.example, b.example, +2 more`. */
@@ -151,7 +161,8 @@ export function refusedLabel(tool: string, args: Obj): string {
 registerLabel("read", (a) => `Read ${path(a) ?? "a file"}`, { many: (n) => `Read ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Read files" });
 registerLabel("write", (a) => `Wrote ${path(a) ?? "a file"}`, { many: (n) => `Wrote ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Write files" });
 registerLabel("edit", (a) => `Edited ${path(a) ?? "a file"}`, { many: (n) => `Edited ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Edit files" });
-registerLabel("bash", (a) => `Ran \`${cut(scrubUrls(firstLine(str(a.command) ?? "")), 60)}\``, { many: (n) => `Ran ${n} commands` }, { name: "Run commands" });
+const command = (a: Obj) => `\`${cut(scrubUrls(firstLine(str(a.command) ?? "")), 60)}\``;
+registerLabel("bash", (a) => `Ran ${command(a)}`, { many: (n) => `Ran ${n} commands` }, { name: "Run commands", running: (a) => `Running ${command(a)}` });
 /** A fetch that answered its page as a result with `ok: false`: refused (the public-host guard said no, `refused`) or
  *  failed (`error`, or a message). Undefined for a page it fetched. The page is the result's JSON, or its first line's
  *  when a line for the model follows it (serve's web_fetch, saying why a picked Parallel gave no page). */
@@ -277,7 +288,7 @@ registerLabel(
 registerLabel("browser_release", () => "Released the browser session", undefined, { name: "Release the browser session" });
 registerLabel("browser_relaunch", () => "Started a fresh browser session", undefined, { name: "Start a fresh browser session" });
 registerLabel("submit", () => "Submitted the answer", undefined, { name: "Submit the answer" });
-registerLabel("codemode", () => "Ran a script", { many: (n) => `Ran ${n} scripts` }, { name: "Run scripts" });
+registerLabel("codemode", () => "Ran a script", { many: (n) => `Ran ${n} scripts` }, { name: "Run scripts", running: () => "Running a script" });
 registerLabel("request_sign_in", () => "Asked you to sign in", undefined, { name: "Ask you to sign in" });
 
 // A desktop's or a phone's tools (the computer surface's), as what the agent did there, in the words of the call's own

@@ -25,9 +25,13 @@ const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again 
 const ACCEPTED = [202, { run_id: "r1", status: "queued", state: "working", poll_after_ms: 10 }];
 const CF_PAGE = '<!DOCTYPE html><html><head><title>api.example | 520: Web server is returning an unknown error</title></head><body>Cloudflare</body></html>';
 
+/** An `answer` of `scripted` that closes the connection before any answer. */
+const DROP = [0];
+
 /** A loopback server, under a random path prefix, that answers each request with `answer(request, n)` ([status, body,
- *  headers]; a string body goes as text/html, any other as JSON), `n` the request's place from 0. Run r1 has completed,
- *  for a --wait. `requests` lists each: method, path, Idempotency-Key, content type, body and when it came. */
+ *  headers]; a string body goes as text/html, any other as JSON; DROP closes the connection unanswered), `n` the
+ *  request's place from 0. Run r1 has completed, for a --wait. `requests` lists each: method, path, Idempotency-Key,
+ *  content type, body and when it came. */
 async function scripted(t, answer) {
   const requests = [];
   const prefix = `/${randomBytes(8).toString("hex")}`;
@@ -47,6 +51,7 @@ async function scripted(t, answer) {
       const request = { method: req.method, path, key: req.headers["idempotency-key"], type: req.headers["content-type"], body: Buffer.concat(chunks), at: Date.now() };
       requests.push(request);
       const [status, body, headers = {}] = answer(request, requests.length - 1, requests);
+      if (status === 0) return void req.socket.destroy();
       if (typeof body === "string") return void res.writeHead(status, { "content-type": "text/html", ...headers }).end(body);
       json(status, body, headers);
     });
@@ -56,9 +61,10 @@ async function scripted(t, answer) {
   return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, requests };
 }
 
-/** The CLI in a child process on the fast clock: `{ code, out, err }`. Killed after 30 s of the wall, a guard. */
-const cli = (args) => new Promise((resolve) => {
-  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+/** The CLI in a child process on the fast clock, `env` added to its environment: `{ code, out, err }`. Killed after 30 s
+ *  of the wall, a guard. */
+const cli = (args, env = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: { ...ENV, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const timer = wallTimeout(() => child.kill("SIGKILL"), 30_000);
   let out = "";
   let err = "";
@@ -172,6 +178,48 @@ test("runs start --wait at the concurrency limit waits for a free slot under its
   assert.ok(bounded.requests.at(-1).at - bounded.requests[0].at < 100_000, "no start sent past --timeout");
 });
 
+/** The environment of a CLI whose first pause of `at` ms ends 200 s late, as in a suspended process. */
+const asleep = (at) => ({ FAST_CLOCK_SUSPEND_MS: "200000", FAST_CLOCK_SUSPEND_AT: String(at) });
+const FULL_5 = [429, { error: { code: "rate_limited", message: "Too many runs at once.", retryable: true, details: { reason: "concurrency_limit_exceeded", in_flight: 3, limit: 3 } } }, { "retry-after": "5" }];
+const BUSY_5 = [503, { error: { code: "unavailable", message: "The store is busy.", retryable: true } }, { "retry-after": "5" }];
+
+for (const [what, answer, code] of [["the server refused for now", BUSY_5, "unavailable"], ["the concurrency limit refused", FULL_5, "rate_limited"]]) {
+  test(`runs start --wait whose pause ends past --timeout (the process was suspended) sends nothing more after a start ${what}: the refusal and the key, exit 1`, { timeout: 60_000 }, async (t) => {
+    const server = await scripted(t, () => answer);
+    const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--timeout", "60", "--base-url", server.base], asleep(5_000));
+    assert.equal(server.requests.length, 1, `no start was sent after the time was over: ${done.err}`);
+    assert.equal(done.code, 1, done.err);
+    assert.equal(errorOf(done.err)?.code, code, done.err);
+    const last = done.err.trim().split("\n").at(-1);
+    const waited = Number(/^The server still had not started the run after (\d+) s \(1 tries\); the run may already be running: /.exec(last)?.[1]);
+    assert.ok(waited >= 205, `the pause was slept through: ${done.err}`);
+    assert.ok(last.includes(`--idempotency-key ${server.requests[0].key} `), done.err);
+    assert.ok(!done.err.includes("did not answer the start"), done.err);
+  });
+}
+
+test("runs start --wait whose pause after a closed connection ends past its time (the process was suspended) sends nothing more: the closed connection and the key, exit 3", { timeout: 60_000 }, async (t) => {
+  for (const bound of [["--timeout", "60"], []]) {
+    const server = await scripted(t, () => DROP);
+    const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", ...bound, "--base-url", server.base], asleep(500));
+    assert.equal(server.requests.length, 1, `no start was sent after the time was over: ${done.err}`);
+    assert.equal(done.code, 3, done.err);
+    const last = done.err.trim().split("\n").at(-1);
+    const waited = Number(/The connection closed before the server answered the start \(\w+\), 1 tries in (\d+) s; the run may already be running: /.exec(last)?.[1]);
+    assert.ok(waited >= 200, `the pause was slept through: ${done.err}`);
+    assert.ok(last.includes(`--idempotency-key ${server.requests[0].key} `), done.err);
+  }
+});
+
+test("runs start --wait at the concurrency limit with no --timeout sends the start again after a pause slept through, and waits for the run", { timeout: 60_000 }, async (t) => {
+  const server = await scripted(t, (request, n) => (n === 0 ? FULL_5 : ACCEPTED));
+  const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--base-url", server.base], asleep(5_000));
+  assert.equal(done.code, 0, done.err);
+  assert.equal(JSON.parse(done.out).result.final_answer, "42.");
+  assert.equal(server.requests.length, 2);
+  assert.equal(server.requests[1].key, server.requests[0].key);
+});
+
 /** The Idempotency-Key an --attach upload carries: a hash of the start's key (or its firing's id), the file's place and its sha256. */
 const uploadKey = (seed, i, text) => `attach-${createHash("sha256").update(`${seed}\n${i}\n${createHash("sha256").update(text).digest("hex")}`).digest("hex")}`;
 
@@ -247,3 +295,94 @@ test("files upload sends a --body-type its help allows as given (any but JSON, o
   assert.match((await cli(["home", "write", "--help"])).out, /any type is sent as given/);
   assert.doesNotMatch((await cli(["agents", "create", "--help"])).out, /any other than JSON is sent as given/);
 });
+
+// A start answered 404: the CLI reads the agent once and, when no agent has that id there, says so after the server's
+// own error, in the pane commands' sentence. Any other answer to that read leaves the server's words alone.
+const NO_AGENT = "there is no agent";
+const START_404 = [404, { error: { code: "not_found", message: "Nothing here has that id.", retryable: false } }];
+const missingLine = (agent, base) => `agentrun runs start: there is no agent ${agent} on this server, so no run was started. \`agentrun agents list --base-url ${base}\` shows the ids: give one of them instead.`;
+/** What a start answered `START_404` writes on stderr when nothing is added: the server's body, then the key's line. */
+const serversWords = (key) => `${JSON.stringify(START_404[1])}\n${keyLine(key)} to get the run it may have started rather than a second one.\n`;
+const sent = (server) => server.requests.map((request) => `${request.method} ${request.path}`);
+
+for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
+  const how = `runs start${wait.map((word) => ` ${word}`).join("")}`;
+  const start = (agent, base) => cli(["runs", "start", agent, "--body", BODY, "--idempotency-key", "k-1", ...wait, "--base-url", base]);
+
+  test(`${how}: a 404 whose agent is not there says so after the server's error, with a way out, and asks once`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    const server = await scripted(t, (request) => (request.method === "POST" ? START_404 : [404, { error: { code: "not_found", message: "no agent gone" } }]));
+    const got = await start("gone", server.base);
+    // No run was started, so the line that says how to get one with the start's key is not there.
+    assert.equal(got.err, `${JSON.stringify(START_404[1])}\n${missingLine("gone", server.base)}\n`);
+    assert.equal(got.code, 1);
+    assert.equal(got.out, "");
+    assert.deepEqual(sent(server), ["POST /agents/gone/runs", "GET /agents/gone"]);
+  });
+
+  test(`${how}: an agent id with control characters is printed without them`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    const server = await scripted(t, () => START_404);
+    const id = "wrong\u001b[2J\u0007\r\n\u009b31m\u202eid";
+    const got = await start(id, server.base);
+    assert.ok(got.err.split("\n").includes(missingLine("wrong [2J 31m id", server.base)), JSON.stringify(got.err));
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202e]/.test(got.err), JSON.stringify(got.err));
+    assert.deepEqual(sent(server), [`POST /agents/${encodeURIComponent(id)}/runs`, `GET /agents/${encodeURIComponent(id)}`]);
+  });
+
+  for (const [name, answer] of [
+    ["the agent is there and the 404 is of something else", [200, { agent_id: "a1", definition: {} }]],
+    ["the key may not read agents (403)", [403, { error: { code: "forbidden", message: "This key may not read agents." } }]],
+    ["the key is refused (401)", [401, { error: { code: "unauthorized", message: "no key" } }]],
+    ["the server has no such route", [404, { error: { code: "not_found", message: "no route GET /v2/agents/a1" } }]],
+    ["the 404 is a page, not the server's error", [404, "<html>Not Found</html>"]],
+    ["the read is answered with a gateway's page", [520, CF_PAGE]],
+    ["the server is restarting", [503, { error: { code: "unavailable", message: "restarting", retryable: true, details: { reason: "server_unavailable" } } }]],
+  ]) {
+    test(`${how}: ${name}: the server's words stay as they are, and the read is sent once`, { timeout: 60_000 }, async (t) => {
+      t.after(fastClock(SPEED));
+      const server = await scripted(t, (request) => (request.method === "POST" ? START_404 : answer));
+      const got = await start("a1", server.base);
+      assert.equal(got.err, serversWords("k-1"));
+      assert.equal(got.code, 1);
+      assert.equal(got.out, "");
+      assert.deepEqual(sent(server), ["POST /agents/a1/runs", "GET /agents/a1"]);
+    });
+  }
+
+  test(`${how}: a read never answered, or cut off, leaves the server's words as they are`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    for (const cut of [false, true]) {
+      const seen = [];
+      const server = createServer((req, res) => {
+        seen.push(req.method);
+        req.resume();
+        if (req.method === "POST") return void res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify(START_404[1]));
+        if (cut) req.socket.destroy();
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
+      const got = await start("a1", `http://127.0.0.1:${server.address().port}/v2`);
+      assert.equal(got.err, serversWords("k-1"));
+      assert.equal(got.code, 1);
+      assert.deepEqual(seen, ["POST", "GET"]);
+    }
+  });
+
+  test(`${how}: a start sent more than once, or refused with another status, never asks about the agent`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    // The first try may have been taken before the gateway's page or the restart, so the 404 after it proves nothing.
+    for (const first of [[520, CF_PAGE], [503, { error: { code: "unavailable", message: "restarting", retryable: true, details: { reason: "server_unavailable" } } }]]) {
+      const again = await scripted(t, (request, n) => (n === 0 ? first : START_404));
+      const got = await start("gone", again.base);
+      assert.equal(got.code, 1);
+      assert.ok(got.err.includes(keyLine("k-1")), got.err);
+      assert.ok(!got.err.includes(NO_AGENT), got.err);
+      assert.deepEqual(sent(again), ["POST /agents/gone/runs", "POST /agents/gone/runs"]);
+    }
+    const other = await scripted(t, () => [422, { error: { code: "input_invalid", message: "The input is not valid.", retryable: false } }]);
+    const got = await start("gone", other.base);
+    assert.ok(!got.err.includes(NO_AGENT), got.err);
+    assert.deepEqual(sent(other), ["POST /agents/gone/runs"]);
+  });
+}

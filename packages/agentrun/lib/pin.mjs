@@ -94,6 +94,20 @@ export function versionOf(file, env) {
  *  passed over, as the XDG spec says: it would name a folder under wherever the command was run. */
 export const cacheOf = (env) => join(env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : join(homedir(), ".cache"), "agentrun");
 
+/** The bytes a Unix socket's path may take on every system this runs on: 103 on macOS, 107 on Linux. */
+const SOCKET_BYTES = 103;
+/** Where a command makes its Unix socket `name`: in `dir`, its own folder, when the path fits, else in a short folder of
+ *  this user's alone (0700) that holds the socket and nothing else. `dirs` is that folder, when there is one. `remove`
+ *  removes it, and so does this process's exit, but not a SIGKILL of it. */
+export function socketIn(dir, name) {
+  const path = join(dir, name);
+  if (Buffer.byteLength(path) <= SOCKET_BYTES) return { path, dirs: [], remove: () => {} };
+  const short = mkdtempSync("/tmp/ar-sock-");
+  const gone = () => rmSync(short, { recursive: true, force: true, maxRetries: 3 });
+  process.once("exit", gone);
+  return { path: join(short, name), dirs: [short], remove: () => (process.off("exit", gone), gone()) };
+}
+
 /** The npm registry a package is read from: npm's own setting when npm set it (npx does), else npm's default. */
 const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.org").replace(/\/+$/, "");
 

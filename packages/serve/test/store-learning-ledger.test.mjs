@@ -150,7 +150,7 @@ test("a purge of a keyed replay's input keeps what the replay spent on the payin
 
   // The input's purge, as DELETE /v2/runs/{run_id} runs it: the replay made from it is purged first.
   const KEPT_NONE = { meters: null, spend: { usd: 0, basis: "list" }, learning: null };
-  const host = { store, madeFrom: (id) => store.runs.madeFrom(id), forgetCopies: async () => {}, forgetRun: async () => {}, kept: async () => KEPT_NONE, turnOver: async () => false, waitMs: 60_000, pollMs: 20 };
+  const host = { store, madeFrom: (id) => store.runs.madeFrom(id), forgetCopies: async () => {}, forgetRun: async () => {}, forgetLeftMark: async () => {}, kept: async () => KEPT_NONE, turnOver: async () => false, waitMs: 60_000, pollMs: 20 };
   await purgeRun(host, "s0");
   assert.deepEqual([(await store.runs.get("s0")).purgedAt !== null, (await store.runs.get("rp1")).purgedAt !== null, (await store.runs.get("p1")).purgedAt], [true, true, null], "the input and its replay purged, the paying run not");
   assert.deepEqual(await read(), before, "the paying run's check, learning and all-in, in its view, the agent's ledger and the learning total, as before the purge");

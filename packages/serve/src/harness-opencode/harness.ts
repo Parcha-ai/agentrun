@@ -20,14 +20,15 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import type { GateAnswer, GateCall, HostNotes } from "@parcha/agentrun-kernel";
+import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
+import { hostNoteEntry, hostNoteText, journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
+import type { OpenCodeEgress } from "./host/egress.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
 import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
 import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, type RoutingTurn } from "./turn-routing.js";
@@ -60,6 +61,8 @@ const READ_STALL_MS = 30_000;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /** The host signal can fence a managed close while its last history snapshot is in flight. */
   ownerSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
@@ -78,6 +81,8 @@ export interface OpenCodeHarnessOptions {
   /** OpenCode, or a test's stand-in for it. */
   command: { command: string; args: string[]; env?: Record<string, string> };
   confine?: ConfineChild;
+  /** Hold OpenCode's network to the drive's model proxy and MCP server, or start none (host/egress.ts). */
+  egress?: OpenCodeEgress;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
   provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm" };
@@ -148,21 +153,26 @@ export function messageId(seed: string, now = Date.now()): string {
 
 /** Calls the model made, as the proxy saw them before OpenCode did, to be matched to the MCP calls OpenCode makes: by the
  *  host tool's name and the arguments' canonical JSON, first in first out. A call the watch has not seen yet is waited
- *  for. */
+ *  for. A name that is not offered but whose small letters are (`Hands_bash`) is that tool's, as OpenCode takes it. */
 class CallIds {
   private readonly seen = new Map<string, string[]>();
   private readonly waiting = new Map<string, ((id: string) => void)[]>();
   private readonly used = new Set<string>();
 
+  /** `offered`: the tools' names as the model is given them (`hands_<host tool>`). */
+  constructor(private readonly offered: ReadonlySet<string>) {}
+
   add(call: WatchedCall): void {
-    if (!call.name.startsWith(TOOL_PREFIX) || this.used.has(call.callId)) return;
+    const lower = call.name.toLowerCase();
+    const name = !this.offered.has(call.name) && this.offered.has(lower) ? lower : call.name;
+    if (!name.startsWith(TOOL_PREFIX) || this.used.has(call.callId)) return;
     let args: unknown = {};
     try {
       args = call.arguments.trim() ? JSON.parse(call.arguments) : {};
     } catch {
       return; // OpenCode cannot call it either: its arguments are not JSON
     }
-    const key = `${call.name.slice(TOOL_PREFIX.length)}\0${canonical(isPlain(args) ? args : {})}`;
+    const key = `${name.slice(TOOL_PREFIX.length)}\0${canonical(isPlain(args) ? args : {})}`;
     const waiter = this.waiting.get(key)?.shift();
     if (waiter) {
       this.used.add(call.callId);
@@ -236,6 +246,18 @@ function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; 
   });
 }
 
+/** Each call the session's record left with no end, ended as stopped: no later drive runs it (AdapterSession.stopCalls). */
+export async function answerStoppedCalls(drive: Drive): Promise<void> {
+  const journal = new NativeJournal(drive);
+  let mirrored: readonly SyncEvent[] = (await journal.read<unknown>(SYNC_STREAM)).map((r) => r.data).filter(isSyncEvent);
+  for (const { call, outcome } of stoppedCalls(drive, danglingCalls(mirrored))) {
+    const settled = settleCall(mirrored, call.callId, outcome);
+    for (const event of settled.slice(mirrored.length)) journal.append(SYNC_STREAM, event, { id: event.id });
+    mirrored = settled;
+  }
+  await journal.flush();
+}
+
 const isSyncEvent = (value: unknown): value is SyncEvent =>
   isPlain(value) && typeof value.id === "string" && typeof value.aggregate_id === "string" && typeof value.seq === "number" && typeof value.type === "string" && isPlain(value.data);
 
@@ -283,7 +305,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let sessionID: string | undefined = mirrored[0]?.aggregate_id;
     let lastSeq = mirrored.reduce((max, e) => Math.max(max, e.seq), -1);
 
-    const calls = new CallIds();
+    const calls = new CallIds(new Set(options.tools.map((t) => `${TOOL_PREFIX}${t.name}`)));
     // OpenCode's working directory, the drive's own folder (./project-root.ts), once it is made.
     let driveDir: string | undefined;
     const stopped = new AbortController();
@@ -371,11 +393,20 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
       await journal.flush();
     });
+    /** The host's notes sent with a message, until the log holds that message. */
+    let noted: { readonly messageID: string; readonly words: readonly string[] } | undefined;
+    const notesHeld = async () => {
+      const held = noted;
+      if (!held || !holdsMessage(mirrored, held.messageID)) return;
+      noted = undefined;
+      await options.hostNotes!.told(held.words);
+    };
     const hooks: ModelProxyHooks = {
       ...options.hooks,
       // No paid request runs ahead of the log: what OpenCode recorded before it is mirrored first.
       beforeRequest: async (request) => {
         await barrier();
+        await notesHeld();
         // The turn's last answer filled the window: OpenCode would sum up at once and have the model answer again, over the
         // answer it gave. The turn ends on that answer, unpaid from here; the next message begins with the summary.
         // A summary that came cut or empty ends the turn too, or the model would go on without what came before it; so do
@@ -387,7 +418,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
             ? { status: "completed", ...cutOf(stop.answered) }
             : "refused" in stop
               ? { status: "failed", error: `${turn.error.kind === "present" ? turn.error.value : "The provider refused the request as too long."} (refused for length again after the conversation was summed up ${stop.refused} times)` }
-              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}. The next message sums it up again.` };
+              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}, so the turn ends here.` };
           void abort(turn, outcome);
           throw new Error("the turn ends at its summary: nothing more is asked before the next message");
         }
@@ -596,6 +627,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.egress ? { egress: { ...options.egress, ports: [proxy.url, mcp.url].map((url) => Number(new URL(url).port)) } } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy checks
         // that it comes from this OpenCode's own process.
@@ -809,6 +841,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery
         // once OpenCode holds it, sends them again.
         journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
+        // The host's notes go as parts of their own that OpenCode marks as no person's (`synthetic`).
+        const words = options.hostNotes?.due() ?? [];
+        for (const said of words) journal.message(hostNoteEntry(said));
+        noted = words.length ? { messageID: id, words } : undefined;
         await journal.flush();
         const current = turns.open(id);
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
@@ -823,11 +859,12 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         let promptFailure: { error: unknown } | undefined;
         const stop = () => { void abort(current, { status: "interrupted" }); };
         signal.addEventListener("abort", stop, { once: true });
+        proxy.message();
         void live.request("POST", `/session/${sessionID}/prompt_async`, {
           messageID: id,
           agent: AGENT,
           model: { providerID: "openai", modelID: options.model },
-          parts: [{ type: "text", text }],
+          parts: [...words.map((said) => ({ type: "text", text: hostNoteText(said), synthetic: true })), { type: "text", text }],
         }, signal).then((answer) => {
           if (answer.status >= 300) {
             const refused: Outcome = { status: "failed", error: `OpenCode refused the message (${answer.status}): ${answer.text.slice(0, 300)}` };

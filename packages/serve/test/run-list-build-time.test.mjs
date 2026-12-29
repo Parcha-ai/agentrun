@@ -26,7 +26,7 @@ async function listOf(t, { buildMs, onBuild = () => {} }) {
   let now = 0;
   const routes = runListRoutes({
     store, ctx: undefined, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets, clock: () => now,
-    lister: { build: async (id, ...rest) => { built.push(id); onBuild(built); now += buildMs; return lister.build(id, ...rest); } },
+    lister: { recent: lister.recent, build: async (id, ...rest) => { built.push(id); onBuild(built); now += buildMs; return lister.build(id, ...rest); } },
     scopeOf: () => ({}), needAgent: async () => {}, linkOrigin: () => ORIGIN, runCut: async () => ({ values: [] }),
   });
   const page = async (query, { cursor, res = {} } = {}) => {

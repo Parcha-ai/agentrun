@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TRACE, TRACE_CLI, TRACE_END, TRACE_LIVE, TRACE_LIVE_NOW, TRACE_START, TRACE_USD, USAGE_CLI, USAGE_MACHINES, USAGE_REDO } from "@/components/RunTrace.sample";
-import { attemptWords, between, budgetStop, byModel, callSpanIds, byTool, costSplit, duration, findings, keeps, lane, offset, ordered, panned, percent, percentile, place, redoOf, redoWords, since, spanMs, stretches, stretchLane, ticks, timing, traceTotals, traceWindow, usd, vitals, WHOLE, zoomed } from "@/lib/trace";
+import { attemptWords, between, bookedWords, budgetStop, byModel, callSpanIds, byTool, costSplit, duration, findings, keeps, lane, offset, ordered, panned, percent, percentile, place, redoOf, redoWords, since, spanMs, stretches, stretchLane, ticks, timing, traceTotals, traceWindow, usd, vitals, WHOLE, zoomed } from "@/lib/trace";
 import type { TraceSpan } from "@/lib/v2";
 
 // The Dev tools tab's figures over the sample trace (RunTrace.sample.ts): each expected value here is worked out by hand
@@ -352,6 +352,19 @@ describe("requests a run sent twice", () => {
     expect(findings(TRACE, TRACE_END, { usage: held })[1]).toEqual({ id: "redo", title: "At most $0.0312 went on requests sent twice", detail: "1 of the run's 3 cost lines is of requests an attempt sent and was cut before they answered, which the next attempt sent again." });
     // An exact sum against a run's cost that is itself a ceiling: no share either.
     expect(redoOf({ ...USAGE_REDO, total: { usd: 0.4587, upper_bound: true } })!.share).toBeNull();
+  });
+  it("rounds a ceiling up, on a booked line and on the repeated requests", () => {
+    expect(bookedWords({ usd: 0.03121, upper_bound: true })).toBe("at most $0.0313");
+    expect(redoWords({ usd: 0.03121, bound: true })).toBe("at most $0.0313");
+    expect(bookedWords({ usd: 0.99996, upper_bound: true })).toBe("at most $1.00");
+    expect(bookedWords({ usd: 0.00004, upper_bound: true })).toBe("at most $0.0001");
+  });
+  it("a guard: a ceiling that fits its places stays, and an exact cost rounds as before", () => {
+    for (const [n, said] of [[0.25, "$0.2500"], [0.07, "$0.0700"], [0.29, "$0.2900"], [1.1, "$1.10"]] as const) {
+      expect([bookedWords({ usd: n, upper_bound: true }), redoWords({ usd: n, bound: true })]).toEqual([`at most ${said}`, `at most ${said}`]);
+      expect([bookedWords({ usd: n }), redoWords({ usd: n, bound: false })]).toEqual([said, said]);
+    }
+    expect(bookedWords({ usd: 0.03121 })).toBe("$0.0312");
   });
   it("is one of the things that stand out, after what failed, where the run's cost by line was read", () => {
     expect(findings(TRACE, TRACE_END).map((f) => f.id)).not.toContain("redo");

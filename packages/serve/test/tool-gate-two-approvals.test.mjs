@@ -15,13 +15,15 @@ const json = { "content-type": "application/json" };
 const SIGN_IN_PHRASE = "the owner signs in with this phrase";
 const NOTE = "not that page twice";
 
-/** The owner's password session on `server`: an answer to an approval, as the console sends it. */
+/** The owner's password session on `server`: an answer to an approval, as the console sends it, and `save`, a save of the
+ *  tool settings. */
 async function owner(server) {
   const origin = `http://127.0.0.1:${server.port}`;
   const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { ...json, origin }, body: { password: SIGN_IN_PHRASE } });
   assert.equal(setup.status, 201, setup.text);
   const cookie = cookieOf(setup);
-  return async (runId, approvalId, body) => (await call(server.port, { method: "POST", path: `/v2/runs/${runId}/approvals/${approvalId}`, headers: { ...json, cookie, origin }, body })).status;
+  const send = async (method, path, body) => (await call(server.port, { method, path, headers: { ...json, cookie, origin }, body })).status;
+  return Object.assign((runId, approvalId, body) => send("POST", `/v2/runs/${runId}/approvals/${approvalId}`, body), { save: (body) => send("PUT", "/v2/settings/tools", body) });
 }
 
 /** The run's rows as served now, in seq order, with no wait for more. */
@@ -135,6 +137,7 @@ test("a settings save that turns no tool toward allow reads no journal; one that
     runs: { list: async () => { counts.list += 1; return [{ id: "r1", revisionId: "v1" }]; }, wake: async () => { counts.wake += 1; return true; } },
     agents: { revision: async () => ({ body: {} }) },
     readJournal: () => journal,
+    settings: { get: async () => ({ web_fetch: { permission: { by: "owner", value: "allow" } } }) },
   };
   const read = (settings) => ({ settings, problems: [] });
   assert.deepEqual(await wakeAnsweredBySetting(store, read({ web_fetch: { permission: "ask" }, web_search: { provider: "off" } }), { web_fetch: { permission: "ask" } }), []);
@@ -153,6 +156,7 @@ test("a save that moves only a server wildcard from deny to ask wakes a run whos
   const store = {
     runs: { list: async () => [{ id: "r1", revisionId: "v1" }], wake: async () => { woken += 1; return true; } },
     agents: { revision: async () => ({ body: { approvals: "never" } }) },
+    settings: { get: async () => ({ "mcp:fake/add": { permission: { by: "owner", value: "ask" } }, "mcp:fake/*": { permission: { by: "owner", value: "ask" } } }) },
     // The run's MCP pin, which the wake reads for a waiting MCP call's effect (Allow reads): none here.
     mcp: { pin: async () => undefined },
     readJournal: () => ({
@@ -206,7 +210,7 @@ async function bothAllowed(t, harness, putBack) {
   assert.equal(await answer(runId, first.id, { decision: "allow" }), 204);
   const second = await pendingOther(first.id, "the second call never parked on its own");
   assert.equal(JSON.parse(second.args_preview).url, "http://b.example/", "then on the second");
-  const putBackNow = async () => assert.equal((await api("PUT", "/settings/tools", { web_fetch: {} })).status, 200);
+  const putBackNow = async () => assert.equal(await answer.save({ web_fetch: {} }), 200);
   if (putBack === "declined") {
     assert.equal(await answer(runId, second.id, { decision: "deny", note: NOTE }), 204);
     await putBackNow();

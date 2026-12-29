@@ -675,6 +675,84 @@ test("a run's park: release stop pauses an Archil sandbox, its processes and mou
 	made(await provider.release(computer, "delete"));
 });
 
+/** The verbs `computer`'s root helper was run with, and what Archil was asked of its sandbox, both in order. */
+const letGoSteps = (vendor, computer) => ({
+	helper: vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb).filter((verb) => ["end-programs", "sync", "checkin"].includes(verb)),
+	asked: vendor.calls.filter(([name, id]) => ["resume", "stop", "delete"].includes(name) && id === computer.id).map(([name]) => name),
+});
+
+test("a paused Archil sandbox that is deleted runs again first and lets its folder go, before the delete", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	const held = [];
+	vendor.onResume = () => held.push(vendor.machineOf(computer.id).box.mounted !== undefined);
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(held, [true], "its mount was still there when it ran again");
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: ["end-programs", "sync", "checkin"], asked: ["resume", "stop", "delete"] }, "its programs ended first");
+	assert.equal(vendor.machineOf(computer.id).box.mounted, undefined, "the folder let go");
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a paused Archil sandbox whose programs can't all be ended lets nothing go and is deleted at once, and that is said", async () => {
+	const notes = [];
+	const { vendor, provider } = await setup({ onNote: ({ note }) => void notes.push(note) }, { host: { ...QUIET.host, archil: { "end-programs": { exitCode: 4, output: "still running: 41" } } } });
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	notes.length = 0;
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: ["end-programs"], asked: ["resume", "stop", "delete"] });
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.equal(notes.length, 1, notes.join("\n"));
+	assert.match(notes[0], /programs were not all ended .*still running: 41/);
+});
+
+test("a paused Archil sandbox whose delete fails after it ran again is deleted by the next release", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	vendor.fail("stop", { status: 503 });
+	const first = await provider.release(computer, "delete");
+	assert.equal(first.ok, false);
+	assert.equal(vendor.records.get(computer.id).status, "running", "awake where it slept");
+	assert.deepEqual(letGoSteps(vendor, computer).helper, ["end-programs", "sync", "checkin"], "with no program of the run's, and its folder let go");
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.deepEqual(letGoSteps(vendor, computer).asked.filter((asked) => asked === "resume"), ["resume"], "run again once");
+});
+
+test("a paused sandbox with a synced folder is deleted as it is, never run again", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec({ mount: { kind: "sync" } })));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: [], asked: ["stop", "delete"] });
+});
+
+test("a paused Archil sandbox that does not run again is deleted after 30 s all the same, and what its folder's let-go lacked is said", async (t) => {
+	const notes = [];
+	const { vendor, provider } = await setup({ onNote: ({ note }) => void notes.push(note) }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	notes.length = 0;
+	// The provider's own bounds are seconds here, so only the 30 s bound is made to pass at once.
+	const real = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (run, ms, ...rest) => real(run, ms === 30_000 ? 50 : ms, ...rest));
+	let wake;
+	vendor.slowResume = new Promise((done) => (wake = done));
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.deepEqual(letGoSteps(vendor, computer).helper, [], "nothing let go");
+	assert.equal(notes.length, 1, notes.join("\n"));
+	assert.match(notes[0], /was deleted, and .*not let go within 30 s/);
+	wake();
+});
+
 test("a pause that outlasts its request is read again and counts as parked; attach during it says so, waits, and resumes the same sandbox", async () => {
 	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
 	const computer = made(await create(provider, archilSpec()));
@@ -1049,3 +1127,25 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
 	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
 });
+
+for (const [status, opens] of [["running", false], ["paused", false], ["stopping", false], ["pending", false], ["deleting", false], ["failed", true], ["exited", true], ["deleted", true]]) {
+	test(`a folder's takeover asks for every state: its last computer ${status} ${opens ? "lets the folder go" : "keeps it"}`, async () => {
+		const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+		let tries = 0;
+		const { vendor, provider } = await setup({}, { goneMs: 300, host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+		const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+		const older = made(await provider.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+		vendor.records.get(older.id).status = status;
+		const seen = [];
+		const next = await provider.create(archilSpec({ mount: PANE }), {
+			requestId: `req-${++requests}`,
+			archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? { ok: true, value: undefined } : { ok: false, error: { code: "refused", message: "not taken" } }),
+		});
+		assert.deepEqual(seen, [opens]);
+		assert.equal(next.ok, opens);
+		if (!opens) assert.ok(next.error.message.includes(older.id), next.error.message);
+		assert.equal(vendor.records.get(older.id)?.status ?? "deleted", opens ? "deleted" : status, "only one that ended is deleted");
+		const listed = made(await provider.list({}));
+		assert.equal(listed.some(({ ref }) => ref.id === older.id), ["running", "paused", "stopping"].includes(status), "list() answers as before");
+	});
+}

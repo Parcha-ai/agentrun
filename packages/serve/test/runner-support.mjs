@@ -70,15 +70,36 @@ export async function within(promise, what, ms = 5_000) {
   }
 }
 
-export async function until(check, what, ms = 5_000) {
+export async function until(check, what, ms = 5_000, report) {
   const deadline = Date.now() + ms;
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() > deadline) throw new Error(`not within ${ms} ms: ${what}`);
+    if (Date.now() > deadline) {
+      let message = `not within ${ms} ms: ${what}`;
+      if (report) {
+        try {
+          const details = JSON.stringify(await report());
+          if (details !== undefined) message += ` ${details.slice(0, 1_000)}`;
+        } catch {
+          // A failed diagnostic must leave the timeout intact.
+        }
+      }
+      throw new Error(message);
+    }
     await sleep(5);
   }
 }
+
+/** Waits until the person's message of command `id` reached pi: queued behind the work in flight, or already placed. Its
+ *  row is taken only as pi places it. */
+export const queuedInPi = async (server, id, what, ms) => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  const row = await server.runs.get("run-1");
+  const journal = server.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state });
+  return until(async () => (await server.commands("run-1", id - 1)).find((command) => command.id === id)?.takenAt != null || (await journal.submissionByRequest(ROOT_CONVERSATION_ID, `agentrun:command:${id}`, BACKGROUND_CONTEXT)) !== undefined, what, ms);
+};
 
 // Stores close and their files go at the end of the test that opened them, after every after-hook of the test's own (its
 // runners' close: store-target.mjs's atTestEnd), and on Postgres no connection of theirs may outlive the test. A store
@@ -94,17 +115,17 @@ const openAt = ({ file, schema }, role, now, busyTimeoutMs) => (schema ? openPos
 /**
  * A store file of its own: the server's store (schema set up), and `runners` more opened on the same file as runners.
  * Every store's clock is `time()` plus `clock.skewMs` (real time by default), so a test can move its deadlines explicitly.
- * A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
+ * `t`: the test it is for, where tests run side by side. A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
  */
-export async function stores({ runners = 1, time = () => Date.now(), busyTimeoutMs } = {}) {
+export async function stores({ runners = 1, time = () => Date.now(), busyTimeoutMs, t } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runner-"));
-  const schema = onPostgres ? await freshSchema() : undefined;
+  const schema = onPostgres ? await freshSchema(t) : undefined;
   const file = schema ? `pg:${schema}` : join(dir, "store.sqlite");
   const clock = { skewMs: 0 };
   const now = () => time() + clock.skewMs;
   const entry = { stores: [], dir, schema };
   opened.push(entry);
-  atTestEnd(() => closeEntry(entry));
+  atTestEnd(() => closeEntry(entry), t);
   const server = await openAt({ file, schema }, "server", now, busyTimeoutMs);
   entry.stores.push(server);
   const forRunners = [];

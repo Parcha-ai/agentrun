@@ -242,6 +242,8 @@ function snapshotStore(run, { entries = [], submissions = [], launch, rounds = 0
   const store = new Proxy(outside, { get: (target, key) => (key === "snapshot" ? (read) => read(inside) : key === "origin" ? store : target[key]) });
   return { store, reads };
 }
+/** The launch reads a served read asks (the row, and the row with its census's digest), each answering as `read` does. */
+const launchReads = (read) => ({ launch: read, launchWithCensusDigest: read });
 const ENDED = Date.UTC(2026, 10, 19, 10, 0, 0);
 const ended = (extra = {}) => ({ id: "run_1", state: "ended", endedAt: ENDED, importedFrom: null, ...extra });
 
@@ -373,7 +375,7 @@ test("served, a name on a line is cut of the server's secrets, as the run's trac
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, `acme/${secret}`, 0.01, usage(10, 1))] });
   // The cut reads the run's row outside the snapshot, as the trace's does, and the messages sent to it (run-cut.ts: what
   // a person said to it is held): none here.
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new StoreLaunchMissing("run_1"); }) } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.lines.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");
@@ -384,7 +386,7 @@ test("served, a name on a line is cut of the server's secrets, as the run's trac
 test("served, a run whose launch row can't be read is withheld: it may hold what the run's caller handed it sealed", async () => {
   const { servedRunUsage } = await import("../dist/run-usage.js");
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1))] });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new Error("the store failed the read"); } } : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new Error("the store failed the read"); }) } : target[key]) });
   await assert.rejects(servedRunUsage({ serverSecrets: () => [] }, served, "run_1"), (error) => error.status === 403, "withheld, never cut of the server's secrets alone");
 });
 
@@ -392,7 +394,7 @@ test("a purge keeps the usage as served, its names cut and its run id left to th
   const { keptRunUsage, purgedRunUsage } = await import("../dist/run-usage.js");
   const secret = "sk-planted-kept-0123456789abcdef";
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, `acme/${secret}`, 0.01, usage(10, 1))] });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new StoreLaunchMissing("run_1"); }) } : key === "commands" ? async () => [] : target[key]) });
   const kept = await keptRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(kept.run_id, undefined, "the run's id is its tombstone row's");
   assert.ok(!JSON.stringify(kept).includes(secret), "kept as served: the secret cut");
@@ -403,7 +405,7 @@ test("a purge keeps the usage as served, its names cut and its run id left to th
   assert.equal(purgedRunUsage({ id: "run_1", purgedAt: null, metrics: { purged: { usage: kept } } }), undefined);
   for (const usage of [null, undefined]) assert.equal(purgedRunUsage({ id: "run_1", purgedAt, metrics: { purged: { usage } } }), undefined);
 
-  const withheld = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new Error("the store failed the read"); } } : target[key]) });
+  const withheld = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new Error("the store failed the read"); }) } : target[key]) });
   assert.equal(await keptRunUsage({ serverSecrets: () => [] }, withheld, "run_1"), null, "withheld: nothing kept, never kept uncut");
 });
 
@@ -412,7 +414,7 @@ test("served, a browser session's words are cut of the server's secrets too: its
   const secret = "sk-planted-session-0123456789";
   const ending = e(0, "agentrun.browser_session_ended", { tag: "t1", provider: "browserbase", provider_session_id: `sess-${secret}`, started_at: "2026-11-19T10:00:00.000Z", ended_at: "2026-11-19T10:01:00.000Z", release_reason: `closed ${secret}`, provider_record: { started_at: secret, ended_at: null, proxy_bytes: 12 }, provider_record_status: "read" });
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1)), ending] });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new StoreLaunchMissing("run_1"); }) } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.browser_sessions.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");
@@ -499,7 +501,7 @@ test("served, a computer's words are cut of the server's secrets: a secret plant
   const secret = "sk-planted-computer-0123456789";
   const intervals = [interval(`sbx-${secret}`, { gpuType: `gpu-${secret}`, gpuCount: 2, kind: `k-${secret}` })];
   const { store } = snapshotStore(ended(), { entries: [...keys(), ...reported(7, 1, "m", 0.01, usage(10, 1))], intervals });
-  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) });
+  const served = new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), ...launchReads(async () => { throw new StoreLaunchMissing("run_1"); }) } : key === "commands" ? async () => [] : target[key]) });
   const read = await servedRunUsage({ serverSecrets: () => [secret] }, served, "run_1");
   assert.equal(read.computer_intervals.length, 1);
   assert.ok(!JSON.stringify(read).includes(secret), "the secret is not served");

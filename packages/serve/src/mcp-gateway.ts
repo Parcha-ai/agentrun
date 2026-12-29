@@ -39,7 +39,7 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -92,6 +92,8 @@ export type McpQuote = {
   basis: string;
   unpriceable?: string;
   unpricedJobs?: number;
+  /** Each job with no exact quote: its model and why, for the log. */
+  unquoted?: readonly FalUnpriced[];
   requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
@@ -776,7 +778,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; whole?: true; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; whole?: true; quiet?: true; waitedMs?: number; callId?: string } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -808,7 +810,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const candidate = extra && text ? text + "\n" + extra : extra || text;
       const checked = await guardResult({
         surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
-        runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
+        runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels, callId: outcome.callId,
       }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
       if (checked.action === "withhold") {
         const result = said(checked.text + suffix, true);
@@ -1119,8 +1121,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Only this attempt's successful spend can be returned. Once the sender
     // takes over, even a lost reply leaves its approval consumed.
     let unusedApproval: (() => Promise<void>) | undefined;
-    const call = async (unpricedJobs?: number, project?: FalProjection) => {
-      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number; whole?: true } = whole ? { whole: true } : {};
+    const call = async (unquoted: readonly FalUnpriced[] = [], project?: FalProjection) => {
+      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number; whole?: true; callId?: string } = { callId, ...(whole ? { whole: true } : {}) };
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
       const input = keys ? keys.out(tool, leaving) : leaving;
@@ -1146,7 +1148,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const refused = await sending?.();
         went = refused === undefined;
         if (!went) release?.();
-        else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
+        else logUnpricedFal(options.run, "mcp", unquoted);
         return refused;
       }, outcome, keys?.back, args, project, bridge
         ? { bridge, call: callId, left: () => { unusedApproval = undefined; went = true; }, approve: async quote => {
@@ -1235,9 +1237,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const result = await sendFalBatch({
         items: quote.batch, args: leaving, paid: metered, name, by: server, call: callId ?? name, capped: options.capped !== false, fee,
         sent: () => went,
-        send(args, count, project) {
+        send(args, unquoted, project) {
           leaving = args;
-          return call(count, project);
+          return call(unquoted, project);
         },
         async book(id, item, reply) {
           const request = reply?.request_id;
@@ -1254,7 +1256,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const single = quote.openOf && (tool === "submit_job" ||
       (tool === "submit_jobs" && Array.isArray(leaving.requests) && leaving.requests.length === 1));
     const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by,
-      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
+      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(quote.unquoted), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
       if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };

@@ -38,7 +38,6 @@ for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENA
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { archilWorkspace, claimComputer, computerForClaim, runKey, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -85,7 +84,7 @@ const until = async (done, what, ms = 60_000) => {
 };
 
 /** Each step's fields as `name=value`, every one a label, a count or an ordinal: never a path, a name or a key. */
-const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+)$/;
+const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+|largest=\d+|disk_ms=\d+|computer_ms=\d+)$/;
 
 /** The computerd calls a sync is asked by (mount-archil.ts syncingClient): one that may change the folder, or a read that
  *  saw its process end; `claim`, the claim's own (its release's final one). */
@@ -171,7 +170,7 @@ async function bashRun(t) {
   const computerDeps = { kinds: KINDS, providers: { daytona: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, log, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
@@ -225,6 +224,13 @@ test("a Mode 2 run on a synced sandbox in a process of its own: its first bash c
   assert.ok(Number(stored.entries) >= FILES.length + 1, `the entries it listed, the three files and the folder above one among them: ${stored.entries}`);
   assert.deepEqual(one("computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
   assert.deepEqual(one("computer.hop").fields, {}, "the hop says its length alone");
+  // What the folder's push moved and what it waited for: numbers alone beside the provider's label.
+  const { vendor, ...pushed } = one("computer.folder").fields;
+  assert.deepEqual(Object.keys(pushed), ["files", "bytes", "largest", "disk_ms", "computer_ms"], `beside ${vendor}`);
+  assert.ok(Object.values(pushed).every((value) => /^\d+$/.test(value)), JSON.stringify(pushed));
+  // The three files and the run's own message (inputs/message.md), no directory among them.
+  const sizes = [...FILES, "inputs/message.md"].map((name) => disk.files.get(`${runKey(AGENT, RUN)}/${name}`).length);
+  assert.deepEqual([pushed.files, pushed.bytes, pushed.largest], [sizes.length, sizes.reduce((sum, size) => sum + size, 0), Math.max(...sizes)].map(String));
   // The syncs inside the call: each after the scratch folder (set up unsynced) and before its beforeResult point.
   const at = (step) => marks.findIndex((mark) => mark.step === step);
   const syncs = marks.slice(at("computer.scratch"), at("loop.tool.before_result")).filter((mark) => mark.step === "computer.sync");
@@ -391,6 +397,8 @@ test("each sync of a synced folder is said: the call that asked it, the entries 
   const failing = client.call("process.start", { argv: ["true"] });
   await until(() => gates.length === 1, "the failing sync runs");
   gates.shift()();
+  await until(() => gates.length === 1, "it is made once more");
+  gates.shift()();
   await failing;
   fails = false;
   const final = sync();
@@ -402,4 +410,74 @@ test("each sync of a synced folder is said: the call that asked it, the entries 
     { why: "claim", listed: "5", put: "3", coalesced: "0" },
   ]);
   for (const line of lines) assert.ok(!line.includes("secret-name") && !line.includes("/workspace"), `a sync line carries a path: ${line}`);
+});
+
+test("a sync's line says the bytes it read out of the computer and the time it waited for them, reads at once counted once; one that read nothing says neither", async () => {
+  const { holdSynced, syncOf } = await import("../dist/workspace/synced-folder.js");
+  const lines = [];
+  const mark = stepMarks(RUN, (line) => void lines.push(line));
+  const bodies = new Map([["a.txt", Buffer.alloc(1001, "a")], ["b.txt", Buffer.alloc(2000, "b")]]);
+  const waits = [];
+  let files = [];
+  const client = {
+    async call(method, params) {
+      if (method === "tar.push.begin") return { ok: true, value: { id: "push" } };
+      if (method === "files.list") return { ok: true, value: { entries: files, truncated: false } };
+      if (method !== "files.read") return { ok: true, value: {} };
+      await new Promise((resolve) => waits.push(resolve));
+      const body = bodies.get(params.path.slice("/workspace/".length));
+      return { ok: true, value: { data: body.toString("base64"), eof: true, size: body.length } };
+    },
+    close() {},
+  };
+  const put = [];
+  const done = { ok: true, value: undefined };
+  const store = { async *entries() {}, async *read() {}, async readMeta() {}, async put(path) { put.push(path); return done; }, async mkdir() { return done; }, async remove() { return done; }, async meta() { return done; } };
+  const sync = syncOf({ folder: await holdSynced(store, client, { entries: [], linkObjects: [], meta: { modes: {}, links: {} } }) }, mark);
+  const syncs = () => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map((one) => one.fields);
+  assert.equal((await sync()).ok, true);
+  assert.deepEqual(syncs(), [{ why: "claim", listed: "0", put: "0", coalesced: "0" }]);
+  files = [...bodies].map(([path, body], n) => ({ path: `/workspace/${path}`, type: "file", size: body.length, mode: 0o644, mtimeMs: 1_000 + n * 10_000 }));
+  const began = performance.now();
+  const second = sync();
+  await until(() => waits.length === 2, "both files are being read");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  for (const answer of waits) answer();
+  assert.equal((await second).ok, true);
+  const took = performance.now() - began;
+  assert.deepEqual(put.toSorted(), ["a.txt", "b.txt"]);
+  const { fetch_bytes, fetch_ms, ...rest } = syncs()[1];
+  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0" }]);
+  assert.ok(Number(fetch_ms) >= 119 && Number(fetch_ms) <= Math.ceil(took), `waited ${fetch_ms} ms of the sync's ${took}`);
+});
+
+test("a read that failed is waited for but brings no bytes, and a tar's pieces add up", async () => {
+  const { fetchTallied, SyncTally, syncTally } = await import("../dist/workspace/sync-tally.js");
+  const answers = [{ ok: true, value: { data: Buffer.alloc(700).toString("base64"), eof: false } }, { ok: true, value: { data: Buffer.alloc(41).toString("base64"), eof: true } }, { ok: false, error: { code: "gone", message: "the computer is gone" } }];
+  const client = fetchTallied({ async call(method) { if (method !== "tar.pull.read") return { ok: true, value: { data: "AAAA" } }; const answer = answers.shift(); if (answer === undefined) throw new Error("no more"); return answer; }, close() {} });
+  const tally = new SyncTally();
+  await syncTally.run(tally, async () => {
+    await client.call("files.stat", {});
+    for (let n = 0; n < 3; n++) await client.call("tar.pull.read", { id: "1" });
+    await assert.rejects(client.call("tar.pull.read", { id: "1" }), /no more/);
+  });
+  // Outside a sync nothing is told.
+  await assert.rejects(client.call("tar.pull.read", { id: "1" }), /no more/);
+  assert.equal(tally.fields().fetch_bytes, 741);
+});
+
+test("a read still out when the line is written counts up to then, and its time is not counted again once it ends", async () => {
+  const { SyncTally } = await import("../dist/workspace/sync-tally.js");
+  const tally = new SyncTally();
+  assert.deepEqual(tally.fields(), {}, "nothing was read");
+  const began = performance.now();
+  const ended = tally.fetching();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const out = tally.fields();
+  assert.equal(out.fetch_bytes, 0);
+  assert.ok(out.fetch_ms >= 59 && out.fetch_ms <= Math.ceil(performance.now() - began), `counted ${out.fetch_ms} ms`);
+  ended(10);
+  const over = tally.fields();
+  assert.equal(over.fetch_bytes, 10);
+  assert.ok(over.fetch_ms >= out.fetch_ms && over.fetch_ms <= Math.ceil(performance.now() - began), `counted ${over.fetch_ms} ms`);
 });

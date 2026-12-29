@@ -211,6 +211,7 @@ export async function runConnect(argv, env = process.env) {
       "    Copilot with only their file-reading tools, Codex in its read-only sandbox without web search, Goose with no tools.\n" +
       "    opencode, Cursor and Antigravity are refused.\n" +
       "  --remote-tools own-config runs remote turns on every harness with your own CLI permission settings instead.\n" +
+      "  --pass-env NAME shares one local variable with every selected remote CLI and its tools. Repeat for more names.\n" +
       "  agentrun connect discover | status | disconnect\n" +
       "  agentrun connect daemon start | stop\n" +
       "  --state-dir DIR selects a private connection directory. --credential-file FILE supplies an origin-bound key.");

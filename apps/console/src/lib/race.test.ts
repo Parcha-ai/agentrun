@@ -112,6 +112,12 @@ describe("a lane's stats, from its run and its followed timeline", () => {
     expect(stats.tokens).toContain("cache read");
     expect(stats.seconds).toBe(65);
   });
+  it("counts only the calls that failed as failed: not one stopped, denied by a person or refused by a rule", () => {
+    const ended = (id: string, over: Partial<TimelineRow>) => row({ id, seq: Number(id), kind: "tool_result", tool_name: "bash", tool_use_id: `t${id}`, tool_status: "failed", ...over });
+    const rows = [ended("1", {}), ended("2", { interrupted: true }), ended("3", { refused: true, tool_status: null }), ended("4", { refused: true })];
+    const stats = laneStats(run("r1", { race: "x" }, "2026-11-23T10:00:00Z"), rows, null, Date.parse("2026-11-23T10:01:05Z"));
+    expect([stats.toolCalls, stats.failed]).toEqual([4, 1]);
+  });
 
   it("an ended run's clock stops at its end, and its own cost wins over a page's", () => {
     const ended = { ...run("r1", { race: "x" }, "2026-11-23T10:00:00Z"), status: "completed", state: "idle", ended_at: "2026-11-23T10:00:30Z", cost: { usd: 0.5, basis: "estimate", charge_state: null, cap_usd: 1 } } as Run;

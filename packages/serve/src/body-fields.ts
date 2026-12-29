@@ -14,7 +14,7 @@ export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access"] as const;
+export const MESSAGE_FIELDS = ["content", "answers", "file_ids", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access", "revision", "effort"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
@@ -61,11 +61,11 @@ export const BODY_FIELDS = {
   handBackRunComputer: ["outcome"],
   createRunComputerViewer: NONE,
   startRun: NONE,
-  callRunComputer: ["method", "params"],
+  callRunComputer: ["method", "params", "sealed_as"],
   releaseRunComputer: NONE,
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
   startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait", "name", "limits"],
-  callHeldComputer: ["method", "params"],
+  callHeldComputer: ["method", "params", "sealed_as"],
   // A command in the background on a held computer (computer-exec.ts execParams).
   execHeldComputer: ["argv", "cwd", "env"],
   // A port of a held computer through its provider's tunnel (computer-ports.ts portOf).
@@ -89,11 +89,14 @@ export const BODY_FIELDS = {
   scanForSuggestions: ["repo", "start", "run_id", "scan"],
   createSuggestedAgent: ["name"],
   createApiKey: ["name"],
+  registerPushDevice: ["platform", "token"],
   saveWebhook: ["url"],
   saveSlack: ["url", "events"],
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
-  releaseTriggerFiring: ["error"],
+  handPullRequestEvent: ["key", "pull_request", "event", "body"],
+  handWakeEvent: ["key", "wake", "event", "at", "about"],
+  releaseTriggerFiring: ["error", "reason"],
   // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
   setTriggerSecret: ["secret"],
   importTemplate: ["source", "files", "dry_run", "trust_publisher"],

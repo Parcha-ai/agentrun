@@ -565,7 +565,8 @@ After an interruption, plan again. A committed batch may still need validation b
 
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands
-their runs back. A loop that does not stop is given up 25 s after that. A browser's release, or a lost create's recovery
+their runs back. A run answered while its runner is stopping goes on, on the same computer, while that runner still has
+time. A loop that does not stop is given up 25 s after that. A browser's release, or a lost create's recovery
 under way, is waited for up to a computer provider's cleanup bound (30 s) and 10 s of margins from the SIGTERM, so with
 the default drain a runner is done within 40 s: give it 45 s before a SIGKILL, more with a drain over 15 s. An embedder
 that raises a provider's `cleanupMs` (and the runner's) above the default gives the runner a grace of at least

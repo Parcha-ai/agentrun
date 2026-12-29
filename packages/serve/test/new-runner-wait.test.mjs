@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { onPostgres } from "./store-target.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
-const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
+const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS, passedOnKey, wasPassedOn }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
   import("../dist/store/new-runner-wait.js"), import("../dist/dial-runners.js"), import("../dist/runner/presence.js"), import("@parcha/agentrun-computer"), import("../dist/capacity.js"),
 ]);
 const OLD = { runner: "old", incarnation: "i-old", refused: null, host: null, port: null, slots: 4, version: "0.1.0-beta.1", knows: null };
@@ -261,4 +261,53 @@ test("a waiting run says it waits for a runner, and counts in the backlog", asyn
   assert.equal((await f.store.runners.capacity(60_000)).queued, 1);
   const waiting = await waitingForRunner(f.store, "run-1", 20_000);
   assert.equal(waiting?.for, "runner");
+});
+
+/** Run `run-1` claimed by a runner of this build and passed on in that claim's release. */
+async function passedOn(f) {
+  await f.start();
+  await f.store.release(await f.claim("run-1", "new"), { passOn: true, cut: "drain" });
+}
+/** The mark as another build's runner reads it: the daemon it leaves out is not that runner's own. */
+const forAnother = async (f) => f.store.settings.put(NEW_RUNNER_PREFIX + "run-1", { ...(await f.mark()), besides: "0.0.1" });
+
+test("a run passed on waits for a runner of another daemon, which takes it at once; one of the same daemon only past the wait", async (t) => {
+  const f = await fixture(t, { runners: [NEW] });
+  await passedOn(f);
+  const row = await f.store.runs.get("run-1");
+  assert.deepEqual([row.state, row.runner, row.backoffUntil], ["running", null, T0 + NEW_RUNNER_WAIT_MS]);
+  assert.deepEqual(await f.mark(), { until: T0 + NEW_RUNNER_WAIT_MS, after: 0, besides: DAEMON_VERSION, epoch: row.epoch });
+  f.left();
+  assert.equal(await f.claim("run-1", "new"), undefined, "not to a runner of the same daemon");
+  assert.equal(await wasPassedOn(f.store.settings, "run-1"), true);
+  await forAnother(f);
+  const claim = await f.claim("run-1", "newer");
+  assert.deepEqual([claim.from, claim.turn, claim.lost], ["running", 1, undefined], "its turn goes on");
+  assert.equal(await f.mark(), undefined, "the claim takes the mark with it");
+  assert.equal(await wasPassedOn(f.store.settings, "run-1"), true, "said for the run's life");
+  await f.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await f.store.runs.purge("run-1");
+  assert.equal(await f.store.settings.get(passedOnKey("run-1")), undefined, "gone with its content");
+
+  const g = await fixture(t, { runners: [NEW] });
+  await passedOn(g);
+  g.clock.now += NEW_RUNNER_WAIT_MS - 1;
+  assert.equal(await g.claim("run-1", "new"), undefined);
+  g.clock.now += 1;
+  assert.equal((await g.claim("run-1", "new")).from, "running", "at its end any runner may");
+});
+
+test("a message to a run passed on keeps its one wait; a stop or a cancel lets any runner take it to end it", async (t) => {
+  for (const kind of ["stop", "cancel"]) {
+    const f = await fixture(t, { runners: [NEW, OLD] });
+    await passedOn(f);
+    const { until } = await f.mark();
+    f.clock.now += 5_000;
+    await f.there(NEW, OLD);
+    await f.store.command("run-1", { kind: "steer", body: { content: "more" } });
+    assert.deepEqual([(await f.mark()).until, (await f.store.runs.get("run-1")).backoffUntil], [until, until]);
+    assert.equal(await f.claim("run-1", "new"), undefined);
+    await f.store.command("run-1", { kind });
+    assert.equal((await f.claim("run-1", "new")).from, "running", kind);
+  }
 });

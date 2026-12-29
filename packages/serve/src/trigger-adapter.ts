@@ -89,7 +89,10 @@ export type TriggerAdapter = {
   /** For a pushed source whose settings are the server's and whose triggers each choose their own events (no scope): why
    *  a trigger of `source` does not take `event`, or undefined when it does. Every trigger that takes an event fires, each
    *  its own firing; triggers may take the same events. */
-  takes?(source: Source, event: PushEvent): string | undefined;
+  takes?(source: Source, event: PushEvent, setting?: (field: string) => string | undefined): string | undefined;
+  /** The event as a trigger of `source` is given it, when that is not as the sender wrote it: a wake's one line (`text`),
+   *  with what the engine reads of it in `attrs`. `setting`: the source's own settings. Default: the event as it is. */
+  told?(source: Source, event: PushEvent, setting: (field: string) => string | undefined): Pick<PushEvent, "text" | "attrs"> | undefined;
   /** Whether each firing of a trigger of `source` starts its own run, its last run active or not (a webhook that takes
    *  only the events it names). Default false: a firing while the last run is active is skipped. */
   concurrent?(source: Source): boolean;

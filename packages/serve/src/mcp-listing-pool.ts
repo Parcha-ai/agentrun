@@ -24,13 +24,17 @@
 // (upstream_failed, the words a listing that could not be read takes), never answered unchecked: a check still waiting is
 // dropped, and one running is stopped by terminating its worker. A check that ran short because it waited is refused as
 // one to send again, naming the wait; one that ran out of its own time, with what to grant instead.
+//
+// A listing past LISTING_THREAD_BYTES is checked, in its same turn and time, in a process of its own (worker-apart.ts),
+// and refused when the memory left does not hold that process.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import type { Held } from "./mcp-listing-check.js";
 import type { ListingReply } from "./mcp-listing-worker.js";
 import type { Listed } from "./mcp-probe.js";
 import { serveFile } from "./serve-file.js";
-import { WorkerPool } from "./worker-pool.js";
+import { heapWithin, memoryNow, processWorker } from "./worker-apart.js";
+import { type PoolOptions, WorkerPool } from "./worker-pool.js";
 import { logLine } from "./print.js";
 import { accountNow, workspaceNow } from "./workspace-scope.js";
 
@@ -98,12 +102,18 @@ export async function inListingTurns<T>(
 /** The worker's time light checks take, while heavy ones wait, before it takes one heavy check. */
 export const LIGHT_TURN_MS = 3_000;
 
-/** The worker's heap: a listing is at most 4 MiB (mcp-probe.ts MAX_SNAPSHOT_BYTES), and one whose check needs more is refused. */
+/** The worker's heap, and the most a process's: a listing is at most 4 MiB (mcp-probe.ts MAX_SNAPSHOT_BYTES), and one
+ *  whose check needs more is refused. */
 const HEAP_MB = 1_024;
+/** The most of a listing, as JSON, the thread checks. */
+export const LISTING_THREAD_BYTES = 1024 * 1024;
+/** The least heap a process checks a larger one in (MiB): what one at the most a listing may be takes. */
+const LEAST_HEAP_MB = 256;
 
 /** What is in force, each of which a test changes: the longest one check runs (LISTING_CHECK_MS), the worker's heap
- *  (HEAP_MB, read when a worker is made), and light checks' time before a heavy one is taken (LIGHT_TURN_MS). */
-export const listingCheck = { ms: LISTING_CHECK_MS, heapMb: HEAP_MB, lightTurnMs: LIGHT_TURN_MS };
+ *  (HEAP_MB, read when a worker is made), light checks' time before a heavy one is taken (LIGHT_TURN_MS), and the
+ *  memory a process is made within. */
+export const listingCheck = { ms: LISTING_CHECK_MS, heapMb: HEAP_MB, lightTurnMs: LIGHT_TURN_MS, memory: memoryNow };
 
 const refused = (why: string) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Try again.`);
 
@@ -132,19 +142,31 @@ const NOUN = "check of the listing";
 const ranOut = (why: string): ApiError =>
   new ListingCheckLate("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
 
-let pool: WorkerPool<{ listed: Listed; sent: readonly string[] }, Held> | undefined;
+type Ask = { listed: Listed; sent: readonly string[] };
+const OPTIONS: PoolOptions<Held> = {
+  noun: NOUN,
+  unserved: refused,
+  late: ranOut,
+  answer: (reply) => {
+    const answer = reply as ListingReply;
+    return "held" in answer ? { value: answer.held } : { failed: answer.failed };
+  },
+};
+const FILE = serveFile("dist/mcp-listing-worker.js");
+let pool: WorkerPool<Ask, Held> | undefined;
 const poolOf = () =>
-  (pool ??= new WorkerPool<{ listed: Listed; sent: readonly string[] }, Held>(serveFile("dist/mcp-listing-worker.js"), {
-    noun: NOUN,
-    unserved: refused,
-    late: ranOut,
-    answer: (reply) => {
-      const answer = reply as ListingReply;
-      return "held" in answer ? { value: answer.held } : { failed: answer.failed };
-    },
+  (pool ??= new WorkerPool<Ask, Held>(FILE, {
+    ...OPTIONS,
     get resourceLimits() {
       return { maxOldGenerationSizeMb: listingCheck.heapMb };
     },
+  }));
+let apart: WorkerPool<Ask, Held> | undefined;
+const apartOf = () =>
+  (apart ??= new WorkerPool<Ask, Held>(FILE, {
+    ...OPTIONS,
+    make: (url) => processWorker(url, heapWithin(listingCheck.memory(), Math.min(LEAST_HEAP_MB, listingCheck.heapMb), listingCheck.heapMb)),
+    once: true,
   }));
 
 /** A light check is estimated under mcp-probe.ts LIGHT_CHECK_MS; a heavy one, at that or more. */
@@ -157,6 +179,8 @@ type Check = {
   readonly listed: Listed;
   readonly sent: readonly string[];
   readonly kind: CheckKind;
+  /** Past LISTING_THREAD_BYTES: checked in a process of its own. */
+  readonly large: boolean;
   /** When its listing's time runs out (performance.now()). */
   readonly endsAt: number;
   /** When it started waiting for the worker (performance.now()): the turns line's longest wait alone, never in a
@@ -218,8 +242,9 @@ let lightTurn = 0;
 /** What `listed` holds of `sent`, checked in the listing worker in its workspace's turn among checks of its `kind`, or
  *  refused: at once (ApiError rate_limited) when its workspace has LISTING_CHECKS_PER_WORKSPACE checks waiting or
  *  running, and (ApiError upstream_failed) past `timeMs` (what the listing has left; listingCheck.ms when not given) waiting
- *  for the worker or running, or past listingCheck.ms running. */
-export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: number = listingCheck.ms, kind: CheckKind = "heavy"): Promise<Held> {
+ *  for the worker or running, or past listingCheck.ms running. `bytes`: its size as JSON, which picks the thread or a
+ *  process of its own. */
+export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: number = listingCheck.ms, kind: CheckKind = "heavy", bytes = 0): Promise<Held> {
   // A check of a request listing many servers takes that request's workspace's turns (a shared server's listing is read
   // unscoped) and counts toward the checks the request holds, taken with its first; any other, its workspace's own.
   const turns = turnsNow.getStore();
@@ -247,6 +272,7 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
       listed,
       sent,
       kind,
+      large: bytes > LISTING_THREAD_BYTES,
       endsAt: performance.now() + timeMs,
       queued: performance.now(),
       full: Math.min(listingCheck.ms, timeMs),
@@ -337,7 +363,7 @@ function next(): void {
     check.full - ms >= check.full / 10
       ? () => waitedOut(`${WAITED}, and the ${NOUN} did not finish within what its listing had left of ${full} ms`)
       : () => ranOut(`the ${NOUN} did not finish within ${full} ms`);
-  void poolOf()
+  void (check.large ? apartOf() : poolOf())
     .run({ listed: check.listed, sent: check.sent }, ms, late)
     .then(check.resolve, check.reject)
     .finally(() => {

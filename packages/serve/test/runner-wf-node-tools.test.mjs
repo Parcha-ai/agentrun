@@ -29,10 +29,12 @@ const { deniedText, modelNodeAskText } = await import("../dist/refusal-words.js"
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
+const { FAUX_WEB_ENV } = await import("../dist/web-run.js");
 const { paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
 const { secretRedactor } = await import("../dist/runner/redact.js");
 
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel-search.mjs", import.meta.url).pathname;
+const FAUX_WEB = new URL("./fixtures/faux-web-page.mjs", import.meta.url).pathname;
 // A steady lease: these cases are about the node's tools, never a claim lapsing mid-request (a lapsed request books at its
 // hold, which would read as a wrong cost here); the lapse has its own pinned case (runner-call-claim-lapse).
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -50,10 +52,11 @@ const searchingFlow = (tools) => ({
   root: { node: "agent", label: "look", instructions: "Search, then answer.", tools, out: "Answer", as: "answer" },
 });
 const SCRIPT = [{ call: "web_search", args: { objective: "agentrun", n: 3 } }, { call: "submit", args: { answer: 42 } }];
+const FETCH_SCRIPT = [{ call: "web_fetch", args: { url: "http://public.example/" } }, { call: "submit", args: { answer: 42 } }];
 
 /** run-1, a workflow run of `workflow` (its revision with `toolSettings`), the model on the scripted origin and
- *  Parallel's search on the faux module; its row once it leaves running, with the store's files' text. */
-async function runOn(t, { workflow, toolSettings, specDeps, redact, documents }) {
+ *  Parallel's search and web_fetch's network on the faux modules; its row once it leaves running, with the store's files' text. */
+async function runOn(t, { workflow, toolSettings, specDeps, redact, documents, script = SCRIPT }) {
   globalThis.fauxParallelSearches = 0;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-node-tools-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -68,12 +71,12 @@ async function runOn(t, { workflow, toolSettings, specDeps, redact, documents })
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow, ...(toolSettings ? { toolSettings } : {}) } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, documents, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" } } });
   const requests = [];
-  const fetch = scriptedOrigin(SCRIPT, requests);
+  const fetch = scriptedOrigin(script, requests);
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"m"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch,
   });
-  const env = { [FAUX_ENV]: "1", [FAUX_PARALLEL_ENV]: FAUX_PARALLEL, PARALLEL_API_KEY: `not-a-secret-${"p"}` };
+  const env = { [FAUX_ENV]: "1", [FAUX_PARALLEL_ENV]: FAUX_PARALLEL, [FAUX_WEB_ENV]: FAUX_WEB, PARALLEL_API_KEY: `not-a-secret-${"p"}` };
   runner = startRunner({ store, createLoop: createWorkflowLoop(spec.workflowSpecOf({ store, providerOf, env, ...specDeps })), name: "runner-a", ...TIMING, ...(redact ? { redact } : {}) });
   const from = Date.now();
   for (;;) {
@@ -118,6 +121,39 @@ test("a model node's tool answer is cut by the run's one redactor before the nod
   assert.ok(after.includes("The key is [redacted]."), `the node's model is handed the answer cut: ${after.slice(0, 2000)}`);
   assert.ok(!after.includes(held), "never the held value");
   assert.ok(!text.includes(held), "the run's records never hold it");
+});
+
+/** The tool results `request` hands the node's model, each with its text and whether it is an error. */
+const resultsIn = (request) => (request?.messages ?? [])
+  .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+  .filter((block) => block.type === "tool_result")
+  .map((block) => ({ text: JSON.stringify(block.content), isError: block.is_error === true }));
+
+test("a model node's web_fetch of a page that repeats a held value: the node's model and the run's records get the page cut", async (t) => {
+  const held = ["not-a-secret", "node-page", "0123456789abcdef"].join("-");
+  globalThis.fauxWebText = `The page says ${held}.`;
+  t.after(() => void delete globalThis.fauxWebText);
+  const { row, requests, text } = await runOn(t, { workflow: searchingFlow(["web_fetch"]), script: FETCH_SCRIPT, redact: secretRedactor([held]) });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  const [page] = resultsIn(requests[1]);
+  assert.ok(page?.text.includes("The page says [redacted]."), `the node's model is handed the page cut: ${JSON.stringify(page)}`);
+  assert.ok(!JSON.stringify(requests).includes(held), "no request to the node's model holds the value");
+  assert.ok(!text.includes(held), "the run's records never hold the value");
+  assert.ok(text.includes("The page says [redacted]."), "the run's records hold the page cut");
+});
+
+test("a model node's web_fetch that throws an error with a held value in it: the node's model and the run's records get the error cut", async (t) => {
+  const held = ["not-a-secret", "node-error", "0123456789abcdef"].join("-");
+  globalThis.fauxWebError = `The network refused ${held}.`;
+  t.after(() => void delete globalThis.fauxWebError);
+  const { row, requests, text } = await runOn(t, { workflow: searchingFlow(["web_fetch"]), script: FETCH_SCRIPT, redact: secretRedactor([held]) });
+  assert.equal(row.state, "ended", `the node reads the error and submits: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+  const [thrown] = resultsIn(requests[1]);
+  assert.equal(thrown?.isError, true, `the tool's throw is an error result: ${JSON.stringify(thrown)}`);
+  assert.ok(thrown.text.includes("The network refused [redacted]."), `the node's model is handed the error cut: ${JSON.stringify(thrown)}`);
+  assert.ok(!JSON.stringify(requests).includes(held), "no request to the node's model holds the value");
+  assert.ok(!text.includes(held), "the run's records never hold the value");
+  assert.ok(text.includes("The network refused [redacted]."), "the run's records hold the error cut");
 });
 
 test("a model node's web_search set to deny: refused in deniedText's words, never run, nothing of it booked", async (t) => {

@@ -8,7 +8,7 @@ import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-
 import type { KeptAnswers } from "../kept-answers.js";
 import { timelineWake } from "../live/timeline-wake.js";
 import { runCutValues } from "../run-cut.js";
-import { runTimelines, type TimelineDeps } from "../run-reads-over-store.js";
+import { runTimelines, type TimelineDeps, type TimelinePage } from "../run-reads-over-store.js";
 import type { ServedTimelineDeps } from "../run-timeline-served.js";
 import { runEntries, servedSince } from "../store-reads/journal.js";
 import type { Store } from "../store/store.js";
@@ -17,6 +17,9 @@ import type { ReadSources } from "./run-read.js";
 
 export const MAX_WAIT_MS = 25_000;
 export const PAGE_ROWS = 500;
+/** How many pages of an ended run's timeline one build of its rows makes beyond the one asked for, so a reader that
+ *  follows next_after has them without another build. */
+export const PAGES_AHEAD = 64;
 /** How long the event stream waits for its first page before it opens without it. A client or a proxy gives up on a
  *  stream whose head does not come (30 s and more), so one still being made is waited for with keepalives instead. In an
  *  object, so a test sets less. */
@@ -75,13 +78,19 @@ export function runTimelineRoute({
     // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
     // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
     if (!acceptsEventStream(req)) {
+      const bodyOf = (page: TimelinePage) => ({ ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 });
+      const keyOf = (from: number) => `timeline ${from} ${limit} ${calls}`;
       const pageOf = async (from: Store) => {
-        const page = await timelines.page(from, runId, after, waitMs, limit, calls);
-        return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
+        const ahead: { readonly key: string; readonly body: unknown }[] = [];
+        const page = await timelines.page(from, runId, after, waitMs, limit, calls, ended ? {
+          most: PAGES_AHEAD,
+          take: (pages) => void ahead.push(...pages.map((one) => ({ key: keyOf(one.after), body: bodyOf(one.page) }))),
+        } : undefined);
+        return { body: bodyOf(page), final: page.final, ahead };
       };
       if (!ended) return send(res, 200, (await pageOf(store)).body);
       // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
-      return sendJson(res, 200, await keptAnswers.read(runId, `timeline ${after} ${limit} ${calls}`, (from) => pageOf(from.store)));
+      return sendJson(res, 200, await keptAnswers.read(runId, keyOf(after), (from) => pageOf(from.store)));
     }
     const last = req.headers["last-event-id"];
     if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");

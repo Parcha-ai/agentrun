@@ -2,8 +2,10 @@
 // before the cut as the run's answer, and says it was cut beside it (result.cut), its request booked once. A provider's
 // other incomplete answer (content_filter) still fails the run.
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { stranger } from "./fixtures/stranger.mjs";
 import { ANSWER_IS_REPORT } from "./store-helpers.mjs";
 import { until } from "./runner-support.mjs";
 
@@ -132,4 +134,61 @@ test("schema validation reads the joined answer without a repair request", async
   const run = await ended(api, "joined-schema", { output_schema: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } } });
   assert.equal(endpoint.bodies.length, 2);
   assert.deepEqual(run.result?.output, { verdict: "clear" });
+});
+
+/** A server whose runs go to a Responses endpoint whose every answer says `text` (none when "") and then stops at its
+ *  length inside a call of a tool the request offered: its arguments never finished, its item never done. */
+async function cutInCall(t, text) {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    if (stranger(req, res)) return;
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      const n = bodies.length;
+      const events = [{ type: "response.created", response: { id: `resp_${n}`, status: "in_progress", output: [] } }];
+      const message = { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+      if (text) {
+        events.push(
+          { type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+          { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+          { type: "response.output_item.done", output_index: 0, item: message },
+        );
+      }
+      const call = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: bodies.at(-1).tools?.[0]?.name, arguments: "", status: "in_progress" };
+      const index = text ? 1 : 0;
+      events.push(
+        { type: "response.output_item.added", output_index: index, item: call },
+        { type: "response.function_call_arguments.delta", output_index: index, delta: '{"url":"https://example.com/rep' },
+        { type: "response.incomplete", response: { id: `resp_${n}`, status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } } },
+      );
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (const event of events) res.write(`data: ${JSON.stringify(event)}\n\n`);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  withEnv(t, { AGENT_MODEL_BASE_URL: `http://127.0.0.1:${server.address().port}`, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL: "cut-model", AGENT_MODEL_PRICE: "1,1" }, GATEWAY_VARS);
+  return { ...(await serve(t, { faux: undefined })), bodies };
+}
+
+test("an answer cut inside a tool call with no text is asked for again, then fails the run in the cut's words, never completed empty", async (t) => {
+  const { api, bodies } = await cutInCall(t, "");
+  const run = await ended(api, "cut-call");
+  assert.ok(bodies[0].tools?.[0]?.name, "the cut call is of a tool the request offered");
+  assert.deepEqual([run.status, run.error?.code, run.error?.message], ["failed", "run_failed", cutAtLimit(10)], JSON.stringify(run));
+  assert.ok(!run.result?.final_answer, JSON.stringify(run.result));
+  assert.equal(bodies.length, 3, "the first request and two continuations");
+});
+
+test("an answer cut inside a tool call after some text is asked for again and completes on the last answer's text, saying it was cut", async (t) => {
+  const { api, bodies } = await cutInCall(t, "Saving the report. ");
+  const run = await ended(api, "cut-call-text");
+  assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
+  // Text beside a call is not joined across continuations (output-continuation.ts joinedAnswers): the last one's alone.
+  assert.equal(run.result?.final_answer, "Saving the report.", JSON.stringify(run.result));
+  assert.deepEqual(run.result?.cut, CUT(10));
+  assert.equal(bodies.length, 3);
 });

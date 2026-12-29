@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -130,6 +130,122 @@ test("adbCli.open binds a socket to the phone, starts the service, and hands ove
 		const refused = await adb.open("exec:cat", { timeoutMs: 10_000, transport: "9" });
 		assert.equal(refused.ok, false);
 		assert.deepEqual([refused.error.code, refused.error.message], ["vendor", "the adb server refused host:transport-id:9: device '9' not found"]);
+	} finally {
+		await server.close();
+	}
+});
+
+/**
+ * A stand-in adb server whose phone answers a shell: service with `reply(socket)` after its OKAY, and turns every bind of
+ * a phone other than 7 away with `refusal`, sent as it is and left open.
+ */
+async function replyServer({ reply, refusal = "FAIL" }) {
+	const sockets = new Set();
+	const server = createServer((socket) => {
+		sockets.add(socket);
+		let bound = false;
+		let buffer = Buffer.alloc(0);
+		socket.on("error", () => undefined); // The client may let go in the middle of an answer.
+		socket.on("close", () => sockets.delete(socket));
+		socket.on("data", (chunk) => {
+			buffer = Buffer.concat([buffer, chunk]);
+			while (buffer.length >= 4) {
+				const length = Number.parseInt(buffer.subarray(0, 4).toString("latin1"), 16);
+				if (!(buffer.length >= 4 + length)) return;
+				const request = buffer.subarray(4, 4 + length).toString("utf8");
+				buffer = buffer.subarray(4 + length);
+				if (bound) {
+					socket.write("OKAY");
+					reply(socket);
+				} else if (request === "host:transport-id:7") {
+					bound = true;
+					socket.write("OKAY");
+				} else socket.write(refusal);
+			}
+		});
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const close = () => new Promise((resolve) => {
+		server.close(resolve);
+		for (const socket of sockets) socket.destroy();
+	});
+	return { port: server.address().port, close };
+}
+
+/** An adb CLI that does nothing and ends well: the server on the given port is up already. */
+function idleAdb(name, body = "") {
+	const script = join(dir, name);
+	writeFileSync(script, `#!${process.execPath}\n${body}`);
+	chmodSync(script, 0o755);
+	return script;
+}
+
+const MIB = 1024 * 1024;
+
+test("a phone's reply is read up to its limit: a longer one ends in words, and the process does its other work meanwhile", { timeout: 60_000 }, async () => {
+	let sent = 0;
+	let closed;
+	const letGo = new Promise((resolve) => (closed = resolve));
+	const piece = Buffer.alloc(16 * 1024, "x");
+	const server = await replyServer({
+		reply: (socket) => {
+			socket.once("close", closed);
+			// Without end: a piece more whenever there is room for one.
+			const more = () => {
+				while (!socket.destroyed) {
+					sent += piece.length;
+					if (!socket.write(piece)) return void socket.once("drain", more);
+				}
+			};
+			more();
+		},
+	});
+	let turns = 0;
+	const other = setInterval(() => turns++, 1);
+	try {
+		const adb = adbCli(idleAdb("adb-long"), { port: server.port });
+		const answer = await adb.server("shell:cat secret-name", { timeoutMs: 30_000, transport: "7" });
+		assert.equal(answer.ok, false);
+		assert.deepEqual([answer.error.code, answer.error.message], ["vendor", "the answer to shell:cat is over the 1 MiB limit of a phone's reply"]);
+		await letGo; // The socket is closed, so the phone sends no more.
+		assert.ok(sent < 64 * MIB, `${sent} bytes were sent before it ended`);
+		assert.ok(turns > 0, "a timer beside it had its turns");
+	} finally {
+		clearInterval(other);
+		await server.close();
+	}
+});
+
+test("a reply up to the limit is given whole, in however many pieces it comes", { timeout: 60_000 }, async () => {
+	const words = "0123456789abcdef".repeat(MIB / 16 - 1);
+	const server = await replyServer({
+		reply: async (socket) => {
+			for (let at = 0; at < words.length; at += 40_000) await new Promise((resolve) => socket.write(words.slice(at, at + 40_000), resolve));
+			socket.end();
+		},
+	});
+	try {
+		const answer = await adbCli(idleAdb("adb-whole"), { port: server.port }).server("shell:cat", { ...BOUND, transport: "7" });
+		assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 200));
+		assert.equal(answer.value === words, true, `${answer.value.length} of ${words.length} characters`);
+	} finally {
+		await server.close();
+	}
+});
+
+test("a spawned adb's output has the same limit", { timeout: 60_000 }, async () => {
+	const adb = adbCli(idleAdb("adb-loud", `if (process.argv[4] === "shell") { const more = () => { while (process.stdout.write("x".repeat(65536))); process.stdout.once("drain", more); }; more(); }\n`), { port: 1 });
+	const answer = await adb.run(["shell", "yes"], { timeoutMs: 30_000 });
+	assert.equal(answer.ok, false);
+	assert.equal(answer.error.message, "the answer to adb is over the 1 MiB limit of a phone's reply");
+});
+
+test("open: a refusal with no length is an answer at once, not a wait for more of it", { timeout: 60_000 }, async () => {
+	const server = await replyServer({ reply: () => undefined, refusal: "FAILnone" });
+	try {
+		const refused = await adbCli(idleAdb("adb-short"), { port: server.port }).open("exec:cat", { ...BOUND, transport: "9" });
+		assert.equal(refused.ok, false);
+		assert.equal(refused.error.code, "vendor", JSON.stringify(refused.error));
 	} finally {
 		await server.close();
 	}
@@ -286,8 +402,89 @@ test("without a port, adbCli starts one server on a port of its own, and stop en
 	await other.stop(BOUND);
 });
 
+test("a request that finds its adb server ended starts another, once for all that found it so; a phone's own request is not sent to the new one", { timeout: 60_000 }, async () => {
+	const adb = adbWithServer("adb-ended");
+	const mine = adbCli(adb.script, { env });
+	/** Ends the newest server as a stop signal to every process of its host does, once it listens no more. */
+	const endServer = async () => {
+		const { pid, port } = adb.servers().at(-1);
+		process.kill(pid, "SIGTERM");
+		const listens = () => new Promise((resolve) => {
+			const socket = createConnection({ host: "127.0.0.1", port }, () => (socket.destroy(), resolve(true)));
+			socket.once("error", () => resolve(false));
+		});
+		while (await listens()) await new Promise((resolve) => setImmediate(resolve));
+	};
+	try {
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		await endServer();
+		const answers = await Promise.all([1, 2, 3].map(() => mine.server("host:devices-l", BOUND)));
+		assert.deepEqual(answers.map((answer) => answer.ok), [true, true, true], JSON.stringify(answers));
+		assert.equal(adb.servers().length, 2, "the three share one new server");
+
+		await endServer();
+		const shell = await mine.server("shell:true", { ...BOUND, transport: "7" });
+		assert.equal(shell.ok, false, "a new server's transport 7 may be another phone");
+		assert.equal(adb.servers().length, 2, "so none was started for it");
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		assert.equal(adb.servers().length, 3, "the next request of the host starts one");
+
+		await endServer();
+		assert.equal((await mine.open("exec:cat", { ...BOUND, transport: "7" })).ok, false);
+		assert.equal((await mine.server("host:devices-l", BOUND)).ok, true);
+		assert.equal(adb.servers().length, 4);
+	} finally {
+		await mine.stop(BOUND);
+	}
+});
+
 test("a server on a port adbCli was given is never stopped by it", () => {
 	assert.equal(adbCli("adb", { port: 5038 }).stop, undefined);
+});
+
+test("a phone's host is reached at a public address only: the one that was checked, an IPv4 one first", async () => {
+	const at = async (...found) => {
+		const heard = [];
+		const answer = await adbCli("adb", { lookup: async (host) => (heard.push(host), found) }).resolve("live.phone-harness.test");
+		assert.deepEqual(heard, ["live.phone-harness.test"]);
+		return answer;
+	};
+	assert.deepEqual(await at("2606:4700::1111", "1.1.1.1", "8.8.8.8"), { ok: true, value: "1.1.1.1" });
+	assert.deepEqual(await at("2606:4700::1111"), { ok: true, value: "[2606:4700::1111]" }, "bracketed, as an endpoint names it");
+	for (const inside of ["127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "34.118.224.1", "::1", "fd00::1", "::ffff:10.0.0.5"]) {
+		for (const found of [[inside], ["1.1.1.1", inside]]) {
+			const refused = await at(...found);
+			assert.deepEqual([refused.ok, refused.error?.message], [false, "the phone's adb endpoint is not at a public address, so it is not connected to"], found.join(" "));
+		}
+	}
+	const none = await adbCli("adb", { lookup: async () => Promise.reject(new Error("ENOTFOUND live.phone-harness.test")) }).resolve("live.phone-harness.test");
+	assert.equal(none.error.message, "the address of the phone's adb endpoint could not be found", "the words never hold the host");
+	assert.equal((await adbCli("adb").resolve("127.0.0.1")).ok, false, "an address in place of a name is judged as well");
+});
+
+test("the provider connects to the address its adb found, one for all connections to a phone, and to none it refused", async () => {
+	const addresses = ["1.1.1.1", "8.8.8.8", undefined];
+	const fake = fakePhoneHarness();
+	const resolve = async () => {
+		const value = addresses.shift();
+		return value === undefined ? { ok: false, error: { code: "vendor", vendor: "phone-harness", message: "not at a public address" } } : { ok: true, value };
+	};
+	const provider = await create({ apiKey: KEY, fetch: fake.fetch, adb: { ...fake.adb, resolve }, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
+	const ref = (await provider.create({ image: "android", lifetimeMs: 60_000, network: "open" }, { requestId: "adb-resolve" })).value;
+	const connects = () => fake.serverCalls().filter((call) => call.startsWith("host:connect:"));
+	const [one, two] = await Promise.all([provider.connect(ref), provider.connect(ref)]);
+	assert.deepEqual([one.ok, two.ok], [true, true], JSON.stringify([one, two]));
+	assert.deepEqual([...new Set(connects())], ["host:connect:1.1.1.1:22221"]);
+	await one.value.close();
+	await two.value.close();
+	const again = await provider.connect(ref);
+	assert.equal(again.ok, true, JSON.stringify(again));
+	assert.equal(connects().at(-1), "host:connect:8.8.8.8:22221", "once none is held, the host is looked up again");
+	await again.value.close();
+	const before = connects().length;
+	const refused = await provider.connect(ref);
+	assert.deepEqual([refused.ok, refused.error?.message], [false, "not at a public address"]);
+	assert.equal(connects().length, before, "adb was asked for no connection");
 });
 
 test("the provider stops its adb's server once no connection to any phone is left, and a connect meanwhile waits for the stop", async () => {

@@ -6,7 +6,14 @@ export const obj = (value: unknown): Obj | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Obj) : undefined;
 export const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 
-export const cut = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 3)}...` : text);
+/** `text` whole when it fits `max` characters, else its head and "...", `max` at most together: the head ends before a
+ *  character written as a surrogate pair, never between its halves. */
+export const cut = (text: string, max: number): string => {
+  if (!(text.length > max)) return text; // Whole, too, where a caller sets no limit.
+  const head = text.slice(0, max - 3);
+  const split = (head.charCodeAt(head.length - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(head.length) & 0xfc00) === 0xdc00;
+  return `${split ? head.slice(0, -1) : head}...`;
+};
 export const firstLine = (text: string): string => text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
 /** The summary of the agent's words (an answer, a text block): their first line; words that open with a fenced code block
  *  (a JSON answer's ```json … ```) the code inside the fence, up to its closing fence, each whitespace run one space, so

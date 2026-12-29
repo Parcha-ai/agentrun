@@ -127,7 +127,7 @@ export function keyTargetOf(launch: Pick<RunLaunch, "model" | "native" | "mediaP
  *  undefined for a route that goes elsewhere (a provider's own, the ChatGPT plan, the faux model) or a native run. */
 export function gatewayKeyNames(env: NodeJS.ProcessEnv, run: ModelKeyTarget): string[] | undefined {
   const origin = runModelOrigin(env);
-  // A run on its host's model login goes to Anthropic on that login, never to the gateway: no key is read for it, so a
+  // A run on its host's model login goes to its provider on that login, never to the gateway: no key is read for it, so a
   // server that holds none never asks its caller for one (its own admission case: model-access.ts).
   if (!origin || run.native || run.hostLogin || env[FAUX_ENV]) return undefined;
   if (run.mediaOnly || run.kind === "workflow" || run.model?.provider === MODEL_PROVIDER) return [GATEWAY_KEY_ENV];

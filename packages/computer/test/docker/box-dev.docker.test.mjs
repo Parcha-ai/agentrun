@@ -3,7 +3,8 @@
 // a computer's tools use it: as agentrun-tool (uid 2510), with only PATH and HOME=/tmp, no root. It starts Postgres and
 // Valkey with agentrun-dev-services, then reads, writes and stops them, and finds a port another server holds refused
 // and that server left running. It also compiles C and Go, runs bun, uv, pnpm
-// and both Nodes, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
+// and both Nodes, runs a tmux session, brings up loopback in a network namespace of its own, slows a program's calls with
+// strace, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
 // A build takes a few minutes, so it runs only with AGENTRUN_BOX_DEV_LIVE=1 too (or AGENTRUN_BOX_DEV_IMAGE), and only on
 // amd64, the one platform the box image is published for. The image it tags is removed after.
 import assert from "node:assert/strict";
@@ -24,7 +25,7 @@ const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", std
 /** This checkout's helper, over the image's: the same file in an image built here, and the source's in one given. */
 const SERVICES = fileURLToPath(new URL("../../box/dev/agentrun-dev-services", import.meta.url));
 /** A computer's tool: uid 2510, PATH and HOME alone, with an init that reaps the daemons the helper starts. */
-const asTool = (image, script) => docker("run", "--rm", "--init", "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--volume", `${SERVICES}:/usr/local/bin/agentrun-dev-services:ro`, image, "sh", "-ec", script);
+const asTool = (image, script, ...options) => docker("run", "--rm", "--init", ...options, "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--volume", `${SERVICES}:/usr/local/bin/agentrun-dev-services:ro`, image, "sh", "-ec", script);
 
 describe("the dev box image on real Docker", { skip: SKIP }, () => {
 	const image = GIVEN ?? `agentrun-box-dev-test:${devRecipeHash()}`;
@@ -148,6 +149,34 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			cd /tmp && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services start >/dev/null && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services status
 			AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services stop`);
 		assert.deepEqual(out.trim().split("\n"), [".s.PGSQL.5440", ".s.PGSQL.5440.lock", "refused", "postmasters=0", "refused", "postmasters=0", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379"]);
+	});
+
+	it("runs a tmux session as the tool user: starts it detached, types into it, captures its pane and ends it", () => {
+		const out = asTool(image, `
+			tmux -V
+			tmux -f /dev/null new-session -d -x 100 -y 30 -s t sh
+			tmux send-keys -t t 'echo pane-$((40 + 2))' Enter
+			for i in $(seq 100); do tmux capture-pane -p -t t | grep -qx pane-42 && break; sleep 0.1; done
+			tmux capture-pane -p -t t | grep -x pane-42
+			tmux kill-session -t t
+			tmux has-session -t t 2>/dev/null || echo ended
+			id -u`);
+		const lines = out.trim().split("\n");
+		assert.match(lines[0], /^tmux \d/);
+		assert.deepEqual(lines.slice(1), ["pane-42", "ended", "2510"]);
+	});
+
+	it("brings up loopback in a network namespace of the tool user's own, and slows one path's lookups with strace, with no file capability on either tool", () => {
+		// Docker's default seccomp filter refuses a user namespace to a user that is not root, so it is off here.
+		const out = asTool(image, `
+			unshare -rn sh -ec 'ip link set lo up; ip -o link show up | cut -d: -f2; ip route show | wc -l'
+			mkdir /tmp/slow
+			began=$(date +%s%N)
+			strace -f -o /dev/null -P /tmp/slow -e trace=statx,newfstatat -e inject=statx,newfstatat:delay_enter=500000 stat -c %F /tmp/slow
+			[ $((($(date +%s%N) - began) / 1000000)) -ge 500 ] && echo slowed
+			getcap "$(readlink -f "$(command -v ip)")" "$(command -v strace)" | grep . || echo no-capability
+			id -u`, "--security-opt", "seccomp=unconfined");
+		assert.deepEqual(out.trim().split("\n").map((line) => line.trim()), ["lo", "0", "directory", "slowed", "no-capability", "2510"]);
 	});
 
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {

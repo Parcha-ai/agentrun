@@ -110,7 +110,7 @@ test("catalogWindow: gpt-6.1's and gpt-6.2's OpenAI catalog window, never past t
   // 272k is where gpt-6.1's price rises (2x input, 1.5x output above it), and the price the cap holds a request at keeps
   // that tier, so an input past it is never priced at the base.
   assert.equal(catalogPrice(catalog, "gpt-6.1-sol", "openai").tiers[0].inputTokensAbove, 272_000);
-  // Not raised: Claude, whose route falls back to Vertex (window unknown); OpenAI models whose routes state no window;
+  // Not raised: Claude (claude-gateway-window.test.mjs has the one harness that takes its own); OpenAI models whose routes state no window;
   // another vendor's gpt-6.1 entry; a model the catalog does not list.
   for (const [id, named] of [["claude-opus-5", undefined], ["anthropic/claude-sonnet-5", undefined], ["claude-opus-5-5", "anthropic"], ["gpt-5.6-sol", undefined], ["gpt-5-mini", "openai"], ["o4-mini", undefined], ["gpt-6-sol", undefined], ["azure/gpt-6.1-sol", undefined], ["gpt-6.1-sol", "azure"], ["unlisted-model", undefined]]) assert.equal(catalogWindow(catalog, id, named), undefined, id);
 });

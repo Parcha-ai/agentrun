@@ -391,7 +391,7 @@ export async function dropAgentLearning(tx: Tx, agentId: string): Promise<void> 
   await tx.run("DELETE FROM learning_records WHERE agent_id = ?", agentId);
 }
 
-type Rows = Pick<Learning, "seed" | "newest" | "newestPurge" | "newestSave" | "itemsAt" | "saves" | "saveOf" | "versions" | "diff" | "save" | "purgeRun" | "reset" | "erase" | "records" | "addRecord" | "changeRecords">;
+type Rows = Pick<Learning, "seed" | "newest" | "newestPurge" | "newestSave" | "purgedSince" | "itemsAt" | "saves" | "saveOf" | "versions" | "diff" | "save" | "purgeRun" | "reset" | "erase" | "records" | "addRecord" | "changeRecords">;
 
 /** Store.learning's rows, over `db`; `now`, the store's clock. */
 export function learningRows(db: StoreConnection, now: () => number): Rows {
@@ -399,6 +399,17 @@ export function learningRows(db: StoreConnection, now: () => number): Rows {
   const saveBy = async (ex: Reader, agentId: string, where: string, ...params: SqliteValue[]) => {
     const row = await ex.get<SaveRow>(`SELECT ${SAVE_COLUMNS} FROM learning_saves WHERE agent_id = ? AND ${where}`, agentId, ...params);
     return row ? saveOf(row) : undefined;
+  };
+  /** The first of the saves `readAt` a run's purge came after (Store.learning.purgedSince): the one rule, which `save`
+   *  asks in its own transaction. */
+  const purgedSince = async (ex: Reader, agentId: string, readAt: readonly string[]): Promise<string | undefined> => {
+    if (!readAt.length) return undefined;
+    const purge = Number((await ex.get<{ v: number | string | null }>("SELECT MAX(version) AS v FROM learning_saves WHERE agent_id = ? AND kind = 'purged'", agentId))?.v ?? 0);
+    for (const id of readAt) {
+      const read = await saveBy(ex, agentId, "id = ?", id);
+      if (read && read.version < purge) return id;
+    }
+    return undefined;
   };
   const newest = (ex: Reader, agentId: string) => saveBy(ex, agentId, "version = (SELECT MAX(version) FROM learning_saves WHERE agent_id = ?)", agentId);
   /** A record's columns from its data: the run it is of, its workflow and digest. */
@@ -450,6 +461,7 @@ export function learningRows(db: StoreConnection, now: () => number): Rows {
     },
     newestPurge: async (agentId) => (await db.get<{ id: string }>("SELECT id FROM learning_saves WHERE agent_id = ? AND kind = 'purged' ORDER BY version DESC LIMIT 1", agentId))?.id,
     newestSave: async (agentId) => (await db.get<{ id: string }>("SELECT id FROM learning_saves WHERE agent_id = ? ORDER BY version DESC LIMIT 1", agentId))?.id,
+    purgedSince: (agentId, readAt) => purgedSince(db, agentId, readAt),
     itemsAt: async (agentId, id) => {
       const save = await saveBy(db, agentId, "id = ?", id);
       return save ? atSave(db, agentId, save) : undefined;
@@ -489,13 +501,8 @@ export function learningRows(db: StoreConnection, now: () => number): Rows {
       if (input.seed !== undefined && !(await saveBy(tx, agentId, "id = ?", input.seed))) return { refused: { seed: input.seed } };
       // A run's purge since a save the write read at rewrote that save's rows in place: what the write gives can't be
       // told apart from the purged run's bytes (a file given back unchanged from its seed), so none of it is written.
-      if (input.readAt?.length) {
-        const purge = Number((await tx.get<{ v: number | string | null }>("SELECT MAX(version) AS v FROM learning_saves WHERE agent_id = ? AND kind = 'purged'", agentId))?.v ?? 0);
-        for (const id of input.readAt) {
-          const read = await saveBy(tx, agentId, "id = ?", id);
-          if (read && read.version < purge) return { purged: { readAt: id } };
-        }
-      }
+      const purged = await purgedSince(tx, agentId, input.readAt ?? []);
+      if (purged !== undefined) return { purged: { readAt: purged } };
       const head = Number((await tx.get<{ v: number | string | null }>("SELECT MAX(version) AS v FROM learning_saves WHERE agent_id = ?", agentId))?.v ?? 0);
       if (head !== input.base) return { stale: head };
       const at = now();

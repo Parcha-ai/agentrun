@@ -97,6 +97,23 @@ export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: 
   } as never);
 }
 
+interface WireItem { readonly role?: string; readonly content?: string | readonly unknown[] }
+
+/** `items`, a request's messages as its wire has them, with a server's note (computer-notes.ts) in one message with the
+ *  user's before and after it, the parts in their order: a call's results, the note, the person's words. A provider may
+ *  refuse two of the user's in a row (Messages asks for roles in turn). `text`: the wire's own type for a text part. */
+function notesInTheirTurn(items: readonly WireItem[], text: "text" | "input_text"): WireItem[] {
+  const parts = ({ content = [] }: WireItem) => (typeof content === "string" ? [{ type: text, text: content }] : content);
+  const isNote = (item?: WireItem) => item?.role === "user" && (parts(item)[0] as { text?: string } | undefined)?.text?.startsWith("<system-reminder>") === true;
+  const joined: WireItem[] = [];
+  items.forEach((item, at) => {
+    const last = joined.at(-1);
+    if (item.role === "user" && last?.role === "user" && (isNote(item) || isNote(items[at - 1]))) joined[joined.length - 1] = { ...last, content: [...parts(last), ...parts(item)] };
+    else joined.push(item);
+  });
+  return joined;
+}
+
 /** The session's client of `api`. Each request names its conversation to the proxy (CONVERSATION_HEADER: pi's own id for
  *  it, the request's `sessionId`, one per conversation), so the host knows which of several conversations asking at once
  *  a booking is; the proxy sends that header no further. A translated Chat Completions session also carries its cache
@@ -109,10 +126,16 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, 
   const own = attachingImages(api === "anthropic-messages" ? anthropicMessagesApi() : openAIResponsesApi());
   const translated = api === "anthropic-messages" && like?.translatedChatCompletions === true;
   const waiting = wait === undefined ? undefined : { fetch: proxyNetwork(), timeoutMs: wait + HEADERS_GRACE_MS };
-  const withSession = <O extends { sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
+  type OnPayload = NonNullable<SimpleStreamOptions["onPayload"]>;
+  const sentAs = (given?: OnPayload): OnPayload => async (payload, model) => {
+    const body = ((await given?.(payload, model)) ?? payload) as { messages?: WireItem[]; input?: WireItem[] };
+    return api === "anthropic-messages" ? { ...body, messages: notesInTheirTurn(body.messages ?? [], "text") } : { ...body, input: notesInTheirTurn(body.input ?? [], "input_text") };
+  };
+  const withSession = <O extends { onPayload?: OnPayload; sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
     const conversation = conversationLabel(options?.sessionId);
     return {
       ...options,
+      onPayload: sentAs(options?.onPayload),
       // The caller's own fetch or wait, when it gives one, holds.
       ...(waiting ? { fetch: options?.fetch ?? waiting.fetch, timeoutMs: options?.timeoutMs ?? waiting.timeoutMs } : {}),
       ...(conversation === undefined ? {} : { headers: { ...options?.headers, [CONVERSATION_HEADER]: conversation } }),

@@ -45,7 +45,7 @@ function listed(command, cwd, what) {
  * Every suite: `{ name, workspace, cwd, files, whole, run(files, { timeoutMs }) }`. `cwd` is relative to `root`; `files`
  * relative to `cwd`, sorted. `run` gives the command for some of the files (all of a whole suite): `npm exec` in the
  * suite's directory with npm's PATH, as `npm run` gives it. `timeoutMs` adds --test-timeout to a `node --test` that sets
- * none. `only` keeps the workspaces it names (and no root suite).
+ * none, and `reporters` its reporter flags to a `node --test` (`node: true`). `only` keeps the workspaces it names (and no root suite).
  */
 export function readSuites(root, { config, only } = {}) {
   config ??= readConfig(root).config;
@@ -68,10 +68,10 @@ export function readSuites(root, { config, only } = {}) {
       if (!files.length) throw new Error(`${name}'s test script, ${JSON.stringify(text)}, matches no file`);
       for (const file of files) if (!FILE.test(file)) throw new Error(`${name}: the test file "${file}" is not a plain path`);
       suites.push({
-        name, workspace, cwd, files, whole: false, concurrency,
-        run: (some, { timeoutMs } = {}) => {
+        name, workspace, cwd, files, whole: false, node: true, concurrency,
+        run: (some, { timeoutMs, reporters = [] } = {}) => {
           const timeout = timeoutMs && !/--test-timeout=/.test(flags) ? [`--test-timeout=${timeoutMs}`] : [];
-          return exec(['node --test', ...timeout, ...(flags ? [flags] : []), ...some].join(' '));
+          return exec(['node --test', ...timeout, ...(flags ? [flags] : []), ...reporters, ...some].join(' '));
         },
       });
       return;
@@ -317,13 +317,18 @@ export function pgShares({ picked, timings } = {}) {
   return Array.from({ length: n }, (_, index) => `${index + 1}/${n}`);
 }
 
-/** The commands that run `units` of `suites`: one per suite, its files together, in suite order; type-checks first. */
-export function commandsOf(suites, units, { timeoutMs, typecheck = (name) => ['npm', 'run', 'typecheck', '-w', name] } = {}) {
+/** The commands that run `units` of `suites`: one per suite, its files together, in suite order; type-checks first. A
+ *  `node --test` suite's has its `files`, from the root, and the flags `reporters` gives for the suite's name. */
+export function commandsOf(suites, units, { timeoutMs, reporters, typecheck = (name) => ['npm', 'run', 'typecheck', '-w', name] } = {}) {
   const commands = units.filter((unit) => unit.kind === 'typecheck').map((unit) => ({ suite: unit.suite, command: typecheck(unit.workspace) }));
   for (const suite of suites) {
     const mine = units.filter((unit) => unit.suite === suite.name && unit.kind !== 'typecheck');
     if (!mine.length) continue;
-    commands.push({ suite: suite.name, command: suite.whole ? suite.run() : suite.run(mine.map((unit) => unit.file), { timeoutMs }) });
+    const files = mine.map((unit) => unit.file);
+    commands.push({
+      suite: suite.name, command: suite.whole ? suite.run() : suite.run(files, { timeoutMs, reporters: reporters?.(suite.name) }),
+      ...(suite.node && { files: files.map((file) => join(suite.cwd, file)) }),
+    });
   }
   return commands;
 }

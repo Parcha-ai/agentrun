@@ -10,6 +10,91 @@ export type Agent = {
   runs: {
     count: number;
     live: number;
+    asks?: number;
+    waiting?: number;
+    working?: number;
+    queued?: number;
+    last_at?: string | null;
+    top?: {
+      run_id: Id;
+      title: string;
+      status: RunStatus;
+      pending: {
+        kind: "question";
+        question: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at: string;
+        expires_at?: string;
+      } | {
+        kind: "approval";
+        id: string;
+        tool: string;
+        call_id: string;
+        args_preview: string;
+        summary?: string;
+        asks_because?: string;
+        child?: string;
+        requested_at: string;
+        price?: number | "not metered" | "priced by usage";
+        destructive?: true;
+      } | {
+        kind: "budget";
+        limit?: "user" | "guard";
+        cap_usd: number;
+        spent_usd?: number;
+        held_usd?: number;
+        needs_usd?: number;
+        least_cap_usd?: number;
+        suggested_cap_usd?: number;
+        allowance?: {
+          provider: string | null;
+          allowance_left_usd: number | null;
+          pool_left_usd: number;
+        };
+        said: string;
+        at: string;
+        node?: string | null;
+      } | {
+        kind: "browser";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "computer";
+        computer: "desktop" | "phone";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "stopped";
+        reason?: string;
+        message?: string;
+        plan_limit?: {
+          limit?: string;
+          status: "allowed" | "allowed_warning" | "rejected";
+          used_percent?: number;
+          resets_at?: string;
+        };
+      } | {
+        kind: "model_key_spent";
+        said: string;
+        at: string;
+      } | null;
+    } | null;
   };
   region: string;
   home_etag: string;
@@ -265,6 +350,9 @@ export type DefinitionInput = {
     calendar_events?: {
       permission?: "allow" | "ask" | "deny";
     };
+    wake?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -358,6 +446,8 @@ export type SecretMeta = {
   changed_at: string | null;
 };
 
+export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+
 export type InputIssue = {
   field: string;
   reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
@@ -435,7 +525,21 @@ export type RunSummary = {
   created_at: Timestamp;
   ended_at: Timestamp | null;
   cost: Cost;
+  agent_name?: string;
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -593,6 +697,19 @@ export type RunSummary = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    first_question?: string;
+    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -677,8 +794,6 @@ export type RunSummary = {
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
 
-export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-
 export type RunState = "working" | "waiting" | "idle";
 
 export type Cost = {
@@ -748,7 +863,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
     model?: string;
     spec?: true;
     provider?: string;
@@ -952,6 +1067,13 @@ export type Run = {
     reason: "host_login";
     message: string;
   };
+  revision_moves?: Array<{
+    from: string;
+    to: string;
+    after_turn: string;
+    message_id: string;
+    at: string;
+  }>;
   model_payer?: {
     now: "host_login" | "model_key";
     moved?: {
@@ -959,6 +1081,12 @@ export type Run = {
       message_id: string;
       at: string;
     };
+    moves?: Array<{
+      to: "model_key" | "host_login";
+      after_turn: string;
+      message_id: string;
+      at: string;
+    }>;
   };
   plan_limit?: {
     limit?: string;
@@ -972,6 +1100,19 @@ export type Run = {
   on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   waiting?: {
     for: "runner";
     ahead: number;
@@ -1061,6 +1202,17 @@ export type Run = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -1327,7 +1479,7 @@ export type RunCreateInline = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1396,6 +1548,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
@@ -1409,10 +1562,12 @@ export type MessageCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
+  revision?: string;
+  effort?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1422,6 +1577,46 @@ export type MessageCreate = {
   };
   onepassword_token?: string;
   keys?: Record<string, string>;
+  answers?: never;
+};
+
+export type QuestionAnswerCreate = {
+  answers: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  file_ids?: Array<Id>;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
+  question_asked_at: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "answer";
+  learn?: boolean;
+  model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude" | "chatgpt";
+    connection_id: string;
+    generation: number;
+  };
+  revision?: string;
+  effort?: string;
+  mcp_auth?: Record<string, {
+    headers: Record<string, string>;
+  } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
+  onepassword_token?: string;
+  keys?: Record<string, string>;
+  said?: never;
+  content?: never;
 };
 
 export type MessageResult = {
@@ -1431,6 +1626,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  agent_version?: number;
   max_cost_usd?: number;
 };
 
@@ -1472,7 +1668,7 @@ export type RunCreate = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1589,6 +1785,25 @@ export type TimelineRow = {
   session?: string;
   path?: string;
   usage?: TimelineUsage;
+  answers?: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  questions?: Array<{
+    question: string;
+    multiSelect: boolean;
+    header?: string;
+    options?: Array<{
+      label: string;
+      description?: string;
+      preview?: string;
+      left_out?: Array<"description" | "preview">;
+    }>;
+  }>;
+  first?: number;
+  of?: number;
   sandbox?: {
     policy_version: "sandbox/1";
     surface: "runner" | "computer" | "tool";
@@ -1615,12 +1830,15 @@ export type TimelineRow = {
   };
   paused?: true;
   refused?: true;
+  interrupted?: true;
+  reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
+  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
     id: string;
-    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
+    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection";
     owner: boolean;
     name?: string;
   };
@@ -1664,6 +1882,10 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_result_cut?: {
+    kept: number;
+    whole: number;
+  };
   tool_result_text?: string | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
@@ -1928,6 +2150,7 @@ export type Features = {
     kill: boolean;
     pause_workflow_runs?: boolean;
     graph?: boolean;
+    recordings?: boolean;
     list?: boolean;
     kinds?: Array<"agentic" | "workflow">;
   };
@@ -1936,6 +2159,9 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    revision?: boolean;
+    files?: boolean;
+    durable_after_message?: boolean;
     durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;
@@ -1986,10 +2212,12 @@ export type Features = {
   tool_quota_check?: boolean;
   message_check?: boolean;
   run_onepassword?: boolean;
+  empty_run_secrets?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
   model_login_move?: boolean;
   model_login_generation?: boolean;
+  model_login_providers?: Array<"claude" | "chatgpt">;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
@@ -2040,6 +2268,8 @@ export type Features = {
     server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
+  sealed_computer_calls?: boolean;
+  push_devices?: boolean;
   webhooks?: {
     routes: boolean;
     events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
@@ -3335,6 +3565,7 @@ export type StartCliLearningRunResponse = {
 export type CallHeldComputerBody = {
   method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
   params?: Record<string, unknown>;
+  sealed_as?: string;
 };
 export type CallHeldComputerResponse = {
   ok: true;
@@ -5314,7 +5545,7 @@ export type GetTriggerConversationResponse = {
 /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
 export type GetTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -5813,7 +6044,7 @@ export type PutWorkspaceArchilResponse = {
 export type ReceiveHookComposioResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -5837,7 +6068,7 @@ export type ReceiveHookComposioResponse = {
 } | {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -5856,6 +6087,12 @@ export type ReceiveHookComposioResponse = {
   } | {
     ok: "duplicate";
   }>;
+};
+
+/** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+export type RegisterPushDeviceBody = {
+  platform: "ios" | "android";
+  token: string;
 };
 
 /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
@@ -6384,6 +6621,8 @@ export type TurnOnClaudeLoginResponse = {
   };
 };
 
+/** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
+
 /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */
 export type DeleteMcpServerResponse = {
   deleted: true;
@@ -6849,10 +7088,31 @@ export interface CancelRunParams {
 }
 export type CancelRunResponse = CancelResult;
 
+/** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+export type GetRunChangesResponse = {
+  run_id: Id;
+  files: Array<{
+    path: string;
+    added: number | null;
+    removed: number | null;
+    steps: Array<{
+      tool_use_id: string;
+      added: number | null;
+      removed: number | null;
+      whole: boolean;
+      patch?: string;
+    }>;
+  }>;
+  partial: boolean;
+  more: number;
+  final: boolean;
+};
+
 /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
 export type CallRunComputerBody = {
   method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
   params?: Record<string, unknown>;
+  sealed_as?: string;
 };
 export type CallRunComputerResponse = {
   ok: true;
@@ -7221,7 +7481,7 @@ export interface ListAllRunsParams {
 export type ListAllRunsResponse = RunList;
 
 /** Send the run a message (POST /runs/{run_id}/messages). */
-export type SendMessageBody = MessageCreate;
+export type SendMessageBody = MessageCreate | QuestionAnswerCreate;
 export interface SendMessageParams {
   "Idempotency-Key"?: string;
 }
@@ -7276,6 +7536,21 @@ export interface ReadRunFileParams {
   cut?: "run";
   Range?: string;
 }
+
+/** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+export type ListRunRecordingsResponse = {
+  run_id: string;
+  computer: {
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+  } | null;
+  recordings: Array<{
+    path: string;
+    computer: string;
+    seconds: number;
+    bytes: number;
+    finished: boolean;
+  }>;
+};
 
 /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
 export interface ResumeRunParams {
@@ -7469,6 +7744,7 @@ export type GetRunUsageResponse = {
     ended_at: string | null;
     kept: boolean;
     booked_seconds: number;
+    connected_at?: string | null;
     attempt: number | null;
     billable: boolean;
   }> | null;
@@ -8019,6 +8295,9 @@ export type GetTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8146,6 +8425,9 @@ export type ImportTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8266,6 +8548,9 @@ export type ListTemplatesResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8442,6 +8727,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   calendar_events?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  wake?: {
     permission?: "allow" | "ask" | "deny";
   };
   browser?: {
@@ -8770,6 +9058,13 @@ export type CreateTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -8792,11 +9087,23 @@ export type CreateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -8822,7 +9129,7 @@ export type CreateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -8866,7 +9173,7 @@ export interface FireTriggerParams {
 }
 export type FireTriggerResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -8888,7 +9195,7 @@ export type FireTriggerResponse = {
 export type ListTriggerFiringsResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9032,6 +9339,13 @@ export type GetTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -9054,11 +9368,23 @@ export type GetTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9084,7 +9410,7 @@ export type GetTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -9237,6 +9563,13 @@ export type ListTriggersResponse = {
       metric: "temperature";
       unit: "F";
       above: number;
+    } | {
+      kind: "connection";
+      connection: {
+        name: string;
+        event: string;
+        thread?: string;
+      };
     };
     target: {
       kind: "start_run";
@@ -9259,11 +9592,23 @@ export type ListTriggersResponse = {
       input: {
         content: string;
       };
+      wake?: {
+        by: "run";
+        reason: string;
+        until?: string;
+      };
     };
     catchup_window_s: number;
     max_active_runs: number | null;
     failures_in_a_row: number;
     disabled: {
+      at: string;
+      reason: "wake_rests";
+      detail: string;
+    } | {
+      at: string;
+      reason: "turned_off_by_person";
+    } | {
       at: string;
       reason: "auto_paused";
     } | {
@@ -9289,7 +9634,7 @@ export type ListTriggersResponse = {
     updated_at: string;
     last_firing: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -9320,10 +9665,11 @@ export type ListTriggersResponse = {
 /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
 export type ReleaseTriggerFiringBody = {
   error: string;
+  reason?: "failed" | "cancelled";
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -9629,6 +9975,13 @@ export type UpdateTriggerResponse = {
     metric: "temperature";
     unit: "F";
     above: number;
+  } | {
+    kind: "connection";
+    connection: {
+      name: string;
+      event: string;
+      thread?: string;
+    };
   };
   target: {
     kind: "start_run";
@@ -9651,11 +10004,23 @@ export type UpdateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9681,7 +10046,7 @@ export type UpdateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -10067,6 +10432,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  registerPushDevice: {"method":"PUT","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeApiKey: {"method":"DELETE","path":"/settings/api-keys/{api_key_id}","pathParams":["api_key_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   rotateComposioSecret: {"method":"POST","path":"/settings/mcp-servers/{name}/composio/rotate-secret","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10089,6 +10455,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   testWorkspaceArchil: {"method":"POST","path":"/workspace/archil/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOffClaudeLogin: {"method":"DELETE","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOnClaudeLogin: {"method":"PUT","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  unregisterPushDevice: {"method":"DELETE","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   deleteMcpServer: {"method":"DELETE","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getMcpServer: {"method":"GET","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServers: {"method":"GET","path":"/settings/mcp-servers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10105,6 +10472,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunChanges: {"method":"GET","path":"/runs/{run_id}/changes","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10126,6 +10494,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  listRunRecordings: {"method":"GET","path":"/runs/{run_id}/recordings","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10476,6 +10845,8 @@ export function resources(call: Call) {
       putWorkspaceArchil: (body: PutWorkspaceArchilBody, options?: RequestOptions): Promise<PutWorkspaceArchilResponse> => call("putWorkspaceArchil", [], body, undefined, options),
       /** Fire a Composio trigger: a request it checks, no token (POST /hooks/composio/{hook}). */
       receiveHookComposio: (hook: string, body: RawBody, options?: BodyOptions): Promise<ReceiveHookComposioResponse> => call("receiveHook_composio", [hook], body, undefined, options),
+      /** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+      registerPushDevice: (deviceId: string, body: RegisterPushDeviceBody, options?: RequestOptions): Promise<void> => call("registerPushDevice", [deviceId], body, undefined, options),
       /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
       restoreSuggestion: (suggestionId: string, options?: RequestOptions): Promise<RestoreSuggestionResponse> => call("restoreSuggestion", [suggestionId], undefined, undefined, options),
       /** Revoke an API key; it opens nothing from now on (DELETE /settings/api-keys/{api_key_id}). */
@@ -10518,6 +10889,8 @@ export function resources(call: Call) {
       turnOffClaudeLogin: (options?: RequestOptions): Promise<TurnOffClaudeLoginResponse> => call("turnOffClaudeLogin", [], undefined, undefined, options),
       /** Turn on Claude Code's login on this machine for claude-agent's runs (PUT /settings/claude-login). */
       turnOnClaudeLogin: (body: TurnOnClaudeLoginBody, options?: RequestOptions): Promise<TurnOnClaudeLoginResponse> => call("turnOnClaudeLogin", [], body, undefined, options),
+      /** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
+      unregisterPushDevice: (deviceId: string, options?: RequestOptions): Promise<void> => call("unregisterPushDevice", [deviceId], undefined, undefined, options),
     },
     mcpServers: {
       /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */
@@ -10558,6 +10931,8 @@ export function resources(call: Call) {
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
       /** End the run (POST /runs/{run_id}/cancel). Its second argument may be the options, as it was before it took parameters. */
       cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      /** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+      changes: (runId: string, options?: RequestOptions): Promise<GetRunChangesResponse> => call("getRunChanges", [runId], undefined, undefined, options),
       /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
       computerCall: (runId: string, body: CallRunComputerBody, options?: RequestOptions): Promise<CallRunComputerResponse> => call("callRunComputer", [runId], body, undefined, options),
       /** Let a held run's computer go (POST /runs/{run_id}/computer/release). */
@@ -10594,6 +10969,8 @@ export function resources(call: Call) {
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
+      /** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+      recordings: (runId: string, options?: RequestOptions): Promise<ListRunRecordingsResponse> => call("listRunRecordings", [runId], undefined, undefined, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */

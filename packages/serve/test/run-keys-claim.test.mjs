@@ -8,6 +8,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { underClaimed } from "../dist/runner/claim-secrets.js";
+import { withCarried } from "../dist/run-keys.js";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
@@ -89,9 +91,6 @@ test("the keys a revision declares: each tool key field its tools read, and its 
   assert.deepEqual(await declaredKeys({ kind: "agentic", body: { tools: ["read"] }, package: { id: "t", version: "1.0.0", sha: null, secrets: ["MONID_API_KEY", "OPENROUTER_API_KEY"] } }), ["MONID_API_KEY"], "a template's tool key, never its model key");
   assert.deepEqual(await declaredKeys({ kind: "agentic", body: { tools: ["web_search"] }, package: null }), ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY"]);
 });
-
-const { underClaimed } = await import("../dist/runner/claim-secrets.js");
-const { withCarried } = await import("../dist/run-keys.js");
 
 test("a run's journal cut is of its own keys alone, names included, and goes with its claim", () => {
   const redact = heldRedactor((text) => text);

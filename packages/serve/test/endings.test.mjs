@@ -31,3 +31,9 @@ test("every ending that threw is told", async () => {
     return true;
   });
 });
+
+test("an ending that never ends is told by its own words, and keeps none of the others from running", async () => {
+  const ran = [];
+  await assert.rejects(endAll([() => ran.push("folder removed"), () => new Promise(() => ran.push("session stopping"))], { limitMs: 50 }), /not done after 50 ms: .*session stopping/);
+  assert.deepEqual(ran, ["session stopping", "folder removed"]);
+});

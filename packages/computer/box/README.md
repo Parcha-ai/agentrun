@@ -42,7 +42,9 @@ hash, and the snapshot named by it, stay as they are.
 
 `dev/` is a second recipe, built FROM the box image: the same tool user and no sudo, plus the tools a coding agent
 builds and tests with. Those are gcc, g++ and make with the common C headers, Go, pnpm, bun, uv, Node 22 at `/opt/node22`
-(the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, and Valkey (also `redis-server` and `redis-cli`).
+(the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, Valkey (also `redis-server` and `redis-cli`), and
+what terminal tests use: tmux to run a CLI in, `ip` (iproute2) to bring up loopback in a network namespace of their own,
+and strace to slow a program's calls.
 Tools never get root, so anything a run needs from apt has to be baked in here. The build adds no setuid or setgid file: what
 its packages bring with one (openssh-client's `ssh-keysign` and `ssh-agent`) loses the bit, and the build's checks fail on
 any it adds. `dev/install-dev.sh` is the whole build.
@@ -65,8 +67,8 @@ started to keep them. So an agent runs `agentrun-dev-services start` with its ba
 from a terminal or coding CLI that stays open. Servers started from a plain `bash` call stop when that call returns.
 
 `op` in the box image (and so in the dev image built FROM it) is a shim, not the 1Password CLI. A run started with
-its own 1Password service account token (`onepassword_token`) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in each command's
-environment, so `op read` and `op run` sign in with it. The shim: `op` is fetched from 1Password on first use and verified, and is
+its own 1Password service account token (`onepassword_token`) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in each of the
+computer's commands' environment, so `op read` and `op run` sign in with it. The shim: `op` is fetched from 1Password on first use and verified, and is
 not redistributed, since 1Password's terms give no right to redistribute the binary. On a user's first `op` call, the
 shim downloads the pinned release from `cache.agilebits.com` and checks three things: the zip's SHA-256, the binary's
 SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's code-signing key, whose fingerprint

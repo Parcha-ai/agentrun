@@ -13,6 +13,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import { serve } from "./support.mjs";
+import { tasksExtension } from "../dist/mcp-tasks.js";
 
 const TASKS = "io.modelcontextprotocol/tasks";
 const SCHEMA_FILE = new URL("./fixtures/ext-tasks-2026-07-28.schema.json", import.meta.url);
@@ -226,7 +227,7 @@ function scripted(run, answer = () => ({ status: 202, body: {} })) {
   };
   return { context, calls };
 }
-const TASKS_EXTENSION = (await import("../dist/mcp-tasks.js")).tasksExtension();
+const TASKS_EXTENSION = tasksExtension();
 const PAGE = "http://agentrun.test/#/runs/run-1";
 const waitingOn = (pending) => ({ run_id: "run-1", status: "input_required", state: "waiting", created_at: "2026-12-06T00:00:00.000Z", updated_at: "2026-12-06T00:00:01.000Z", console_url: PAGE, pending });
 const declared = (more = {}) => ({ extensions: { [TASKS]: {} }, ...more });

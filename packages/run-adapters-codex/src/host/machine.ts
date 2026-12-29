@@ -15,16 +15,19 @@
 //  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
 //    checks that the session's key comes from a process this machine spawned, not from one of its children
 //    (ModelProxyOptions.peers).
+//  - With `egress`, every child runs in the network-only jail and reaches that proxy alone (egress.ts).
 import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
+import { childOf } from "./childless.js";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { childRunning, parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
+import { type CodexEgress, EgressRefused, endInJail, jailed, jailRefused } from "./egress.js";
 import { type Announce, codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
@@ -72,6 +75,8 @@ export interface LocalMachineOptions {
   cwd?: string;
   /** Start every child of the session (Codex) under the host's confinement. */
   confine?: ConfineChild;
+  /** Hold the network of every child of the session to the session's model proxy, or start none (egress.ts). */
+  egress?: CodexEgress;
   /** How a child is tied to this process (default what the machine supports; tests force the shim). */
   parentWatch?: ParentWatch;
   /** Codex's own sub-agents: each one's thread is read apart (SessionMachine.thread), its requests told by it. Default off. */
@@ -86,14 +91,19 @@ export interface LocalMachineOptions {
    *  from the harness. */
   proxy: {
     hooks: ModelProxyHooks;
-    /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
+    /** What the window has left since the last answer (CodexHarnessOptions.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
+    /** What the window has left for the results since the last answer (CodexPolicyOptions.resultRoom). */
+    resultRoom?: () => number | undefined;
     tools: readonly string[];
     price?: ModelProxyOptions["price"];
     maxOutputTokens?: number;
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
+    /** The reasoning its requests leave out (CodexPolicyOptions.sealedByOthers). */
+    sealedByOthers?: ReadonlySet<string>;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    planRefused?: ModelProxyOptions["planRefused"];
     /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
     headers?: ModelProxyOptions["headers"];
     gateway?: ModelProxyOptions["gateway"];
@@ -170,21 +180,24 @@ const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawn
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, { confine, parentWatch: watch, egress }: Pick<LocalMachineOptions, "confine" | "parentWatch" | "egress">, admit?: (pid: number | Promise<number | undefined>) => void, port?: number): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const held = Boolean(options.holdStops) && holdsStops();
   const own = { command: options.command, args: options.args ?? [] };
-  const run = confined(parentWatched(held ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], own.command, ...own.args] } : own, watch), confine);
+  const inner = held ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], own.command, ...own.args] } : own;
+  const env = { ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling };
+  // The jail is itself the watch on this process (egress.ts), in place of parentWatched's.
+  const run = confined(egress ? jailed(egress, inner, env, port) : parentWatched(inner, watch), confine);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: watchedEnv({ ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling }, watch),
+    env: egress ? env : watchedEnv(env, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
   // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything: the
   // process Codex runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
-  // the shim).
-  if (child.pid !== undefined) admit?.(watchedProcessOf(child.pid, watch));
+  // the shim), or the jail's child.
+  if (child.pid !== undefined) admit?.(egress ? childRunning(child.pid, own.command) : watchedProcessOf(child.pid, watch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -200,7 +213,7 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     });
     child.once("close", (code, signal) => {
       done = true;
-      resolve({ code, signal });
+      resolve(egress ? endInJail({ code, signal }) : { code, signal });
     });
   });
   const kill = (signal: KillSignal = "SIGTERM") => {
@@ -395,8 +408,11 @@ function threadView() {
   let open = 0;
   const rolloutListeners: ((line: string) => void)[] = [];
   const answerListeners: ((exec?: string) => void)[] = [];
+  const wordsListeners: ((id: string) => void)[] = [];
   const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
+  let unclear: ((answer: string) => Promise<boolean>) | undefined;
   const announce: Announce = {
+    lost: async (answer) => (await unclear?.(answer)) ?? false,
     // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
     // next wait or exec gives.
     // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
@@ -405,6 +421,9 @@ function threadView() {
       open += 1;
       announced = open > 1 ? UNWATCHED : undefined;
       for (const listener of answerListeners) listener();
+    },
+    words: (id) => {
+      for (const listener of wordsListeners) listener(id);
     },
     exec: (callId, input) => {
       script = { callId, input: input ?? "" };
@@ -417,11 +436,13 @@ function threadView() {
       for (const listener of answeredListeners) listener(callIds);
     },
   };
-  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAnswered"> = {
+  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onWords" | "onAnswered" | "onUnclear"> = {
+    onUnclear: (ask) => void (unclear = ask),
     announcedExec: () => announced,
     announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
     onRolloutLine: (listener) => void rolloutListeners.push(listener),
     onAnswer: (listener) => void answerListeners.push(listener),
+    onWords: (listener) => void wordsListeners.push(listener),
     onAnswered: (listener) => void answeredListeners.push(listener),
   };
   return { announce, reads, line: (line: string) => rolloutListeners.forEach((listener) => listener(line)) };
@@ -465,7 +486,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     // Read in a CODEX_HOME of its own, not the session's, before Codex starts: while the model proxy starts (below).
     const own = join(dirs.cache, "codex-catalog");
     if (options.catalog) mkdirSync(own, { recursive: true, mode: 0o700 });
-    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
+    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
     // Handled from here on: the read can fail (a drive stopped while it runs) before acquire awaits it, while the proxy
     // starts, and a rejection with no handler then ends the process. Acquire still gets that failure where it awaits.
     void reading?.catch(() => {});
@@ -503,7 +524,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       return view;
     };
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
-    const inflightListeners: ((open: number) => void)[] = [];
+    const inflightListeners: ((open: number, own: number) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
     // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
@@ -515,6 +536,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           tools: options.proxy.tools,
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
+          ...(options.proxy.sealedByOthers ? { sealedByOthers: options.proxy.sealedByOthers } : {}),
+          ...(options.proxy.resultRoom ? { resultRoom: options.proxy.resultRoom } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
           announce: main.announce,
           ...(options.subagents ? { subagents: true, announceIn: (id: string) => threadOf(id).announce } : {}),
@@ -525,13 +548,16 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         origin: route.target,
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.planRefused ? { planRefused: options.proxy.planRefused } : {}),
         ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
         ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
-        onInflight: (open) => {
-          for (const listener of inflightListeners) listener(open);
+        onInflight: (open, own) => {
+          for (const listener of inflightListeners) listener(open, own);
         },
+        // Codex names a spawned thread's parent on each of its requests: what the main thread asks (its summaries too) has none.
+        ofSubagent: (headers) => headers["x-codex-parent-thread-id"] !== undefined,
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
         ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
         // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
@@ -568,6 +594,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const lost = new AbortController();
     const children = new Set<SessionProcess>();
     let closed = false;
+    // The process of the app-server spawned last, whose child the code-mode host is.
+    let codexPid: number | Promise<number | undefined> | undefined;
 
     const machine: SessionMachine = {
       sessionId: ctx.runId,
@@ -580,7 +608,14 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       ...(options.subagents ? { thread: (id: string) => ({ ...machine, ...threadOf(id).reads }) } : {}),
       onCut: (listener) => void cutListeners.push(listener),
       onModelInflight: (listener) => void inflightListeners.push(listener),
+      hostGone: async () => {
+        const pid = await codexPid;
+        const child = pid === undefined ? "unknown" : await childOf(pid);
+        if (child !== "none") options.proxy.log?.(child === "running" ? "codex: a process is still under Codex, so its code-mode host is not known to be gone" : "codex: it could not be told whether Codex's code-mode host is gone");
+        return child === "none";
+      },
       openTurn: () => proxy.openTurn(),
+      message: () => proxy.message(),
       ...(search || catalog ? {
         configure: (config: Record<string, TomlValue>) => {
           if (search) config.web_search = "live";
@@ -592,9 +627,18 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       notes,
       spawn: async (spawnOptions) => {
         if (closed) throw new Error("agentrun-harness-codex: the session machine is closed");
-        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => proxy.admitProcess(pid)), ctx.signal);
+        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options, (pid) => {
+          proxy.admitProcess(pid);
+          // app-server alone runs the turns: never the sandbox's self-test.
+          if (spawnOptions.args?.includes("app-server")) codexPid = pid;
+        }, Number(new URL(proxy.url).port)), ctx.signal);
         children.add(proc);
-        void proc.exited.then(() => children.delete(proc));
+        void proc.exited.then((exit) => {
+          children.delete(proc);
+          // Before the harness reads the exit as its app-server's death, which it would start again.
+          const refused = options.egress && !closed && jailRefused(exit, proc.stderrTail());
+          if (refused) ctx.halt?.(new EgressRefused(`its jail started nothing (${refused})`));
+        });
         return proc;
       },
       files: {

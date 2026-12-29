@@ -352,25 +352,25 @@ export function saidBy(child, text) {
 /** The webhook's store in `dir` as an earlier server, or a pruning, left it: `told` its ledger rows ({run: {ended, waits}},
  *  `waits` oldest first), written as they stand, and its messages and tries gone (`cleared`), as later attempts push them
  *  out of the log. */
-export function leftAs(dir, { told, cleared = false } = {}) {
-  const db = new DatabaseSync(join(dir, "store.sqlite"), { timeout: 10_000 });
+export async function leftAs(dir, { told, cleared = false } = {}) {
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 10_000 });
   try {
     if (cleared) {
-      db.prepare("DELETE FROM channel_attempts WHERE channel = 'webhook-out'").run();
-      db.prepare("DELETE FROM channel_posts WHERE channel = 'webhook-out'").run();
+      await db.run("DELETE FROM channel_attempts WHERE channel = 'webhook-out'");
+      await db.run("DELETE FROM channel_posts WHERE channel = 'webhook-out'");
     }
     if (told) {
-      db.prepare("DELETE FROM channel_told WHERE channel = 'webhook-out'").run();
+      await db.run("DELETE FROM channel_told WHERE channel = 'webhook-out'");
       const at = Date.now();
       for (const [runId, { ended, waits = [] }] of Object.entries(told)) {
-        const insert = (marker, when) => db.prepare("INSERT INTO channel_told (channel, run_id, marker, at) VALUES ('webhook-out', ?, ?, ?)").run(runId, marker, when);
+        const insert = (marker, when) => db.run("INSERT INTO channel_told (channel, run_id, marker, at) VALUES ('webhook-out', ?, ?, ?)", runId, marker, when);
         // Each wait a millisecond after the last, so the ledger reads them in the order given.
-        waits.forEach((marker, i) => insert(`wait:${marker}`, at + i));
-        if (ended !== undefined) insert(`ended:${ended}`, at);
+        for (const [i, marker] of waits.entries()) await insert(`wait:${marker}`, at + i);
+        if (ended !== undefined) await insert(`ended:${ended}`, at);
       }
     }
   } finally {
-    db.close();
+    await db.close();
   }
 }
 export { shownUrl } from "../dist/webhooks.js";

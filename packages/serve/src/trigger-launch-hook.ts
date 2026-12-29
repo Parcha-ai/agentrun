@@ -22,6 +22,8 @@
 // retry policy, as a start's; any other is final, and the firing is skipped with the host's `code` (its JSON body's,
 // else hook_failed and the status) as its reason. Nothing is ever delivered here instead: a host that does not know
 // kind "message" answers 4xx (unknown_kind), and the event is skipped.
+// A run's own wake (run-wakes.ts) says so: made_by_run true, from the server's own row alone, and earlier_firing_ids, the
+// firings of it the host took and never delivered (run-wakes-host.ts, which also says how a wake's answer is read).
 // Who delivers: trigger_firing on a message is taken only from a request a server token (AGENTRUN_TOKENS) opened naming
 // no person (no AgentRun-Caller): the host's. A key made in the console, a console or owner session, or a server token
 // with AgentRun-Caller is 403 forbidden at trigger_firing (server.ts byHost). RunCreate's trigger_firing keeps its rule:
@@ -36,7 +38,8 @@
 // delivered or its start_by passes (the store's reopensRun), as a start it took does: the delivery opens that run again.
 import { fetch as undiciFetch } from "undici";
 import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
-import type { Json } from "./validate.js";
+import { type HostWake, hostWakeOf, takenWakeOf } from "./run-wakes-host.js";
+import { isObject, type Json } from "./validate.js";
 
 export const LAUNCH_HOOK_URL_ENV = "AGENTRUN_LAUNCH_HOOK_URL";
 export const LAUNCH_HOOK_SECRET_ENV = "AGENTRUN_LAUNCH_HOOK_SECRET";
@@ -65,7 +68,7 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
 export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
 /** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
  *  an event of (null for a message_run firing). */
-export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string };
+export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[] };
 
 /** A handed firing's cap: the lower of the lowest its hook told the host (`told`) and its target's now, so a target
  *  lowered after the hand lowers it and one raised after never raises it. A told null (the agent's default) takes the
@@ -77,18 +80,19 @@ export function toldCap(told: number | null, now: number | undefined): number | 
 
 /** The host's answer: taken (2xx); or `stopped`, the server's stop cut it short and the firing is left as it was. Any
  *  other answer, or none, is a HookFailed. */
-export type Handed = { taken: true } | { stopped: true };
+export type Handed = { taken: true; /** A wake's: the host will bring it to the run no more, for nobody can say whether the run heard it. */ missed?: true; /** A wake's: the turn the host made for it is still open, and it is asked again after this. */ openMs?: number } | { stopped: true };
 
 /** Why the hook did not take a firing, a failed try of it (triggers.ts answered): `failure` is the status the host
  *  answered, `timeout` or `unreachable`. No answer, no connection, a 5xx or a 429 is `retryable`, tried again under the
  *  trigger's retry policy; any other answer fails the firing. Its code is hook_failed, and its words begin with it and
  *  the failure, so a firing's error and reason say which. */
-/** `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word). */
+/** `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word); `wake`: what it
+ *  said of a run's own wake, whatever the status, with its `code` beside it (`wakeCode`). */
 export class HookFailed extends Error {
   override name = "HookFailed";
   readonly code = "hook_failed";
   readonly retryable: boolean;
-  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string) {
+  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string, readonly wake?: HostWake, readonly wakeCode?: string) {
     super(`hook_failed (${failure}): the launch hook ${why}, so its host did not take this firing.`);
     this.retryable = typeof failure !== "number" || failure >= 500 || failure === 429;
   }
@@ -139,19 +143,28 @@ export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMess
     throw new HookFailed("unreachable", `was not reached${typeof code === "string" ? ` (${code})` : ""}`);
   }
   // A 2xx's body is not read: the run the host started is found by the firing's key, never by what it says. A 4xx's
-  // code is the reason a message firing is skipped with.
-  const hostCode = res.status >= 400 && res.status < 500 ? await codeOf(res) : undefined;
+  // code is the reason a message firing is skipped with. A run's own wake has its answer read whatever the status.
+  const ofWake = "made_by_run" in firing && firing.made_by_run === true;
+  const refused = res.status >= 400 && res.status < 500;
+  const said = ofWake || refused ? await saidOf(res) : undefined;
+  const code = codeOf(said);
   const failure = await answerOf(res);
-  if (failure === undefined) return { taken: true };
-  throw new HookFailed(res.status, failure, hostCode);
+  const wake = ofWake ? hostWakeOf(said) : undefined;
+  if (failure === undefined && wake === undefined) return { taken: true, ...(ofWake ? takenWakeOf(said) : {}) };
+  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined);
 }
 
-/** The most of a refusal's body read for its code. */
+/** The most of an answer's body read for its code. */
 const CODE_BODY_BYTES = 4096;
 
-/** The `code` of a host's JSON answer: a snake_case word of 64 characters or fewer, read from its first CODE_BODY_BYTES;
- *  undefined for any other body, or one that does not read. */
-async function codeOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<string | undefined> {
+/** The `code` of a host's JSON answer: a snake_case word of 64 characters or fewer; undefined for any other. */
+function codeOf(said: unknown): string | undefined {
+  const code = isObject(said) ? said.code : undefined;
+  return typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : undefined;
+}
+
+/** A host's JSON answer, of CODE_BODY_BYTES at most; undefined for any other body, or one that does not read. */
+async function saidOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<unknown> {
   const reader = res.body?.getReader();
   if (!reader) return undefined;
   const chunks: Uint8Array[] = [];
@@ -164,8 +177,7 @@ async function codeOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<str
       size += value.byteLength;
       if (size > CODE_BODY_BYTES) return undefined;
     }
-    const code = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { code?: unknown } | null)?.code;
-    return typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : undefined;
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
   } catch {
     return undefined;
   } finally {

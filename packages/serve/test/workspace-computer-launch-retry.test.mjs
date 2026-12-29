@@ -16,6 +16,7 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { LAUNCH_RETRY, launchMachineGone, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
 import { errorOfRow } from "../dist/run-failure.js";
+import { memoryIntervals } from "./memory-intervals.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -90,7 +91,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, notes, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, notes, intervals, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -101,6 +102,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
+    ...(intervals ? { computerIntervals: intervals } : {}),
   };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
@@ -211,6 +213,17 @@ test("a computer that did not connect for a timeout is deleted, then a new one i
   assert.deepEqual(record.released, [["c1", "delete"]], "the first deleted before the second is made");
   await answer.release();
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+});
+
+test("each try's computer keeps its own first connection: the one that never connected has none, the one made in its place has its time", async () => {
+  const intervals = memoryIntervals();
+  const { answer, made } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] }, { intervals });
+  await made;
+  await answer.release();
+  const rows = await intervals.forRun("run-1");
+  assert.deepEqual(rows.map((row) => [row.providerId, row.endedAt !== null, row.connectedAt === null]).sort(), [["c1", true, true], ["c2", true, false]]);
+  const second = rows.find((row) => row.providerId === "c2");
+  assert.ok(second.connectedAt >= second.startedAt && second.connectedAt <= second.endedAt, JSON.stringify(second));
 });
 
 test("a computer that did not connect for a timeout but whose network none tripwire passed is tried again, the new one watched by its own tripwire", async () => {

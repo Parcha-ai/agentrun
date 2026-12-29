@@ -360,14 +360,15 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "sendMessage") {
       // messagequestion/1: a message naming its question (MessageCreate.question_asked_at) is 412 once that question is
       // not the one the run waits on, a response the contract does not have; every other as vendored.
-      assert.deepEqual(changes, { responses: "messagequestion/1" });
+      assert.deepEqual(changes, { description: "durablemessage/1", responses: "messagequestion/1" });
+      // durablemessage/1: how long a message's receipt answers, said in its description.
       const { "412": stale, ...vendoredAnswers } = op.responses;
       assert.deepEqual([original.responses["412"], stale.$ref], [undefined, "#/components/responses/PreconditionFailed"]);
       assert.deepEqual(vendoredAnswers, original.responses);
       assert.equal(doc.components.schemas.MessageCreate.properties.question_asked_at["x-agentrun-serve"], "messagequestion/1");
-      const { responses: _a, ...same } = rest;
-      const { responses: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its 412");
+      const { description: _a, responses: _r, ...same } = rest;
+      const { description: _b, responses: _s, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
@@ -507,6 +508,20 @@ test("the contract's operations are as vendored; this server's own are added and
     for (const field of fields) assert.ok(!components.schemas[name].required.includes(field), `${name}.${field} is optional here`);
     components.schemas[name].required = VENDORED.components.schemas[name].required;
   }
+  // Only an answer to a specific open question can take the place of the required content.
+  const { if: condition, then: structured, else: plain, ...message } = components.schemas.MessageCreate;
+  assert.equal(message.required, undefined);
+  assert.equal(doc.components.schemas.MessageCreate.properties.answers["x-agentrun-serve"], "choices/1");
+  const pending = doc.components.schemas.Run.properties.pending;
+  const question = pending.oneOf.find(branch => branch.properties?.kind?.const === "question");
+  assert.match(question.properties.questions.description, /When pending.questions is present, the server accepts answers with question_asked_at\./);
+  assert.deepEqual(condition, { required: ["answers"] });
+  assert.deepEqual(structured, {
+    required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] },
+    properties: { expect_mode: { const: "answer" } },
+  });
+  assert.deepEqual(plain, { required: ["content"] });
+  components.schemas.MessageCreate = { ...message, ...plain };
   // A contract property this server always sends (CAPABILITIES_SENT's `models`) is required here though the contract's is
   // not: taken out of the required list, and listed with the rest.
   const capabilities = components.schemas.Capabilities;

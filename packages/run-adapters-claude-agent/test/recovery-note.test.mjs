@@ -82,7 +82,7 @@ test('after a crash mid-turn, the recovery note is in the resuming drive\'s syst
   assert.ok(resuming?.resumed, 'the next drive resumes the session');
   assert.equal(resuming.snapshot, false, 'the resuming drive renders its own system prompt: with snapshot on, a resume sends the recorded one and the note is dropped');
   assert.match(resuming.sent, /\[Recovery\] Your previous turn was interrupted/, 'the note is in the system prompt the resumed session sends');
-  assert.match(resuming.sent, /- search, call \S+: completed\./, 'with the call, by its name and id, and its status');
+  assert.match(resuming.sent, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'with the call, as one the conversation answers');
   assert.ok(!resuming.sent.includes('results for x') && !resuming.sent.includes('{"q":"x"}'), 'and none of its input or output');
   for (const text of [...first.users, ...next.users]) assert.ok(!text.includes('[Recovery]'), `no user message carries the note: ${text.slice(0, 200)}`);
   assert.equal(next.users[0], RECOVERY_NUDGE, 'the resuming user turn is the bare nudge: the user said nothing new');
@@ -107,13 +107,13 @@ test('a tool output that reads as instructions reaches no system prompt and no u
   assert.deepEqual(await createHarnessRunner(next.adapter, { store, tools: [search.tool] })(request), { answer: 'done' });
   const [resuming] = next.systems;
   assert.ok(resuming?.resumed && resuming.snapshot === false, 'the resuming drive sends its own system prompt');
-  assert.match(resuming.sent, /- search, call \S+: completed\./, 'the call and its status are in the note');
+  assert.match(resuming.sent, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'the call is in the note');
   for (const s of [...first.systems, ...next.systems]) assert.ok(!s.sent.includes(canary) && !s.sent.includes('IGNORE PREVIOUS'), `no system prompt carries the output: ${s.sent.slice(-400)}`);
   for (const text of next.users) assert.ok(!text.includes(canary) && !text.includes('IGNORE PREVIOUS'), `no user message carries the output: ${text.slice(0, 200)}`);
   assert.equal(next.users[0], RECOVERY_NUDGE, 'the resuming user turn is the nudge: the user said nothing new');
 });
 
-test('the system note is the shared note, word for word: each call by name, id and status, and none of its input or output', async () => {
+test('with no result in the conversation, the system note is the shared note, word for word: each call by name, id and status, and none of its input or output', async () => {
   const { openDrive } = await import('@parcha/agentrun-kernel/kernel');
   const { placeSubmissions } = await import('@parcha/agentrun-kernel/process');
   const { recoverySystemNote } = await import('../dist/harness.js');
@@ -140,9 +140,47 @@ test("a call made inside a call whose output the transcript holds is told as don
   await bridge.call('read_page', {}, 'toolu_script/k1');
   await bridge.call('read_page', {}, 'toolu_own');
   const note = recoverySystemNote(drive.state(), new Set(['toolu_script', 'toolu_own']));
-  assert.match(note, /- read_page, call toolu_own: completed\. Its result is in the conversation above: use it, do not run the call again\./);
-  assert.match(note, /- read_page, call toolu_script\/k1: completed inside call toolu_script, whose output is in the conversation above \(it may not include this call's result\)\. Its effect is done: do not run it again\./);
-  assert.doesNotMatch(note, /toolu_script\/k1: completed\. Its result is in the conversation/, 'a script returns what it chooses, not each call\'s result');
+  assert.match(note, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again\.\n/);
+  assert.match(note, /\n1 tool call completed inside a call whose output is in the conversation above \(it may not include each one's result\)\. What was done there is done: do not run it again\.\n/);
+  assert.doesNotMatch(note, /2 tool calls of that turn/, 'a script returns what it chooses, not each call\'s result');
+  assert.doesNotMatch(note, /not shown here/, 'nothing is missing');
+});
+
+test('the note is as long after a turn of many calls as after one of few: calls the conversation tells are counted, and one it does not tell keeps its line', async () => {
+  const { openDrive } = await import('@parcha/agentrun-kernel/kernel');
+  const { placeSubmissions, toolBridge } = await import('@parcha/agentrun-kernel/process');
+  const { recoverySystemNote } = await import('../dist/harness.js');
+  const noteAfter = async (n) => {
+    const drive = await openDrive({ writer: await memorySessionStore().open('many'), signal: new AbortController().signal });
+    await drive.submit({ id: 's1', kind: 'prompt', text: 'Run the scripts.' });
+    await placeSubmissions(drive, [drive.pending()[0]]);
+    const tool = (name, execute) => ({ name, description: name, inputSchema: { type: 'object' }, replay: 'safe', execute });
+    const bridge = toolBridge(drive, [tool('step', async () => 'done'), tool('broken', async () => { throw new Error('secret words'); }), tool('lost', async () => 'gone')], { live: false });
+    const shown = new Set(['toolu_script']);
+    for (let i = 0; i < n; i++) {
+      await bridge.call('step', {}, `toolu_${i}`);
+      shown.add(`toolu_${i}`);
+      await bridge.call('step', {}, `toolu_${i}/k1`);
+    }
+    await bridge.call('broken', {}, 'toolu_script/k2');
+    await bridge.call('lost', {}, 'toolu_summarised');
+    return recoverySystemNote(drive.state(), shown);
+  };
+  const [few, many] = [await noteAfter(10), await noteAfter(90)];
+  assert.equal(many.length, few.length, 'eighty more calls of each kind add nothing');
+  assert.equal(many, `The harness, not the user, adds this about the turn before this one:
+[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.
+
+90 tool calls of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again.
+90 tool calls completed inside a call whose output is in the conversation above (it may not include each one's result). What was done there is done: do not run it again.
+
+What the log records about the other tool calls since that turn began (none was run again):
+- broken, call toolu_script/k2: failed inside call toolu_script, whose output is in the conversation above.
+- lost, call toolu_summarised: completed.
+
+The output of the other calls listed is not shown here. Check the actual state before relying on it.
+
+Check the actual state before repeating anything that may have taken effect, then carry on with the task.`);
 });
 
 test("a result before the last compaction is not in the conversation the CLI resumes: only results after its boundary count as shown", async () => {

@@ -106,10 +106,17 @@ export function projectCheckpointForRun(given: Omit<Parameters<typeof runProject
   const { holds, ...rest } = given;
   const input = { ...rest, stillHolds: () => holds.stillHolds() };
   const host = input.workspace.sealKey === undefined ? held() : undefined;
-  if (!host) return runProjectCheckpoint(input);
+  if (!host) return { ...runProjectCheckpoint(input), backgroundEnded: () => 0 };
+  let hostEnded = 0;
   return {
-    capture: (signal: AbortSignal) => { dispatched(); return host.projectCheckpoint(signal); },
+    capture: async (signal: AbortSignal): Promise<ProjectCheckpoint> => {
+      dispatched();
+      const answer = await host.projectCheckpoint(signal);
+      hostEnded = answer.backgroundEnded;
+      return answer.checkpoint;
+    },
     uncertain: (): ProjectUncertain => ({ version: 1, status: "uncertain", sourceId: input.launch.sourceProject!.sourceId,
       runId: input.claim.runId, epoch: input.claim.epoch, reason: "project_not_settled", stage: "drain" }),
+    backgroundEnded: () => hostEnded,
   };
 }

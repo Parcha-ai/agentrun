@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { WorkspaceError } from "../dist/workspace/workspace.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "../dist/workspace/pi-env.js";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -94,6 +95,94 @@ function bashOn(root, options = {}) {
   return { env, tool: hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()])[0] };
 }
 
+// Exercise the real shells. Only the missing bash on a sh-only computer is simulated.
+function shellOn(root, shell, prelude = "") {
+  const local = localWorkspace(root);
+  const env = piEnv({
+    ...local,
+    async exec(argv, options) {
+      if (shell === "sh" && argv[0] === "bash") throw new WorkspaceError("NOT_FOUND", "no bash");
+      assert.equal(argv[0], shell);
+      return local.exec(argv, options);
+    },
+  }, { cwd: root, env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 10, prelude });
+  return async (command, timeout) => {
+    const streams = new Set();
+    let text = "";
+    const result = await env.exec(command, { timeout, onOutput(data, context, { stream }) {
+      text += data;
+      streams.add(stream);
+    } }, ctx);
+    return { text, streams: [...streams], code: result.ok ? result.value.exitCode : result.error.code };
+  };
+}
+
+for (const shell of ["bash", "sh"]) {
+  test(`${shell} writes alternating output and errors in order on one stream`, async () => {
+    const run = shellOn(scratch(), shell);
+    const answers = [];
+    for (let i = 0; i < 20; i++) answers.push(await run("echo first; ls /nope; echo second; cat /nope2; echo third"));
+    for (const answer of answers) {
+      assert.equal(answer.code, 0);
+      assert.match(answer.text, /^first\nls:[^\n]*\/nope[^\n]*\nsecond\ncat:[^\n]*\/nope2[^\n]*\nthird\n$/);
+      assert.deepEqual(answer.streams, ["stdout"]);
+    }
+  });
+
+  test(`${shell} respects explicit redirections, exec, trailing comments and here-documents`, async () => {
+    const root = scratch();
+    const run = shellOn(root, shell);
+    assert.equal((await run("ls /nope 2>/dev/null; echo kept # end")).text, "kept\n");
+    assert.equal((await run("cat /nope2 2>errors.txt")).text, "");
+    assert.match(readFileSync(join(root, "errors.txt"), "utf8"), /\/nope2/);
+    assert.equal((await run("exec echo done")).text, "done\n");
+    assert.equal((await run("cat <<'END'\nbody\nEND")).text, "body\n");
+  });
+
+  test(`${shell} keeps errors, exit codes and syntax error line numbers`, async () => {
+    const run = shellOn(scratch(), shell);
+    const failed = await run("echo failed >&2; exit 1");
+    assert.equal(failed.text, "failed\n");
+    assert.equal(failed.code, 1);
+    assert.equal((await run("true")).code, 0);
+    assert.equal((await run("./missing-command")).code, 127);
+    const syntax = await run("echo one\necho two\n)");
+    assert.equal(syntax.code, 2);
+    // dash reports "sh: 3:" where bash reports "line 3".
+    assert.match(syntax.text, shell === "bash" ? /^one\ntwo\n.*line 3:.*syntax error/i : /^one\ntwo\n.*(?:line 3|: 3):.*syntax error/i);
+  });
+
+  test(`${shell} keeps output up to the timeout and runs the policy prelude first`, async () => {
+    const root = scratch();
+    const timed = await shellOn(root, shell)("echo before; sleep 300; echo after", 1);
+    assert.equal(timed.code, "timeout");
+    assert.equal(timed.text, "before\n");
+    const refused = await shellOn(root, shell, "echo refused >&2; exit 1\n")("echo unreachable");
+    assert.deepEqual(refused, { text: "refused\n", streams: ["stderr"], code: 1 });
+  });
+}
+
+test("output a computer lost is said to the agent and in the log of the command's output", async () => {
+  const root = scratch();
+  const local = localWorkspace(root);
+  const exec = local.exec.bind(local);
+  local.exec = async (argv, options) => ({ ...await exec(argv, options), lost: 512 });
+  const env = piEnv(local, { cwd: root, env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 10 });
+  let text = "";
+  const result = await env.exec("printf 'one\\ntwo\\nthree\\n'", { spill: { afterBytes: 4, afterLines: 1 }, onOutput: (data) => { text += data; } }, ctx);
+  assert.equal(result.ok, true, String(result.error?.message));
+  assert.match(text, /^one\ntwo\nthree\n\n\[512 bytes of this command's output were lost: [^\]]+\]\n$/);
+  assert.equal(readFileSync(result.value.spillPath, "utf8"), text);
+});
+
+test("an argument list runs directly with separate streams", async () => {
+  const { env } = bashOn(scratch());
+  const chunks = { stdout: "", stderr: "" };
+  const result = await env.exec(["sh", "-c", "echo out; echo err >&2"], { onOutput: (data, context, { stream }) => { chunks[stream] += data; } }, ctx);
+  assert.equal(result.ok, true);
+  assert.deepEqual(chunks, { stdout: "out\n", stderr: "err\n" });
+});
+
 test("bash on the Workspace: runs in the run's folder, with only the environment it is given; an exit and a signal are said as pi says them", async () => {
   const root = scratch();
   writeFileSync(join(root, "here.txt"), "found\n");
@@ -103,6 +192,13 @@ test("bash on the Workspace: runs in the run's folder, with only the environment
   assert.deepEqual(failed, { text: "out\n\n\nCommand exited with code 3", isError: true });
   const killed = await call([tool], "bash", { command: "kill -TERM $$" });
   assert.deepEqual(killed, { text: "Command exited with code 143", isError: true });
+});
+
+test("bash on the Workspace: what the folder says after a command (a file not saved) follows its output, and the command has not failed", async () => {
+  const local = localWorkspace(scratch());
+  const env = piEnv({ ...local, exec: async (...args) => ({ ...(await local.exec(...args)), note: "f is not saved" }) }, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+  const tool = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()])[0];
+  assert.deepEqual(await call([tool], "bash", { command: "echo out" }), { text: "out\n\n[f is not saved]\n", isError: false });
 });
 
 test("bash on the Workspace: a long output keeps its tail, and is spilled whole to .agentrun/output/ in the run's folder, which read opens", async () => {
@@ -124,6 +220,20 @@ test("bash on the Workspace: a timeout is said as pi says it, its output kept; a
   const { tool } = bashOn(root);
   const timed = await call([tool], "bash", { command: "echo before; sleep 300", timeout: 1 });
   assert.deepEqual(timed, { text: "before\n\n\nCommand timed out after 1 seconds", isError: true });
+});
+
+test("bash on the Workspace: a cut command names its log, and says it may be incomplete only where its last append failed", async () => {
+  for (const fails of [false, true]) {
+    const root = scratch();
+    const local = localWorkspace(root);
+    const workspace = Object.fromEntries(["read", "write", "append", "stat", "list", "mkdir", "grep", "remove", "exec", "mountSpec", "attach"].map((name) => [name, (...args) => local[name](...args)]));
+    if (fails) workspace.append = async () => { throw new Error("no answer"); };
+    const env = piEnv(workspace, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+    const [tool] = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()]);
+    const timed = await call([tool], "bash", { command: "seq 1 5000; sleep 300", timeout: 1 });
+    assert.equal(timed.isError, true);
+    assert.match(timed.text, fails ? /Full output: \S+\.log \(may be incomplete\)/ : /Full output: \S+\.log(?! \()/);
+  }
 });
 
 test("bash on the Workspace streams: pi's api.output gets the first line before the command ends", async () => {

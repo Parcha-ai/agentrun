@@ -9,7 +9,8 @@
 // one: every call reaches only those, never one bash or anything else started on the computer. The computer writes the
 // first 16 MiB of its stdout and stderr to work/background/<id>/output.log, a file it makes itself and never through a
 // link, runs the process until it and every process left in its group have ended, and keeps what left the group
-// running. The run's end ends every one still running (endBackground: TERM, then KILL 3 s later). With no computer the
+// running. The run's end ends every one still running (endBackground: TERM, then KILL 3 s later), and a person's stop
+// ends one the same way (stopBackground). With no computer the
 // five tools are refused in words: a process left on the owner's machine is what that refusal prevents.
 import { answerOf, type Executor, type Hands, type ProcessInfo, type Processes, type ToolAnswer } from "./hands.js";
 import { BACKGROUND_DIR, BACKGROUND_INPUT_BYTES, BACKGROUND_LIST_MAX, BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, BACKGROUND_SIGNALS } from "./limits.js";
@@ -26,6 +27,13 @@ const TTY_SIZE = Object.freeze({ cols: 80, rows: 24 });
 const SIGNAL_WAIT_MS = 2_000;
 /** How long the run's end waits after TERM before KILL, and after KILL. */
 const END_GRACE_MS = 3_000;
+/** A person's stop of one command, refused in words. NO_SUCH_COMMAND is said of every id the run has no command under,
+ *  whatever it looks like. */
+export const NO_SUCH_COMMAND = "agentrun: this run has no such background command";
+const COMMAND_ENDED = "agentrun: that background command had ended already";
+const NOT_STOPPED = "agentrun: the run's computer did not stop the command, or did not answer: it may still run";
+/** How an end the person's stop made is told, in place of its signal. */
+const STOPPED_BY_PERSON = "stopped by the person at the terminal";
 /** The shell's script: stderr into stdout (one stream, in order), then the command. $1 is the id, $2 the command. */
 const SCRIPT = 'exec 2>&1; eval "$2"';
 /** $0 of a background process's shell: what tells one from any other process on the computer. */
@@ -42,24 +50,30 @@ const codeOf = (error: unknown): string | undefined => (error as { code?: unknow
 const wordsOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+type Running = { id: string; command: string; startedAt: number };
+
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
- *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `quiet` since when none
+ *  only then), `revision` changes on a start or loss so an older look cannot undo either, `quiet` since when none
  *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model (for this process's
  *  looks: the answer's `endsRead` says the same to the run's record),
+ *  `stopped` the keys a person's stop sent its signal to while they ran,
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
-const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Map<() => void, () => string | undefined> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Map() }).get(processes)!;
+const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; stopped: Set<string>; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), stopped: new Set(), alive: [], lost: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
 
-/** An answer says these processes ended: their keys, kept as read. */
+/** An answer says these processes ended: their keys, kept as read. One a person stopped stays the look's to report, once
+ *  (lookBackground), since the run records it there. */
 function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
+  const watch = watchOf(processes);
   const keys = ended.map(keyOf);
-  for (const key of keys) watchOf(processes).read.add(key);
+  for (const info of ended) if (!stoppedByPerson(watch.stopped, info)) watch.read.add(keyOf(info));
+  if (ended.length) watch.alive = watch.alive.filter(({ id }) => !ended.some((info) => idIn(info) === id));
   return keys;
 }
 
-type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string };
+type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string; stopped_by?: "person" };
 
 /** A process's state as the computer reports its end; an exit code past 128 is said as the signal it stands for. */
 function stateOf(info: ProcessInfo): State {
@@ -69,12 +83,22 @@ function stateOf(info: ProcessInfo): State {
   return { state: "exited", exit_code: code, ...(signal ? { signal } : {}) };
 }
 
+/** A process's state as the tools answer it: an end a person's stop made says so. */
+const stateIn = (processes: Processes, info: ProcessInfo): State => {
+  const state = stateOf(info);
+  return state.state === "exited" && stoppedByPerson(watchOf(processes).stopped, info) ? { ...state, stopped_by: "person" } : state;
+};
+
 /** A state in words: `is running`, `exited with code 0`, `ended by signal TERM (exit code 143)`. */
 function stateWords(state: State): string {
   if (state.state === "running") return "is running";
+  if (state.stopped_by) return `was ${STOPPED_BY_PERSON}`;
   if (state.signal) return `ended by signal ${state.signal}${state.exit_code !== null ? ` (exit code ${state.exit_code})` : ""}`;
   return `exited with code ${state.exit_code}`;
 }
+
+/** The computer's `note` as a line of its own, after a tool's words. */
+const after = (note: string | undefined): string => (note === undefined ? "" : `\n\n[${note}]`);
 
 const noSuch = (id: string) => new Error(`there is no background process ${id} in this run: bash_list shows them`);
 /** A refusal of the computer's that no word of a call's explains. */
@@ -172,7 +196,7 @@ async function takenIn(hands: Hands): Promise<Set<string>> {
 }
 
 /** The shell `argv` starts, bash first, sh where the computer has no bash. */
-async function startShell(processes: Processes, args: readonly string[], spec: Omit<Parameters<Processes["start"]>[0], "argv">): Promise<{ handle: string; pid: number }> {
+async function startShell(processes: Processes, args: readonly string[], spec: Omit<Parameters<Processes["start"]>[0], "argv">): Promise<{ handle: string; pid: number; note?: string }> {
   try {
     return await processes.start({ ...spec, argv: ["bash", "-c", SCRIPT, MARKER, ...args] });
   } catch (error) {
@@ -186,7 +210,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   const command = typeof given.command === "string" ? given.command : "";
   const tty = given.tty === true;
   if (!command.trim()) throw new Error("command is the shell command to start");
-  const { id, pid } = await inTurn(processes, async () => {
+  const { id, pid, note } = await inTurn(processes, async () => {
     // A call cancelled while it waited its turn starts nothing.
     signal?.throwIfAborted();
     const listed = await backgrounds(processes);
@@ -199,7 +223,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
     while (taken.has(String(next))) next++;
     try {
       const shell = await startShell(processes, [String(next), command], { cwd: ".", log: logOf(String(next)), waitGroup: true, orphans: "keep", ...(tty ? { pty: { ...TTY_SIZE } } : { stdin: true as const }) });
-      return { id: String(next), pid: shell.pid };
+      return { id: String(next), pid: shell.pid, note: shell.note };
     } catch (error) {
       if (codeOf(error) === "denied" && / is a link/.test(wordsOf(error))) throw linkDir();
       throw new Error(`the run's box did not start the process: ${wordsOf(error)}`);
@@ -208,11 +232,12 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   const log = logOf(id);
   const watch = watchOf(processes);
   watch.armed = true;
-  watch.starts += 1;
+  watch.revision++;
+  watch.alive.push({ id, command, startedAt: Date.now() });
   watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
-  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
+  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal. It is ended when this run ends: say so to a person who expects it to stay.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
 const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {
@@ -221,13 +246,14 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const at = intArg(given.offset, "offset", 0, BACKGROUND_LOG_BYTES, 0);
   const max = intArg(given.max_bytes, "max_bytes", 1, BACKGROUND_PAGE_BYTES, BACKGROUND_PAGE_BYTES);
   const info = await find(processes, id);
-  const state = stateOf(info);
+  const state = stateIn(processes, info);
   let size: number;
   let capped: boolean;
   let page: Uint8Array = new Uint8Array();
+  let note: string | undefined;
   try {
     const read = await processes.read(info.handle, { offset: at, maxBytes: max });
-    ({ size, capped } = read);
+    ({ size, capped, note } = read);
     page = read.data;
   } catch (error) {
     // The computer refuses a read past the log's end: its size says how far the log goes.
@@ -248,7 +274,7 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const cap = capped ? ` ${LOG_CAPPED}` : "";
   const text = new TextDecoder().decode(bytes);
   const endsRead = state.state === "running" ? [] : noteRead(processes, [info]);
-  return { endsRead, text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
+  return { endsRead, text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}${after(note)}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
 };
 
 /** Each terminal process's state of its line: whether input written so far ends in a partial line. */
@@ -259,6 +285,15 @@ function partialLines(processes: Processes): Map<string, boolean> {
   return lines;
 }
 
+/** A call that finds its command ended: refused, but for one a person stopped, where it answers so. An error carries no
+ *  `endsRead`, and the runner would say the stop again. */
+const tooLate = (processes: Processes, id: string, info: ProcessInfo, so: string): ToolAnswer => {
+  const state = stateIn(processes, info);
+  const words = `background process ${id} ${stateWords(state)}, so ${so}`;
+  if (state.state !== "exited" || !state.stopped_by) throw new Error(words);
+  return { endsRead: noteRead(processes, [info]), text: `B${words.slice(1)}.`, details: { id, ...state } };
+};
+
 const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {
   const given = args as { id?: unknown; text?: unknown; close?: unknown };
   const id = idOf(given.id);
@@ -268,21 +303,23 @@ const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswe
   const close = given.close === true;
   if (!text && !close) throw new Error("text is what to write: give some, or close: true to close stdin");
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateOf(info))}, so it takes no input`);
+  if (!info.running) return tooLate(processes, id, info, "it takes no input");
   // Ctrl-D at a line's start is the end of input; after a partial line (this call's text, or an earlier call's left
   // unterminated), the first one sends the line on and the second ends the input.
   const lines = partialLines(processes);
   const partial = text !== "" ? !text.endsWith("\n") : lines.get(info.handle) === true;
   const eof = close && info.pty ? (partial ? "\x04\x04" : "\x04") : "";
   const data = new Uint8Array(Buffer.from(text + eof));
+  let note: string | undefined;
   try {
-    await processes.write(info.handle, { ...(data.length > 0 ? { data } : {}), ...(close && !info.pty ? { close: true as const } : {}) });
+    const wrote = await processes.write(info.handle, { ...(data.length > 0 ? { data } : {}), ...(close && !info.pty ? { close: true as const } : {}) });
+    note = wrote?.note;
   } catch (error) {
     if (/stdin is closed/.test(wordsOf(error))) throw new Error(`background process ${id}'s stdin is closed: an earlier bash_input closed it`);
     throw new Error(`process ${id} did not take its input: ${wordsOf(error)} (a process that does not read its stdin fills its pipe at 64 KiB)`);
   }
   if (info.pty) lines.set(info.handle, !close && partial);
-  return { text: `Wrote ${n(bytes)} bytes to background process ${id}'s stdin${close ? ", then closed it" : ""}. Read what it answers with bash_output.`, details: { id, bytes, ...(close ? { closed: true } : {}) } };
+  return { text: `Wrote ${n(bytes)} bytes to background process ${id}'s stdin${close ? ", then closed it" : ""}. Read what it answers with bash_output.${after(note)}`, details: { id, bytes, ...(close ? { closed: true } : {}) } };
 };
 
 const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {
@@ -291,7 +328,7 @@ const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const signal = typeof given.signal === "string" ? given.signal.trim().toUpperCase().replace(/^SIG/, "") : "";
   if (!(BACKGROUND_SIGNALS as readonly string[]).includes(signal)) throw new Error(`signal is one of ${BACKGROUND_SIGNALS.join(", ")}`);
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateOf(info))}, so no signal was sent`);
+  if (!info.running) return tooLate(processes, id, info, "no signal was sent");
   let note: string | undefined;
   try {
     ({ note } = await processes.signal(info.handle, signal as (typeof BACKGROUND_SIGNALS)[number]));
@@ -313,7 +350,7 @@ const bashList = async (processes: Processes): Promise<ToolAnswer> => {
   const sizes = await Promise.all(shown.map((info) => logSize(processes, info)));
   const listed = shown.map((info, i) => ({
     id: idIn(info),
-    ...stateOf(info),
+    ...stateIn(processes, info),
     size: sizes[i]?.size ?? 0,
     started: new Date(info.startedAt).toISOString().replace(/\.\d{3}Z$/, "Z"),
     ...(info.pty ? { tty: true } : {}),
@@ -342,18 +379,53 @@ export const BACKGROUND_EXECUTORS: Readonly<Record<string, Executor>> = {
   bash_list: onProcesses("bash_list", (processes) => bashList(processes)),
 };
 
+/** TERM to each of `running`, KILL to each one still running 3 s later: each as it was last seen, undefined where the
+ *  computer did not say. */
+async function terminate(processes: Processes, running: readonly ProcessInfo[]): Promise<(ProcessInfo | undefined)[]> {
+  const gone = (info: ProcessInfo) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined);
+  for (const info of running) await processes.signal(info.handle, "TERM").catch(() => undefined);
+  const after = await Promise.all(running.map(gone));
+  const left = running.filter((_, i) => after[i] === undefined || after[i]!.running);
+  for (const info of left) await processes.signal(info.handle, "KILL").catch(() => undefined);
+  const killed = await Promise.all(left.map(gone));
+  return running.map((info, i) => (left.includes(info) ? killed[left.indexOf(info)] : after[i]));
+}
+
 /** The run's end: TERM to every background process still running, KILL to each one still running 3 s later. How many it
  *  ended; with no computer's processes, none. Call it before the computer is released. */
 export async function endBackground(hands: Hands): Promise<number> {
   const processes = hands.processes;
   if (!processes) return 0;
   const running = (await backgrounds(processes)).filter((info) => info.running);
-  for (const info of running) await processes.signal(info.handle, "TERM").catch(() => undefined);
-  const after = await Promise.all(running.map((info) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined)));
-  const left = running.filter((_, i) => after[i] === undefined || after[i]!.running);
-  for (const info of left) await processes.signal(info.handle, "KILL").catch(() => undefined);
-  await Promise.all(left.map((info) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined)));
+  await terminate(processes, running);
   return running.length;
+}
+
+/** Whether `info` ended by a signal a person's stop sent it: one that ran when they asked, and ended by TERM or KILL. */
+const stoppedByPerson = (stopped: ReadonlySet<string>, info: ProcessInfo): boolean => {
+  const state = stateOf(info);
+  return stopped.has(keyOf(info)) && state.state === "exited" && (state.signal === "TERM" || state.signal === "KILL");
+};
+
+/** A person's stop of the run's background command `id` (the run's number for it, never a process's): that one is ended
+ *  as the run's end ends each. Resolves once the signal ended it; else rejects in words for the person, among them that it
+ *  had ended by itself. The next look tells the model how it ended. */
+export async function stopBackground(hands: Hands, id: string): Promise<void> {
+  const processes = hands.processes;
+  if (!processes) throw new Error(NO_SUCH_COMMAND);
+  const listed = await backgrounds(processes).catch(() => Promise.reject(new Error(NOT_STOPPED)));
+  const info = listed.findLast((one) => idIn(one) === id);
+  if (!info) throw new Error(NO_SUCH_COMMAND);
+  if (!info.running) throw new Error(COMMAND_ENDED);
+  const { stopped } = watchOf(processes);
+  // Marked before the signal: a look that finds it ended by the signal says who stopped it, however soon it looks.
+  stopped.add(keyOf(info));
+  const [after] = await terminate(processes, [info]);
+  // Still running: a later end is not this stop's.
+  if (after?.running) stopped.delete(keyOf(info));
+  changed(processes);
+  if (!after || after.running) throw new Error(NOT_STOPPED);
+  if (!stoppedByPerson(stopped, after)) throw new Error(COMMAND_ENDED);
 }
 
 /** How long an end that waits to be told is a reason to hold the run: one that cannot be told (a run at its cap) is none. */
@@ -369,7 +441,7 @@ export function backgroundWatched(hands: Hands, now = Date.now()): boolean {
 /** The background processes the last look found running (id and command, as given): the one answer to "which are alive",
  *  kept by the look, never listed again for it. */
 export function backgroundAlive(hands: Hands): readonly { readonly id: string; readonly command: string }[] {
-  return (hands.processes && watched.get(hands.processes)?.alive) || [];
+  return hands.processes ? watched.get(hands.processes)?.alive.map(({ id, command }) => ({ id, command })) ?? [] : [];
 }
 
 /** `listen` is called when a tool starts or signals a background process; returns the unsubscribe. The words
@@ -382,17 +454,37 @@ export function onBackgroundChange(hands: Hands, listen: () => void, tells: () =
 }
 
 /** The run's record shows a background start, so a look is due once (a runner that took the run over): what a start in this
- *  runner's own tool call does by itself. */
-export function armBackground(hands: Hands): void {
-  if (hands.processes) watchOf(hands.processes).armed = true;
+ *  runner's own tool call does by itself. `stopped`: the keys the record says a person stopped. */
+export function armBackground(hands: Hands, stopped: Iterable<string> = []): void {
+  if (!hands.processes) return;
+  const watch = watchOf(hands.processes);
+  watch.armed = true;
+  for (const key of stopped) watch.stopped.add(key);
 }
 
 /** A background process that ended, as the box has it: its reader cuts secrets out before it shortens anything. `key` names
  *  it among all the run's: a box that lost the run's files gives its ids again. `tail` is the log's end, `before` what
  *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. No `tail`: the box did not give
- *  the log, which is no empty one. */
-export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
+ *  the log, which is no empty one. `stopped`: a person's stop ended it. */
+export type BackgroundEnd = { readonly lost?: true; readonly stopped?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
+/** A confirmed loss ends the last look's commands and any started since. On a replacement claim the
+ *  journal supplies the starts instead. Keep the ends until the same look that tells exits sees them told. */
+export function backgroundLost(hands: Hands, recorded?: readonly Running[]): void {
+  if (!hands.processes) return;
+  const watch = watchOf(hands.processes);
+  const now = Date.now();
+  for (const { id, command, startedAt } of recorded ?? watch.alive) {
+    watch.lost.push({ lost: true, key: `${id}@lost-${startedAt}`, id, command, how: "its computer was lost",
+      ranMs: Math.max(0, now - startedAt), before: "", tail: undefined, log: logOf(id) });
+  }
+  watch.revision++; // discard a list still in flight on the old computer
+  watch.alive = [];
+  watch.armed = watch.lost.length > 0;
+  watch.quiet ??= now;
+  changed(hands.processes);
+}
+
 /** How much of a log's end an end carries. */
 const TAIL_BYTES = 2048;
 
@@ -421,17 +513,20 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, ah
   const processes = hands.processes;
   const watch = processes && watched.get(processes);
   if (!processes || !watch?.armed) return undefined;
-  const { starts } = watch;
-  const listed = await backgrounds(processes).catch(() => undefined);
-  if (!listed) return undefined;
+  const { revision } = watch;
+  const listed = watch.lost.length && !watch.alive.length ? [] : await backgrounds(processes).catch(() => undefined);
+  watch.lost = watch.lost.filter((end) => !told.has(end.key));
+  if (!listed || watch.revision !== revision) return listed || watch.lost.length ? [...watch.lost] : undefined;
   const ended = listed.filter((info) => !info.running && !told.has(keyOf(info)) && !watch.read.has(keyOf(info)));
-  const running = watch.starts !== starts || listed.some((info) => info.running);
-  watch.armed = running || ended.length > 0;
-  watch.quiet = running || ended.length === 0 ? undefined : (watch.quiet ?? now);
-  watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info) }));
-  const ends: BackgroundEnd[] = [];
+  const running = listed.some((info) => info.running);
+  watch.armed = running || ended.length > 0 || watch.lost.length > 0;
+  watch.quiet = running || !watch.armed ? undefined : (watch.quiet ?? now);
+  watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info), startedAt: info.startedAt }));
+  const ends: BackgroundEnd[] = [...watch.lost];
   for (const info of ended) {
-    ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
+    const stopped = stoppedByPerson(watch.stopped, info);
+    if (stopped) watch.read.add(keyOf(info));
+    ends.push({ ...(stopped ? { stopped } : {}), key: keyOf(info), id: idIn(info), command: commandOf(info), how: stopped ? STOPPED_BY_PERSON : stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
   }
   return ends.sort((a, b) => Number(a.id) - Number(b.id));
 }

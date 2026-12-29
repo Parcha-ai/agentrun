@@ -249,6 +249,16 @@ test('adding an ordinary file cannot put two heavy Postgres tests on one CI shar
   }
 });
 
+test("the Postgres job's files are those that import a store helper, in double or in single quotes", async () => {
+  const { pgTestFiles } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-files');
+  write(join(dir, 'test/double.test.mjs'), 'import { openStore } from "./store-helpers.mjs";\n');
+  write(join(dir, 'test/single.test.mjs'), "import { openStore } from './store-helpers.mjs';\n");
+  write(join(dir, 'test/other.test.mjs'), "import { other } from './other-helpers.mjs';\n");
+  write(join(dir, 'test/store-helpers.mjs'), "export { openStore } from './store-support.mjs';\n");
+  assert.deepEqual(pgTestFiles(dir), ['test/double.test.mjs', 'test/single.test.mjs']);
+});
+
 test("the Postgres job's shares hold every test file that opens the store once, none empty, and ci.yml runs each of them", async () => {
   const { parseShard, pgTestFiles, shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
   assert.deepEqual(shareOf(['a', 'b', 'c', 'd', 'e'], { k: 2, n: 3 }), ['b', 'e'], 'every third file from the second');
@@ -342,4 +352,20 @@ test('the affected matrix covers the selected files and whole suites once, a fil
   assert.equal(matrix(49, true), 20, 'the configured maximum for a broad selection');
   timings.files[paths[0]] = 200;
   assert.equal(matrix(1), 1, 'one slow file still needs only one worker');
+});
+
+test("each test job in ci.yml, and each copy and try of one, keeps its results under a name of its own", () => {
+  const { jobs } = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const kept = Object.entries(jobs).flatMap(([id, { strategy, steps }]) => steps.filter((step) => /^(test|pg)-results/.test(step.with?.name))
+    .map((step) => ({ id, copies: strategy?.matrix !== undefined, with: step.with })));
+  assert.ok(kept.length >= 9, `${kept.length}`);
+  // The lean shards run the test job's own steps; no shard is in both (above).
+  const names = kept.filter(({ id }) => id !== 'test-lean').map((step) => step.with.name);
+  assert.equal(new Set(names).size, names.length, names.join('\n'));
+  for (const { id, copies, with: { name, overwrite } } of kept) {
+    assert.equal(overwrite, undefined, `${id}: a taken name fails the upload`);
+    // A second try keeps its own beside the first's, whose red rows are the ones to read.
+    assert.ok(name.endsWith("${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}"), name);
+    if (copies) assert.match(name, /\$\{\{ (matrix|strategy)\./, id);
+  }
 });

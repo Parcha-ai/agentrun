@@ -37,7 +37,7 @@ export type ScriptEvent =
   | { kind: "opened"; exec: string; input: string; yieldMs: number }
   | { kind: "yielded"; exec: string; cell: string }
   | { kind: "waiting"; exec: string; cell: string; yieldMs: number }
-  | { kind: "finished"; exec: string; output: string; failed: boolean; unrun?: string };
+  | { kind: "finished"; exec: string; output: string; failed: boolean; unrun?: string; /** Its words are UNCLEAR_END's, and nothing is known yet of its host: the call id of Codex's answer. */ unclear?: string };
 
 /** Codex's status header of an exec's or a wait's output: the text it starts with (its first part), never what the script printed after it. */
 const statusOf = (output: unknown): string =>
@@ -96,6 +96,12 @@ export const scriptStatusSaid = (status: string): boolean =>
 const HOST_ENDED = /^(?:gRPC code-mode (?:execution(?: starting event)? failed: .*(?:transport|h2 protocol|connection)|(?:execution outcome|wait|session lease|tool subscription) failed: |(?:session lease|tool subscription) closed unexpectedly|session closed)|exec runtime ended unexpectedly)/;
 /** Codex's answer to the first exec or wait after the host's process ended: nothing of it ran, and the next exec has a new host. */
 const HOST_REPLACED = /^The exec runtime was replaced\./;
+/** Codex's answers to an exec whose stream ended before the host said anything of it: a host that exited right there, or one that
+ *  runs on and answered badly. The words are the same, so they count as a lost script only once the host is known to be gone
+ *  (CodeModeDeps' machine, SessionMachine.hostGone). */
+const UNCLEAR_END = /^gRPC code-mode execution omitted its (?:initial outcome|starting event)/;
+/** Whether Codex's answer leaves open if the host's process ended (UNCLEAR_END). */
+export const unclearEnd = (answer: string): boolean => UNCLEAR_END.test(answer);
 /** What the model reads for HOST_ENDED, in place of a transport error it can do nothing with (host/policy.ts). */
 export const LOST_SCRIPT = [
   "The script did not finish: its runtime ended first, most often because the script held too much data in memory at once (about 1 GB is the most).",
@@ -151,6 +157,9 @@ export class Scripts {
   /** The cell each `wait` call in the rollout resumes. */
   private readonly waitsOn = new Map<string, string>();
 
+  /** `gone`: whether the host of the answer with this call id is known to have exited (UNCLEAR_END); undefined, not looked at yet. */
+  constructor(private readonly gone: (answer: string) => boolean | undefined = () => false) {}
+
   /** The answers of lostScript since a script last had a status, or a Codex turn began. */
   private lost = 0;
 
@@ -173,7 +182,7 @@ export class Scripts {
       if (NOTIFIED(p)) return undefined;
       const at = this.open.findIndex((x) => x.exec === id);
       if (at < 0) return undefined;
-      if (!running) return this.finish(at, p.output);
+      if (!running) return this.finish(at, p.output, id);
       this.open[at]!.cell = running[1]!;
       return { kind: "yielded", exec: id, cell: running[1]! };
     } else if (p.type === "function_call" && p.name === "wait") {
@@ -188,14 +197,14 @@ export class Scripts {
     } else if (p.type === "function_call_output" && this.waitsOn.has(id)) {
       const at = this.open.findLastIndex((x) => x.cell === this.waitsOn.get(id));
       if (at < 0) return undefined;
-      if (!running) return this.finish(at, p.output);
+      if (!running) return this.finish(at, p.output, id);
       this.open[at]!.cell = running[1]!;
       return { kind: "yielded", exec: this.open[at]!.exec, cell: running[1]! };
     }
     return undefined;
   }
 
-  private finish(at: number, output: unknown): ScriptEvent {
+  private finish(at: number, output: unknown, answer: string): ScriptEvent {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
     const status = statusOf(output);
@@ -203,15 +212,27 @@ export class Scripts {
       if (SCRIPT_STATUS.some((header) => status.startsWith(header))) this.lost = 0;
       return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status) };
     }
-    const words = lostScript(status);
-    if (words !== undefined && (this.lost += 1) <= LOST_IN_A_ROW) return { kind: "finished", exec, output: words, failed: true };
-    return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status };
+    const known = unclearEnd(status) ? this.gone(answer) : undefined;
+    const words = known ? LOST_SCRIPT : lostScript(status);
+    if (words !== undefined && this.lostOne()) return { kind: "finished", exec, output: words, failed: true };
+    return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status, ...(unclearEnd(status) && known === undefined ? { unclear: answer } : {}) };
+  }
+
+  /** One more script lost with its host: whether the turn may go on (LOST_IN_A_ROW). */
+  lostOne(): boolean {
+    return (this.lost += 1) <= LOST_IN_A_ROW;
   }
 
   /** The lines read so far are an earlier Codex's: a script that yielded there runs no more, so no nested call is its, though
    *  its end is still to be told (a `wait` finds its cell gone). One that never yielded is answered by the recovery. */
   restored(): void {
     for (const script of this.open) if (script.cell !== undefined) script.gone = true;
+  }
+
+  /** The scripts that yielded under an earlier Codex and were never answered since: they went with it, and the thread still
+   *  says that each is running. */
+  cutOff(): { exec: string; cell: string }[] {
+    return this.open.flatMap(({ exec, cell, gone }) => (gone && cell !== undefined ? [{ exec, cell }] : []));
   }
 
   /** The unfinished `exec` that yielded on cell `cell`, if any: the last one, as each Codex counts its cells from 1. */
@@ -264,6 +285,19 @@ export function completedNested(lines: readonly string[]): Map<string, RolloutNe
   return out;
 }
 
+/** The calls whose output the conversation of these rollout lines still holds: those answered since its last summary. */
+export function answeredCalls(lines: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of lines) {
+    if (!raw.includes("_call_output") && !raw.includes('"compacted"')) continue;
+    const line = parseLine(raw);
+    if (line?.type === "compacted") out.clear();
+    const p = line?.payload as { type?: unknown; call_id?: unknown } | undefined;
+    if (line?.type === "response_item" && (p?.type === "function_call_output" || p?.type === "custom_tool_call_output") && typeof p.call_id === "string") out.add(p.call_id);
+  }
+  return out;
+}
+
 /** One nested call of a cut-off `exec`, as the two sources have it. */
 export interface NestedFact {
   callId: string;
@@ -304,7 +338,8 @@ export function settle(fact: NestedFact): Settled {
   if (fact.parked) return { kind: "parked" };
   const { store, rollout } = fact;
   const stored = store?.status === "completed" ? ({ kind: "completed", text: store.text ?? "" } as const) : store?.status === "failed" && !store.interrupted ? ({ kind: "failed", text: store.text ?? "" } as const) : undefined;
-  const rolled = rollout ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
+  // Codex ends a call it no longer waits for as failed, with no words: that says nothing of what the call came to.
+  const rolled = rollout && (rollout.ok || rollout.text !== "") ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
   if (stored && rolled) return stored.kind === rolled.kind && (rolled.text === stored.text || cutOf(rolled.text, stored.text, store?.bound) || rolled.text === boundResult(stored.text).text || (store?.sent !== undefined && rolled.text === store.sent)) ? stored : { kind: "interrupted" };
   return stored ?? rolled ?? { kind: "interrupted" };
 }
@@ -513,6 +548,20 @@ export function execRecovery(facts: readonly NestedFact[], loose: readonly Neste
     if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}${declinedTail(loose)}`;
     return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
   }, budget);
+}
+
+/** A told call's line without the result or the error it quotes. */
+const withoutText = ({ head, text, tail }: Told): Told => ({ head: text === undefined ? head : head.replace(/: $/, ""), tail });
+
+/** What the model is told, before its next turn, of the scripts it left running (Scripts.cutOff): each ended with its Codex, with
+ *  how every call it had made ended. A call it had not come to by then was never made, and nothing else says so. In the harness's own
+ *  words, as recoverySystemNote's: what a call answered, or its error, is data the agent asked for, not something the harness may speak for. */
+export function cutOffText(scripts: readonly { cell: string; facts: readonly NestedFact[] }[], budget?: ResultBudget): string {
+  const each = scripts.map(({ cell, facts }) => ({ cell, told: facts.map((fact, i) => withoutText(describeCall(fact, `${i + 1}. ${fact.tool}`))) }));
+  return fitted(each.flatMap((one) => one.told), (cap) => [
+    ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
+    "What those calls answered is not shown here. If something of the work is still to be done, send a new exec for that part alone, and never make a completed call again that changed something.",
+  ].join("\n\n"), budget).output;
 }
 
 /** The text of a tool's recorded output (a string, or `{ text }` with images). */

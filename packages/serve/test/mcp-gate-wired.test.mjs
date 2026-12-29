@@ -21,7 +21,7 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { withToolSearch } from "./fixtures/claude-tool-search.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
-import { agent, call, clientOwnerSession, follow, scratch, serve as serveOf, whenFree, withEnv } from "./support.mjs";
+import { agent, asOwner, call, clientOwnerSession, follow, scratch, serve as serveOf, whenFree, withEnv } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
 const TOKEN = `not-a-secret-${"mcp-gate-wired-0123"}`;
@@ -155,6 +155,8 @@ async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via } = 
   const { cookie, origin } = await clientOwnerSession(server);
   const answered = (runId, approvalId, body) => call(server.port, { method: "POST", path: `/v2/runs/${runId}/approvals/${encodeURIComponent(approvalId)}`, headers: { ...json, cookie, origin }, body });
   const answer = async (runId, approvalId, body) => (await answered(runId, approvalId, body)).status;
+  /** The owner's save of the tool settings, which a call that waits is answered by (a token's answers none). */
+  const save = async (body) => (await asOwner(server)("PUT", "/settings/tools", body)).status;
   const run = async (id) => {
     const made = await whenFree(() => server.api("POST", "/agents", agent(id, { tools: [`mcp:fake/${tool}`, ...idle.map((name) => `mcp:fake/${name}`)], ...extra })));
     assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -162,7 +164,7 @@ async function setup(t, harness, { tool = "add", args = { a: 2, b: 3 }, via } = 
     assert.equal(started.status, 202, JSON.stringify(started.body));
     return started.body.run_id;
   };
-  return { api: server.api, fake, answer, answered, run, model };
+  return { api: server.api, fake, answer, answered, save, run, model };
 }
 
 const answerOf = async (api, runId) => (await api("GET", `/runs/${runId}`)).body.result?.final_answer ?? "";
@@ -208,14 +210,14 @@ for (const harness of HARNESSES) {
   });
 
   test(`${harness}: a call parked on its person, its tool then set to allow, is answered by the setting, the flip alone waking the run: it runs once and its approval row reads allowed by the setting`, { timeout: 240_000 }, async (t) => {
-    const { api, fake, run } = await setup(t, harness);
+    const { api, fake, save, run } = await setup(t, harness);
     const runId = await run(`flip-${harness}`);
     await follow(api, runId, ["input_required"], { deadlineMs: 180_000 });
     const pending = (await api("GET", `/runs/${runId}`)).body.pending;
     assert.equal(pending?.kind, "approval", "parked on the call's approval");
     assert.equal(calls(fake).length, 0, "nothing sent while it waits");
     // No one answers: the flip wakes the run, and its claim finds the setting at allow.
-    assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
+    assert.equal(await save({ "mcp:fake/*": { permission: "allow" } }), 200);
     const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
     await answered(api, runId, rows, harness === "codex" ? pending.call_id : undefined);
     assert.equal(calls(fake).length, 1, "run exactly once");
@@ -224,12 +226,12 @@ for (const harness of HARNESSES) {
   });
 
   if (harness === "claude-agent") test(`${harness}: a read parked under ask, then Allow reads turned on, runs with no one's answer: the save alone wakes the run, and its approval row reads allowed by the setting`, { timeout: 240_000 }, async (t) => {
-    const { api, fake, run } = await setup(t, harness);
+    const { api, fake, save, run } = await setup(t, harness);
     const runId = await run(`reads-wake-${harness}`);
     await follow(api, runId, ["input_required"], { deadlineMs: 180_000 });
     assert.equal((await api("GET", `/runs/${runId}`)).body.pending?.tool, "mcp:fake/add");
     assert.equal(calls(fake).length, 0, "nothing sent while it waits");
-    assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { allow_reads: true } })).status, 200);
+    assert.equal(await save({ "mcp:fake/*": { allow_reads: true } }), 200);
     const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
     assert.match(await answerOf(api, runId), /5/);
     assert.equal(calls(fake).length, 1, "run exactly once");

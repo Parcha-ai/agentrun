@@ -14,8 +14,11 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
 import { POLICY_VERSION } from "../timeline/sandbox.js";
-import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
-import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
+import { HOST_LOGIN_PROVIDERS, type HostLoginProvider, isolationIssue, LOGIN_CLI_WORDS, MODEL_ACCESS_CODES } from "../model-access.js";
+import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
+import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
+import { IMAGE_ENV } from "../place-offers.js";
+import { RUNNER_DRAIN_PREFIX, RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
 
@@ -54,6 +57,8 @@ export interface Presence {
    *  every put again: a runner that cannot serve the runs this store holds for a while (runner.ts claimGate) says so where
    *  the server reads it (runnersRefused). Rejects when that write fails, which the renewals then try again. */
   refuse(words: string | null): Promise<void>;
+  /** Stops counting for drain hand-backs without refusing starts or dropping the row. */
+  drain(): void;
   /** Stops renewing it and removes the row (its incarnation's alone). */
   close(): Promise<void>;
   /** Stops renewing it and leaves the row to go stale, as a crash would. */
@@ -88,6 +93,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   const again = async () => {
     if (!(await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS }))) return;
     announce(true);
+    await sayDrain(true);
     await sayIsolation(true);
   };
   // After the row, since a mark with no row is reaped (announceMark). Until it lands, each renewal tries it again.
@@ -103,6 +109,18 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       isolationSaid = true;
     } catch (error) { failed(error); }
   };
+  // A drain is no refusal. Say it once beside the live row, again if the row had to be restored, and retry
+  // a failed write at the next renewal. A replacement of the same name has its own incarnation.
+  let draining = false;
+  let drainSaid = false;
+  const sayDrain = async (replaced: boolean) => {
+    if (!settings || !draining || (drainSaid && !replaced)) return;
+    drainSaid = false;
+    try {
+      await announceMark(runners, settings, RUNNER_DRAIN_PREFIX, incarnation, runner);
+      drainSaid = true;
+    } catch (error) { failed(error); }
+  };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
   let unsaid = false;
@@ -115,11 +133,12 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
     if (unsaid) return void (await sayRefusal());
     if (!(await runners.renew(runner, incarnation, at))) return void (await again());
     announce(false);
+    await sayDrain(false);
     await sayIsolation(false);
   };
   // The probe must never delay claims, the relay, or renewal of an ordinary runner.
   const media = new AbortController();
-  let probe: Promise<[boolean, string | false]> | undefined;
+  let probe: Promise<[boolean, [prefix: string, value: string][]]> | undefined;
   let announcing: Promise<void> | undefined;
   let published = false;
   const announce = (replaced: boolean) => {
@@ -133,15 +152,17 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
         if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
         return false;
       }),
-      logins && loginEgressProblem(env).then((problem) => {
-        if (problem !== undefined) warn(`Runs on a model login their host supplies are refused here: ${problem}.`);
-        return problem === undefined ? EGRESS_HELD : EGRESS_CANNOT;
-      }),
+      // Each login's CLI is asked of the jail apart: one that holds the Claude CLI may not hold Codex.
+      Promise.all((logins ? HOST_LOGIN_PROVIDERS : []).map(async (provider): Promise<[string, string]> => {
+        const problem = await loginEgressProblem(env, undefined, provider);
+        if (problem !== undefined) warn(`Runs on a model login (${provider}) their host supplies are refused here: ${problem}.`);
+        return [EGRESS_PREFIX[provider], problem === undefined ? EGRESS_HELD : EGRESS_CANNOT];
+      })),
     ]);
     published = false;
     announcing = probe.then(async ([ready, egress]) => {
       if (ready && !media.signal.aborted) await announceMark(runners, settings, MEDIA_PREFIX, incarnation, runner);
-      if (egress && !media.signal.aborted) await announceMark(runners, settings, EGRESS_PREFIX, incarnation, egress);
+      for (const [prefix, value] of egress) if (!media.signal.aborted) await announceMark(runners, settings, prefix, incarnation, value);
       published = true;
     }).catch(failed).finally(() => { announcing = undefined; });
   };
@@ -176,18 +197,27 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       writing = wrote.catch(failed);
       return wrote;
     },
+    drain() {
+      if (stopped || draining) return;
+      draining = true;
+      // Follow the first put, so a mark never precedes its row. The drain itself need not wait for the write.
+      writing = writing.then(() => sayDrain(false)).catch(failed);
+    },
     async close() {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
       media.abort();
       await writing;
-      await runners.remove(runner, incarnation).catch(() => undefined);
+      try {
+        await runners.remove(runner, incarnation);
+        if (draining && settings) await settings.removeIf(RUNNER_DRAIN_PREFIX + incarnation, runner);
+      } catch { /* A row left behind stays marked until it goes stale. announceMark reaps orphan marks. */ }
       if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
       if (settings && isolation) await settings.removeIf(POLICY_PREFIX + incarnation, script).catch(() => undefined);
       if (probe && settings) {
         await announcing;
-        for (const [prefix, value] of [[MEDIA_PREFIX, runner], [EGRESS_PREFIX, EGRESS_HELD], [EGRESS_PREFIX, EGRESS_CANNOT]] as const) await settings.removeIf(prefix + incarnation, value).catch(() => undefined);
+        for (const [prefix, value] of [[MEDIA_PREFIX, runner], ...HOST_LOGIN_PROVIDERS.flatMap((provider) => [EGRESS_HELD, EGRESS_CANNOT].map((said) => [EGRESS_PREFIX[provider], said] as const))] as const) await settings.removeIf(prefix + incarnation, value).catch(() => undefined);
       }
     },
     stop() {
@@ -312,6 +342,22 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
   await refuseWhileEarlierRunner(runners, build, compatible, "max_cost_usd", LOWER_CAP_FLOOR, "it would run the turn under the run's old cap");
 }
 
+/** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes
+ *  the version and leaves a harness's conversation on the instructions and tools it began with. Set past
+ *  the newest release as the change lands, by LOWER_CAP_FLOOR's rule. */
+export const REVISION_MOVE_FLOOR = "0.1.0-beta.1553";
+const knowsRevisionMove = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(REVISION_MOVE_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+/** Refuses a message sent with `revision` while a runner that does not know it is there. 503 `unavailable`, retryable:
+ *  nothing is written. */
+export async function refuseRevisionMoveWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRevisionMove(beside), "revision", REVISION_MOVE_FLOOR, "it could go on with the instructions of the version the run was on");
+}
+/** features.messages.revision (GET /capabilities): true while such a message is not refused for a runner there. */
+export async function revisionMoveKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRevisionMove(beside)(row.version, build, row));
+}
+
 /** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
  *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */
@@ -322,6 +368,28 @@ export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, 
   const compatible = (version: string | null, server: string, row: RunnerRow) =>
     knowsExpectMode(version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
   await refuseWhileEarlierRunner(runners, build, compatible, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+}
+
+/** Files on a message (POST /runs/{run_id}/messages `file_ids`) are off unless the operator starts the server with this
+ *  set to 1: anything else is off. The server alone asks it. A runner delivers what was taken, with its files, also when
+ *  the setting is off by then. */
+export const MESSAGE_FILES_ENV = "AGENTRUN_MESSAGE_FILES";
+/** The first release whose runner puts a message's `file_ids` into the run's inputs/ (messagefiles/1): one before it
+ *  delivers the message without them, and says nothing. By LOWER_CAP_FLOOR's rule. */
+export const MESSAGE_FILES_FLOOR = "0.1.0-beta.1479";
+const knowsMessageFiles = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(MESSAGE_FILES_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+
+/** Refuses a message sent with `file_ids` while a runner that does not know them is there, by
+ *  refuseExpectModeWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseMessageFilesWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsMessageFiles(beside), "file_ids", MESSAGE_FILES_FLOOR, "it would deliver the message without its files");
+}
+
+/** features.messages.files (GET /capabilities), on a server whose operator turned it on (MESSAGE_FILES_ENV): true while a
+ *  message with `file_ids` is not refused for a runner there. */
+export async function messageFilesKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageFiles(beside)(row.version, build, row));
 }
 
 /** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
@@ -353,7 +421,7 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
 
 /** The first release whose runner reads a start's `on_model_key_spent: "wait"`: one before it fails the run on the
  *  refusal. By LOWER_CAP_FLOOR's rule. */
-export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1400";
+export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1443";
 
 /** Refuses a start that asks to wait on a spent key while a runner that would fail it instead is there, by
  *  refuseRunToolDeniesWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
@@ -368,9 +436,9 @@ const MEDIA_PREFIX = "runner.media.v1.";
 /** How a runner keeps its runs apart, in its own words (`uid` or `process`): a server with no runner of its own has no
  *  other way to know. */
 const ISOLATION_PREFIX = "runner.run_isolation.v1.";
-/** What a runner set to hold a login's CLI to its provider (login-egress.ts) found: its jail holds it, or it can't. A
- *  runner that is not set so, or of a build before the setting, says nothing. */
-const EGRESS_PREFIX = "runner.login_egress.v1.";
+/** What a runner set to hold a login's CLI (login-egress.ts) found, for each login: its jail holds it, or it can't. A runner
+ *  that is not set so, or of a build before the setting (or before its jail could hold Codex), says nothing. */
+const EGRESS_PREFIX: Readonly<Record<HostLoginProvider, string>> = { claude: "runner.login_egress.v1.", chatgpt: "runner.login_egress_chatgpt.v1." };
 const EGRESS_HELD = "held";
 const EGRESS_CANNOT = "cannot";
 
@@ -492,10 +560,41 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
   return knowsSince(MODEL_LOGIN_FLOOR, version, server);
 }
 
-/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
- *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+/** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
+ *  runner that knows the field and not the provider can't read the launch, and refuses every such claim; one that knows
+ *  neither would run it on a key. Nor does either leave out the reasoning sealed for the login once the run is on a key, so
+ *  the floor holds for the run's whole life. It can also hold Codex's network (login-egress.ts): a runner before that
+ *  refuses such a run at its claim where that is asked for. v0.1.0-beta.1537 is the first release tag that carries all of
+ *  it: v0.1.0-beta.1536 was cut before the network hold landed. */
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1537";
+
+/** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsChatGPTLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(CHATGPT_LOGIN_FLOOR, version, server);
+}
+
+/** The providers of `model_access` every runner seen within RUNNER_STALE_MS runs, or all of them with none there:
+ *  features.model_login_providers, where the server takes `model_access` at all. */
+export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<HostLoginProvider[]> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  return HOST_LOGIN_PROVIDERS.filter((provider) => live.every((row) => (provider === "chatgpt" ? knowsChatGPTLogin : knowsModelLogin)(row.version, build)));
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin; a `chatgpt` login's,
+ *  knowsChatGPTLogin) is there: such a runner could claim the run and run it on a key, or fail it. 503 `unavailable`,
+ *  retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
+  if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Refuses what brings a run already started back to a claim (a message, a raise of its cap, an approval's answer, an
+ *  attach that wakes it), its launch on `login`'s provider, while a runner that can't read that launch is there: such a
+ *  runner could claim the turn and fail it. A ChatGPT login's alone: every runner a Claude login's run started among reads
+ *  its launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
+export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "live">, login: HostLoginProvider | undefined, build: string = RUNNER_VERSION): Promise<void> {
+  if (login === "chatgpt") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
 /** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the
@@ -540,26 +639,27 @@ export async function refuseModelLoginWhileShared(runners: Pick<Runners, "live">
 /** Why a run on its host's model login would not have its CLI's network held here as it is set to be (login-egress.ts), or
  *  undefined: a runner that claims says it can't hold it, or this server is set to `required` and a runner has not said
  *  that it does, one of a build before the setting among them, which would run the CLI on its open network. Half of
- *  features.model_login. */
-export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+ *  features.model_login for a `claude` login; features.model_login_providers leaves out a provider it answers for. */
+export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv, provider: HostLoginProvider = "claude"): Promise<string | undefined> {
   const asked = loginEgressOf(env);
   if (asked.mode === "misset") return missetEgress(asked.value);
   const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
   if (live.length === 0) return undefined;
-  const marks = new Map((await settings.all({ prefix: EGRESS_PREFIX })).map((row) => [row.key, row.value]));
+  const prefix = EGRESS_PREFIX[provider];
+  const marks = new Map((await settings.all({ prefix })).map((row) => [row.key, row.value]));
   const named = (rows: typeof live) => rows.map((row) => row.runner).join(", ");
-  const cannot = live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) === EGRESS_CANNOT);
+  const cannot = live.filter((row) => marks.get(prefix + row.incarnation) === EGRESS_CANNOT);
   if (cannot.length > 0) return `a runner's jail can't hold its network (${named(cannot)}; its log says why)`;
-  const silent = asked.mode === "required" ? live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) !== EGRESS_HELD) : [];
+  const silent = asked.mode === "required" ? live.filter((row) => marks.get(prefix + row.incarnation) !== EGRESS_HELD) : [];
   if (silent.length > 0) return `${LOGIN_EGRESS_ENV} is required here and a runner has not said that it holds it (${named(silent)}): one that is starting says so within seconds, one of an earlier build or without the setting never does`;
   return undefined;
 }
 
 /** Refuses a start with `model_access` while its CLI's network would not be held as set (loginEgressUnkept). 503
  *  `unavailable`, retryable: nothing is written. */
-export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<void> {
-  const why = await loginEgressUnkept(runners, settings, env);
-  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs its Claude CLI only where its network is held to Anthropic alone, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
+export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv, provider: HostLoginProvider = "claude"): Promise<void> {
+  const why = await loginEgressUnkept(runners, settings, env, provider);
+  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs ${LOGIN_CLI_WORDS[provider]}, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
@@ -672,13 +772,35 @@ export async function refuseHarnessWhileEarlierRunner(runners: Pick<Runners, "li
   if (why !== undefined) throw new ApiError("unavailable", why, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
-/** Capabilities' `harnesses` with each one a live runner of an earlier build does not run (harnessBehind) served
- *  `available: false`, its `reason` those words, as a start of it is refused then. One already unavailable keeps its
- *  own reason (what its owner does about it); a read that fails leaves the offer as it was. */
-export async function offersRunnersRun<T extends { readonly id: string; readonly available: boolean; readonly reason?: string }>(runners: Pick<Runners, "live">, offers: readonly T[], build: string = RUNNER_VERSION): Promise<T[]> {
+/** Why a run of `harness` is not run here for the user its runs have (harness-own-user.ts), as the runners that can claim
+ *  say they keep them (runnersIsolation), and whether that can change by itself (`unsaid`: one that is starting says so
+ *  within seconds); undefined where it is run. With none there, nothing: the run queues, and the runner that claims it
+ *  checks itself. A harness that needs no user of its own, or a server not in the image, reads no row. */
+export async function harnessSharesUser(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, harness: string, env: NodeJS.ProcessEnv = process.env): Promise<{ readonly why: string; readonly unsaid: boolean } | undefined> {
+  if (!needsOwnUser(harness) || env[IMAGE_ENV] !== "1") return undefined;
+  const { kind } = await runnersIsolation(runners, settings);
+  const why = kind === "none" ? undefined : ownUserRefusal(harness, kind, true);
+  return why === undefined ? undefined : { why, unsaid: kind === "unsaid" };
+}
+
+/** Refuses a start of, or a message to, a run of `harness` that is not run here for its user (harnessSharesUser), nothing
+ *  written: 409 `harness_not_allowed`, or 503 `unavailable`, retryable, while a runner has not said. */
+export async function refuseHarnessSharingUser(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, harness: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const shares = await harnessSharesUser(runners, settings, harness, env);
+  if (shares?.unsaid) throw new ApiError("unavailable", shares.why, { retry_after_ms: PRESENCE_RENEW_MS });
+  if (shares) throw new ApiError(HARNESS_NOT_ALLOWED, shares.why, { details: { harness } });
+}
+
+/** Capabilities' `harnesses` with each one a live runner of an earlier build does not run (harnessBehind), or that is not
+ *  run here for its runs' user (harnessSharesUser), served `available: false`, its `reason` those words, as a start of it
+ *  is refused then. One already unavailable keeps its own reason (what its owner does about it); a read that fails leaves
+ *  the offer as it was, but for one that needs a user of its own: how its runs are kept is then not known. */
+export async function offersRunnersRun<T extends { readonly id: string; readonly available: boolean; readonly reason?: string }>(runners: Pick<Runners, "live">, offers: readonly T[], build: string = RUNNER_VERSION, settings?: Pick<Settings, "all">, env: NodeJS.ProcessEnv = process.env): Promise<T[]> {
   return Promise.all(offers.map(async (offer) => {
-    const behind = offer.available ? await harnessBehind(runners, offer.id, build).catch(() => undefined) : undefined;
-    return behind === undefined ? offer : { ...offer, available: false, reason: behind };
+    if (!offer.available) return offer;
+    const why = (await harnessBehind(runners, offer.id, build).catch(() => undefined))
+      ?? (settings && await harnessSharesUser(runners, settings, offer.id, env).then((shares) => shares?.why, () => ownUserRefusal(offer.id, "unsaid", true)));
+    return why === undefined ? offer : { ...offer, available: false, reason: why };
   }));
 }
 

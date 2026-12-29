@@ -188,6 +188,16 @@ test("neither conversation takes the other's bill, and a helper's is never the t
   assert.deepEqual(await stopAfter(s, 1_400, { conversation: 'child', unanswered: true }), uncached(1_050));
 });
 
+test("a new process counts the policy's share as cached, and none once a request that is no answer of the turn was sent in between, unless it was another thread's", async () => {
+  const share = { cachedAcrossTurns: 0.5 };
+  for (const [name, between, cacheRead] of [['nothing', undefined, 175], ['a summary', {}, 0], ["another thread's summary", { thread: 'b' }, 175], ["a sub-agent's", { conversation: 'child' }, 175], ["another model's", { model: 'other' }, 175]]) {
+    const s = await setup();
+    await billed(s);
+    if (between) await billed(s, 1_100, 280, { unanswered: true, ...between });
+    assert.deepEqual(await stopAfter(s, 1_400, share), { input: 350 - cacheRead, cacheRead }, name);
+  }
+});
+
 test('a stopped, cut, given back, unsent or unreported turn, or one of another kind of size, is never the base', async () => {
   const ends = [
     ['stopped', (p, t) => p.booking.models.afterRequest({ input: 700, output: 0, cacheRead: 0, usd: null }, t, { end: 'stopped', streamedTokens: 1 })],

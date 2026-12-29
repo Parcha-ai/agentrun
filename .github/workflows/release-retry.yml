@@ -2,7 +2,7 @@ name: Re-run a failed release
 
 # A release run that fails on its first attempt has its failed and cancelled jobs re-run once. A runner that never picked
 # a job up, or a registry that answered once with an error, then costs a second attempt rather than a person's re-run.
-# A push to main is not re-run: main-check.yml's one job runs after the merge queue proved the commit, and a red run there
+# A push to main is not re-run: main-check.yml runs after the merge queue proved the commit, and a red run there
 # is a person's to read. A cancelled first attempt is re-run only when release.yml's pypi-watchdog cancelled it:
 # its jobs (read with actions: read) show the watchdog's watch step passed and its cancel step ran. A person's cancel,
 # or a cancel whose cause cannot be read, is never re-run. A second attempt is never re-run: it is the one that says the

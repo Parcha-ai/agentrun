@@ -65,6 +65,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Agent, fetch as undiciFetch } from "undici";
 import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
 export { GrepPatternRefused } from "./archil-grep.js";
+import { syncTally } from "./sync-tally.js";
 import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
@@ -343,6 +344,8 @@ const ONE_PUT_MAX = 16 * 1024 * 1024;
 const PUT_TRIES = 3;
 /** How long one try of a create's PUT or complete may take. */
 const WRITE_TIMEOUT_MS = 300_000;
+/** How long a create's PUT may take in all its tries: the longest a write to the store is still waited for. */
+export const WRITE_TRIES_MS = PUT_TRIES * WRITE_TIMEOUT_MS;
 /** The owner every write that can make an object gives it, and any folder the gateway makes above it: the tool user a
  *  mount's commands run as (mount-archil.ts). Without it the gateway makes them root's (0:0), and an overwrite without it
  *  turns the tool user's file into root's. No mode: a new file is 0644, a folder 0755, as without it (an overwrite sets
@@ -375,11 +378,12 @@ function renewS3Session(failed: S3Session): void {
   s3Current = undefined;
   failed.agent.close().catch(() => undefined);
 }
-/** Node's codes for an HTTP/2 stream or session that failed: a stream the peer reset (with ENHANCE_YOUR_CALM among
- *  others), a session it closed or sent GOAWAY on. */
-const SESSION_CODE = /^ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)$/;
+/** The codes for an HTTP/2 stream or session that failed. Node's: a stream the peer reset (with ENHANCE_YOUR_CALM among
+ *  others), a session it closed or sent GOAWAY on. undici's UND_ERR_INFO: a stream closed before its answer with no
+ *  error said, or a session that ended or went quiet. */
+const SESSION_CODE = /^(?:ERR_HTTP2_(?:STREAM_ERROR|SESSION_ERROR|GOAWAY_SESSION|INVALID_SESSION|STREAM_CANCEL)|UND_ERR_INFO)$/;
 /** Whether a call failed on its HTTP/2 session, so that session is not one to try again on: a stream or session error
- *  (Node's code) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
+ *  (SESSION_CODE) or a GOAWAY or ENHANCE_YOUR_CALM in the words of the error or a cause under it, at most five deep. */
 export function sessionRefused(error: unknown): boolean {
   let at: unknown = error;
   for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
@@ -399,10 +403,17 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
     GET: notS3, PUT: notS3, POST: notS3, DELETE: notS3, PATCH: notS3,
     raw: async (method, url, init = {}) => {
       const session = s3Session();
+      // The SDK tries a broken call again, so one that then landed is told nowhere but in its sync's tally.
+      const tally = syncTally.getStore();
+      const call = `${method} ${url}`;
+      tally?.asked(call);
       try {
         const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        if (transient(response.status)) tally?.broke(call, { status: response.status });
+        else tally?.answered(call);
         return response as unknown as Response;
       } catch (error) {
+        tally?.broke(call, { error });
         if (sessionRefused(error)) renewS3Session(session);
         throw error;
       }
@@ -411,6 +422,17 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
 }
 const escapeXml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+/** How long a body whose every byte is here is still read for its end. */
+const BODY_END_MS = 1_000;
+/** Reads on to the end of a body whose bytes all came, so its stream closes by the end the endpoint sends and other
+ *  reads on the connection are left alone. One that sends no end in time is let go; a stopped read is the caller's
+ *  to refuse. */
+async function toItsEnd(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, BODY_END_MS)));
+  await Promise.race([reader.read().then(() => undefined, () => undefined), late]);
+  clearTimeout(timer);
+}
 /** At most `limit` bytes of `response`'s body after its first `skip` bytes, which are dropped as they stream; once
  *  `limit` is reached the rest is not read (the stream is cancelled). Only the bytes kept are held, in a buffer of
  *  exactly their size. */
@@ -435,6 +457,7 @@ async function slice(response: Response, skip: number, limit: number): Promise<U
       kept.push(take);
       filled += take.length;
     }
+    if (response.status === 206) await toItsEnd(reader);
   } finally {
     await reader.cancel().catch(() => undefined);
   }
@@ -544,6 +567,7 @@ class SdkArchilDisk implements ArchilDisk {
         try {
           // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
           const body = await slice(response, skip, limit);
+          signal?.throwIfAborted();
           if (response.status !== 206 || body.length === limit) return { status: response.status, body };
           broke = endedShort(body.length, limit);
         } catch (error) {
@@ -638,6 +662,10 @@ class SdkArchilDisk implements ArchilDisk {
           taken += piece.length;
           sent += piece.length;
           yield piece;
+        }
+        if (broke === undefined && got.response.status === 206) {
+          await toItsEnd(reader);
+          signal?.throwIfAborted();
         }
       } finally {
         clearTimeout(timer);

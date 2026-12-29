@@ -40,6 +40,8 @@ test('model proxy finish transitions keep the first observation and settle once'
   const rows = [
     ['admit then send', initialFinish, send, phase, 'reading'],
     ['header before send refused', initialFinish, ok, value, undefined],
+    ['sent again before any answer: timed from its last send', sent, { kind: 'send', at: 40 }, (state) => state.phase.read.sentAt, 40],
+    ['sent again after an answer refused', headers, { kind: 'send', at: 40 }, value, undefined],
     ['a turn hook fails before dispatch', initialFinish, failed, result, ['settling', 'interrupted', false]],
     ['settle while reading refused', headers, settle, value, undefined],
     ['admit then release', initialFinish, release, result, ['settling', 'never-sent', undefined]],

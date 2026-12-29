@@ -22,6 +22,7 @@ import { type FirstWrite, firstWriteAgain } from "./archil-again.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace } from "./local.js";
+import { refuseLinkedFolders } from "./folder-links.js";
 import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
@@ -121,6 +122,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // none yet, and its Workspace, its tools and its first turn all open over it. Recursive and private, left as it is when
     // it is already there (a resumed claim).
     const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
+    await refuseLinkedFolders(options.data, folder);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     return { workspace: localWorkspace(folder), end: async () => {} };
   }

@@ -28,7 +28,7 @@ const { CODEX_STANDIN_ENV } = await import("../dist/adapters.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { endedReason, STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { endedReason, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
@@ -294,7 +294,7 @@ for (const harness of Object.keys(TOOLS)) for (const kind of ["stop", "cancel"])
     const stopped = await w.settled("the stopped run settles", first.endedAt ?? 0);
     assert.equal(w.computers.cut, 1, "the start was cut");
     assert.deepEqual([stopped.state, stopped.outcome], ["stopped", kind === "stop" ? "stopped" : "cancelled"], JSON.stringify(stopped));
-    for (const id of ids) assert.equal((await w.rowOf(id)).refused, kind === "stop" ? WITHDRAWN_BY_STOP : endedReason("stopped"), "each message says why it did not run");
+    for (const id of ids) assert.equal((await w.rowOf(id)).refused, kind === "stop" ? WITHDRAWN_BY_STOP : UNANSWERED_AT_CANCEL, "each message says why it did not run");
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     const later = await w.server.runs.get(RUN);
     assert.deepEqual([later.state, later.outcome, later.runner, later.epoch], [stopped.state, stopped.outcome, null, stopped.epoch], "no second claim");

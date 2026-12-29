@@ -12,11 +12,11 @@
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -28,14 +28,16 @@ import type { SubagentsOption } from "./config.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
+import type { CodexEgress } from "./host/egress.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
-import { CHILD_STREAM, type ChildRecord } from "./children.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID, TURN_STOPPED } from "./attach.js";
+import { answerStoppedCalls, CHILD_STREAM, type ChildRecord } from "./children.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -49,6 +51,11 @@ const REWAKE_AFTER_MS = 2_000;
  * as given. Inside the session only: the host's gate and the session's events name the call by the host's name.
  */
 export const codexToolName = (name: string): string => (name.startsWith("mcp__") ? `mcp_${name.slice("mcp__".length)}` : name);
+
+/** What the id of a host's own steer gets when an earlier one under it was withdrawn unread (nothing is placed twice under
+ *  one id); its host is told of it under the id it gave. */
+const AGAIN = ":again";
+const asGiven = (id: string): string => id.replace(/(:again)+$/, "");
 
 /**
  * Codex's `tool_output_token_limit`: the host's result bound (HOST_RESULT_MAX_CHARS), as Codex counts it. Codex keeps a
@@ -71,8 +78,20 @@ export interface CodexProvider {
   credential: () => Promise<string> | string;
   /** A person's ChatGPT plan (`credential` its access token), whose rules the proxy keeps (codexPolicy's `plan`). */
   plan?: boolean;
-  /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
-  refused?: (credential: string) => void | Promise<void>;
+  /** Told the credential a request was sent with when the provider answered 401 to it, and may answer another to send it
+   *  again on (ModelProxyOptions.credentialRefused). */
+  refused?: ModelProxyOptions["credentialRefused"];
+  /** The words a turn ends in when the provider refused its request for the plan or the model, not for the credential
+   *  (ModelProxyOptions.planRefused). With it, a turn's end also says where the plan stands (the kernel's PlanLimit). */
+  planRefused?: ModelProxyOptions["planRefused"];
+  /** Who pays for the session's requests now, as the host names it, where that may change between the session's turns: a
+   *  request then leaves out the reasoning made under another payer, which the provider would not open (payer.ts). Absent:
+   *  one payer for the session's life, and nothing is left out. */
+  payer?: string;
+  /** Hold Codex's network, and that of all it starts, to the session's own model proxy: it runs in this jail
+   *  (agentrun-jail), or the turn ends in words that begin `model_login_egress`. Linux 6.7 or newer. Absent: this
+   *  process's own network. */
+  egress?: CodexEgress;
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
@@ -127,6 +146,8 @@ export interface CodexAdapterOptions {
   idleClock?: SilenceClock;
   /** How long Codex may go quiet in an open turn with nothing out before the turn fails. Default CODEX_IDLE_MS (10 min). */
   idleMs?: number;
+  /** How long a sub-agent may take to begin work it was given, once the main thread rests. Default BEGIN_MS (30 s). */
+  beginMs?: number;
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
@@ -177,7 +198,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   // A steer the model has (harness.ts): the host's record of it follows.
   const ids = (e as { ids?: unknown }).ids;
-  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string") };
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven) };
   return undefined;
 }
 
@@ -204,10 +225,10 @@ function skillsSeed(skills: readonly HostSkill[]): MachineSeed {
  * The settle reads only this, so it and the next Codex agree on what Codex has. The copied harness keeps its own copy
  * of the rule: its own patch budget has no room for a call here.
  */
-export async function resumedRollout(journal: NativeJournal, withdrawable?: readonly string[]): Promise<string[]> {
+export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSpec, "withdrawable" | "conversation"> = {}): Promise<string[]> {
   const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !withdrawnSince(thread.withdrawable, withdrawable) ? restored : [];
+  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
@@ -244,8 +265,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
-  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(binary).path;
+  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex. Where Codex's network is held,
+  // the check doesn't start it: it starts in its jail alone.
+  const checked = options.standIn ? undefined : verifyCodex(binary, undefined, { start: !options.provider?.egress }).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
@@ -330,18 +352,34 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const hostName = (name: string) => hostNames.get(name) ?? name;
       const effort = spec.effort ?? spec.thinking;
       const window = spec.contextWindow ?? options.contextWindow;
-      // Each tool result held to the model's share of the window, and a turn's results to what it has left, which the
-      // session's model proxy reads from each answer (its turn).
-      const budget = windowBudget(window, spec.system);
+      // Each tool result held to the model's share of the window. Codex summarises before the next request once a turn's
+      // results fill it; `turn`, which the session's model proxy opens with each answer, holds that summary's request to it.
+      const budget = eachResultBudget(window);
+      const turn = window ? new TurnBudget() : undefined;
       // The live search runs inside a model request, where no call reaches the gate: it is offered only while the host's
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
+       *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
+      let stopped = false;
+      /** Where the plan's limit stands: the refusal the running turn met, which its end says. */
+      let planLimit: PlanLimit | undefined;
+      const payer: SessionPayer | undefined = options.provider.payer === undefined ? undefined : { payer: options.provider.payer, others: new Set() };
+      const told = options.provider.planRefused;
+      const planRefused: ModelProxyOptions["planRefused"] = told && ((refusal) => {
+        if (refusal.why === "plan_limit") planLimit = refusal.limit;
+        return told(refusal);
+      });
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
+      /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
+       *  In memory alone: what a lost process left pending goes with the recovery of its turn, where no answer streams. */
+      const waiting = new Set<string>();
       const harnessOptions: CodexHarnessOptions = {
         ...(hub ? { attach: hub, onTurnEnd: () => turnEnded.forEach((told) => told()) } : {}),
+        waits: (id) => waiting.has(id),
         // The kernel's tool for each host tool (bridgeTool): the same schema and replay policy, a host's error result the
         // call's failure. The call runs as a kernel effect, whose intent is durable before it is entered, so a crash inside
         // a `never` tool is always reported, never repeated (the copied harness's wait for Codex's own `function_call` line
@@ -364,6 +402,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
         builtins: false,
         ...(options.subagents ? { subagents: options.subagents } : {}),
         // Codex's bundled skills (imagegen, skill-installer, ...), which it writes under `$CODEX_HOME/skills/.system` at every
@@ -376,6 +415,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         model: modelFor(spec),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
+        ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),
         credential: async () => options.provider.credential(),
         gatewayUrl: options.provider.origin,
@@ -384,10 +424,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         contextWindow: window ?? 272_000,
         ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
         ...budget,
+        ...(turn ? { turn } : {}),
+        ...(payer ? { payer } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
         ...(options.idleMs ? { idleMs: options.idleMs } : {}),
+        ...(options.beginMs ? { beginMs: options.beginMs } : {}),
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),
@@ -397,6 +440,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // The host's workspace, when it names one: Codex works where the host's file tools write (io.cwd).
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
+            ...(options.provider.egress ? { egress: options.provider.egress } : {}),
             ...(seed ? { seed } : {}),
             ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
@@ -406,13 +450,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(options.webSearch ? { webSearch: options.webSearch, ...(searchAllowed ? { searchAllowed } : {}) } : {}),
             proxy: {
               hooks: io.models,
-              ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
+              ...(turn ? { turn, resultRoom: () => turn.room(window) } : {}),
               tools: tools.map((t) => codexToolName(t.name)),
               ...(options.log ? { log: options.log } : {}),
               ...(options.price ? { price: options.price } : {}),
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(planRefused ? { planRefused } : {}),
+              ...(payer ? { sealedByOthers: payer.others } : {}),
               ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -441,9 +487,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ? "open_turn"
         : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
 
-      const run = () => {
+      /** Whether a turn may begin: none runs, none is stopping, and none a stop cut waits for the host. */
+      const between = () => (session.phase === "idle" || session.phase === "new") && !drive.signal.aborted;
+
+      const run = (drives = driveTurn) => {
         const before = turnsIn(drive).length;
+        // Halted before it runs (a stop as it was being recovered): still stopped.
+        stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
@@ -452,7 +504,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           for (let attempt = 0; !outcome; attempt += 1) {
             const current = drive;
             try {
-              await driveTurn(current, before);
+              await drives(current, before);
               const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
               if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
               outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
@@ -491,7 +543,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             }
           }
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop, ...(planLimit ? { planLimit } : {}) });
+          // Messages this turn did not take: the drive goes on with the next of them by itself (it may have placed it by
+          // now), so a turn stands for each, one after another, and the host that waits for the last has its end.
+          if (between() && turnsIn(drive).length > before && holdsTurn(drive.state())) void run();
           return outcome;
         });
       };
@@ -499,7 +554,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // writer (the adapter never opens the session itself).
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
-        if (session.running) await session.running;
+        // The turn's end may begin the next one (`run`): each is waited for.
+        do await session.running; while (session.phase === "turning");
         if (drive.signal.aborted && !io.signal.aborted) await reopen();
       };
       /** A halted drive's successor, opened once however many ask (a send and a client's wake together): its held drive's
@@ -538,6 +594,20 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           });
         return entry;
       };
+      /** The end of a turn begun after `before` turns, or of the drive (its failure thrown), whichever comes first. */
+      const turnOrDrive = async (current: Drive, before: number, done: Promise<void>): Promise<void> => {
+        let off = () => {};
+        const ended = new Promise<void>((resolve) => {
+          const look = () => void (turnsIn(current).length > before && resolve());
+          turnEnded.add(look);
+          off = () => void turnEnded.delete(look);
+        });
+        try {
+          await Promise.race([done, ended]);
+        } finally {
+          off();
+        }
+      };
       /** The drive of a turn begun after `before` turns: its end in the log, or the drive's end (its failure thrown). Without
        *  clients, the drive itself. With them, a drive already running (one holding for them) is the turn's, and a drive that
        *  ended before it took the turn's submission is followed by a new one. */
@@ -546,17 +616,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         if (driving && driving.of !== current) await driving.done.catch(() => {});
         for (;;) {
           const entry = driving?.of === current ? driving : startDrive(current);
-          let off = () => {};
-          const ended = new Promise<void>((resolve) => {
-            const look = () => void (turnsIn(current).length > before && resolve());
-            turnEnded.add(look);
-            off = () => void turnEnded.delete(look);
-          });
-          try {
-            await Promise.race([entry.done, ended]);
-          } finally {
-            off();
-          }
+          await turnOrDrive(current, before, entry.done);
           if (turnsIn(current).length > before) {
             wakeFailures = 0;
             return;
@@ -564,6 +624,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await entry.done;
           if (current.signal.aborted || pendingSubmissions(current.state()).length === 0) return;
         }
+      };
+      /** A turn the drive already running has in hand, or none: it starts no drive, so it sends nothing. A drive that is not
+       *  there, or that ended with the turn still open, answers nothing more. */
+      const watchTurn = async (current: Drive, before: number): Promise<void> => {
+        const held = driving?.of === current ? driving : undefined;
+        if (held) await turnOrDrive(current, before, held.done);
+        if (turnsIn(current).length > before || current.signal.aborted) return;
+        throw new Error(TURN_UNANSWERED);
       };
       /** A client with no drive live: a drive with no turn (attach without a turn), which resumes the thread and holds. */
       const wake = () =>
@@ -574,6 +642,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // Waking has stopped: the request that asked is refused rather than left waiting. After it starts waiting
             // (it asks before it waits).
             if (wakeFailures >= 3 && driving === undefined) setTimeout(() => hub?.refuseWaiting(DRIVE_DOWN), 0);
+            // A stopped turn left open wakes no drive (it could run what was just stopped). Checked again as it refuses:
+            // the next message may have come meanwhile.
+            else setTimeout(() => void (stopped && session.phase === "open_turn" && driving === undefined && hub?.refuseRequests(TURN_STOPPED)), 0);
             return;
           }
           await ready();
@@ -595,6 +666,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(planRefused ? { planRefused } : {}),
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
@@ -631,6 +703,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       return {
         get state() { return session.state; },
         send(text, sent) {
+          // The next message is on its way: a client's request waits for its turn's drive.
+          stopped = false;
           // One at a time (two clients' turns at once): each send's turn has begun before the next waits for it to end, so
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
@@ -649,32 +723,46 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         // A person's message mid-turn: written to the session's log as a steer, which the turn in flight places once its
         // tool calls in flight are in and sends Codex as `turn/steer` (harness.ts), so the model has it at its next step, in
-        // the same turn; one Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
-        // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
-        // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
-        // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
-        // a turn of its own once it is over (`own`), never left pending with no drive to take it.
-        async steer(text, id, mode = "steer") {
+        // the same turn; one that comes while an answer streams stops it, and Codex asks again with the message. The host's
+        // own words (`origin.kind` server) stop no answer: they go in once it ended, at the next tool call or the turn's end.
+        // One Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
+        // flight, a turn of its own. One that comes while the turn is stopping waits for its end and is never refused for the
+        // stop: its sender was told it was taken. It is then as one that came just before the stop: in the log, and it begins
+        // nothing by itself, so a run that was stopped stays stopped; the host goes on with it (recover, or the same id again).
+        // The same id again (a runner lost after the steer was written hands the row on again) writes nothing. Returns once
+        // the steer is in the log, the turn in flight's to take; one that turn ended without taking is a turn of its own once
+        // it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
+        async steer(text, id, mode = "steer", how) {
+          const stopping = session.phase === "draining";
+          if (stopping) await session.running?.catch(() => {});
           if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
-          if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
-          const submissionId = id ?? randomUUID();
-          // A turn of its own, only between turns (a turn running takes the steer from the session's log; a stopped one's
-          // settle drops it) and only while it is still unplaced.
+          let submissionId = id ?? randomUUID();
+          if (how?.origin?.kind === "server") {
+            // One a stop's settle withdrew before the model read it is said again, under an id of its own (`AGAIN`).
+            while (drive.state().withdrawn.has(submissionId)) submissionId += AGAIN;
+            waiting.add(submissionId);
+          }
+          // A turn of its own, only between turns (a turn running takes the steer from the session's log, or its end begins
+          // the steer's turn; a stopped one's settle drops it) and only while it is unanswered: still unplaced, or placed by
+          // a drive that runs on (`hub`).
           const own = () => {
-            if (session.phase !== "idle" && session.phase !== "new") return;
-            if (pendingSubmissions(drive.state()).some((s) => s.id === submissionId)) void run();
+            if (!between()) return;
+            const folded = drive.state();
+            if (pendingSubmissions(folded).some((s) => s.id === submissionId) || recoveryNote(folded)?.turn.placed.includes(submissionId)) void run();
           };
           if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
           const turn = session.phase === "turning" ? session.running : undefined;
           if (!turn) await ready();
           await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-          if (!turn) return own();
+          if (!turn) return stopping ? undefined : own();
           void turn.then(own, own);
         },
+        holds: (id) => holdsSubmission(drive.state(), id),
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
           const stops = session.haltEpoch;
+          stopped = false;
           await ready();
           if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
@@ -689,15 +777,29 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStoppedCalls(drive, rollout);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
           // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
           // client whose send is still queued (not yet in the log) waits on.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec));
+        },
         turnEnd: session.turnEnd,
+        owedTurn() {
+          if (session.phase === "closed" || !holdsTurn(drive.state())) return undefined;
+          if (session.phase === "turning" || session.phase === "draining") return session.turnEnd();
+          // Stopped with the turn open: it is the host's to settle or recover, and no drive has it.
+          if (drive.signal.aborted) return Promise.resolve(abortedOutcome(drive.signal, io.signal));
+          return run(watchTurn);
+        },
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
         async interrupt() {
           const held = driving;

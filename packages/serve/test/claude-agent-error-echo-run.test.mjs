@@ -17,6 +17,14 @@ import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
 import { journalOf, serve } from "./support.mjs";
 
+const { withoutSecrets } = await import("../dist/secrets.js");
+const { offeredSecrets } = await import("../dist/runner/redact.js");
+// The runner's redactor holds the secrets this process's environment names. The file starts with none, so every row reads
+// the same on any machine. A launcher's own key is out of reach here: secrets.js holds it from the preload on.
+const plainEnv = withoutSecrets(process.env);
+for (const name of Object.keys(process.env)) if (!(name in plainEnv) || name.startsWith("OTEL_EXPORTER_OTLP_")) delete process.env[name];
+const heldHere = offeredSecrets(process.env).length;
+
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -28,6 +36,13 @@ const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = "1";
+
+// Counts, never a value. Skipped, not failed, where the machine holds a key of its own: the rows below pass there too.
+test("the rows of this file run with no secret held", { skip: heldHere > 0 && "this machine's environment holds a launcher key" }, () => {
+  assert.equal(offeredSecrets({ ...process.env, EXAMPLE_API_KEY: "fake-test-key" }).length > 0, true);
+  assert.equal(offeredSecrets(process.env).length, 0);
+});
+
 const TOO_LONG = "Prompt is too long";
 const API_ERROR = "API Error: 500 upstream";
 const WORDS = /Prompt is too long|No response requested\.|Reading the files now\.|API Error: 500 upstream/g;
@@ -337,7 +352,8 @@ test("stopped after a message the CLI made itself, unmarked: its step shows no s
 });
 
 /** A run a client holds, its turn interrupted while the CLI's own message is held back (an attached client's Escape): the
- *  run stays open. `then` goes on from there, and the run is stopped after it. Returns the run's end, and its page and
+ *  run stays open. `open`: the state it is in then, or null where it goes on by itself and may have ended already.
+ *  `then` goes on from there, and the run is stopped after it. Returns the run's end, and its page and
  *  stream read by a server of their own. */
 async function escaped(t, then, { attached = {}, before, open = "running", end = "stopped" } = {}) {
   const made = ["sk", "ant", "api03", "Zq7".repeat(30)].join("-");
@@ -364,7 +380,7 @@ async function escaped(t, then, { attached = {}, before, open = "running", end =
       await interrupt();
       await until((now) => now.steps === 1, "the step, while the run is open");
       const held = await server.runs.get("run-1");
-      assert.equal(held.state, open, JSON.stringify(held));
+      if (open) assert.equal(held.state, open, JSON.stringify(held));
       await then({ server, until });
       if (end === "stopped") await server.command("run-1", { kind: "stop" });
     },
@@ -421,7 +437,7 @@ for (const held of [true, false]) test(`interrupted with a message already waiti
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
-  await escaped(t, async ({ until }) => until((now) => now.said.some((said) => said.endsWith("go on")), "the waiting message's answer"), { before, attached: { held: () => held }, end: held ? "stopped" : "ended" });
+  await escaped(t, async ({ until }) => until((now) => now.said.some((said) => said.endsWith("go on")), "the waiting message's answer"), { before, attached: { held: () => held }, open: held ? "running" : null, end: held ? "stopped" : "ended" });
 });
 
 test("interrupted on a run that then pauses idle: the CLI's error is one step", { timeout: 120_000 }, async (t) => {

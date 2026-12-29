@@ -4,7 +4,7 @@ import type { ConversationId, EntryId, Harness } from "@earendil-works/pi-durabl
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
-import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnStop } from "../journal-kinds.js";
+import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
 import type { EndOfRunKept } from "../loop-contract.js";
 import { entriesOf, type Gate } from "../loop.js";
 import { replayCliAsk } from "./look-back.js";
@@ -23,6 +23,8 @@ export interface CliRecord {
   /** What each sub-agent said and did, written, with what they add while it is, for `withinMs`: a park for one keeps the
    *  others' words, and one that never stops talking holds no park. */
   flushChildren(withinMs?: number): Promise<void>;
+  /** Every write asked of the record before this call has its answer, a failed one's too; it asks for none itself. */
+  written(): Promise<void>;
   /** The call `callId` is the sub-agent `child`'s (its gate's `conversation`): said before anything of it is written, so
    *  its start, its end and the calls it nests go on that child's conversation. */
   inChild(callId: string, child: string): void;
@@ -37,8 +39,9 @@ export interface CliRecord {
    *  an input a stopped run's follow-up carries into its one request, which is the follow-up's turn. */
   input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
-   *  before its model was sent an answer, so no background read of its is kept. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean): Promise<readonly string[]>;
+   *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
+   *  the status and the error. */
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
@@ -60,8 +63,8 @@ export interface CliRecord {
   followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   /** A message the run took after its first input (one a CLI harness could not take mid-turn, sent as a turn of its own
    *  once the turn in flight ended): the person's message, or, with `origin`, the host's input entry naming who wrote it.
-   *  Written every time, never once for the run as the first input is. */
-  message(text: string, origin?: MessageOrigin): Promise<void>;
+   *  Written every time, never once for the run as the first input is, with its request id when it has one. */
+  message(text: string, origin?: MessageOrigin, commandId?: number, requestId?: string): Promise<void>;
   /** A message steered into the turn in flight, once the model took it (its adapter's message_taken): the person's steer
    *  entry, or, with `origin`, the host's input entry naming who wrote it, carrying the request id, once per request id. Its
    *  commit is the one the steer's command row is taken in. It opens a turn on the record only when none is open (a steer
@@ -72,6 +75,8 @@ export interface CliRecord {
    *  one was sent by a runner lost before its row was taken, so this send is a second turn the model may read twice: a
    *  phase row says so (MESSAGE_SENT_AGAIN), and this gives true. */
   sending(commandId: number): Promise<boolean>;
+  /** The program's main request `turn` was admitted: the calls that start from here are its answer's. */
+  requested(turn: number): void;
   /** A call's start, before it runs (once per call id). A call parked at its gate (park) gets its sent mark here instead,
    *  committed before the send: only a parked call with that mark may have been sent. `nests`: a tool that only nests
    *  calls (tools_call, codemode), whose start a crash leaves open, since it runs again whole. */
@@ -159,6 +164,10 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   };
   /** The conversation a call's entries go on (CliRecord.conversationOf). */
   const on = (callId: string): ConversationId => (children.get(childOf(callId) ?? "")?.conversation as ConversationId | undefined) ?? root.id;
+  /** The main request the program sent last, by its turn in the run's booking: the one whose answer holds the calls that
+   *  come now. A sub-agent's calls are of its own requests. */
+  let request: number | undefined;
+  const askedBy = (callId: string): { request?: number } => (request === undefined || childOf(callId) !== undefined ? {} : { request });
   const append = async (kind: string, data: CallStartData | CallEndData | MessageData, child?: string): Promise<void> => {
     const at = child === undefined ? root.id : await keepChild({ id: child });
     await harness.commit((tx) => tx.appendEntry(at, { kind, data: { ...data, at: now() } as unknown as JsonValue }), context);
@@ -384,6 +393,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       } while ((last !== chain || childText.size > 0) && performance.now() < until);
       clearTimeout(timer);
     },
+    written: () => chain.catch(() => undefined),
     inChild: (callId, child) => void callChild.set(callId, child),
     within: (callId) => {
       const chain: string[] = [];
@@ -435,12 +445,12 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else await append(entry.kind, entry.data);
         followUps.add(requestId);
       }),
-    message: (input, origin) =>
+    message: (input, origin, commandId, requestId) =>
       inTurn(async () => {
-        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
-        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
+        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
+        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, commandId, ...(requestId ? { requestId } : {}) } as MessageData });
       }),
-    turnEnded: (status, error, unread) => {
+    turnEnded: (status, error, unread, held) => {
       // Taken now, as the turn ends: a request admitted after this is the next turn's.
       const stop = stopped;
       stopped = undefined;
@@ -461,7 +471,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}), ...(endsRead.length ? { endsRead } : {}) } as unknown as JsonValue }), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}), ...(endsRead.length ? { endsRead } : {}), ...held } as unknown as JsonValue }), context);
         turnsOpen -= 1;
         written = endsRead;
       }).then(() => written);
@@ -492,6 +502,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       });
       return again;
     },
+    requested: (turn) => void (request = turn),
     async start(callId, tool, input, replaySafe, nests) {
       startedIn.set(callId, stretch);
       await flushBefore(callId);
@@ -504,7 +515,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
           }
           return;
         }
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, ...(nests ? { nests } : {}), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
+        await append(KINDS.callStart, { callId, tool, input, replaySafe, ...(nests ? { nests } : {}), ...askedBy(callId), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
         started.set(callId, false);
         if (nests) nesting.add(callId);
       });
@@ -513,7 +524,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       await flushBefore(callId);
       await inTurn(async () => {
         if (started.has(callId)) return;
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, parked: true, ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
+        await append(KINDS.callStart, { callId, tool, input, replaySafe, parked: true, ...askedBy(callId), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
         started.set(callId, false);
         parked.add(callId);
       });
@@ -523,7 +534,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       await inTurn(async () => {
         if (started.get(callId) === true) return;
         const at = now();
-        const start: CallStartData = { callId, tool, input, replaySafe, ...parentOf(callId), at };
+        const start: CallStartData = { callId, tool, input, replaySafe, ...askedBy(callId), ...parentOf(callId), at };
         const end: CallEndData = { callId, status: "refused", output: words, at };
         const child = childOf(callId);
         if (child !== undefined) await keepChild({ id: child });

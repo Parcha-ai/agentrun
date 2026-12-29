@@ -23,12 +23,15 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
+import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -77,12 +80,40 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
 });
 
-/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. */
-function screened(redact, ahead) {
+test("out: an edit's changed lines go with a held value in one of them cut; they stay behind where one runs over more than one line, live and in a history", () => {
+  // Two lines held as one value: line by line it is not found.
+  const held = (text) => redact(text).replaceAll("left-half\nright-half", "[redacted]");
+  const edit = (...lines) => ({ type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [{ type: "text", text: "ok" }], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines }] } } });
+  const both = (message) => [JSON.parse(claudeFrameOut({ message }, held, WITHHELD_ANSWER)).message, ...JSON.parse(claudeFrameOut({ history: [message], open: false }, held, WITHHELD_ANSWER)).history];
+  for (const { tool_use_result: result } of both(edit(" a hold-me", "-left-half", "+right-half"))) assert.deepEqual(result._meta["agentrun/editHunks"][0].lines, [" a [redacted]", "-left-half", "+right-half"]);
+  for (const [lines, row] of [[["-a", "+b", " left-half", " right-half"], "beside the edit"], [[" left-half", "-right-half", "+b"], "in the file as it was"], [[" left-half", "-a", "+right-half"], "in the file as it is"], [[" left-half", "+b", " right-half"], "parted by the edit"]]) {
+    const out = both(edit(...lines));
+    assert.equal(out.length, 2, row);
+    for (const { message, tool_use_result: result } of out) assert.deepEqual([message.content[0].content, result], ["ok", { content: [{ type: "text", text: "ok" }] }], row);
+  }
+});
+
+test("out: a private key whose BEGIN line stands before the edit and whose body is in its changed lines sends none of them, in the old text and the new, live and in a history", () => {
+  // Known by its shape alone, and made up at each run.
+  const cut = (text) => redactSecrets(text, [], 1 << 20);
+  const body = () => Array.from({ length: 3 }, () => randomBytes(48).toString("base64"));
+  const line = (word) => `${"-".repeat(5)}${word} ${"PRIVATE"} KEY${"-".repeat(5)}`;
+  for (const [row, lines] of [["old", (at) => at.map((one) => `-${one}`)], ["new", (at) => ["-none", ...at.map((one) => `+${one}`)]], ["both", (at, more) => [...at.map((one) => `-${one}`), ...more.map((one) => `+${one}`)]]]) {
+    const [first, second] = [body(), body()];
+    const message = { type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: [" name: a", ` ${line("BEGIN")}`, ...lines(first, second)] }] } } };
+    const live = claudeFrameOut({ message }, cut, WITHHELD_ANSWER);
+    const past = claudeFrameOut({ history: [message], open: false }, cut, WITHHELD_ANSWER);
+    assert.deepEqual([JSON.parse(live).message.message.content[0].content, JSON.parse(past).history[0].message.content[0].content], ["ok", "ok"], row);
+    for (const one of [...first, ...second]) assert.ok(!live.includes(one) && !past.includes(one), row);
+  }
+});
+
+/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. `held`: the values `redact` cuts. */
+function screened(redact, ahead, held) {
   const sent = [];
   const dropped = { count: 0 };
   let hub;
-  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
+  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, ...(held ? { held: () => held } : {}), sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
   return { sent, hub, client, dropped };
 }
 const line = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -126,6 +157,51 @@ test("out: a frame whose cut fails is withheld, never sent uncut, and its ack is
   assert.deepEqual([asked, sent.length, dropped.count], [3, 3, 0]);
 });
 
+test("out: an answer's text goes ahead of it as it is written, without a held value or any part of one; its end is held back, and never sent once the turn is over", () => {
+  const value = secret();
+  const redact = secretRedactor([value]);
+  const { sent, hub } = screened(redact, undefined, [value]);
+  const words = "some words of an answer ".repeat(60);
+  const text = `${words}${value} ${words}the last words`;
+  for (let at = 0; at < text.length; at += 7) hub.send({ live: { id: "m-1", at: 0, text: text.slice(at, at + 7), more: value } });
+  const pieces = sent.map((one) => JSON.parse(one));
+  for (const one of pieces) assert.deepEqual([Object.keys(one), Object.keys(one.live), one.live.id, one.live.at], [["live"], ["id", "at", "text"], "m-1", 0]);
+  const shown = pieces.map((one) => one.live.text).join("");
+  assert.ok(redact(text).startsWith(shown) && shown.length > words.length * 1.8, `${shown.length} of ${text.length}`);
+  assert.ok(shown.includes("[redacted]") && !shown.includes(value.slice(0, 8)));
+  assert.ok(!shown.includes("last"), "its end waits for the whole message");
+  // The turn is stopped or refused: nothing of the rest comes, then or with the next answer.
+  hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "u-1" } });
+  hub.send({ live: { id: "m-2", at: 0, text: "a new answer " } });
+  assert.deepEqual(sent.slice(pieces.length).map((one) => JSON.parse(one).message?.type), ["result"]);
+});
+
+test("out: each block of an answer is a text of its own; a piece in another form is dropped, and with no word of the held values there are no pieces", () => {
+  const words = "some words of an answer ".repeat(20);
+  const { sent, hub } = screened(redact, undefined, ["hold-me"]);
+  hub.send({ live: { id: "m-1", at: 0, text: `${words}hold-` } });
+  hub.send({ live: { id: "m-1", at: 2, text: `me ${words}` } });
+  assert.deepEqual(sent.map((one) => JSON.parse(one).live).map(({ at, text }) => [at, words.startsWith(text) || `me ${words}`.startsWith(text)]), [[0, true], [2, true]]);
+  sent.length = 0;
+  for (const live of [null, words, { id: "m 1", at: 0, text: words }, { id: 1, at: 0, text: words }, { id: "m-3", at: "0", text: words }, { id: "m-3", at: 0.5, text: words }, { id: "m-3", at: 0, text: [words] }]) hub.send({ live });
+  assert.deepEqual(sent, []);
+  const plain = screened(redact);
+  plain.hub.send({ live: { id: "m-1", at: 0, text: words } });
+  assert.deepEqual(plain.sent, []);
+});
+
+test("out: a piece that comes while a long frame before it is cut waits its turn", async () => {
+  let cut;
+  const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))), ["hold-me"]);
+  hub.send({ message: line("x ".repeat(20_000)) });
+  hub.send({ live: { id: "m-1", at: 0, text: "some words of an answer ".repeat(20) } });
+  await until(() => cut, "the long one's cut");
+  assert.equal(sent.length, 0);
+  cut();
+  await until(() => sent.length === 2, "both");
+  assert.deepEqual(sent.map((one) => Object.keys(JSON.parse(one))), [["message"], ["live"]]);
+});
+
 test("out: a client with more waiting than one may leave unread is dropped", async () => {
   const { hub, dropped } = screened((text) => text, () => new Promise(() => {}));
   for (let at = 0; at < 4; at += 1) hub.send({ message: line("x".repeat(60_000)) });
@@ -156,7 +232,7 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 
 // The front, with Claude's screen, on the hub as the harness makes it.
 
-async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs } = {}) {
+async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs, held } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
   let stops = 0;
@@ -165,6 +241,7 @@ async function claudeFront(t, { submit = async () => {}, interrupt = async () =>
     door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
     listen: { bind: "127.0.0.1" },
     redact,
+    ...(held ? { held: () => held } : {}),
     screen: "claude",
     ...(liveness ? { liveness } : {}),
     ...(graceMs !== undefined ? { graceMs } : {}),
@@ -219,10 +296,26 @@ test("a Claude client's turn goes through the run's door as the person its attac
   assert.equal(stops(), 1);
   const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
   assert.equal(answers.r1.subtype, "success");
-  assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", CLAUDE_ATTACH_NOT_OFFERED]);
+  assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", "agentrun: this run keeps the model it was started with. For another one, start another run"]);
   client.send({ event: { type: "control_response", response: {} }, ack: "a2" });
   await until(() => client.got.some((f) => f.ack === "a2"), "refused under its ack");
   assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);
+});
+
+test("an answer reaches a Claude client of the run's front as it is written, redacted, and then whole", async (t) => {
+  const { hub, front } = await claudeFront(t, { held: ["hold-me"] });
+  const { got } = await dialClaude(t, front);
+  const text = `the key is hold-me ${"some words of an answer ".repeat(20)}`;
+  const event = (event) => hub.message({ type: "stream_event", uuid: randomUUID(), session_id: "s", parent_tool_use_id: null, event });
+  event({ type: "message_start", message: { id: "m-1" } });
+  for (const word of text.split(/(?<= )/)) event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: word } });
+  hub.message({ type: "assistant", uuid: "u-1", session_id: "s", parent_tool_use_id: null, message: { id: "m-1", role: "assistant", content: [{ type: "text", text }] } });
+  await until(() => got.some((frame) => frame.message?.uuid === "u-1"), "the whole answer");
+  const at = got.findIndex((frame) => frame.live);
+  assert.ok(at > 0 && at < got.findIndex((frame) => frame.message?.uuid === "u-1"), "pieces first");
+  const shown = got.flatMap((frame) => frame.live?.text ?? []).join("");
+  assert.ok(shown.startsWith("the key is [redacted] some words") && redact(text).startsWith(shown), shown);
+  assert.equal(got.find((frame) => frame.message?.uuid === "u-1").message.message.content[0].text, redact(text));
 });
 
 test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused; an id still waiting, sent again, is dropped, never a second turn nor a second answer; one answered frees its place", async (t) => {
@@ -442,6 +535,160 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
   assert.equal((await store.runs.list({ limit: 100 })).length, before);
 });
 
+// `again`, through Claude's screen, the hub and the door to the store.
+
+/** A run claimed and working on a server with no runner, and terminals on it: `dial(caller)` attaches one, whose
+ *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls. */
+async function terminals(t, { wrap = (store) => store } = {}) {
+  const { made, store, key } = await routeServer(t);
+  const claim = await made("run-again", "claude");
+  const door = wrap(store);
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
+  const front = await startRunFront({
+    session: { attach: (client, one) => hub.join(client, one) },
+    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again), interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    screen: "claude",
+  });
+  t.after(() => front.close());
+  let acks = 0;
+  const dial = async (caller) => {
+    const client = await dialClaude(t, front, caller ? { "agentrun-caller": caller, "agentrun-caller-proof": callerProof(key, "run-again", caller) } : {});
+    const say = async (id, content, again) => {
+      const ack = `a${(acks += 1)}`;
+      client.send({ event: { type: "user", uuid: id, message: { role: "user", content } }, ack, ...(again === undefined ? {} : { again }) });
+      await until(() => client.got.some((f) => f.ack === ack), `${content}'s ack`);
+      return client.got.find((f) => f.ack === ack);
+    };
+    return { ...client, say };
+  };
+  const written = async () => (await store.commands("run-again", 0)).filter((row) => row.kind === "steer").map((row) => [row.body.message_id, row.body.text]);
+  const state = async () => (await store.runs.get("run-again")).state;
+  const submit = (words, id) => attachMessage(door, key, "run-again", words, id, async () => {});
+  return { store, claim, dial, submit, written, state };
+}
+
+/** `store` with `name` done by `instead(its own)`. */
+const stepped = (store, name, instead) => new Proxy(store, { get: (target, key) => (key === name ? instead(target[key].bind(target)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+
+test("a message sent as the connection closes is sent once more after it is back (1)", async (t) => {
+  const { dial, written } = await terminals(t);
+  const tui = await dial("token:t1/user:alice");
+  assert.equal(tui.got[0].again, true, "the history says a second sending is taken");
+  const id = randomUUID();
+  for (let n = 0; n < 2; n += 1) assert.equal((await tui.say(id, "once", true)).error, undefined);
+  assert.equal((await (await dial("token:t1/user:alice")).say(id, "once", true)).error, undefined);
+  assert.deepEqual(await written(), [[id, "once"]]);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (2)", async (t) => {
+  let end = false;
+  const at = await terminals(t, { wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (end) await at.store.runs.update(at.claim, { state: "ended" });
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  // The run ends as its row is about to be written.
+  end = true;
+  const id = randomUUID();
+  assert.match((await tui.say(id, "too late", true)).error.message, /^agentrun: Not sent:/);
+  assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
+  end = false;
+  assert.match((await tui.say(id, "too late", true)).error.message, /^agentrun: Not sent:/, "and once it reads as ended");
+  assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
+  assert.equal((await tui.say(randomUUID(), "go on")).error, undefined);
+  assert.notEqual(await at.state(), "ended", "a first sending opens it");
+});
+
+test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {
+  const { dial, written } = await terminals(t);
+  const alice = await dial("token:t1/user:alice");
+  const bob = await dial("token:t2/user:bob");
+  const id = randomUUID();
+  assert.equal((await alice.say(id, "hers")).error, undefined);
+  const refused = /^agentrun: another message was sent under this id/;
+  assert.match((await alice.say(id, "other words", true)).error.message, refused);
+  assert.match((await bob.say(id, "hers", true)).error.message, refused);
+  assert.match((await (await dial()).say(id, "hers", true)).error.message, refused, "a terminal the server names no one for");
+  assert.deepEqual(await written(), [[id, "hers"]]);
+  // Only `true` is the mark.
+  for (const again of [undefined, "true", 1]) assert.equal((await bob.say(id, "hers", again)).error, undefined);
+  const rows = await written();
+  assert.equal(rows.length, 4);
+  assert.equal(new Set(rows.map(([one]) => one)).size, 4, "each under an id of its own");
+});
+
+test("a message sent as the connection closes is sent once more after it is back (4)", async (t) => {
+  // Both read that nothing was written before either writes.
+  let asked;
+  let both;
+  let read;
+  const hold = () => ((asked = 0), (read = new Promise((resolve) => (both = resolve))));
+  hold();
+  const { dial, submit, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
+    const found = await receipt(slot);
+    if (asked < 2 && (asked += 1) === 2) both();
+    await read;
+    return found;
+  }) });
+  const [one, two] = [await dial(), await dial()];
+  const id = randomUUID();
+  const answers = await Promise.all([one.say(id, "at once", true), two.say(id, "at once", true)]);
+  assert.deepEqual(answers.map((answer) => answer.error), [undefined, undefined]);
+  assert.deepEqual(await written(), [[id, "at once"]]);
+  // Without the mark, two at once under one id are two messages.
+  hold();
+  const other = randomUUID();
+  await Promise.all([submit("one", other), submit("two", other)]);
+  assert.deepEqual((await written()).slice(1).sort((a, b) => a[1].localeCompare(b[1])), [[other, "one"], [other, "two"]]);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (5)", async (t) => {
+  // The first, with no mark, is held in its message check while the second is written.
+  let checking = false;
+  let read = 0;
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { dial, written } = await terminals(t, { wrap: (store) => {
+    const counted = stepped(store, "mutationReceipt", (receipt) => (slot) => ((read += 1), receipt(slot)));
+    const settings = stepped(store.settings, "get", (get) => async (key) => {
+      if (key === LEARNING_JUDGE_KEY && !checking) ((checking = true), await held);
+      return get(key);
+    });
+    return new Proxy(counted, { get: (target, key) => (key === "settings" ? settings : target[key]) });
+  } });
+  const [one, two] = [await dial("token:t1/user:alice"), await dial("token:t1/user:alice")];
+  const id = randomUUID();
+  const first = one.say(id, "slow");
+  await until(() => checking, "the first in its check");
+  assert.equal(read, 1, "it has read that nothing was written");
+  assert.equal((await two.say(id, "slow", true)).error, undefined);
+  assert.deepEqual(await written(), [[id, "slow"]]);
+  release();
+  assert.equal((await first).error, undefined);
+  assert.deepEqual(await written(), [[id, "slow"]]);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (6)", async (t) => {
+  // The first, with no mark, reads the receipt only once the second has written it.
+  let reading = false;
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { dial, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
+    if (!reading) ((reading = true), await held);
+    return receipt(slot);
+  }) });
+  const [one, two] = [await dial(), await dial()];
+  const id = randomUUID();
+  const first = one.say(id, "late");
+  await until(() => reading, "the first about to read");
+  assert.equal((await two.say(id, "late", true)).error, undefined);
+  release();
+  assert.equal((await first).error, undefined);
+  assert.deepEqual(await written(), [[id, "late"]]);
+});
+
 // The whole path on the pinned Claude Code CLI (the Agent SDK's, a dev dependency here), against a fake Anthropic
 // endpoint on loopback: in the runner and in a run's own process.
 
@@ -467,6 +714,41 @@ const results = (client) => client.got.filter((f) => f.message?.type === "result
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a message sent as the connection closes is sent once more after it is back`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+    t.after(() => fake.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const uuid = randomUUID();
+    const turn = (words) => ({ type: "user", uuid, message: { role: "user", content: [{ type: "text", text: words }] } });
+    const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    tui.send({ event: turn("said once"), ack: "a1" });
+    await tui.close();
+    await until(async () => (await written()) === 1, "the message written", 60_000);
+    const back = await attachClaude(t, url, token, id);
+    await until(() => back.got.some((f) => Array.isArray(f.history)), "its history again");
+    back.send({ event: turn("said once"), ack: "a2", again: true });
+    await until(() => back.got.some((f) => f.ack === "a2"), "the ack", 60_000);
+    assert.equal(back.got.find((f) => f.ack === "a2").error, undefined, JSON.stringify(back.got.find((f) => f.ack === "a2")));
+    assert.equal(await written(), 1, "one message in the run");
+    assert.equal(back.got.find((f) => Array.isArray(f.history)).again, true);
+    back.send({ event: turn("other words"), ack: "a3", again: true });
+    await until(() => back.got.some((f) => f.ack === "a3"), "refused", 60_000);
+    assert.match(back.got.find((f) => f.ack === "a3").error.message, /^agentrun: another message was sent under this id/);
+    assert.equal(await written(), 1);
+    await back.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 1, "one turn");
+    assert.equal(fake.messages().length, 1);
+  });
+
   test(`${where}: a claude-agent run started with no input waits for its TUI, whose turn is the run's own; a console message streams to it; a second terminal reads both; it ends past the grace once they leave`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     // Long enough that its redaction, live and in the history, is made in the worker (INLINE_CUT_CHARS).
     const fake = await fakeAnthropic({ reply: () => ({ text: `Claude answered. ${"At length. ".repeat(2_000)}` }) });
@@ -722,6 +1004,17 @@ test("a request the run's cap refused is shown to a Claude terminal as a pause w
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
 
+test("a request refused because the run parked is shown to a Claude terminal as a pause that names no reason, live and in the history; the model's own text is left alone", () => {
+  const redact = (text) => text;
+  const words = "API Error: 400 refused before it was sent: the run parked before the request could be sent";
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: words }] } };
+  const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
+  assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
+  assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
+  assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
@@ -752,9 +1045,9 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}) {
+async function idleClaude(t, launch = {}, more = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
-  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
+  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
   const hung = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({ reply: (request) => {
@@ -767,7 +1060,19 @@ async function idleClaude(t, launch = {}) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const data = join(await scratch(t), "agents");
   const boxes = [];
-  const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => (boxes.push(launch.epoch), streamingSandbox(runFolder(data, launch.agentId, launch.runId))) });
+  let lose;
+  const server = await serve(t, { faux: undefined, data, ...more, computerForClaim: async (launch, _store, deps) => {
+    boxes.push(launch.epoch);
+    const box = streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+    lose = async () => {
+      const calls = box.computer.computer.overrides;
+      assert.ok(calls["process.list"]().processes.some((one) => one.running && one.argv[4] === "1"));
+      calls["process.list"] = () => { throw new Error("sandbox lost"); };
+      await box.release();
+      await deps.onSandboxLost?.();
+    };
+    return box;
+  } });
   await releasedRunners(server);
   await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
@@ -780,7 +1085,7 @@ async function idleClaude(t, launch = {}) {
   }, "the run paused and released", 90_000);
   const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
   const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
-  return { ...server, id, fake, boxes, row, paused, send, askedWith, folder: runFolder(data, "claude", id) };
+  return { ...server, id, fake, boxes, row, paused, send, askedWith, release: () => release(), lose: () => lose(), folder: runFolder(data, "claude", id) };
 }
 
 test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -886,6 +1191,19 @@ test("a stop ends a paused claude-agent run at once, and a steer after it is ref
   assert.equal(run.askedWith("too late"), 0);
 });
 
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: Claude Code hears once when a live background command loses its sandbox`, { timeout: 150_000 }, async (t) => {
+    const run = await idleClaude(t, {}, more);
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, "start the watcher");
+    await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    await run.lose();
+    await until(() => run.askedWith("Background process 1 ended: its computer was lost.") === 1, "the loss turn", 12_000);
+    await run.paused();
+    assert.equal(run.askedWith("Background process 1 ended"), 1);
+  });
+}
+
 test("a claude-agent run with a background command running does not pause until it ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const run = await idleClaude(t);
   const tui = await attachClaude(t, run.url, run.token, run.id);
@@ -910,6 +1228,47 @@ test("a claude-agent run whose TUI closed on a running background command stays 
   assert.ok(existsSync(join(run.folder, "watcher-done")), "the command ran to its end");
   assert.equal(run.askedWith("Background process 1 ended"), 1);
 });
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: the TUI's stop of a background command the run started stops it, and the turn in flight ends as it would have; a person who may not attach stops nothing`, { timeout: 150_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // A launch hook's host fronts this server: a member it has not let in attaches to nothing (message-check.ts memberAttach).
+    const run = await idleClaude(t, {}, { ...more, launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, "start the sleeper");
+    await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    const listed = () => tui.got.findLast((f) => f.message?.subtype === "background_tasks_changed").message.tasks.map((one) => one.task_id);
+    await until(() => listed().join() === "1", "the command listed", 10_000);
+    run.send(tui, "hang here");
+    await until(() => run.askedWith("hang here") === 1, "a turn in flight", 60_000);
+    const member = new WebSocket(`${run.url.replace(/^http/, "ws")}/v2/runs/${run.id}/attach/claude`, { headers: { authorization: `Bearer ${run.token}`, "AgentRun-Caller": "person-1" } });
+    t.after(() => member.terminate());
+    member.on("error", () => {});
+    const status = await new Promise((resolve) => (member.once("unexpected-response", (_req, res) => resolve(res.statusCode)), member.once("open", () => resolve(101))));
+    assert.equal(status, 403, "no socket to send a stop_task on");
+    const stop = async (request_id, task_id) => {
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "stop_task", task_id } } });
+      await until(() => tui.got.some((f) => f.message?.response?.request_id === request_id), `${request_id} answered`, 20_000);
+      return tui.got.find((f) => f.message?.response?.request_id === request_id).message.response;
+    };
+    assert.deepEqual(await stop("s0", "7"), { subtype: "error", request_id: "s0", error: "agentrun: this run has no such background command" });
+    assert.deepEqual(await stop("s1", "1"), { subtype: "success", request_id: "s1" });
+    await until(() => listed().length === 0, "the list without it", 10_000);
+    assert.equal(results(tui), 1, "the turn in flight goes on");
+    run.release();
+    await until(() => results(tui) >= 2 && said(tui, "assistant", "Late."), "the turn in flight ends as it would have", 60_000);
+    const requests = run.fake.messages().length;
+    await run.paused();
+    assert.equal(run.fake.messages().length, requests, "no request for the stop");
+    // The run paused in between, so another claim says it, from the run's record.
+    assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "and now", expect_mode: "steer" })).status, 202);
+    await until(() => run.askedWith("and now") === 1, "the next message on the model", 120_000);
+    const STOPPED = "background process 1 was stopped by the person at the terminal.";
+    assert.ok(tui.got.every((f) => f.message?.type !== "result" || f.message.is_error !== true), "no turn was stopped");
+    const last = JSON.stringify(run.fake.messages().at(-1).body.messages);
+    assert.equal(last.split(STOPPED).length - 1, 1, "told once");
+    assert.ok(!last.includes("its computer was lost"), "nothing else is said of it");
+  });
+}
 
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

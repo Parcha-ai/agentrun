@@ -126,16 +126,17 @@ describe("the agent page's sign-ins", () => {
     const p = await show(agentWith([kernel]), async () => { throw Object.assign(new ClientError(409, "sign_in_held", "held", false), { details: { held_by: RUN } }); });
     await p.click(p.forgets()[0]);
     await p.click(p.button(/^Yes, forget/));
-    expect(p.section()!.textContent).toContain("A run is using this sign-in; you can forget it when that run ends");
+    expect(p.section()!.textContent).toContain("A run is using this sign-in or has just used it: try again shortly after the run ends or pauses.");
     expect(p.section()!.querySelector(`a[href="#/runs/${RUN}"]`)).toBeTruthy();
     expect(p.rows()).toHaveLength(1);
   });
 
-  it("a forget refused because the run it was handed is still going (details.handed_to) links that run", async () => {
+  it("a forget refused for a run it was handed, going or just ended (details.handed_to), says to try again shortly after the run ends, and links that run", async () => {
     const p = await show(agentWith([kernel]), async () => { throw Object.assign(new ClientError(409, "sign_in_held", "handed", false), { details: { handed_to: RUN } }); });
     await p.click(p.forgets()[0]);
     await p.click(p.button(/^Yes, forget/));
     expect(p.section()!.textContent).toContain("A run is using this sign-in");
+    expect(p.section()!.textContent).toContain("try again shortly after the run ends");
     expect(p.section()!.querySelector(`a[href="#/runs/${RUN}"]`)).toBeTruthy();
   });
 

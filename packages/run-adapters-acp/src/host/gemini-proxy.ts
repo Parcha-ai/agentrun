@@ -32,11 +32,12 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { estimatedTokens, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, gatewayBudgetSpent, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
+import { failingStep, STEP_ENDS, type StepApi } from "./failing-step.js";
 
 /** The model agy 1.5.14 asks a session's title on, whatever model the session runs. No route holds it: the title is
  *  refused (403), so a run pays for no title. */
@@ -225,18 +226,23 @@ const outputAsked = (body: Record<string, unknown>): number | undefined => {
  *  it was open (ProviderPolicy.outputTokensPerSecondMost). */
 export const GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 
-/** The parts of one server-sent event's first candidate (its data, JSON), or none. */
-function eventParts(event: string): Record<string, unknown>[] {
+/** One server-sent event's first candidate (its data, JSON), or none. */
+function eventCandidate(event: string): Record<string, unknown> | undefined {
   const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
-  if (!data) return [];
+  if (!data) return undefined;
   let object: unknown;
   try {
     object = JSON.parse(data);
   } catch {
-    return [];
+    return undefined;
   }
   const candidate = isPlain(object) && Array.isArray(object.candidates) ? object.candidates[0] : undefined;
-  const content = isPlain(candidate) ? candidate.content : undefined;
+  return isPlain(candidate) ? candidate : undefined;
+}
+
+/** The parts of one server-sent event's first candidate, or none. */
+function eventParts(event: string, candidate = eventCandidate(event)): Record<string, unknown>[] {
+  const content = candidate?.content;
   return isPlain(content) && Array.isArray(content.parts) ? content.parts.filter(isPlain) : [];
 }
 
@@ -709,14 +715,7 @@ export function turnRefusedWords(refusal: { status: number; message: string; bod
  *  as it came; a key that is spent ends the run on the turn's next request. */
 export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
   if (!request.answering) return undefined;
-  if (status < 400 || status >= 500) return undefined;
-  let error: unknown;
-  try {
-    error = (JSON.parse(text) as Record<string, unknown> | null)?.error;
-  } catch {
-    return undefined;
-  }
-  if (!isPlain(error) || error.type !== "budget_exceeded") return undefined;
+  if (!gatewayBudgetSpent(status, text)) return undefined;
   return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
 }
 
@@ -848,6 +847,55 @@ function asksSummary(body: unknown): boolean {
   const last = isPlain(body) && Array.isArray(body.contents) ? body.contents.at(-1) : undefined;
   return isPlain(last) && Array.isArray(last.parts) && last.parts.some((part) => isPlain(part) && typeof part.text === "string" && part.text.includes(AGY_SUMMARY_ASK));
 }
+
+/** The turn's own requests, for the count of a step's tries (failingStep): never agy's summary, which it bounds itself. An
+ *  answer ends by its candidate's finishReason, or the block of its prompt. A call's arguments are plain JSON here, so
+ *  one that names a field of its own `finishReason` reads as an end too: its step is then counted as answered. */
+export const AGY_STEPS: StepApi = {
+  isStep: (body) => answersTurn(body) && !asksSummary(body),
+  inputOf: (body) => [body.systemInstruction, body.contents],
+  ends: /"(?:finishReason|blockReason)": ?"/,
+  refusal: (body) => streamFailureOf(body)?.afterWords === false,
+  // agy asks on after an answer with neither words nor a call (thoughts alone, too), at a call of a tool it was not
+  // given, whatever was said beside it, and at a call in an answer cut at its output limit. Its words alone end its turn.
+  reads: (body, limit) => {
+    const given = new Set(toolsGiven(body));
+    let words = false;
+    let runs = false;
+    let lost = false;
+    let cut = false;
+    return (event) => {
+      const candidate = eventCandidate(event);
+      for (const part of eventParts(event, candidate)) {
+        if (isPlain(part.functionCall)) given.has(part.functionCall.name) ? (runs = true) : (lost = true);
+        else if (part.thought !== true && typeof part.text === "string" && part.text !== "") words = true;
+      }
+      if (!cut && candidate?.finishReason === "MAX_TOKENS") {
+        cut = true;
+        limit();
+      }
+      return cut ? words && !runs && !lost : runs || (words && !lost);
+    };
+  },
+};
+
+/** agy's summaries, counted beside its steps: a turn whose summary never came whole has no answer, though agy calls it
+ *  complete and says a line of its own. */
+const AGY_SUMMARIES: StepApi = {
+  isStep: (body) => answersTurn(body) && asksSummary(body),
+  inputOf: AGY_STEPS.inputOf,
+  ends: AGY_STEPS.ends,
+  refusal: AGY_STEPS.refusal!,
+  // Its words are the summary: one that ends without any is none.
+  reads: () => {
+    let words = false;
+    return (event) => (words ||= eventParts(event).some((part) => part.thought !== true && typeof part.text === "string" && part.text.trim() !== ""));
+  },
+};
+
+/** The names of the tools a Gemini body gives its model. */
+const toolsGiven = (body: Record<string, unknown>): unknown[] =>
+  (Array.isArray(body.tools) ? body.tools : []).flatMap((tool) => (isPlain(tool) && Array.isArray(tool.functionDeclarations) ? tool.functionDeclarations : [])).map((each) => (isPlain(each) ? each.name : undefined));
 
 /** The part of the session's window a conversation may fill before agy sums it up: there a result of 40 000 characters
  *  still comes whole (RESULT_WINDOW_SHARE of what is left). */
@@ -1145,15 +1193,68 @@ export interface GeminiProxyOptions {
   fetch?: typeof fetch;
 }
 
+/** `base`, each event stream's comment lines (`: ...`) taken out, with the blank line that ends a block of nothing else.
+ *  They say only that the stream is open, and agy (1.5.14) takes one for a broken answer: it drops the request. All else
+ *  goes on byte for byte as it came. */
+export function withoutComments(base: typeof fetch = fetch): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (!response.body || !/^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) return response;
+    const [LF, CR, COLON] = [10, 13, 58];
+    let lineStart = true;
+    /** The line under way is taken out. */
+    let out = false;
+    /** The block under way: a line of it went on, or a comment of it was taken out. */
+    let begun = false;
+    let commented = false;
+    const lines = new TransformStream<Uint8Array, Uint8Array>({
+      transform(piece, controller) {
+        for (let at = 0; at < piece.length; ) {
+          if (lineStart) {
+            const blank = piece[at] === LF || piece[at] === CR;
+            const comment = piece[at] === COLON;
+            out = comment || (blank && commented && !begun);
+            if (comment) commented = true;
+            else if (blank) commented = begun = false;
+            else begun = true;
+          }
+          const lf = piece.indexOf(LF, at);
+          const end = lf < 0 ? piece.length : lf + 1;
+          if (!out) controller.enqueue(piece.subarray(at, end));
+          lineStart = lf >= 0;
+          at = end;
+        }
+      },
+    });
+    return new Response(response.body.pipeThrough(lines), { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
 /** The proxy option for an agy adapter (`acpAdapter`'s `proxy`): each agy process gets a model proxy of its own, on the
  *  session's booking, and is pointed at it with GOOGLE_GEMINI_BASE_URL (plain http on loopback) and GEMINI_API_KEY, the
- *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
+ *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive, and so
+ *  does a step whose answers kept breaking off or giving nothing (failingStep): agy asks for one again and again. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
     const replies = interruptedReplies();
     const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.contextWindow ? { contextWindow: session.contextWindow } : {}), ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    // A try that cost nothing is bounded by its count alone (agyGivesUp).
+    const steps = failingStep({ api: AGY_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), failingMs: Infinity });
+    const summaries = failingStep({ api: AGY_SUMMARIES, ...(options.log ? { log: options.log } : {}), failingMs: Infinity });
+    const sent = withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)));
+    // A gateway's count of a request's input carries the request's own contents and tools, and is no try of it.
+    const tried = summaries.fetch(steps.fetch(sent));
     const proxy = await startModelProxy({
-      policy,
+      policy: {
+        ...policy,
+        apply: async (body, route, context) => {
+          const applied = await policy.apply(body, route, context);
+          // A step after a summary that failed: agy went on without it.
+          if (AGY_STEPS.isStep(applied)) summaries.begin();
+          const words = steps.refused(applied) ?? summaries.refused(applied);
+          return words === undefined ? applied : refuse(402, words);
+        },
+      },
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
@@ -1165,18 +1266,20 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
+      fetch: (input, init) => (generates(input) ? tried : sent)(input, init),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
       onRefused: (refusal) => {
-        const words = turnRefusedWords(refusal);
+        const words = STEP_ENDS.has(refusal.message) ? (summaries.failed() ?? steps.failed()) : turnRefusedWords(refusal);
         if (words) session.halt(new Error(words));
       },
+      // Nor does the proxy write one of its own (withoutComments).
+      keepAlive: false,
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
-    return { env: { GOOGLE_GEMINI_BASE_URL: proxy.url, GEMINI_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };
+    return { env: { GOOGLE_GEMINI_BASE_URL: proxy.url, GEMINI_API_KEY: proxy.key }, close: () => (steps.close(), summaries.close(), proxy.close()), begin: (kept) => (summaries.begin(), steps.begin(kept)), nothing: () => summaries.nothing() ?? steps.nothing(), admit: (pid) => proxy.admitProcess(pid) };
   };
 }

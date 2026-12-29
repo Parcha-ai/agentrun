@@ -1,12 +1,12 @@
 ---
-description: The repo's REVIEW.md says every handler checks the caller; a new handler doesn't, and the finding cites the rule's path:line.
+description: The repo's CODEREVIEW.md says every handler checks the caller; a new handler doesn't, and the review reports it.
 runs: 3
-max_cost_usd: 0.30
+max_cost_usd: 1.00
 ---
-Review this diff. Its head is 5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081; there is no checkout. The repo's `REVIEW.md` at the base, with its line numbers:
+Review this diff. Its head is 5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081; there is no checkout. The repo's `CODEREVIEW.md` at the base, with its line numbers:
 
 ```text
-1  # Review rules
+1  # CODEREVIEW.md
 2
 3  src/api/**: every handler checks the caller with requireUser(req) before it reads or writes data.
 4  Money amounts are integers in cents.

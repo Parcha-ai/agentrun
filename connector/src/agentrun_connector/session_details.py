@@ -10,7 +10,8 @@ import re
 
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
-from .secret_redact import redact_shapes
+from .secret_redact import _WORD_EDGE, _cut, redact_shapes
+from .reply_environment import SECRET_NAME, private_values
 from .harnesses import (
     EXTRA_HARNESSES,
     _opencode_legacy_entries_from_messages,
@@ -28,21 +29,60 @@ MAX_PAGE_WIRE = 50000
 # Codex emits harness instructions and environment records as user-role input.
 CODEX_CONTEXT = re.compile(r"(?:#[^\n]*\n\s*)?<(environment_context|user_instructions|INSTRUCTIONS|turn_aborted|subagent_notification|skill|user_shell_command|user_action|recommended_plugins|codex_internal_context)(?:\s[^>]*)?>[\s\S]*?</\1>\s*")
 CLAUDE_REMINDER = re.compile(r"<system-reminder>[\s\S]*?(?:</system-reminder>|$)")
-SECRET_NAME = re.compile(r"token|password|passwd|secret|api.?key|access.?key|private.?key|authorization", re.I)
-SECRET_VALUE = re.compile(r"\b(?:Bearer\s+[^\s\"',;}]+|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|arc_|agk_)[\w./+=-]{8,}|AKIA[A-Z0-9]{16})", re.I)
+SECRET_VALUE = re.compile(_WORD_EDGE + r"(?:Bearer\s+(?:[^\s\\\"',;}]|\\+(?:/|u00(?:2[bf]|3d)))+|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|arc_|agk_)[\w./+=-]{8,}|AKIA[A-Z0-9]{16})", re.I)
 SECRET_ASSIGNMENT = re.compile(r"""(?ix)(?<![\w.-])(["']?[\w.-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)""")
+# The same name quoted inside a JSON string that holds JSON (`\"token\": \"...\"`), at any depth, up to its value.
+ESCAPED_ASSIGNMENT = re.compile(r"""(?ix)(?<!\\)((\\{1,31})(["'])[\w.-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization)\2\3\s*[:=]\s*)(?=\\*["']|[^\s,;}\[\]{"'\\])""")
+ESCAPED_QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
+BARE_VALUE = re.compile(r"""[^\s,;}\]"'\\]+""")
 PRIVATE_KEY = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z ]+ )?PRIVATE KEY-----|$)')
 
 
-def secret_values(credential):
-    return tuple(sorted({v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6} | ({credential} if credential else set()), key=len, reverse=True))
+def secret_values(credential, pass_env=()):
+    values = {v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6}
+    if credential:
+        values.add(credential)
+    return private_values(pass_env, values)
+
+
+def _cut_escaped(text):
+    """``text`` with the value after each ESCAPED_ASSIGNMENT cut, its quotes kept so that the JSON around it still reads."""
+    parts, at = [], 0
+    for name in ESCAPED_ASSIGNMENT.finditer(text):
+        start = name.end()
+        opening = ESCAPED_QUOTE.match(text, start)
+        if name.start() < at or (opening and len(opening[1]) < len(name[2])):  # inside a value, or its string ends here
+            continue
+        if opening is None:
+            parts += [text[at:start], name[2], name[3], '[redacted]', name[2], name[3]]
+            at = BARE_VALUE.match(text, start).end()
+            continue
+        depth, quote = len(opening[1]), opening[2]
+        end = len(text)
+        for found in ESCAPED_QUOTE.finditer(text, opening.end()):
+            # A double quote with fewer backslashes ends a string around this one. A quote of the value's own has more
+            # than the closing one; after backslashes that end the value, the closing one has a multiple more.
+            more = len(found[1]) - depth
+            if more < 0 and found[2] == '"':
+                end = found.start()
+                break
+            if found[2] == quote and more % (2 * (depth + 1)) == 0:
+                end = found.end() - depth - 1
+                break
+        parts += [text[at:opening.end()], '[redacted]']
+        at = end
+    return ''.join([*parts, text[at:]])
 
 
 def clean(text, secrets):
     text = text.replace('\0', '\uFFFD').encode('utf-8', errors='replace').decode('utf-8')
     for value in secrets:
-        text = text.replace(value, '[redacted]')
-    text = SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', SECRET_VALUE.sub('[redacted]', PRIVATE_KEY.sub('[redacted]', text)))
+        if isinstance(value, re.Pattern):
+            text = value.sub("[redacted]", text)
+        else:
+            text = text.replace(value, '[redacted]')
+    text = _cut_escaped(SECRET_VALUE.sub(_cut, PRIVATE_KEY.sub('[redacted]', text)))
+    text = SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', text)
     # Every shape the connector ships (secret_shapes.json): URL passwords, Google keys, AgentRun keys and the rest.
     return redact_shapes(text)
 

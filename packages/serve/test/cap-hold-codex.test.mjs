@@ -117,6 +117,7 @@ for (const harness of HARNESSES) {
     const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
     const refusal = timeline.find((row) => row.kind === "tool_result" && `${row.text ?? ""} ${row.summary ?? ""}`.includes("Budget nearly spent"));
     const said = `${refusal?.text ?? ""} ${refusal?.summary ?? ""}`;
+    assert.match(said, /Budget nearly spent: stop calling tools and answer now from what you have\. This call was not done\./, "the refused call is told it was not done");
     const need = /This run's cap of \$0\.30 is below what \S+ at low effort needs for one more step and an answer, about \$(\d+\.\d\d)\./.exec(said)?.[1];
     assert.ok(need !== undefined && Number(need) > 0.3, `the cap and the step and answer it is below, named: ${said}`);
     const run = (await api("GET", `/runs/${runId}`)).body;
@@ -137,6 +138,7 @@ for (const harness of HARNESSES) {
     const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
     const refusal = timeline.find((row) => row.kind === "tool_result" && `${row.text ?? ""} ${row.summary ?? ""}`.includes("Budget nearly spent"));
     const said = `${refusal?.text ?? ""} ${refusal?.summary ?? ""}`;
+    assert.match(said, /Budget nearly spent: stop calling tools and answer now from what you have\. This call was not done\./, "the refused call is told it was not done");
     const need = /This run's cap of \$0\.60 leaves \$0\.30 for \S+ at low effort, below the about \$(\d+\.\d\d) it needs for one more step and an answer\./.exec(said)?.[1];
     assert.ok(need !== undefined && Number(need) > 0.3, `the cap, the model's share and the need in the model's dollars, named: ${said}`);
     assert.doesNotMatch(said, /is below what/, "not the sentence of a run without rates");

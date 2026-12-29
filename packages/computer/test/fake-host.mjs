@@ -653,7 +653,7 @@ export function fakeHost({
 	/** Runs one argv as the machine's root shell would. */
 	function run(m, argv) {
 		const script = scriptOfWords(argv);
-		const verb = script === undefined ? rootVerb(argv) : undefined;
+		const verb = script === undefined ? rootVerb(argv) : script.kind === "end-programs" ? script.kind : undefined;
 		const kind = verb ?? script?.kind ?? (argv[2]?.includes("base64 -d") ? "upload" : argv[2]?.includes("touch") ? "touch" : argv.join(" "));
 		fake.events.push({ machine: m.id, what: `run ${kind}` });
 		const proc = processOf(m, kind);

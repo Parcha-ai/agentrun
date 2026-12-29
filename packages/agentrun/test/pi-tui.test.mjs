@@ -7,13 +7,17 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
-import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
+import { panePrintable, spoken } from "../lib/pane.mjs";
+import { PI } from "../lib/pi.mjs";
+import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, parkOf, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
+import { runTui } from "../lib/run-tui.mjs";
 
 const TOKEN = "pi-tui-test-token-0123456789";
 
@@ -433,6 +437,16 @@ test("a web tool's JSON is cut again once parsed: its escapes (\\u001b, \\u0007)
   }
 });
 
+test("a completed run's last answer, read from the run, is drawn as a message of its history is", async () => {
+  const { parkOf } = await import("../lib/pi-tui.mjs");
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.frame({ history: [], open: false });
+  const parked = parkOf({ status: "completed", result: { final_answer: "last\x1b]0;made-up\x07 answer" } });
+  screen.pause(parked.park, parked);
+  const line = screen.ui.render(110).find((drawn) => drawn.includes("answer"));
+  assert.ok(line?.includes("last]0;made-up answer"), JSON.stringify(line));
+});
+
 test("the screen's own lines are drawn inert whoever passes the words: a line it says (an error, a warning, a note) and the link state in its footer", () => {
   const ESC = "\x1b";
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
@@ -445,13 +459,13 @@ test("the screen's own lines are drawn inert whoever passes the words: a line it
   for (const sequence of [`${ESC}]0;`, `${ESC}[2J`, "-title\x07", "\u009b"]) assert.ok(!raw.includes(sequence), JSON.stringify(sequence));
 });
 
-test("the invisible characters that change how a line reads are cut with the controls: bidi marks, embeddings, overrides and isolates, zero-width spaces, joiners and marks, and the byte-order mark", () => {
-  const invisible = [0x061c, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0xfeff];
+test("the invisible characters that change how a line reads are cut with the controls: bidi marks, embeddings, overrides and isolates, zero-width space and marks, and the byte-order mark (joiners U+200C and U+200D stay)", () => {
+  const invisible = [0x061c, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0x200e, 0x200f, 0xfeff];
   for (const code of invisible) {
     const char = String.fromCodePoint(code);
     assert.deepEqual(inert({ [`k${char}ey`]: [`a${char}b`] }), { key: ["ab"] }, code.toString(16));
   }
-  assert.equal(inert("tab\tand\nnewline, é, 漢字, 🙂"), "tab\tand\nnewline, é, 漢字, 🙂", "text and layout kept");
+  assert.equal(inert("tab\tand\nnewline, é, 漢字, 🙂, 👨‍👩‍👧‍👦, می\u200cروم"), "tab\tand\nnewline, é, 漢字, 🙂, 👨‍👩‍👧‍👦, می\u200cروم", "text, joiners and layout kept");
 });
 
 test("on a terminal that draws hyperlinks and images, no link is drawn as one (its target shown beside its text when they differ, a path as text) and no image is drawn: the run's are not this machine's", async (t) => {
@@ -743,4 +757,289 @@ test("a line about a message the run did not take is drawn, and nothing is sent"
   await until(async () => (await term.screen()).includes("message m-1 to this run: it did not run."), "the line");
   await settle();
   assert.deepEqual(hub.got, []);
+});
+
+test("a line about a message the run did not take, said while no history is drawn, is still said again after the history", async (t) => {
+  const hub = await hubOf(t);
+  let controls;
+  let calls = 0;
+  const attach = async () => (++calls === 1 ? { park: "completed", notice: "ended notice" } : hub.attach());
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked before history");
+  controls.told("agentrun: message m-1 to this run: it did not run.");
+  await until(async () => (await term.screen()).includes("message m-1 to this run: it did not run."), "the line before history");
+  controls.looking()({ status: "running", idle_paused: false });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  assert.match(await term.screen(), /message m-1 to this run: it did not run\./, "still said after history");
+});
+
+test("SIGTERM and SIGHUP end the TUI and name the signal that left it", async (t) => {
+  const hub = await hubOf(t);
+  for (const signal of ["SIGTERM", "SIGHUP"]) {
+    const { result } = await tuiOf(t, hub);
+    process.emit(signal, signal);
+    assert.deepEqual(await result, { left: "signal", signal });
+  }
+});
+
+test("after a 1006 cut, a line typed before reconnect waits with a notice and goes in once after history; a second line stays in the editor; leaving before reports unsent", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  let dials = 0;
+  const attach = async () => (++dials === 1 ? hub.attach() : (await new Promise((resolve) => (open = resolve)), hub.attach()));
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the first history");
+  hub.drop(1006);
+  await until(() => open !== undefined, "the redial waiting");
+  await term.type("after the cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the reconnecting notice");
+  assert.deepEqual(hub.got, [], "nothing sent while cut");
+  await term.type("second while cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Not attached: the text stays in the editor"), "the second kept");
+  open();
+  await until(() => hub.got.length === 1, "the queued message sent after history");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "after the cut" }], "sent once");
+  assert.match(await term.screen(), /second while cut/);
+
+  // Leaving while a line waits during reconnect reports unsent.
+  let hold;
+  let tries = 0;
+  const leaving = await tuiOf(t, hub, { attach: async () => (++tries === 1 ? hub.attach() : new Promise((resolve) => (hold = resolve))) });
+  await until(async () => (await leaving.term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1006);
+  await until(() => hold !== undefined, "the second redial waiting");
+  await leaving.term.type("left waiting");
+  await leaving.term.type("\r");
+  await until(async () => (await leaving.term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the waiting notice");
+  await leaving.term.type("\x04");
+  assert.deepEqual(await leaving.result, { left: "quit", unsent: true });
+});
+
+test("a stale completed read while a continuation send is reconnecting does not park or drop the new socket", async (t) => {
+  const hub = await hubOf(t);
+  let controls;
+  let proceed;
+  const attach = async ({ say, send }) => {
+    if (!send) return { park: "completed", notice: "ended notice" };
+    say("reconnecting", { sent: true });
+    await new Promise((resolve) => (proceed = resolve));
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("keep going");
+  await term.type("\r");
+  await until(() => proceed !== undefined, "send attach in flight after POST");
+  // Stale watcher read arrives after POST succeeded and cleared screen.sending, before the WebSocket connects.
+  controls.looking()({ status: "completed" });
+  proceed();
+  await until(async () => (await term.screen()).includes("Fixed add"), "new socket kept and history drawn");
+  await settle();
+  assert.doesNotMatch(await term.screen(), /ended, send a message to continue/);
+});
+
+test("after a lost POST that the server accepted, reconnecting with that message in history clears the restored draft so Enter cannot duplicate it", async (t) => {
+  const hub = await hubOf(t, { history: [...HISTORY, { role: "user", content: [{ type: "text", text: "once only" }], timestamp: 4 }] });
+  let controls;
+  let calls = 0;
+  const attach = async ({ send }) => {
+    calls++;
+    if (calls === 1) return { park: "completed", notice: "ended notice" };
+    if (send) return { park: "completed", restore: send.raw, lost: true, say: "may have your message", kind: "error" };
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, post: async () => undefined, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("once only");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("may have your message"), "lost POST notice");
+  // Server actually accepted the POST: watcher sees running and reconnects with the message in history.
+  controls.looking()({ status: "running", idle_paused: false });
+  await until(async () => (await term.screen()).includes("Fixed add"), "reconnected with history");
+  await term.type("\r");
+  await settle();
+  assert.deepEqual(hub.got, [], "Enter after reconnect did not send a duplicate WebSocket prompt");
+});
+
+test("a message whose answer was lost, once back on the run: not drawn, its words go again under its key and never on the socket; drawn, live or in the history, they leave the editor and are a new message", async (t) => {
+  const go = (timestamp) => ({ role: "user", content: "go on", timestamp });
+  for (const seen of ["", "live", "history"]) {
+    // The same words were sent earlier: that one does not count.
+    const hub = await hubOf(t, { history: [...HISTORY, go(10)], open: false });
+    const posts = [];
+    let away = false;
+    let controls;
+    const post = async (send) => void posts.push((send.key ??= `key-${posts.length}`));
+    const attach = async ({ send }) => (send ? (await post(send), { park: "completed", restore: send.raw, lost: true, say: "no answer" }) : away ? { park: "completed" } : hub.attach());
+    const { term } = await tuiOf(t, hub, { attach, post, pausing: (tui) => (controls = tui) });
+    const shows = (words) => until(async () => (await term.screen()).includes(words), words);
+    await shows("go on");
+    away = true;
+    hub.drop(1006);
+    await shows("ended, send a message to continue");
+    await term.type("go on");
+    await term.type("\r");
+    await shows("no answer");
+    away = false;
+    if (seen === "history") hub.history = { ...hub.history, history: [...hub.history.history, go(11)] };
+    controls.looking()({ status: "running" });
+    await until(() => hub.sockets.length === 2, "back");
+    await settle();
+    if (seen === "live") hub.live({ type: "message_end", message: go(11) });
+    await settle();
+    await term.type("\r");
+    await settle();
+    assert.deepEqual([posts, hub.got], [seen ? ["key-0"] : ["key-0", "key-0"], []], seen);
+    if (!seen) continue;
+    await term.type("go on");
+    await term.type("\r");
+    await until(() => hub.got.length === 1, "a second message");
+    assert.equal(posts.length, 1);
+  }
+});
+
+test("joined emoji and a Persian word with U+200C in a user message, an answer and a tool result are drawn unchanged, live and from the history", async (t) => {
+  const family = "👨‍👩‍👧‍👦";
+  const coder = "👩‍💻";
+  const persian = "می\u200cروم";
+  const history = [
+    user(`hist-u ${family} ${persian}`),
+    assistant([{ type: "text", text: `hist-a ${coder} ${persian}` }, { type: "toolCall", id: "t_h1", name: "bash", arguments: { command: `echo ${persian}` } }], "toolUse"),
+    result("t_h1", "bash", `hist-r ${family} ${persian}`),
+  ];
+  const hub = await hubOf(t, { history, open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("hist-r"), "history drawn");
+  hub.live(
+    { type: "message_end", message: user(`live-u ${family} ${persian}`) },
+    { type: "tool_execution_start", toolCallId: "t_l1", toolName: "bash", args: { command: `echo live ${persian}` } },
+    { type: "tool_execution_end", toolCallId: "t_l1", toolName: "bash", result: { content: [{ type: "text", text: `live-r ${coder} ${persian}` }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: `live-a ${family} ${persian}` }]) },
+  );
+  await until(async () => (await term.screen()).includes("live-a"), "live messages drawn");
+  // eslint-disable-next-line no-control-regex
+  const drawn = term.raw.replace(/\x1b\[[0-9;]*m|\x1b\]8;;\x07/g, "");
+  for (const expected of [
+    `hist-u ${family} ${persian}`,
+    `hist-a ${coder} ${persian}`,
+    `hist-r ${family} ${persian}`,
+    `live-u ${family} ${persian}`,
+    `live-r ${coder} ${persian}`,
+    `live-a ${family} ${persian}`,
+  ]) assert.ok(drawn.includes(expected), `missing ${JSON.stringify(expected)}`);
+});
+
+test("a line of joined emoji longer than the screen wraps with no line wider than the screen", () => {
+  const width = 40;
+  const family = "👨‍👩‍👧‍👦";
+  const screen = new PiScreen({ terminal: terminal(width, 24), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.frame(inert({ history: [assistant([{ type: "text", text: family.repeat(30) }])], open: false }));
+  const lines = screen.ui.render(width);
+  for (const line of lines) assert.ok(T.visibleWidth(line) <= width, `line wider than ${width}: ${T.visibleWidth(line)}`);
+  const withEmoji = lines.filter((line) => line.includes(family));
+  assert.ok(withEmoji.length > 1, `expected joined emoji wrapped across lines, got ${withEmoji.length}`);
+});
+
+test("a joiner in a refusal, an agent's name or a waiting tool's name is still cut (including through pi.mjs and run-tui.mjs)", async (t) => {
+  const JOINER = /[\u200c\u200d]/;
+  // Agent name & refusal helpers in pane.mjs
+  assert.equal(panePrintable("my\u200cagent\u200d"), "my agent");
+  assert.doesNotMatch(panePrintable("my\u200cagent\u200d"), JOINER);
+  assert.equal(spoken("ref\u200cused\u200d!"), "refused!");
+
+  // PiScreen: refusal, link/waiting tool name, run id, model name
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-\u200c1\u200d" });
+  screen.frame(inert({ history: [], open: false, model: "claude\u200c-5\u200d" }));
+  screen.say("ref\u200cused\u200d!", "error");
+  screen.setLink("waits for ba\u200csh\u200d");
+  const rendered = screen.ui.render(110).join("\n");
+  assert.doesNotMatch(rendered, JOINER, rendered);
+  assert.ok(rendered.includes("refused!") && rendered.includes("waits for bash"), rendered);
+
+  // Local HTTP/WS server for paneUp + attach in pi.mjs and run-tui.mjs
+  const wss = new WebSocketServer({ noServer: true });
+  let upgrades = 0;
+  const server = createServer((_req, res) => (res.writeHead(404), res.end()));
+  server.on("upgrade", (req, socket, head) => {
+    upgrades += 1;
+    if (upgrades === 2) {
+      socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+      return socket.destroy();
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => ws.close(1000));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (wss.close(), new Promise((resolve) => server.close(resolve))));
+  const { port } = server.address();
+  const cli = {
+    targetOf: () => ({ base: `http://127.0.0.1:${port}/v2`, token: TOKEN }),
+    clientOf: () => ({}),
+    fail: (code, message) => Object.assign(new Error(message), { code }),
+    request: async () => ({ bytes: Buffer.from(JSON.stringify({ status: "running", pending: { kind: "approval", tool: "ba\u200csh\u200d" } })), late: false }),
+  };
+
+  // Through pi.mjs: refusal in close reason and waiting tool name in link
+  let piErr = "";
+  let piLink = "";
+  const piTuiMod = await import("../lib/pi-tui.mjs");
+  const piCommand = {
+    ...PI,
+    loadTui: async () => ({
+      ...piTuiMod,
+      runPiTui: async ({ attach }) => {
+        const stop = new AbortController();
+        await attach({ signal: stop.signal, say: (words) => { piLink = words; stop.abort(); } }).catch(() => {});
+        return { closed: { code: 4403, reason: "ref\u200cused\u200d!" } };
+      },
+    }),
+  };
+  const code = await piCommand.run({
+    values: { run: "run-1" },
+    env: {},
+    io: { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => {} }, stderr: { write: (chunk) => { piErr += chunk; } } },
+    cli,
+  });
+  assert.equal(code, 1);
+  assert.ok(piLink.includes("bash"), piLink);
+  assert.doesNotMatch(piLink, JOINER, piLink);
+  assert.ok(piErr.includes("agentrun pi: refused!\n"), piErr);
+  assert.doesNotMatch(piErr, JOINER, piErr);
+
+  // Through run-tui.mjs: waiting tool name in state()
+  let runTuiState;
+  const cacheDir = mkdtempSync(join(tmpdir(), "run-tui-cache-"));
+  t.after(() => rmSync(cacheDir, { recursive: true, force: true }));
+  await assert.rejects(
+    () => runTui(
+      {
+        name: "grok",
+        label: "Grok",
+        harness: "grok",
+        variable: "AGENTRUN_GROK_AGENT",
+        program: async () => "/bin/true",
+        helper: async ({ state }) => {
+          runTuiState = await state();
+          throw new Error("stop-after-state");
+        },
+        launch: () => { throw new Error("unreachable"); },
+      },
+      { values: { run: "run-1" }, env: { XDG_CACHE_HOME: cacheDir }, io: { stderr: { write: () => {} }, stdout: { write: () => {} } }, cli },
+    ),
+    /stop-after-state/,
+  );
+  assert.ok(runTuiState?.waits?.includes("bash"), JSON.stringify(runTuiState));
+  assert.doesNotMatch(runTuiState.waits, JOINER, JSON.stringify(runTuiState));
+});
+
+test("a question the run waits on keeps U+200C and U+200D, as a message does, and is still cut of its controls", () => {
+  const question = "می\u200cروم 👩\u200d💻?";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.frame({ history: [], open: false });
+  const parked = parkOf({ status: "awaiting_input", pending: { kind: "question", question: `${question}\u200b\x07`, asked_at: "t" } });
+  screen.pause(parked.park, parked);
+  const line = screen.ui.render(110).find((drawn) => drawn.includes("the run asks you:"));
+  assert.ok(line?.includes(`the run asks you: ${question} Your next`), JSON.stringify(line));
 });

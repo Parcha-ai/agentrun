@@ -71,6 +71,22 @@ test("a run whose data folder isn't made yet, its checked Codex found elsewhere,
   assert.equal(given.stateSeed, undefined);
 });
 
+test("a run on a login whose Codex starts in its jail alone has its Codex checked without starting it", async (t) => {
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const { withPlan } = await import("../dist/chatgpt-plan.js");
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  await linkHarnesses(data);
+  const checks = async (egress) => {
+    const said = [];
+    const plan = { state: "signed_in", models: ["gpt-6.1-sol"], token: async () => "made-up", refused: async () => undefined, hostLogin: { planRefused: () => "refused", ...(egress ? { egress } : {}) } };
+    await codexOf(withPlan({ AGENTRUN_SERVE_DATA: data }, plan), { ...needs, model: { provider: "chatgpt", modelId: "gpt-6.1-sol" } }, async () => ({ ...codex, verifyCodexAsync: (found, pins, how) => (said.push(how), codex.verifyCodexAsync(found, pins, how)), codexAdapter: (options) => (said.push(options.provider.egress), {}) }));
+    return said;
+  };
+  assert.deepEqual(await checks({ jail: "/jail" }), [{ start: false }, { jail: "/jail" }]);
+  assert.deepEqual(await checks(undefined), [{ start: true }, undefined]);
+});
+
 test("no Codex installed in the data: a runner's start makes no seed and says nothing, and its runs are given none", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
