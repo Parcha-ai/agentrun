@@ -570,6 +570,47 @@ const readOf = (name: string | undefined, value: unknown): string => {
   return JSON.stringify(value);
 };
 
+/** What a request's record keeps of its body, so a later process can tell a request that carries it whole: how many items
+ *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Never text. */
+export type InputMark = { readonly items: number; readonly hash: string };
+
+/** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
+export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
+
+/** The mark of a body's `fields` that bill input (name and value as the model reads them; one with no value is none) and
+ *  the first `count` of its `items`, each a JSON text: JSON holds no line break of its own, so a line is one part. */
+function markOf(fields: readonly (readonly [string, string | undefined])[], items: readonly unknown[], count: number, read: (item: unknown) => string): InputMark | undefined {
+  if (!(Number.isSafeInteger(count) && count > 0) || items.length < count) return undefined;
+  const hash = createHash("sha256");
+  for (const [name, value] of [...fields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) if (value !== undefined) hash.update(`${JSON.stringify(name)}:${value}\n`);
+  hash.update("\n");
+  for (let i = 0; i < count; i++) hash.update(`${read(items[i])}\n`);
+  return { items: count, hash: hash.digest("base64") };
+}
+
+/** The mark of a Messages `body` up to its first `count` messages (all of them by default), read as `messagesInputAfter`
+ *  compares two bodies. */
+export function messagesInputMark(body: Record<string, unknown>, count = list(body.messages).length): InputMark | undefined {
+  const fields = Object.keys(body).filter((name) => !UNBILLED_FIELDS.has(name)).map((name) => [name, readOf(name, body[name])] as const);
+  return markOf(fields, list(body.messages), count, (message) => readOf(undefined, message));
+}
+
+/** `messagesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
+ *  message of it, unchanged and first, under the same fields. */
+export function messagesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
+  if (!tokens(inputTokens) || messagesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
+  const added = messagesAdded(list(body.messages).slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + added;
+}
+
+/** The most input the messages `added` can be billed for: their bytes, each image at the most it is billed as in place of
+ *  its data's. Undefined when they hold a document. */
+function messagesAdded(added: readonly unknown[], model: unknown): number | undefined {
+  if (messagesBlocks(added).some((block) => block.type === "document")) return undefined;
+  const images = messagesImagesIn(added).reduce((sum, image) => sum + imageTokens(typeof model === "string" ? model : undefined, image) - image.bytes, 0);
+  return Buffer.byteLength(JSON.stringify(added), "utf8") + images;
+}
+
 /**
  * The most input tokens a Messages `body` can be billed for, from an earlier request of its session that the provider
  * billed (`earlier`): that request's billed input, plus the bytes of the messages `body` carries after the ones the two
@@ -595,12 +636,8 @@ export function messagesInputAfter(earlier: BilledRequest, body: Record<string, 
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
   const shared = messagesShared(earlier.body, body);
   if (shared === undefined) return undefined;
-  const added = list(body.messages).slice(shared);
-  if (messagesBlocks(added).some((block) => block.type === "document")) return undefined;
-  const model = typeof body.model === "string" ? body.model : undefined;
-  // Each image's data is part of the added bytes, so the sum is never below the earlier figure.
-  const images = messagesImagesIn(added).reduce((sum, image) => sum + imageTokens(model, image) - image.bytes, 0);
-  return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + images;
+  const added = messagesAdded(list(body.messages).slice(shared), body.model);
+  return added === undefined ? undefined : earlier.inputTokens + added;
 }
 
 /** How many of `before`'s messages `after` carries unchanged from its first, as the model reads them (`readOf`): undefined
@@ -736,13 +773,32 @@ function responsesAppended(before: Record<string, unknown>, after: Record<string
 export function responsesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
   const added = responsesAppended(earlier.body, body);
-  if (added === undefined) return undefined;
+  const most = added === undefined ? undefined : responsesAdded(added, body.model);
+  return most === undefined ? undefined : earlier.inputTokens + most;
+}
+
+/** The most input the items `added` can be billed for: their bytes, each image at the most it is billed as in place of its
+ *  data's, and the local count's margin for each item and the request. Undefined when they hold a file. */
+function responsesAdded(added: readonly unknown[], model: unknown): number | undefined {
   if (itemsIn(added, "input_file") > 0) return undefined;
-  const model = typeof body.model === "string" ? body.model : undefined;
-  // Each image's data is part of the added bytes, so the sum is never below the earlier figure.
-  const images = responsesImagesIn(added).reduce((sum, image) => sum + imageTokens(model, image) - image.bytes, 0);
+  const images = responsesImagesIn(added).reduce((sum, image) => sum + imageTokens(typeof model === "string" ? model : undefined, image) - image.bytes, 0);
   const items = added.length + added.reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
-  return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + images + LOCAL_COUNT_MARGIN.perItem * items + LOCAL_COUNT_MARGIN.perRequest;
+  return Buffer.byteLength(JSON.stringify(added), "utf8") + images + LOCAL_COUNT_MARGIN.perItem * items + LOCAL_COUNT_MARGIN.perRequest;
+}
+
+/** The mark of a Responses `body` up to its first `count` input items (all of them by default), read as
+ *  `responsesInputAfter` compares two bodies. */
+export function responsesInputMark(body: Record<string, unknown>, count = list(body.input).length): InputMark | undefined {
+  const fields = Object.keys(body).filter((name) => !RESPONSES_UNBILLED_FIELDS.has(name)).map((name) => [name, JSON.stringify(body[name])] as const);
+  return markOf(fields, list(body.input), count, (item) => JSON.stringify(item));
+}
+
+/** `responsesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
+ *  input item of it, unchanged and first, under the same fields. */
+export function responsesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
+  if (!tokens(inputTokens) || responsesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
+  const added = responsesAdded(list(body.input).slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + added;
 }
 
 /** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every

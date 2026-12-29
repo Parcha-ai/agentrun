@@ -319,6 +319,8 @@ export interface ModelRequest {
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
   inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark): kept on its record. */
+  inputMark?: import("./host/overhead.js").InputMark;
   /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
   thread?: string;
   /** The share of a follow-up's input its provider reads from its cache (ProviderPolicy.cachedAcrossTurns). */
@@ -430,6 +432,9 @@ export interface ModelPort {
    *  conversation and thread; none where they recorded none. The session's model proxy takes the least output a request
    *  can be limited to from it until it has read an answer itself. */
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
+  /** The last of the session's own requests on this model, conversation and thread that was answered with a bill: its mark
+   *  and the input billed. None where that request's record has no mark. */
+  lastAnswered?(model: string, of: { conversation?: string; thread?: string }): import("./host/overhead.js").RecordedRequest | undefined;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;

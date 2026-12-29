@@ -12,7 +12,7 @@ import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
 import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
-import { CACHE_WARM_MS } from "./host/overhead.js";
+import { CACHE_WARM_MS, type InputMark, type RecordedRequest } from "./host/overhead.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
 /** Exactly the interpreter's `runNode`, plus `stop`: a pause of every node it is running. With `drainMs`, each node
@@ -421,7 +421,13 @@ function inputSizeOf(value: unknown): InputSize | undefined {
   return (size?.by === "text" || size?.by === "local") && Number.isSafeInteger(size.n) && size.n! > 0 ? { by: size.by, n: size.n! } : undefined;
 }
 
-type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; at: number };
+/** A request's mark as its record keeps it: a count above 0 and a hash, nothing else; else none. */
+function inputMarkOf(value: unknown): InputMark | undefined {
+  const mark = value as Partial<InputMark> | null | undefined;
+  return Number.isSafeInteger(mark?.items) && mark!.items! > 0 && typeof mark!.hash === "string" ? { items: mark!.items!, hash: mark!.hash } : undefined;
+}
+
+type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; mark?: InputMark | undefined; at: number };
 
 /** What a stop in a new process counts as cached: the policy's share, and whether the last answer's own report of it
  *  counts where that is more (ProviderPolicy.cachedAcrossTurns, cachedAsReported). */
@@ -442,7 +448,7 @@ function stopBases(records: readonly SessionRecord[]) {
       const data = (record.data ?? {}) as Record<string, unknown>;
       if (record.kind === RUNNER_RECORDS.request) {
         const turn = numbered.get(record) ?? (data.turn as number);
-        if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), at: Date.parse(String(data.at)) });
+        if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), mark: inputMarkOf(data.inputMark), at: Date.parse(String(data.at)) });
       } else if (record.kind === RUNNER_RECORDS.turn && typeof data.turn === "number" && !answers.has(data.turn)) {
         const usage = data.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
         const cached = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
@@ -469,6 +475,18 @@ function stopBases(records: readonly SessionRecord[]) {
       if (Number.isSafeInteger(answer.output) && answer.output > (most ?? 0)) most = answer.output;
     }
     return most;
+  };
+
+  /** The last of the session's own requests on this model, conversation and thread that was answered with a bill to go by,
+   *  as its mark and that bill (ModelPort.lastAnswered). */
+  const lastAnswered = (request: { model: unknown; conversation: unknown; thread: unknown }): RecordedRequest | undefined => {
+    let last: { turn: number; mark: InputMark | undefined; billed: number } | undefined;
+    for (const [turn, e] of asked) {
+      const answer = answers.get(turn);
+      if (!answer || e.side || e.unanswered || e.host !== undefined || e.model !== request.model || e.conversation !== request.conversation || e.thread !== request.thread) continue;
+      if (!last || turn > last.turn) last = { turn, mark: e.mark, billed: answer.billed };
+    }
+    return last?.mark ? { mark: last.mark, inputTokens: last.billed } : undefined;
   };
 
   /** The last answered and billed request that `request` grew from: of the same model, conversation, thread, side and
@@ -524,7 +542,7 @@ function stopBases(records: readonly SessionRecord[]) {
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
   };
-  return { learn, usedInput, countedInput, outputMost };
+  return { learn, usedInput, countedInput, outputMost, lastAnswered };
 }
 
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
@@ -937,7 +955,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
-  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
+  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
     let inputTokensMax = measured;
     const stopped = options.stopped?.(host === undefined ? {} : { host }) ?? failed;
     if (stopped) throw stopped;
@@ -955,7 +973,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (reservation) reservations.set(turn, reservation);
     // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
     try {
-      const ticket = await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported });
+      const ticket = await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported });
       return counted === undefined ? ticket : { ...ticket, inputTokensCounted: Math.min(counted, measured!) };
     } catch (error) {
       if (reservation) await settleReservation(turn, 0);
@@ -963,8 +981,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     }
   };
   const recordTicket = async (turn: number, verdict: Admitted | void,
-    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, thread, cachedAcrossTurns, cachedAsReported }:
-      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid" | "conversation" | "unanswered" | "inputSize" | "inputSizeWithoutNote" | "thread" | "cachedAcrossTurns" | "cachedAsReported">,
+    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation, unanswered, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported }:
+      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid" | "conversation" | "unanswered" | "inputSize" | "inputSizeWithoutNote" | "inputMark" | "thread" | "cachedAcrossTurns" | "cachedAsReported">,
   ): Promise<ModelTicket> => {
     const reservation = verdict?.reservation;
     const hold = verdict && "holdUsd" in verdict ? heldFigure(verdict.holdUsd) : undefined;
@@ -999,7 +1017,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // `inputTokensMax`, the input it was admitted with, beside it.
     const ledgerId = reservation?.id ?? paid?.ledgerId;
     const meter = paid ? paidMeter(paid.tool) : modelMeter(model, chargedBy);
-    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(conversation === undefined ? {} : { conversation }), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(size ? { inputSize: size, ...(unanswered ? { unanswered } : {}), ...(thread === undefined ? {} : { thread }) } : {}), ...(paid ? { paid: true as const } : {}), ...(ledgerId && { ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
+    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(conversation === undefined ? {} : { conversation }), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid || inputMark === undefined ? {} : { inputMark }), ...(size ? { inputSize: size, ...(unanswered ? { unanswered } : {}), ...(thread === undefined ? {} : { thread }) } : {}), ...(paid ? { paid: true as const } : {}), ...(ledgerId && { ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
     // A lost claim may leave only its request. Keep the key in the same
     // append so a later claim can amend that exact pending booking.
     const receipt = paid?.pending && paid.pendingReceiptKey
@@ -1058,6 +1076,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   };
   const models: ModelPort = {
     outputMost: (model: string, of: { conversation?: string; thread?: string }) => bases.outputMost({ model, conversation: of.conversation, thread: of.thread }),
+    lastAnswered: (model: string, of: { conversation?: string; thread?: string }) => bases.lastAnswered({ model, conversation: of.conversation, thread: of.thread }),
     // The note is taken before its request is admitted, so what its input is counted at is read here too.
     ...(options.note ? { note: (model: string, request?: NoteRequest) => {
       const counted = request?.inputTokensMax === undefined ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });
