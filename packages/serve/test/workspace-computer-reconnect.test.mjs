@@ -184,7 +184,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((row) => row.data.ref).map((row) => [row.data.charged_by, row.data.ref.replace(`compute:${vendor}:`, "").replaceAll(String(T0).slice(0, -6), "")]);
   const asked = () => seen.lines.filter((line) => line.includes("computer_reconnect"));
   const tick = async (n = 0) => { seen.ticks[n](); await pause(80); };
-  return { seen, answer, call, as, again, root: dir, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, epoch: held.epoch, claimAt };
+  return { seen, answer, call, as, again, root: dir, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, held, epoch: held.epoch, claimAt };
 }
 
 test("a connection that dies while a command runs: the command says it was cut and is never sent again, the next waits for the same computer, nothing is deleted, and the wait is charged once", async (t) => {
@@ -2228,6 +2228,46 @@ for (const [where, inside] of [["in the run's own process", (work) => work()], [
     await answer.release();
   });
 }
+
+for (const how of ["park", "leave"]) test(`a computer lost and replaced, then kept for the next claim (${how}): there too each conversation that was not told yet is told first, once, however many claims later`, async (t) => {
+  const one = await claim(t);
+  const { seen, store, claimAt, machine } = one;
+  let calls = 0;
+  let { held } = one;
+  const callOn = ({ computer: { computer: { client } } }) => (whose, method = STAT) => bookedIn({ call: `call-${++calls}`, ...(whose === undefined ? {} : { conversation: whose }), pause: async () => {} }, () => client.call(...method));
+  const nextAfter = async (answer) => {
+    await answer.settle();
+    assert.equal(await answer[how](how === "park" ? "person" : undefined), true);
+    await store.release(held);
+    held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
+    return claimAt(held.epoch);
+  };
+  const first = callOn(one.answer);
+  for (const whose of [undefined, "a", "b", "c"]) assert.equal((await first(whose)).ok, true);
+  machine.connect = err("gone", { goneReason: "provider_deleted" });
+  machine.cut();
+  await tells(first("a"), NOT_RUN);
+  assert.equal((await first("a", START)).ok, true, "it goes on, on the new one");
+
+  const second = await nextAfter(one.answer);
+  const next = callOn(second);
+  assert.deepEqual(seen.created, ["c1", "c2"], "the new one, taken back");
+  for (const whose of [undefined, "b"]) {
+    const sent = seen.sent.length;
+    await tells(next(whose, START), NOT_RUN);
+    assert.equal(seen.sent.length, sent, "nothing sent");
+    assert.equal((await next(whose, START)).ok, true, "once");
+  }
+  for (const whose of ["a", "d"]) assert.equal((await next(whose)).ok, true, "told already, or never on the one before");
+
+  const third = await nextAfter(second);
+  const last = callOn(third);
+  for (const whose of [undefined, "a", "b", "d"]) assert.equal((await last(whose)).ok, true);
+  await tells(last("c"), NOT_RUN);
+  assert.equal((await last("c")).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1", "c2"], ["c1"]]);
+  await third.release();
+});
 
 for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])
   for (const lost of [true, false]) test(`a paid request of a tool call whose computer is then ${lost ? "lost" : "cut off"}, ${where}: held once and settled once, and nothing the call still sends books it again`, async (t) => {
