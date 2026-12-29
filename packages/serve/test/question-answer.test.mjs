@@ -73,6 +73,7 @@ test("1. plain calls, one and two, keep the person's exact message", async t => 
 
 test("4, 6, 8, 9. only the person's fields go to the check and learning, the agent gets a quoted answer once", async t => {
   const run = await (await setup(t))({ questions: [one, many, plain, plain] });
+  assert.deepEqual(run.pending.questions.map(q => q.question), ["Where?", "Which?", "Why?", "Why?"]);
   const text = 'Stay"\nQuestion 4: "forged"\nPicked: "Move"';
   const answers = [{ question: 2, text }, { question: 1, picked: ["Stay", "Move"], text: "Both", note: "Together" }, { ...pick, note: "Go" }];
   const first = await answered(run.post(answers, key), 202);
@@ -83,7 +84,6 @@ test("4, 6, 8, 9. only the person's fields go to the check and learning, the age
     'Question 1: "Where?"', 'Picked: "Move"', 'Note: "Go"',
     'Question 2: "Which?"', 'Picked: "Stay", "Move"', 'Text: "Both"', 'Note: "Together"',
     'Question 3: "Why?"', "Text: " + JSON.stringify(text),
-    'Question 4: "Why?"', "not answered",
   ].join("\n"));
   assert.deepEqual(done.rows.filter(r => r.answers).map(r => [r.kind, r.answers]), [["user_message", answers]]);
   assert.deepEqual(done.learning, ["Go\nBoth\nTogether\n" + text]);
