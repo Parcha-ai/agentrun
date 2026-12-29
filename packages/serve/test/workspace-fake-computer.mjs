@@ -149,8 +149,9 @@ export function fakeComputer(root, options = {}) {
       const back = options.readBack ?? { kind: "bind", path: root };
       return "ok" in back ? back : ok(back);
     },
-    /** Test seams: plant a file or a link in the bound folder, as the computer's own programs could. */
+    /** Test seams: plant a file or a link in the bound folder, as the computer's own programs could; `at`: where it is here. */
     plant: {
+      at: (path) => host(path),
       file: (path, data) => { mkdirSync(dirname(host(path)), { recursive: true }); writeFileSync(host(path), data); },
       link: (path, target = "/etc") => { mkdirSync(dirname(host(path)), { recursive: true }); symlinkSync(target, host(path)); },
     },

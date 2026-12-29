@@ -146,7 +146,7 @@ export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect:
 
 /** What a last copy of a run's folder that did not land says on its root (timeline.ts FOLDER_SYNC_FAILED), field by field:
  *  the only data writeCopyLostAfterEnd stores. */
-export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number };
+export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number; readonly computer?: string };
 
 /** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
  *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this

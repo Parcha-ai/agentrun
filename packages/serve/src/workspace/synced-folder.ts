@@ -252,6 +252,9 @@ async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: 
  *  in place of a lost one (holdSynced). */
 export type HeldFolder = {
   folder?: FolderSync;
+  /** A kept computer's folder was pulled whole at the claim's start (pullFolder): what the store holds is what the computer
+   *  held. */
+  whole?: boolean;
   /** How often its syncs got further (FolderSync.sync's `moved`), counted up: two reads that differ, and one moved. */
   moves?: number;
   /** Told each time `moves` counts one more, while someone waits for the syncs (earlyAnswers' `open`). */
@@ -334,9 +337,11 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
 
 /**
  * The folder of a kept computer attached again (no manifest), pulled whole through `client`: every file the computer
- * holds put on the store, and what the store holds beyond them removed. Throws in words where it fails.
+ * holds put on the store, and what the store holds beyond them removed. `whole` false: some of it did not land, and is
+ * sent again at the claim's next sync, as after any sync that failed: the computer still holds it, so it is not let go.
+ * Throws in words where the computer is gone or the claim's signal cut it.
  */
-export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal): Promise<FolderSync> {
+export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal): Promise<{ readonly folder: FolderSync; readonly whole: boolean }> {
   const held: [string, "file" | "dir"][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type]);
@@ -345,8 +350,8 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   const folder = new FolderSync(fetchTallied(client), store);
   folder.adopt(held);
   const pulled = await folder.sync(signal ? { signal } : {});
-  if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
-  return folder;
+  if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
+  return { folder, whole: pulled.ok };
 }
 
 /**

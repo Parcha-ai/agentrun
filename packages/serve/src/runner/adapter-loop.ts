@@ -56,6 +56,7 @@ import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForP
 import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_REQUEST, continueCut, continueRan, continueWritten, continued, outputRetried, outputRetryWritten, recordedTurnEnd } from "./loop/turn-replay.js";
 import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
+import { landedNote } from "./final-sync.js";
 import { type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, rowWords, stoppedNote } from "./loop/computer-notes.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
@@ -386,6 +387,9 @@ export interface AdapterRunSpec {
    *  new message (loop/computer-notes.ts), with the server's row (COMPUTER_NOTE). Absent: the computer is the run's first,
    *  or the same one. */
   readonly computerNote?: string;
+  /** The kept computer this claim took back and saved whole (ClaimComputer.savedWhole): what the run's root says of a copy
+   *  out of it that did not land is taken back as the claim starts (final-sync.ts landedNote). */
+  readonly savedWhole?: string;
   /** What the model is told once in its run when its desktop or phone holds none of the run's files (computer-deps.ts
    *  computerFilesNote), as the replaced computer's note is, its row marked `files`. Absent: the run's folder is mounted in
    *  its computer, or it has no desktop or phone. */
@@ -3792,6 +3796,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const paused = rootEntries.slice(step ? rootEntries.indexOf(step) + 1 : 0).some(isUsagePause);
           if (claim.from === "running" && step?.kind !== KINDS.end && !paused && (last === "failed" || (last === "aborted" && !spec.attached))) turnsOver = true;
         }
+        const landed = landedNote(rootEntries ?? [], spec.savedWhole);
+        if (landed) await harness.commit(async (tx) => void (await tx.appendEntry(wrapUpRoot.id, landed)), context);
         computerNotes = dueComputerNotes(spec, rootEntries ?? []);
         // pi goes on with an open turn as its session opens, so its notes stand in the conversation before that. A pass that
         // runs no turn of the job's says none.

@@ -257,7 +257,7 @@ test("the stop's end that withdrew the message leaves the run claimable for noth
 // Any kind of entry the root holds after the last end but a turn's start is no turn: the message is withdrawn and said. A raise
 // before the turn and a cap pause among them. (Starts: turnStart, input, message, pi.user.)
 const STARTS = new Set([KINDS.turnStart, KINDS.input, KINDS.message, "pi.user"]);
-const OTHER = [...new Set([...Object.values(KINDS), "agentrun.folder_sync_failed", "agentrun.browser_charged", "agentrun.browsers_unheld", "agentrun.secret", "agentrun.computer_note", "agentrun.fal.delivery", "agentrun.tool_unmetered", "computer.off"])].filter((kind) => !STARTS.has(kind) && kind !== KINDS.end && kind !== KINDS.messageSending);
+const OTHER = [...new Set([...Object.values(KINDS), "agentrun.folder_sync_failed", "agentrun.folder_sync_landed", "agentrun.browser_charged", "agentrun.browsers_unheld", "agentrun.secret", "agentrun.computer_note", "agentrun.fal.delivery", "agentrun.tool_unmetered", "computer.off"])].filter((kind) => !STARTS.has(kind) && kind !== KINDS.end && kind !== KINDS.messageSending);
 for (const kind of OTHER) {
   test(`a stop before a turn began withdraws the message though the root holds ${kind} after the last end`, async (t) => {
     const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [kind] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);

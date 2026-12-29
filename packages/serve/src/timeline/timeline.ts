@@ -32,7 +32,7 @@ export type TimelineKind =
 const HOST_STEPS = ["computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held"] as const;
 export type HostStep = (typeof HOST_STEPS)[number];
 const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonly unknown[]).includes(tells);
-export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
+export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -92,7 +92,8 @@ export type TimelineEvent = {
    *  the replacement its computer's own row says; `cap_near` and `free_limit_near`, it was told to finish near the run's
    *  spend cap or its free-request limit; `browsers_released`, browsers a create left running were let go, and
    *  `browsers_unreleased`, not all of them: one could not be, or its create still runs;
-   *  `folder_sync_failed`, the last copy of the run's files did not land. The server's messages: why it wrote one
+   *  `folder_sync_failed`, the last copy of the run's files did not land; `folder_sync_landed`, the files such a copy left
+   *  are saved now. The server's messages: why it wrote one
    *  (origin.ts ServerReason, and `approval_declined`). */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
@@ -300,6 +301,21 @@ export const BROWSERS_UNHELD = "agentrun.browsers_unheld";
  *  past its deadline, `deadline_ms`), `timed_out` (false where the copy itself answered `timeout`), `at` when (ms).
  *  Never the provider's words. A row of its own, the server's, as the wrap-up's; no request, no cost. */
 export const FOLDER_SYNC_FAILED = "agentrun.folder_sync_failed";
+/** What a FOLDER_SYNC_FAILED said may be missing is saved: the run's next claim took back the same `computer` (both name it
+ *  by its id) and saved its folder whole. A row of its own, the server's, with no request and no cost. */
+export const FOLDER_SYNC_LANDED = "agentrun.folder_sync_landed";
+/** The data of each FOLDER_SYNC_FAILED of a run's `entries` that still stands: no FOLDER_SYNC_LANDED of its computer came
+ *  after it. One that names no computer stands for good. */
+export function unlandedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): Obj[] {
+  let standing: Obj[] = [];
+  for (const entry of entries) {
+    const data = obj(entry.data);
+    if (!data) continue;
+    if (entry.kind === FOLDER_SYNC_FAILED) standing.push(data);
+    else if (entry.kind === FOLDER_SYNC_LANDED && typeof data.computer === "string") standing = standing.filter((note) => note.computer !== data.computer);
+  }
+  return standing;
+}
 /** A tool call with no price, run outside the run's cost and its cap (an MCP tool its owner set no price for): `tool`,
  *  `charged_by` and `call` name it. It shows as a row of its own, "not metered", and the usage row counts it
  *  (`not_metered`); it is no charge and never makes the cost unknown. */
@@ -1001,6 +1017,7 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
+  if (kind === FOLDER_SYNC_LANDED) return "folder_sync_landed";
   if (kind === BROWSERS_UNHELD) {
     const some = (left: unknown) => Array.isArray(left) && left.length > 0;
     return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
@@ -1305,7 +1322,7 @@ function createProjector(options: TimelineOptions) {
     if (entry.kind === CAP_REFUSED) return out;
     // A paid call the run went on without, kept for the run's view: its result row is the call's own.
     if (entry.kind === PAID_CALL_REFUSED) return out;
-    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD || entry.kind === FOLDER_SYNC_FAILED) {
+    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD || entry.kind === FOLDER_SYNC_FAILED || entry.kind === FOLDER_SYNC_LANDED) {
       // What the run's model was told near its cap, or after its computer was replaced: the server's row (`origin:
       // "server"`, in the words of its other rows), no request, no cost, and no message any turn took (its id ends in
       // NOTE_SUFFIX, which isMessageRow passes over). A dollar cap's note (it names `capUsd`) with no cost words says
