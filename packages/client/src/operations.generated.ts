@@ -89,6 +89,7 @@ export type Agent = {
           used_percent?: number;
           resets_at?: string;
         };
+        by_team?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -769,6 +770,7 @@ export type RunSummary = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1273,6 +1275,7 @@ export type Run = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;

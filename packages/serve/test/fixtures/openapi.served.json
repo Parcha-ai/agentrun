@@ -70092,6 +70092,10 @@
                                   }
                                 },
                                 "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                              },
+                              "by_team": {
+                                "const": true,
+                                "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                               }
                             },
                             "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
@@ -74613,6 +74617,10 @@
                       }
                     },
                     "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                  },
+                  "by_team": {
+                    "const": true,
+                    "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
@@ -77385,6 +77393,10 @@
                       }
                     },
                     "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                  },
+                  "by_team": {
+                    "const": true,
+                    "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",

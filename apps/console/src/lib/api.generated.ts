@@ -90,6 +90,7 @@ export interface components {
             used_percent?: number;
             resets_at?: string;
           };
+          by_team?: true;
         } | {
           kind: "model_key_spent";
           said: string;
@@ -1546,6 +1547,7 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+      by_team?: true;
     } | {
       kind: "model_key_spent";
       said: string;
@@ -2252,6 +2254,7 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+      by_team?: true;
     } | {
       kind: "model_key_spent";
       said: string;

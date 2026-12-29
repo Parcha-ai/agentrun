@@ -34,7 +34,7 @@ export async function endWorker(store: Store, lead: string, name: string, now: n
     if (!(await workerOf(store, run.id, run.labels))) continue;
     const stopTurn = async (): Promise<boolean> => {
       const moment = await momentOverStore(store, run.id, { origin: "", serverSecrets: () => [], sealKey });
-      return moment !== undefined && !moment.terminal && (await stop(store, moment)).stopped;
+      return moment !== undefined && !moment.terminal && (await stop(store, moment, { byTeam: true })).stopped;
     };
     await restWakes(store, run.agentId, run.id, detail, now);
     const stopped = await stopTurn();
