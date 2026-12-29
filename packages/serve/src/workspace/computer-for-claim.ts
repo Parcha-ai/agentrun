@@ -471,14 +471,15 @@ export type KeptKind = Kept["kind"];
 
 /** A computer the claim made fresh in place of an earlier claim's: its kind, and `folder`, how it holds the run's folder,
  *  where the folder is known to outlive the earlier one (folderAfter): bound or mounted, it is the same folder; synced, it
- *  is the folder as it was last saved. `lapsed`: the earlier one was kept at a park, and its time
+ *  is the folder as it was last saved. `found`: the folder is bound from this machine and was found here
+ *  (Mode 1), so it may be older than work done on another machine since. `lapsed`: the earlier one was kept at a park, and its time
  *  (KEEP_MS) passed before this claim. `lost`: the earlier one was kept at a park pinned to another runner (or another
  *  process of this runner's name), that runner was gone by this claim, and this claim could not reach it. `elsewhere`:
  *  the same, but that runner was still there (refusing claims, or its word late), so this claim gave the row back for
  *  that runner to end the machine (restoreKept). `refused`: the earlier one was kept at a park, and its provider refused
  *  to attach it again (a Docker computer made before its egress bridge, or bound from another runner's home); the
  *  provider's words went to the runner's log alone. */
-export type Replaced = { readonly kind: MadeKind; readonly folder?: MountKind; readonly lapsed?: true; readonly lost?: true; readonly elsewhere?: true; readonly refused?: true };
+export type Replaced = { readonly kind: MadeKind; readonly folder?: MountKind; readonly found?: true; readonly lapsed?: true; readonly lost?: true; readonly elsewhere?: true; readonly refused?: true };
 
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
@@ -2776,8 +2777,10 @@ export async function computerForClaim(
   /** What a new `kind` computer that holds the run's folder as `folder` is said to have of it (Replaced.folder). A folder on
    *  the run's disk (Mode 2) outlives every computer. One bound from this machine is said only of a sandbox, and only where
    *  the claim found it here: a runner on another machine makes an empty one. */
-  const folderAfter = (kind: MadeKind, folder: MountKind | undefined): Pick<Replaced, "folder"> =>
-    folder !== undefined && (deps.mode === 2 || (kind === "sandbox" && deps.folderFound === true)) ? { folder } : {};
+  const folderAfter = (kind: MadeKind, folder: MountKind | undefined): Pick<Replaced, "folder" | "found"> =>
+    folder !== undefined && (deps.mode === 2 || (kind === "sandbox" && deps.folderFound === true))
+      ? { folder, ...(deps.mode !== 2 && folder === "bind" ? { found: true as const } : {}) }
+      : {};
   /** Whether the run's journal says an earlier claim made it a computer of its own (deps.hadComputer), read once a claim.
    *  The journal is serve's own store: a read that fails is said in its words, never as the provider's. */
   let hadRead: Promise<boolean> | undefined;
@@ -3191,7 +3194,8 @@ export async function computerForClaim(
         launched = held;
         if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: launch.epoch, disk: undefined };
         if (!pairedRow && (releasedOlder || journalSays || provesReplacement(keptResult))) {
-          replaced = replacementOf(keptResult, kind as MadeKind, folderAfter(kind as MadeKind, mount?.kind).folder);
+          const { folder: heldAs, ...found } = folderAfter(kind as MadeKind, mount?.kind);
+          replaced = { ...replacementOf(keptResult, kind as MadeKind, heldAs), ...found };
         }
       }
       outcome = persistent
