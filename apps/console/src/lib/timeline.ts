@@ -1,3 +1,4 @@
+import { visibleQuestionPlaces } from "@timeline/question-places";
 import type { TimelinePage, TimelineRow } from "./v2";
 
 /** The rows held after one timeline page: a reset replaces them, `drop` removes rows by id, and a row sent again (a
@@ -37,7 +38,7 @@ export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && 
  *  nothing failed. A request that failed at the cap is an `error` row with no `paused`. */
 export const rowPaused = (row: TimelineRow) => row.paused === true;
 
-type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { picked: string[] };
+type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { place: number; picked: string[] };
 
 /** One step of a run as a person reads it: a row, and what folds into it. `ms`: how long a tool took (its call to its
  *  result; absent for a media job, whose end is not recorded); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
@@ -107,10 +108,11 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
       const first = r.first ?? 0;
       const group = (first > 0 && pending.get(conversation)) || new Map<number, AskedQuestion>();
       pending.set(conversation, group);
-      if (r.questions.some(q => q.options?.length)) {
-        step.questions = r.questions.map((q, i) => {
-          const question: AskedQuestion = { ...q, picked: [] };
-          group.set(first + i, question);
+      const questions = r.questions;
+      if (questions.some(q => q.options?.length)) {
+        step.questions = visibleQuestionPlaces(questions).map(i => {
+          const question: AskedQuestion = { ...questions[i], place: first + i, picked: [] };
+          group.set(question.place, question);
           return question;
         });
       }
