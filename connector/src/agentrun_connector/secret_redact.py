@@ -86,12 +86,12 @@ _PATTERNS = _patterns()
 # A private key's body with no BEGIN line before it: a command's last lines, a file read from its middle, a key kept as
 # one line. Between two of its lines stand a line break (escaped in a JSON string, at any depth), what a string literal
 # puts around it, and the next line's lead: a path and a number, a line number, a diff's or a quote's sign, or a log's own
-# words, which end in a number, a sign or a time with a blank after it.
+# words, which end in a number, a sign or a time with a blank after it. A plain word alone after those is the log's.
 _KEY_CHAR = r"(?:[A-Za-z0-9+]|\\{0,8}/)"
 _KEY_RUN = _KEY_CHAR + r"{%s,16384}={0,2}"
 _KEY_BREAK = r"(?:\r?\n|\r|\\{1,8}r\\{1,8}n|\\{1,8}[nr])"
-_KEY_LEAD = r"(?:(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}|[^\r\n\\\"'`]{0,99}(?:[^\sA-Za-z\\\"'`]|\dZ)[ \t]{1,8})"
 _KEY_LINE_END = r"(?=[ \t]*(?:[\r\n\"'`<]|\\{1,8}[nr\"']|\Z))"
+_KEY_LEAD = r"(?:(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}|[^\r\n\\\"'`]{0,99}(?:[^\sA-Za-z\\\"'`]|\dZ)[ \t]{1,8}(?!(?:[A-Z]?[a-z]{1,39}|[A-Z]{1,39})" + _KEY_LINE_END + "))"
 _KEY_NEXT = r"(?:\\{1,8}n)?[\"'`,+ \t]{0,8}" + _KEY_BREAK + _KEY_LEAD
 # The key's own first bytes: an OpenSSH key's name, or the version and the algorithm of an RSA, EC, Ed25519 or X25519 key.
 _KEY_START = re.compile(

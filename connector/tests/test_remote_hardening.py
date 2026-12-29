@@ -257,6 +257,14 @@ class CleanRedactsShippedShapesTest(TestCase):
                 cleaned = clean("\n".join(["Loading internationalization", *lines[first:], end]), ())
                 self.assertTrue(cleaned.startswith("Loading internationalization\n"), (name, first, cleaned))
 
+    def test_a_logs_next_message_after_a_private_keys_lines_is_left_as_it_is(self):
+        for name, lines in KEYS.items():
+            for message in ("INFO: retry 2 finished", "INFO: 2 Done", "web-1  | READY", "2026-01-01T00:00:09.5Z misconfiguration"):
+                for write in (LAYOUTS["a log"], LAYOUTS["a log, with the time"]):
+                    cleaned = clean(write(lines) + f"\n{message}\nthe rest stays.\n", ())
+                    self.assert_no_line(cleaned, lines, (name, message))
+                    self.assertTrue(cleaned.endswith(f"[redacted]\n{message}\nthe rest stays.\n"), cleaned)
+
     def test_long_texts_of_key_lines_and_escaped_names_are_cleaned_in_linear_time(self):
         end = "-----END " + "PRIVATE " + "KEY-----\n"
         line = "Q2Fz/b3+Lm9pWx7R" * 4 + "\n"
