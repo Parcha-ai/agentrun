@@ -16,6 +16,7 @@
 import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
 import { liveAnswer } from "./live-answer.js";
+import { coveredAcross } from "./redact.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 
 type Frame = Record<string, unknown>;
@@ -164,9 +165,13 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
 
 /** A frame of the hub's as a client is sent it (its text), or undefined (dropped): a history, a message, or an ack,
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
- *  redactor left no longer JSON. */
-export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string): string | undefined {
-  const lined = (message: Frame): Frame => rules.lines?.(message, redact) ?? message;
+ *  redactor left no longer JSON. `held`: the values `redact` cuts, each covered also where a message says it over several
+ *  of its text blocks (coveredAcross), which its JSON never holds as one text. */
+export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string, held?: () => readonly string[]): string | undefined {
+  const lined = (message: Frame): Frame => {
+    const covered = held ? coveredAcross(message, held) : message;
+    return rules.lines?.(covered, redact) ?? covered;
+  };
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
@@ -205,7 +210,7 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
 }
 
 /** Claude's screen out (frameOut by CLAUDE_SCREEN). */
-export const claudeFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string): string | undefined => frameOut(frame, CLAUDE_SCREEN, redact, withheld);
+export const claudeFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string, held?: () => readonly string[]): string | undefined => frameOut(frame, CLAUDE_SCREEN, redact, withheld, held);
 
 /** What a client sent, as its hub takes it by `rules` (ScreenRules.take): `{event, ack}` with its ack (when it has one)
  *  a client's id; undefined (dropped) for anything that is no such object. */
@@ -283,7 +288,7 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
         const live = () => { const text = piece?.(frame.live); if (text !== undefined) opts.send(text); };
         return queue.waits(chars) ? queue.add(chars, async () => live()) : live();
       }
-      const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld);
+      const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld, opts.held);
       if (!queue.waits(chars)) return sent(frame, out(opts.redact));
       queue.add(chars, async () => sent(frame, await queue.cut(chars, out)));
     },
