@@ -19,7 +19,7 @@ export function createApprovalReads(live: {
 }) {
   const { inbox, readyOrOver } = live;
   /** The calls this run's journal had asked about and not answered when the claim first read it (askStands). */
-  let standing: Promise<ReadonlySet<string>> | undefined;
+  let standing: Promise<ReadonlyMap<string, AskData>> | undefined;
 
   function inboxAnswer(callId: string): Command | undefined {
     return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === callId);
@@ -42,19 +42,22 @@ export function createApprovalReads(live: {
    *  end reads withdrawn: its rows said "Not run: the run ended while it waited" of a call that ran. A deny set since still
    *  refuses it first. Read from the journal once a claim: an ask written later in the claim parks it, and an answer
    *  written later is read by answerOf itself. */
-  async function askStands(callId: string): Promise<boolean> {
+  const askStands = async (callId: string): Promise<boolean> => (await standingAsk(callId)) !== undefined;
+
+  /** That question, as its card put it. */
+  async function standingAsk(callId: string): Promise<AskData | undefined> {
     standing ??= (async () => {
       const conversation = await live.harness!.root(live.context);
       const entries = await entriesOf(live.gate!.journal, conversation.id, live.context);
       const answered = new Set(entries.filter((entry) => entry.kind === KINDS.answer).map((entry) => (entry.data as unknown as AnswerData).callId));
-      return new Set(entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => (entry.data as unknown as AskData).callId).filter((id) => !answered.has(id)));
+      return new Map(entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData).filter((ask) => !answered.has(ask.callId)).map((ask) => [ask.callId, ask]));
     })();
     // A read that failed (a seal while it ran) is read again by the next call, never kept.
     const read = standing;
     return (await read.catch((error: unknown) => {
       if (standing === read) standing = undefined;
       throw error;
-    })).has(callId);
+    })).get(callId);
   }
 
   /** Whether a call of this run waits for the answer `approval` names: asked, and not answered yet. `later` when this
@@ -78,5 +81,5 @@ export function createApprovalReads(live: {
     }
   }
 
-  return { approvedOf, askStands, waitsFor, inboxAnswer };
+  return { approvedOf, askStands, standingAsk, waitsFor, inboxAnswer };
 }
