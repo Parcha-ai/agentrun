@@ -420,7 +420,8 @@ for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a mess
       assert.ok((await talk.last()).includes("the garden is done"), "the sub-agent's answer is read");
     } else {
       const said = act === "a stop" ? undefined : talk.say("say 3");
-      if (subject.byRun) assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+      // The run's stop lets its terminals go: the message is answered before it.
+      if (subject.byRun) assert.deepEqual([await said, (await talk.api("POST", "/stop", {})).status], [undefined, 200]);
       else assert.equal(await talk.stop(), subject.stopped);
       await said;
       // Its sub-agent never answers: a run between turns is one whose sub-agent was stopped.
@@ -432,7 +433,6 @@ for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a mess
       await pause(1_000);
       assert.deepEqual(await talk.asked(), asked, "nothing is asked after the stop");
     }
-    // The run's stop let its terminals go: the next message is the run's.
     if (subject.byRun && act !== "a message") assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
     else assert.equal(await talk.say("say 4"), undefined);
     await talk.answered("say 4");
