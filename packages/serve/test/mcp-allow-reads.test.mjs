@@ -266,7 +266,7 @@ test("a save that only turns Allow reads on counts as a change and wakes a run w
     agents: { revision: async () => ({ body: {} }) },
     mcp: { pin: async () => ({ body: pin }) },
     readJournal: (id) => journals[id],
-    settings: { get: async () => ({ "mcp:fake/*": { by: "owner", value: { allow_reads: true } } }) },
+    settings: { get: async () => ({ "mcp:fake/*": { allow_reads: { by: "owner", value: true } } }) },
   };
   assert.deepEqual(await wakeAnsweredBySetting(store, { settings: READS, problems: [] }, {}), ["r-read"]);
   assert.deepEqual(woken, ["r-read"]);

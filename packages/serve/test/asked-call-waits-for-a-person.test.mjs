@@ -164,7 +164,7 @@ test("a lost runner in between changes nothing: another runner's claim leaves th
 
 test("each value keeps the mark of who saved it: a changed or removed one takes its saver's, an unchanged one keeps its own, and a value no save here wrote has none", async () => {
   const { server } = await stores({ runners: 1 });
-  const marks = async () => Object.fromEntries(Object.entries(await loadSavedBy(server)).map(([key, mark]) => [key, mark.by]));
+  const marks = async () => Object.fromEntries(Object.entries(await loadSavedBy(server)).map(([key, { permission }]) => [key, permission.by]));
   await server.settings.put(TOOL_SETTINGS_KEY, { bash: { permission: "ask" } });
   await saveToolSettings(server, { bash: { permission: "ask" }, web_fetch: { permission: "allow" }, read: { permission: "allow" } }, "program");
   assert.deepEqual(await marks(), { web_fetch: "program", read: "program" }, "bash was there before");
@@ -203,6 +203,13 @@ test("which saves answer a question: every setting that decides the tool is the 
   await saves(["owner", { "mcp:fake/*": { allow_reads: true } }]);
   assert.equal(await answered(NOTE, { effectOf: () => "read" }), true, "the owner's");
   assert.equal(await answered(NOTE, { effectOf: () => "write" }), false, "a write still asks");
+  // Each of a server's two values has its own mark: a save of one never vouches for the other.
+  const both = { "mcp:fake/*": { permission: "allow", allow_reads: true } };
+  await saves(["program", wildcard], ["owner", both]);
+  assert.equal(await answered(NOTE), false, "the owner turned Allow reads on over a token's allow");
+  assert.equal(await answered(NOTE, { effectOf: () => "read" }), false, "the allow is what lets a read run too");
+  await saves(["owner", wildcard], ["program", both]);
+  assert.equal(await answered(NOTE), true, "a token's Allow reads takes nothing from the owner's allow");
   await saves(["owner", ALLOW]);
   assert.equal(await answered(NOTE, { agent: ASK }), false, "the agent's own ask stands");
   // A learned workflow's question is about the actions its card named.
@@ -212,7 +219,7 @@ test("which saves answer a question: every setting that decides the tool is the 
   await server.settings.put(TOOL_SETTINGS_KEY, wildcard);
   assert.equal(await answered(NOTE), false, "a mark of another value than the setting's");
   await server.settings.put(TOOL_SETTINGS_KEY, ALLOW);
-  for (const row of ["not marks", { [NOTE]: "owner" }, { [NOTE]: { by: "someone", value: { permission: "allow" } } }]) {
+  for (const row of ["not marks", { [NOTE]: "owner" }, { [NOTE]: { permission: { by: "someone", value: "allow" } } }]) {
     await server.settings.put(TOOL_SETTINGS_SAVED_BY_KEY, row);
     assert.equal(await answered(NOTE), false, JSON.stringify(row));
   }

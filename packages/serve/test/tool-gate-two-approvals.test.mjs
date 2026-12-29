@@ -137,7 +137,7 @@ test("a settings save that turns no tool toward allow reads no journal; one that
     runs: { list: async () => { counts.list += 1; return [{ id: "r1", revisionId: "v1" }]; }, wake: async () => { counts.wake += 1; return true; } },
     agents: { revision: async () => ({ body: {} }) },
     readJournal: () => journal,
-    settings: { get: async () => ({ web_fetch: { by: "owner", value: { permission: "allow" } } }) },
+    settings: { get: async () => ({ web_fetch: { permission: { by: "owner", value: "allow" } } }) },
   };
   const read = (settings) => ({ settings, problems: [] });
   assert.deepEqual(await wakeAnsweredBySetting(store, read({ web_fetch: { permission: "ask" }, web_search: { provider: "off" } }), { web_fetch: { permission: "ask" } }), []);
@@ -156,7 +156,7 @@ test("a save that moves only a server wildcard from deny to ask wakes a run whos
   const store = {
     runs: { list: async () => [{ id: "r1", revisionId: "v1" }], wake: async () => { woken += 1; return true; } },
     agents: { revision: async () => ({ body: { approvals: "never" } }) },
-    settings: { get: async () => ({ "mcp:fake/add": { by: "owner", value: { permission: "ask" } }, "mcp:fake/*": { by: "owner", value: { permission: "ask" } } }) },
+    settings: { get: async () => ({ "mcp:fake/add": { permission: { by: "owner", value: "ask" } }, "mcp:fake/*": { permission: { by: "owner", value: "ask" } } }) },
     // The run's MCP pin, which the wake reads for a waiting MCP call's effect (Allow reads): none here.
     mcp: { pin: async () => undefined },
     readJournal: () => ({
