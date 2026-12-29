@@ -692,8 +692,9 @@ export interface AdapterSession {
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;
-  /** Resolves when the turn in flight ends. */
-  turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
+  /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
+   *  it is no error of the turn's, so the run's end never reads it. */
+  turnEnd(): Promise<{ status: TurnStatus; error?: string; reason?: string }>;
   /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no
    *  turn for it yet; undefined when they hold none. It sends nothing: a turn already running is waited for, and one that
    *  nothing runs ends failed (TURN_UNANSWERED). Absent: the harness cannot tell, and the host ends as the last turn did. */
