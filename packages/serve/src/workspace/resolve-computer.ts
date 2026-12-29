@@ -820,7 +820,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           const at = stepNow();
           let pushed: PushFigures | undefined;
-          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          if (again) Object.assign(held, await pullFolder(noted, own, signal));
+          else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
