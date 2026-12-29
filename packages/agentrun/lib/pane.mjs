@@ -253,9 +253,9 @@ export function keepLastRun(env, name, target, runId) {
 
 /** The run a terminal command opens (`values.run`), and what is done with it before its session: `--continue` names the
  *  run last open in this folder, --task is sent as its next message (sendNext; a blank one is none, and taken out of
- *  `values`), and the cap it keeps is said. Returns that line (sayCapKept) and `sent` (sendNext); neither
- *  for a new run. */
-export async function joinRun({ cli, target, io, env, name, values, cap }) {
+ *  `values`), and any start-only flag given beside it (cap via sayCapKept, others via `kept` and sayFlagsKept) is said.
+ *  Returns those lines joined (`capLine`, to print again once the TUI is gone) and `sent` (sendNext); neither for a new run. */
+export async function joinRun({ cli, target, io, env, name, values, cap, kept }) {
   const say = `agentrun ${name}`;
   if (values.continue) {
     if (values.run !== undefined || values.agent !== undefined) throw cli.fail(REFUSED, `${say} takes --continue (the run last open in this folder), --run RUN_ID or --agent AGENT_ID, one of them.`);
@@ -271,7 +271,8 @@ export async function joinRun({ cli, target, io, env, name, values, cap }) {
   if (values.run === undefined) return {};
   if (!values.task?.trim()) delete values.task;
   const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, name, what: "--task", runId: values.run, flags: targetFlags(values), content: values.task });
-  return { sent, capLine: await sayCapKept({ cli, target, io, say, runId: values.run, cap }) };
+  const lines = [await sayCapKept({ cli, target, io, say, runId: values.run, cap }), ...sayFlagsKept({ io, say, kept })].filter(Boolean);
+  return { sent, capLine: lines.length ? lines.join("\n") : undefined };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
@@ -798,15 +799,15 @@ const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${
  *  path it resolved to (cli.mjs targetOf resolves it so). Never a token, which no flag carries. As cli.mjs's targetFlags. */
 export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(name === "data" ? resolve(values[name]) : values[name])}`] : [])).join("");
 
-/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags), with the
- *  --effort it was given (never one it read elsewhere, as Codex's own config): by the pane's name when it was given one
- *  (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the default), so the command reaches
- *  the same pane from any folder, and the --max-cost-usd given, so a pane started again by it once this one ended has
- *  the same cap and effort), else by its run (whose cap is its own). */
+/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags): by the
+ *  pane's name when it was given one (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the
+ *  default), so the command reaches the same pane from any folder, and the --max-cost-usd and --effort given, never one
+ *  read elsewhere as Codex's own config, so a pane started again by it once this one ended has the same cap and effort),
+ *  else by its run (whose cap and effort are its own, so neither flag is repeated). */
 export const againCommand = (say, values, runId, agent = values.agent) => {
-  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
-  if (values.pane === undefined) return `${say} --run ${runId}${effort}${targetFlags(values)}`;
+  if (values.pane === undefined) return `${say} --run ${runId}${targetFlags(values)}`;
   const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
+  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
   return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
 };
 
@@ -905,7 +906,7 @@ const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? 
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
  *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
  *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
- *  the body `again` makes. A new run also gives `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
+ *  the body `again` makes. A new run also gives its returned `cap`, `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
  *  the request on cancels the run, or says one may have been started when no clear answer came). */
 export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
@@ -980,7 +981,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     starting.off();
     return { runId, existing: true };
   }
-  return { runId, existing: false, ownRun, starting };
+  return { runId, existing: false, ownRun, starting, cap: made.answer.cost?.cap_usd };
 }
 
 /** A new run of pane CLI `name`'s agent on `harness` (`label` names the agent made for it): `{ runId, made, agent, model }`,
@@ -998,6 +999,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
  *  task never picks another. */
 export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, madeOn, extra = {} }) {
   const say = `agentrun ${name}`;
+  io.stderr.write(`${say}: creating a run\n`);
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
@@ -1016,7 +1018,8 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   };
   const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
   const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values) });
-  io.stderr.write(`${say}: run ${started.runId}\n`);
+  const limit = Number.isFinite(started.cap) ? `, spend cap $${started.cap.toFixed(2)} (use --max-cost-usd to set a different cap)` : "";
+  io.stderr.write(`${say}: run ${started.runId}${limit}\n`);
   return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}), ...(started.ownRun ? { ownRun: started.ownRun, starting: started.starting } : {}) };
 }
 
@@ -1045,6 +1048,24 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   const line = capKeptLine(say, runId, cap, kept);
   if (line) io.stderr.write(`${line}\n`);
   return line;
+}
+
+/** The line printed on stderr when a start-only flag (`flag`, `value`) is given beside --run or --continue: the run keeps
+ *  the `what` it was started with. */
+export const flagKeptLine = (say, flag, value, what) =>
+  `${say}: ${flag} ${value} is not applied: a run keeps the ${what} it was started with.`;
+
+/** Says flagKeptLine for each start-only flag in `kept` (`[flag, value, what]`) that was given on the command line, and
+ *  returns those lines to print again once the TUI is gone. */
+export function sayFlagsKept({ io, say, kept = [] }) {
+  const lines = [];
+  for (const [flag, value, what] of kept) {
+    if (value === undefined) continue;
+    const line = flagKeptLine(say, flag, value, what);
+    io.stderr.write(`${line}\n`);
+    lines.push(line);
+  }
+  return lines;
 }
 
 /** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
@@ -1311,8 +1332,42 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
   return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
 }
 
+// A queued computer reads as starting even before a runner claims the run.
+export function waitWords(run) {
+  const message = typeof run?.waiting?.message === "string" && spoken(run.waiting.message);
+  if (message) return message;
+  if (run?.claim && run.computer?.state === "starting") return "starting the computer";
+  return "starting";
+}
+
+/** The clock only draws. A change of state keeps the start time, a pause for input resets it. */
+export function waitProgress(draw, clear = () => {}) {
+  let since;
+  let timer;
+  let words;
+  const tick = (options) => draw(words, ` (${Math.floor((Date.now() - since) / 1000)} s)`, options);
+  return {
+    show(run, options) {
+      const next = waitWords(run).replace(/\.$/, "");
+      if (words === next && !options) return;
+      words = next;
+      if (!timer) {
+        since = Date.now();
+        timer = setInterval(tick, 1000);
+      }
+      tick(options);
+    },
+    stop() {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = words = undefined;
+      clear();
+    },
+  };
+}
+
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
- *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
+ *  it), saying what the run waits for as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
  *  (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
@@ -1323,13 +1378,29 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
  *  command's recordPace, told of a 429 here so its later reads keep to it too. `joined`: a run this command did not start;
  *  one that ended goes on with the person's next message, asked for here on a terminal, below its last answer. `env`: the
  *  run is kept as the last one open in this folder (--continue). */
-export async function paneUp({ cli, target, io, env, joined = false, sent, runId, path, name, label, flags = "", say = (phase, max) => io.stderr.write(`agentrun ${name}: ${spoken(phase, max)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
+export async function paneUp({ cli, target, io, env, joined = false, sent, runId, path, name, label, flags = "", say = (words, max) => io.stderr.write(`agentrun ${name}: ${spoken(words, max)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
   const base = new URL(target.base);
   let until = Date.now() + READY_MS;
   // What the run waits for a person to do, in words, by its last read: READY_MS does not run meanwhile.
   let asked = "";
   let said = "";
-  let waiting = "";
+  const erase = "\r\x1b[2K";
+  const progress = io.stderr.isTTY ? waitProgress(
+    (words, elapsed) => {
+      // Leave the last column free to avoid wrapping. UTF-8 byte length bounds printable columns.
+      const width = io.stderr.columns ? io.stderr.columns - 1 : Infinity;
+      let room = width - elapsed.length;
+      let line = "";
+      for (const char of `agentrun ${name}: ${words}`) {
+        room -= Buffer.byteLength(char);
+        if (room < 0) break;
+        line += char;
+      }
+      // Clipping can leave the first sentence's period immediately before the clock.
+      io.stderr.write(`${erase}${line.trimEnd().replace(/\.$/, "")}${elapsed.slice(0, width)}`);
+    },
+    () => io.stderr.write(erase),
+  ) : undefined;
   // The read that is out, its outcome once it has one, when the last one started, and when the next may.
   let reading;
   let outcome;
@@ -1339,6 +1410,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   let last;
   const stop = new AbortController();
   const kept = () => keepLastRun(env, name, target, runId);
+  progress?.show();
   try {
     for (;;) {
       if (signal?.aborted) return;
@@ -1350,6 +1422,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // left to wait out a run that then ends unattached.
       if (refusal(status)) {
         // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
+        progress?.stop();
         await refused?.();
         throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
       }
@@ -1374,6 +1447,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       if (error || (patient && (read.refused?.status === 502 || read.refused?.status === 504))) {
         nextAt = readAt + READ_MS;
         asked = "";
+        progress?.stop();
         if (said !== "unreachable") say((said = "unreachable"));
         continue;
       }
@@ -1398,14 +1472,14 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // 503: a server still starting (its store opening), waited for like a session not yet up.
       if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
       const run = read.answer ?? {};
-      if (typeof run.waiting?.message === "string" && run.waiting.message !== waiting) say((waiting = printable(run.waiting.message)));
       const over = endOf(run);
       if (over) {
         if (sent?.(run)) {
           nextAt = readAt + READ_MS;
           continue;
         }
-        if (ended) return kept(), ended(over);
+        progress?.stop();
+        if (ended) return GOES_ON.has(over) && kept(), ended(over);
         const back = `agentrun ${name} --run ${runId}${flags}`;
         if (joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY) {
           const answer = typeof run.result?.final_answer === "string" ? terminalSafe(run.result.final_answer).trim() : "";
@@ -1413,6 +1487,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           const content = await typedHere(io);
           if (content) {
             sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content, known: true });
+            if (sent) progress?.show();
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;
@@ -1428,14 +1503,22 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // A question's line is not cut as a whole, or a long question would take the command that answers it.
       const waitsOn = waitingOn(run.pending, spoken);
       asked = run.pending?.kind === "question" ? `the run asks: ${spoken(run.pending.question)} To answer: agentrun runs message ${runId} --content TEXT${flags}` : waitsOn ? `the run ${waitsOn}` : "";
-      const phase = asked || (read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "");
-      if (phase && phase !== said) say((said = phase), asked ? Infinity : undefined);
-      const now = JSON.stringify([run.status, run.phase, run.waiting?.message]);
+      if (progress && !asked) {
+        said = "";
+        progress.show(run);
+      } else {
+        progress?.stop();
+        const words = asked || waitWords(run);
+        if (words !== said) say((said = words), asked ? Infinity : undefined);
+      }
+      // Computer progress changes the display only, never the read cadence.
+      const now = JSON.stringify([run.status, run.waiting?.message]);
       nextAt = readAt + (read.refused || (last !== undefined && now !== last) ? READ_MS : SAME_READ_MS);
       if (!read.refused) last = now;
       await sleep(PROBE_MS);
     }
   } finally {
+    progress?.stop();
     // A read still out holds nothing once the wait is over.
     stop.abort();
   }

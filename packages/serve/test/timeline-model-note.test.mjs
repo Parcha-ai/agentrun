@@ -11,6 +11,7 @@ const REACH = "This sandbox is configured for no internet access.";
 const FILES = "The run's files are not on this desktop.";
 const REPLACED = "Your computer was replaced; what was on it is gone.";
 const SYNC = "The folder's last sync did not finish; writes since the one before may be missing.";
+const LANDED = "The files are saved now.";
 const note = (words, more = {}) => custom("agentrun.computer_note", { words, ...more });
 
 const entries = () => [
@@ -27,6 +28,7 @@ const entries = () => [
   custom("agentrun.browsers_unheld", { words: "Released 1 browser. Could not release 1 browser.", released: ["b1"], failed: ["b2: 500"], creating: [] }),
   custom("agentrun.browsers_unheld", { words: "Left 1 browser to its create.", released: [], failed: [], creating: ["c1"] }),
   custom("agentrun.folder_sync_failed", { words: SYNC, code: "timeout", timed_out: true, files: true }),
+  custom("agentrun.folder_sync_landed", { words: LANDED, computer: "c1" }),
 ];
 
 for (const [read, rowsOf] of [
@@ -51,6 +53,7 @@ for (const [read, rowsOf] of [
     ["phase", "browsers_unreleased", "Released 1 browser. Could not release 1 browser.", true, true],
     ["phase", "browsers_unreleased", "Left 1 browser to its create.", true, true],
     ["phase", "folder_sync_failed", SYNC, true, true],
+    ["phase", "folder_sync_landed", LANDED, true, true],
   ]);
 });
 

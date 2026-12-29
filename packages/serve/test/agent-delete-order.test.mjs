@@ -24,7 +24,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
       calls.push('source-io');
       return sourceWriting ? [{ key: prefix + 'fixture', value: { kind: 'snapshot' } }] : [];
-    } },
+    }, remove: async (key) => { calls.push(`settings.remove:${key}`); } },
     triggers: { list: async (agentId) => { calls.push(`triggers.list:${agentId}`); return [{ id: "t1" }]; } },
     runs: {
       every: async () => {
@@ -87,8 +87,10 @@ test("the delete runs in its order: refuse, cancel each run going and wait for i
     "removeOwnComputer:a",
     "removeDisk:a",
     "forgetRun:r1",
+    "settings.remove:run_holds_place:r1",
     "runs.remove:r1",
     "forgetRun:r2",
+    "settings.remove:run_holds_place:r2",
     "runs.remove:r2",
     "forgetAgent:a",
     "agents.remove:a",

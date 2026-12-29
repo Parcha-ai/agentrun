@@ -10,7 +10,7 @@ import { storeOn } from "./store-helpers.mjs";
 import { agent, serve } from "./support.mjs";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
 import { suggestionsFor } from "./fixtures/faux-scout.mjs";
-import { fakeClock, schedule, until } from "./trigger-support.mjs";
+import { armed, fakeClock, schedule, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
 const { lateReads } = await import("../dist/late-reads.js");
@@ -427,8 +427,9 @@ test("a trigger whose last run's cut is refused starts no run; its firing is tri
   const runs = async () => (await store.runs.list({ agentId: "digest" })).map((run) => run.id);
   clock.to("2026-06-01T00:10:00Z");
   const first = await until(async () => (await firings())[0]?.run_id, 30_000, "the first firing's run");
-  await completeWith(store, first, `${prose(4 * ROW_CUT_INLINE_CHARS)}\n\`\`\`json\n{"items":["Pulse launched"]}\n\`\`\``, clock.now());
   rowCutBudget.ms = 0;
+  await completeWith(store, first, `${prose(4 * ROW_CUT_INLINE_CHARS)}\n\`\`\`json\n{"items":["Pulse launched"]}\n\`\`\``, clock.now());
+  await armed(clock, Date.parse("2026-06-01T00:20:00Z"), 30_000);
   clock.to("2026-06-01T00:20:00Z");
   const waiting = await until(async () => (await firings()).find((firing) => firing.attempts === 1), 30_000, "the second firing's failed try");
   assert.deepEqual([waiting.status, waiting.run_id], ["due", null], JSON.stringify(waiting));

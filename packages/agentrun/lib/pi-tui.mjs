@@ -19,7 +19,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
-import { RUN_PAUSED, wokenOf } from "./pane.mjs";
+import { RUN_PAUSED, waitWords, wokenOf } from "./pane.mjs";
 import { inert, inertPlain } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
@@ -127,7 +127,10 @@ export const footerLine = (parts, width) => {
 class Footer {
   parts = [];
   render(width) {
-    return [` ${DIM(footerLine(this.parts, width - 2))}`];
+    const elapsed = T.truncateToWidth(this.elapsed ?? "", width - 2, "");
+    const room = width - 2 - T.visibleWidth(elapsed);
+    const line = room > 0 ? footerLine(this.parts, room) : "";
+    return [` ${DIM(line + (elapsed ? YELLOW(elapsed) : ""))}`];
   }
   invalidate() {}
 }
@@ -298,6 +301,9 @@ export class PiScreen {
      *  messages is drawn. */
     this.lost = undefined;
     this.mine = new Map();
+    /** The messages sent here whose turn has not been seen to begin, in order; `stopped` once an Esc
+     *  was sent for one, `drawn` once the run sent one back. */
+    this.unbegun = [];
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
     /** The errors said since the last history was drawn, said again under the next. */
@@ -313,7 +319,10 @@ export class PiScreen {
       this.submit(text, true);
     });
     this.editor.onEscape = () => {
-      if (this.working) this.ask({ type: "abort" });
+      // A message whose turn has not begun is stopped too: the run keeps the stop for it.
+      const next = this.working ? undefined : this.unbegun.find((one) => !one.stopped);
+      if (next) next.stopped = true;
+      if (this.working || next) this.ask({ type: "abort" });
     };
     this.editor.onAction("app.clear", () => {
       const now = Date.now();
@@ -349,9 +358,9 @@ export class PiScreen {
   }
 
   /** Sends `command`; the run's refusal said in the chat in its own words. */
-  ask(command) {
+  ask(command, refused) {
     this.send(command).then((answer) => {
-      if (answer?.error) this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
+      if (answer?.error) refused?.(), this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
     });
   }
 
@@ -411,7 +420,8 @@ export class PiScreen {
   }
 
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
-  setLink(link, { blocked = false, sent = false } = {}) {
+  setLink(link, { blocked = false, sent = false, elapsed = "" } = {}) {
+    this.footer.elapsed = inertPlain(elapsed);
     this.blocked = blocked;
     // Taken: drawn here, as a turn over before the terminal is back sends no history, and its answer is drawn even when
     // it reads as the last one did.
@@ -424,7 +434,7 @@ export class PiScreen {
   drawFooter() {
     const link = this.link === "attached" ? "" : YELLOW(this.link);
     const background = this.background ? `${this.background} background command${this.background === 1 ? "" : "s"}` : "";
-    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "" }, { text: background, drop: 2 }, { text: link }];
+    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "", drop: this.footer.elapsed ? 3 : undefined }, { text: background, drop: 2 }, { text: link }];
     this.ui.requestRender();
   }
 
@@ -455,6 +465,7 @@ export class PiScreen {
     this.parkId = id;
     this.working = false;
     this.sending = undefined;
+    this.unbegun = [];
     this.pending.clear();
     if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
@@ -490,7 +501,7 @@ export class PiScreen {
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.say(this.attached ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
+      return this.say(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
     if (!this.synced) {
       this.editor.setText(text);
@@ -499,7 +510,9 @@ export class PiScreen {
     // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
     if (this.lost?.text === asked.send.message) return void this.again(text);
     this.lost = undefined;
-    this.ask(asked.send);
+    const sent = { text: asked.send.message };
+    this.unbegun.push(sent);
+    this.ask(asked.send, () => (this.unbegun = this.unbegun.filter((one) => one !== sent)));
   }
 
   tool(name, id, args) {
@@ -531,6 +544,7 @@ export class PiScreen {
     this.park = this.parkId = undefined;
     this.blocked = false;
     this.sending = undefined;
+    this.unbegun = [];
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? inertPlain(frame.model) : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
@@ -555,6 +569,22 @@ export class PiScreen {
     const queued = this.queued;
     this.queued = undefined;
     if (queued) this.submit(queued.text, queued.followUp);
+  }
+
+  /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. One the run
+   *  cut a held value from, or withheld as too large, is known by its order alone. */
+  placed(message) {
+    if (message.role === "assistant") return this.turned();
+    if (message.role !== "user") return;
+    const text = userText(message).trim();
+    const out = this.unbegun.filter((one) => !one.drawn);
+    const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
+    if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
+  }
+
+  /** The turn of what the run sent back has begun, or is over: an Esc is no longer its message's. */
+  turned() {
+    this.unbegun = this.unbegun.filter((one) => !one.drawn);
   }
 
   addMessage(message) {
@@ -594,9 +624,11 @@ export class PiScreen {
     switch (event.type) {
       case "agent_start":
         this.working = true;
+        this.turned();
         return this.drawStatus();
       case "agent_settled":
         this.working = false;
+        this.turned();
         // A call the stopped turn left with no result is said stopped, as pi says it.
         if (event.aborted === true) for (const tool of this.tools.values()) tool.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
         this.tools.clear();
@@ -612,7 +644,7 @@ export class PiScreen {
       }
       case "message_end":
         // Any user message is drawn here, this terminal's own among them: it was never drawn as it was typed.
-        if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen();
+        if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen(), this.placed(event.message);
         return this.ui.requestRender();
       case "tool_execution_start":
         (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();
@@ -699,11 +731,11 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
     }
     drop?.();
   };
-  const wake = (asked) => {
+  const wake = (asked, answer) => {
     if (!parked) return;
     turn++;
     screen.park = undefined;
-    screen.setLink(asked === true ? "waking" : asked ? "sending" : "reconnecting");
+    screen.setLink(typeof asked === "object" ? "sending" : waitWords(answer));
     parked.resolve(asked);
   };
   pausing?.({
@@ -721,7 +753,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
         over = to?.park === "completed" && screen.synced;
         if (closing) return;
         if (to) pause(to.park, to);
-        else if (wokenOf(answer)) wake(false);
+        else if (wokenOf(answer)) wake(false, answer);
       };
     },
   });

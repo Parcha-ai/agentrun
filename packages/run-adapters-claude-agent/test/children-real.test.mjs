@@ -176,11 +176,13 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
   const ofChild = (name) => w.bodies.filter((one) => one.who === `CHILD-${name}`);
   const count = (one, words) => one.text.split(words).length - 1;
   const id = (name) => w.children().get(name).id;
+  const notices = () => w.events.filter((e) => e.type === 'notice');
 
   w.notes = { startNote: 'STARTS IN HERE' };
   const a = await w.open();
   await turn(a, { tools: [spawn('a'), spawn('b')] });
   for (const name of ['a', 'b']) assert.equal(count(ofChild(name)[0], 'STARTS IN HERE'), 1, 'with its first request');
+  assert.deepEqual(notices(), [], 'startNote emits no notice');
   await a.close();
 
   w.notes = { startNote: 'STARTS IN HERE', resumeNote: 'ANOTHER COMPUTER' };
@@ -195,6 +197,7 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
     assert.equal(count(ofChild(name).at(-1), 'ANOTHER COMPUTER'), name === 'a' ? 1 : 0, `${name}: not again in a later turn`);
     assert.equal(count(ofChild(name).at(-1), 'STARTS IN HERE'), 1);
   }
+  assert.deepEqual(notices(), [{ type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('a') }], 'one notice for a, none for c or a later send');
   await b.close();
 
   // One that was sent nothing in that session is told in the next, though that one brings no words of its own.
@@ -204,6 +207,14 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
     await turn(c, send(id('b')));
     assert.equal(count(ofChild('b').at(-1), 'ANOTHER COMPUTER'), 1, again ? 'once' : 'kept until it goes on');
   }
+  assert.deepEqual(
+    notices(),
+    [
+      { type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('a') },
+      { type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('b') },
+    ],
+    'one notice for b in the third session',
+  );
   await c.close();
   for (const one of w.bodies.filter((body) => body.who === MAIN)) assert.doesNotMatch(one.text + system(one), /STARTS IN HERE|ANOTHER COMPUTER/, 'the main conversation reads its own call as it made it');
 });

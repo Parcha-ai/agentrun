@@ -2428,6 +2428,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -3253,6 +3254,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4799,6 +4801,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -8850,6 +8853,7 @@ class RunPending3(_RunPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -11892,7 +11896,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     interrupted: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger

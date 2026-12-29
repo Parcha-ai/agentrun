@@ -3,8 +3,8 @@
 // and create makes nothing; attach finds the browser by id and by labels, and list by labels; connect hands over a CDP
 // URL that answers Browser.getVersion, navigates to a data: URL and evaluates on it; the live view is there; and,
 // last, release is idempotent and attach, connect and ping after it fail in words. No error, result or report carries
-// the CDP URL.
-import type { ComputerRef } from "../../provider.js";
+// the CDP URL, or a header it is dialled with.
+import type { CdpTarget, ComputerRef } from "../../provider.js";
 import type { Case, CaseContext } from "../types.js";
 import { healthCases } from "./health.js";
 
@@ -25,16 +25,15 @@ async function bounded<T>(promise: Promise<T>, ms: number, what: string): Promis
 	}
 }
 
-/** The browser's CDP URL, from a connection of the case's own; a secret, never put in an assertion's words. */
-async function cdpUrl(t: CaseContext, ref?: ComputerRef): Promise<string> {
-	const connection = await t.connect(ref);
-	const url = connection.cdp?.url;
-	t.assert(typeof url === "string" && /^wss?:\/\//.test(url), "connect gives cdp.url, a ws:// or wss:// URL");
-	return url as string;
+/** The browser's CDP target, from a connection of the case's own; a secret, never put in an assertion's words. */
+async function cdpTarget(t: CaseContext, ref?: ComputerRef): Promise<CdpTarget> {
+	const { cdp } = await t.connect(ref);
+	t.assert(typeof cdp?.url === "string" && /^wss?:\/\//.test(cdp.url), "connect gives cdp.url, a ws:// or wss:// URL");
+	return cdp as CdpTarget;
 }
 
-/** Fails the case when text carries the secret, without saying the secret. */
-const noSecret = (t: CaseContext, text: string, secret: string, what: string) => t.assert(!text.includes(secret), `${what} carries the CDP URL`);
+/** Fails the case when text carries one of the secrets, without saying which characters. */
+const noSecret = (t: CaseContext, text: string, secrets: readonly string[], what: string) => t.assert(!secrets.some((secret) => text.includes(secret)), `${what} carries the CDP URL, or a header it is dialled with`);
 
 const browser = (name: string, run: Case["run"], extra: Partial<Case> = {}): Case => ({ id: `browser.${name}`, level: "core", group: "browser", needs: [], run, ...extra });
 
@@ -72,7 +71,7 @@ export const browserOnlyCases: Case[] = [
 		async (t) => {
 			t.equal(t.hello.kind, "browser", "hello's kind");
 			t.assert(t.hello.groups.includes("cdp"), "hello declares cdp");
-			const cdp = await t.cdp(await cdpUrl(t));
+			const cdp = await t.cdp(await cdpTarget(t));
 			const version = await cdp.send<{ product?: unknown; protocolVersion?: unknown }>("Browser.getVersion");
 			t.assert(typeof version.product === "string" && version.product !== "", `Browser.getVersion names a product, not ${JSON.stringify(version.product)}`);
 			const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
@@ -102,14 +101,15 @@ export const browserOnlyCases: Case[] = [
 			if (stream === undefined) return t.skip("the provider has no stream()");
 			const view = t.ok(await stream.call(t.provider, t.ref, {}, { signal: t.signal }), "stream");
 			t.assert(typeof view.url === "string" && /^https:\/\//.test(view.url), "stream gives the live view's URL, an https:// URL");
-			noSecret(t, JSON.stringify(t.ok(await t.provider.list(t.runLabels), "list")), view.url, "list, beside the stream");
+			noSecret(t, JSON.stringify(t.ok(await t.provider.list(t.runLabels), "list")), [view.url], "list, beside the stream");
 		},
 		{ level: "full", needs: ["stream"] },
 	),
 	// Last: it ends the run's one browser, which the runner releases again at the run's end (a second release, which must
 	// be ok).
 	browser("release", async (t) => {
-		const secret = await cdpUrl(t);
+		const { url, headers } = await cdpTarget(t);
+		const secrets = [url, ...Object.values(headers ?? {})].filter((secret) => secret !== "");
 		const before = await t.connect();
 		t.ok(await t.provider.release(t.ref, "delete"), "release");
 		t.ok(await t.provider.release(t.ref, "delete"), "a second release of the same browser");
@@ -122,7 +122,7 @@ export const browserOnlyCases: Case[] = [
 		for (const [what, result] of Object.entries(failures)) {
 			const error = t.refused(result, what);
 			t.assert(error.message.trim() !== "", `${what}: the refusal is in words`);
-			noSecret(t, error.message, secret, what);
+			noSecret(t, error.message, secrets, what);
 		}
 		t.deepEqual(t.ok(await t.provider.list(t.runLabels), "list after release"), [], "list by the run's labels after release");
 	}),

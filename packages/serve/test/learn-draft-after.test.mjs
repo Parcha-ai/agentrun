@@ -231,6 +231,9 @@ async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, u
     },
     agents: { revision: async (id) => ({ id, body: { instructions: "Answer.", learning: setting } }) },
     runOfOrigin: async () => undefined,
+    // No team, and no message that gave a run anything (given-place.ts).
+    triggers: { all: async () => [] },
+    commands: async () => [],
     command: async (runId, command) => ({ id: `c-${runId}`, runId, ...command }),
   };
   const logs = [];

@@ -23,11 +23,12 @@ test("a pane's name is checked here as the server checks it (serve's pane-names.
   for (const name of ["", "-x", "Feat", "feat_x", "a".repeat(33), "a/b"]) assert.ok(!PANE_NAME.test(name), name);
 });
 
-test("the Codex exit line attaches again by the run, with the --effort given and none not given", () => {
+test("the exit line leaves --effort out of the --run form and keeps it in the --pane form", () => {
   const say = "agentrun codex";
-  assert.equal(againCommand(say, { effort: "medium" }, "run-7"), `${say} --run run-7 --effort medium`);
-  assert.equal(againCommand(say, { effort: "low", "base-url": "http://h/v2" }, "run-7"), `${say} --run run-7 --effort low --base-url http://h/v2`);
+  assert.equal(againCommand(say, { effort: "medium" }, "run-7"), `${say} --run run-7`);
+  assert.equal(againCommand(say, { effort: "low", "base-url": "http://h/v2" }, "run-7"), `${say} --run run-7 --base-url http://h/v2`);
   assert.equal(againCommand(say, {}, "run-7"), `${say} --run run-7`);
+  assert.equal(againCommand(say, { pane: "main", effort: "high", "base-url": "http://h/v2" }, "run-7", "widget"), `${say} --agent widget --pane main --effort high --base-url http://h/v2`);
 });
 
 test("panes ls and rm accept dotted agent ids with --agent and from the checkout", { timeout: 60_000 }, async (t) => {

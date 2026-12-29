@@ -91,6 +91,7 @@ function runRows(id, agentId) {
   ];
 }
 
+const place = `run_holds_place:${run}`;
 const beforeCommit = [sdkRunKey(run), runDiskKey(run), learningWorkKey(run)];
 const membership = agentRunLearningKey(owner, run);
 
@@ -171,7 +172,7 @@ test("run DELETE leaves browser rows until commit and retries a late SDK copy fr
   const before = await usage(api);
   const blocked = await api("DELETE", path);
   assert.deepEqual([blocked.status, blocked.body.error?.code, blocked.body.error?.retryable], [503, "unavailable", true]);
-  assert.deepEqual(removed, [...beforeCommit, membership]);
+  assert.deepEqual(removed, [...beforeCommit, membership, place]);
   expected.drop(browserHoldKey(run), waitEndedKey(run), membership);
   await expected.check("copy contention after commit");
   const tomb = await tombstone(api);
@@ -181,7 +182,7 @@ test("run DELETE leaves browser rows until commit and retries a late SDK copy fr
   expected.set(lateKey, { ...inbox, learning_workflows: [] });
   await expected.check("copy scrub retried");
   assert.equal((await api("DELETE", path)).status, 204);
-  assert.deepEqual(removed, [...beforeCommit, membership, membership, membership]);
+  assert.deepEqual(removed, [...beforeCommit, membership, place, membership, place, membership, place]);
   await expected.check("replayed DELETE");
   assert.deepEqual(await tombstone(api), tomb);
   assert.deepEqual(await usage(api), before);

@@ -7,6 +7,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { givePlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -228,6 +229,24 @@ test("a lead that is denied the wake tool, by its agent or by its start, starts 
   }
 });
 
+test("a lead with a model key of its own starts no worker, unless the server has a host that can bring the key again", { timeout: 240_000 }, async (t) => {
+  const hook = await hookServer(t);
+  const one = await teamed(t);
+  // What a start with a key of its own keeps in the launch (own-key-wakes.test.mjs).
+  const starts = () => {
+    // The store itself but for what `own` names, each method called on the store it is of.
+    const over = (of, own) => new Proxy(of, { get: (it, name) => own[name] ?? (typeof it[name] === "function" ? it[name].bind(it) : it[name]) });
+    const { runs } = one.store();
+    const launch = async (id) => { const row = await runs.launch(id); return { ...row, body: { ...row.body, own_key: true } }; };
+    const store = over(one.store(), { runs: over(runs, { launch }) });
+    return one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { deps: { store } });
+  };
+  assert.match(await starts(), /a model key of its own/);
+  assert.equal((await one.store().triggers.all(one.lead)).length, 0);
+  await one.restart({ launchHook: { url: hook.url, secret: mintSecret() } });
+  assert.equal((await starts()).name, "a");
+});
+
 test("only the setting's agents, only its leads, only own workers, and no label by the API", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const no = async (agentId) => one.call({ action: "start", agent_id: agentId, name: "x", content: "c" });
@@ -384,6 +403,10 @@ for (const [what, says, ...commands] of [
   ["the team's before a message that went on", false, TEAMS, ["steer", {}]],
   ["the team's before a message that went on, then the team's that found the turn over", false, TEAMS, ["steer", {}], LATE],
   ["the team's before a message that was refused", true, TEAMS, ["steer", {}, "the run is over"]],
+  ["the team's, and a message that waited at it and went on", false, ["steer", {}], ["stop", { by_team: true, went_on: true }]],
+  ["a person's, a message that waited at it and went on, then the team's", true, ["steer", {}], ["stop", { went_on: true }], TEAMS],
+  ["the team's, a message that waited at it and went on, then a person's", false, ["steer", {}], ["stop", { by_team: true, went_on: true }], ["stop", {}]],
+  ["the team's, after a message its turn took", true, ["steer", {}], TEAMS],
   ["none", false],
 ]) test(`what stopped a worker: ${what}: ${says ? "its team" : "not its team"}`, () => {
   assert.equal(stoppedByTeam(commands.map(([kind, body, refused = null], n) => ({ id: n + 1, kind, body, refused }))), says);
@@ -408,6 +431,39 @@ test("a worker's turn that ended by itself is not its team's stop: with its lead
   await one.say("Go on.", late);
   await until(async () => ((row) => row.state === "stopped" && row.epoch > before)(await one.store().runs.get(late)), 60_000, "its next turn ended");
   assert.equal((await pendingOf(one, late))?.by_team, undefined);
+});
+
+test("a person's message that waits as a stop ends the turn is a turn of its own: who stopped the turn before it is not who stopped that one", { timeout: 300_000 }, async (t) => {
+  const dir = await scratch(t);
+  const file = (id) => join(dir, id);
+  const waits = (id) => ({ harness: "claude-agent", instructions: `End interrupted.\nWait for ${file(id)}` });
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w3: waits("w3"), w4: waits("w4") } });
+  const run = {};
+  for (const id of ["w3", "w4"]) {
+    run[id] = await one.worker(id, "Hello.", { agentId: id });
+    await one.is(run[id], "working");
+    await until(async () => (await one.messages(run[id])).length === 1, 60_000, "its turn has begun");
+  }
+  // With no runner there, the message and the stop behind it both wait for the next one.
+  await one.restart({ runner: false });
+  for (const id of ["w3", "w4"]) await one.say("Go on.", run[id]);
+  await one.call({ action: "stop", name: "w3" });
+  assert.equal((await one.api("POST", `/runs/${run.w4}/stop`)).body.stopped, true);
+  await one.restart({ runner: true });
+  const rows = async (id) => (await one.store().commands(run[id], 0)).map(({ kind, body, refused }) => [kind, body.by_team, body.went_on, refused]);
+  for (const id of ["w3", "w4"]) await until(async () => {
+    const [steer, stop] = await one.store().commands(run[id], 0);
+    return steer.takenAt !== null && stop.takenAt !== null;
+  }, 60_000, "the message's turn is at work");
+  assert.deepEqual([await rows("w3"), await rows("w4")], [[["steer", undefined, undefined, null], ["stop", true, true, null]], [["steer", undefined, undefined, null], ["stop", undefined, true, null]]]);
+  // Each of the two turns waits for its file. The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
+  await writeFile(file("w3"), "");
+  await one.call({ action: "stop", name: "w4" });
+  for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
+    await stoppedOf(one, run[id]);
+    assert.deepEqual(await pendingOf(one, run[id]), says, id);
+  }
+  assert.deepEqual((await rows("w4")).slice(2), [["stop", true, undefined, null]], "the team's stop ended the turn, which waited for it");
 });
 
 test("a wake left between the two halves of its lead's stop opens no worker: at rest, or its turn stopped where it had opened one", { timeout: 300_000 }, async (t) => {
@@ -904,4 +960,63 @@ test("a saved file goes through no link and no further than the count", async (t
   assert.equal(readFileSync(join(dir, "team/taken.txt"), "utf8"), "old");
   for (let n = 0; n < 200; n++) writeFileSync(join(dir, `team/f${n}`), "old");
   assert.match(await said("team/a/x"), /holds 200 files/);
+});
+
+test("where a person is, given to one run of a team, keeps every run of it from being exported, and no other", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), [undefined, undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["location", "location", "location"]);
+  assert.equal((await one.api("GET", `/runs/${beside}/export`)).body.error?.code, "not_exportable");
+  // The message that gave it goes with its run. What the others read of it does not.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["location", "location"]);
+  for (const run of [beside, one.lead]) assert.equal((await one.api("GET", `/runs/${run}/export`)).body.error?.code, "not_exportable");
+  const other = await one.start("other");
+  await one.is(other);
+  assert.equal(await holds(other), undefined);
+  assert.equal((await one.api("GET", `/runs/${other}/export`)).status, 200);
+});
+
+test("a place given to a worker stays with its team, a worker started later too, whoever is deleted", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  // An answer refused as it is written gave nothing: the team is as it was.
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  const refused = (run) => assert.rejects(givePlace(one.store(), run, () => Promise.reject(new Error("refused"))), /refused/);
+  await refused(asks);
+  assert.deepEqual(await Promise.all([asks, one.lead].map(holds)), [undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  const later = await one.worker("later", "Hello.", { agentId: "w3" });
+  await one.is(later);
+  const closed = async (...runs) => {
+    // The lead is woken by its workers' ends, and settles again.
+    for (const run of runs) assert.equal(await until(async () => {
+      const { code } = (await one.api("GET", `/runs/${run}/export`)).body.error ?? { code: "none" };
+      return code !== "run_not_final" && code;
+    }, 60_000, run), "not_exportable", run);
+  };
+  await closed(asks, one.lead, later);
+  // The whole agent of the run that was given it, then the lead, which joined the two.
+  assert.equal((await one.api("POST", "/agents/w2/archive")).status, 200);
+  assert.equal((await one.api("DELETE", "/agents/w2")).status, 204);
+  await closed(one.lead, later);
+  assert.equal((await one.api("DELETE", `/runs/${one.lead}`)).status, 204);
+  await closed(later);
+  // Marked before, it stays marked.
+  await refused(later);
+  await closed(later);
+  // A mark that can't be read closes the run as well.
+  t.mock.method(one.store().settings, "get", async (key) => { if (key.startsWith("run_holds_place:")) throw new Error("unreadable"); });
+  assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });

@@ -26,7 +26,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { holdGoalRow, opensAt, writeGoalRow } from "../goal-row.js";
+import { holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -75,7 +75,6 @@ import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
-import { taskComputers } from "../task-computers.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
@@ -972,7 +971,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         { sql: AGENT_NAMED_PANES },
         // Nor any firing in a server's hand (schema.ts TRIGGER_HOLDS): one in hand when it went down is due again.
         { sql: TRIGGER_HOLDS },
-        // Nor any task's computer (schema.ts TASK_COMPUTERS).
+        // Nor the two unused tables every store still holds (schema.ts TASK_COMPUTERS).
         ...TASK_COMPUTERS.map((sql) => ({ sql })),
         { sql: COMPUTER_INTERVALS },
         { sql: COMPUTER_INTERVALS_RUN },
@@ -1335,7 +1334,6 @@ class SqliteStore implements Store, LeaseStore {
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly toolAdmissions: Store["toolAdmissions"];
   readonly replays: Store["replays"];
-  readonly taskComputers: Store["taskComputers"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -2833,6 +2831,7 @@ class SqliteStore implements Store, LeaseStore {
           await refuseMovedOn(tx, runId, afterMessageId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
           if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
+          if (firing && !firing.keyed && (await wakeNeedsKey(tx, firing.triggerId, runId))) throw new RunKeyNeeded(true);
           // Only the grading service supplies feedbackEpoch. Its steer continues the
           // graded turn, including its spend. A command body cannot opt into this path.
           if (feedbackEpoch !== undefined) {
@@ -3654,7 +3653,6 @@ class SqliteStore implements Store, LeaseStore {
 
     this.toolAdmissions = toolAdmissions(db, now);
     this.replays = replayRecords(db, now);
-    this.taskComputers = taskComputers(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));

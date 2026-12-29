@@ -1,5 +1,5 @@
-// Machines that outlive the run that uses them: a coding task's computer lives as long as the task, over many runs and
-// many runners. What such a machine needs of a vendor and a run's machine does not is here: a fork of a prepared one, a
+// Machines that outlive the run that uses them: one is kept over many runs and many runners, for as long as its caller
+// wants it. What such a machine needs of a vendor and a run's machine does not is here: a fork of a prepared one, a
 // stop and a start, a pause and a wake the caller decides, the outbound rule set and read back, a time limit the vendor
 // holds, and a way into one port with a token that can be taken away.
 //
@@ -13,8 +13,9 @@ import { type HostCall, HostError } from "./host.js";
 import type { PortOpen } from "./provider.js";
 
 /**
- * A lasting machine's state as the vendor reads it. failed: it ended by itself, its disk not saved by a stop. unknown: a
- * state this package has no word for, which is never taken for any other.
+ * A lasting machine's state as the vendor reads it. failed: it ended without a stop or a pause. Its memory is gone, and
+ * its disk is as the vendor last saved it, which a start boots it from. unknown: a state this package has no word for,
+ * which is never taken for any other.
  */
 export type LastingState = "starting" | "running" | "pausing" | "paused" | "stopping" | "stopped" | "failed" | "deleting" | "unknown";
 
@@ -90,7 +91,13 @@ export interface LastingMachines {
 	 * one.
 	 */
 	fork(template: string, request: ForkRequest, ctx: HostCall): Promise<LastingMachine>;
-	/** Boots a stopped machine from its disk. One that runs already is left as it is. */
+	/**
+	 * Boots a stopped machine from its disk, or a failed one from what the vendor last saved of it. One that runs already is
+	 * left as it is. One that fails on its way up is an error. After the start of a failed one the vendor may still read the
+	 * failure from before: that is waited out, and where nothing tells it from a new failure within ctx.timeoutMs, the error
+	 * is an UnclearAnswer. Once a failed one runs again, its caller sets its outbound rule and reads it back (deny) before
+	 * it lets anybody in.
+	 */
 	start(id: string, ctx: HostCall): Promise<void>;
 	/** Ends every process and connection, and keeps the disk. One that is stopped or failed is left as it is. */
 	stop(id: string, ctx: HostCall): Promise<void>;
@@ -111,7 +118,10 @@ export interface LastingMachines {
 	 * ends one.
 	 */
 	deny(id: string, ctx: HostCall): Promise<void>;
-	/** Whether the outbound rule the vendor holds denies everything. Read in any state. */
+	/**
+	 * Whether the outbound rule the vendor holds denies everything. Read while the machine runs, is paused or is stopped, as
+	 * Archil's reference says. A live sandbox that read failed gave its rule too, the one time that was tried.
+	 */
 	denied(id: string, ctx: HostCall): Promise<boolean>;
 	/**
 	 * A way into one port of a running machine, for ttlMs at most: its address and the token the vendor checks on every new

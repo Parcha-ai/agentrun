@@ -9,16 +9,17 @@ export interface CdpSocket {
 	close(): void;
 }
 
-/** Opens a CDP socket to url; rejects in words that never carry the URL. */
-export type CdpDialer = (url: string, options: { signal: AbortSignal }) => Promise<CdpSocket>;
+/** Opens a CDP socket to url, with the target's headers where it has some; rejects in words that never carry either. */
+export type CdpDialer = (url: string, options: { signal: AbortSignal; headers?: Readonly<Record<string, string>> }) => Promise<CdpSocket>;
 
 /** The global WebSocket (Node 22), to a vendor's CDP URL. */
-export const dialCdp: CdpDialer = (url, { signal }) =>
+export const dialCdp: CdpDialer = (url, { signal, headers }) =>
 	new Promise((resolve, reject) => {
 		if (signal.aborted) return reject(new Error("the CDP socket was not opened: the case was aborted"));
 		let ws: WebSocket;
 		try {
-			ws = new WebSocket(url);
+			// Node's WebSocket takes headers in an init object the platform's own type does not know.
+			ws = headers ? new (WebSocket as unknown as new (url: string, init: object) => WebSocket)(url, { headers: { ...headers } }) : new WebSocket(url);
 		} catch {
 			return reject(new Error("the CDP URL is not one a WebSocket opens"));
 		}

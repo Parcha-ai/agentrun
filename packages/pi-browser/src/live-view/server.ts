@@ -69,8 +69,9 @@ export type LiveViewHost = {
   /** Takes a WebSocket upgrade for a viewer; true when the request was this host's. A bad Origin or an unknown path id is refused here. */
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean;
   /** The viewer's URL for one session, with its token in the fragment. Idempotent per tag: the same URL until `release`. Only the host receives it (its
-   *  `onSession`, and a handoff's `request`), never the model. Nothing starts until a viewer authenticates. */
-  open(tag: string, cdpUrl: string): Promise<LiveView>;
+   *  `onSession`, and a handoff's `request`), never the model. Nothing starts until a viewer authenticates. `connect` opens the
+   *  browser's socket, for one `cdpUrl` alone does not reach (StreamFactory). */
+  open(tag: string, cdpUrl: string, connect?: () => WebSocket): Promise<LiveView>;
   /** The view `open` gave for a tag, or null: for a caller that must not start anything (`liveViewProvider` asks before it attaches). */
   known(tag: string): LiveView | null;
   /** True while a person is driving this session (viewer input within the gate's idle window). */
@@ -112,7 +113,7 @@ export type Watcher = { frame(jpeg: Buffer, page: { w: number; h: number }): voi
  *  told it, since the browser sends a frame only when the page changes. */
 type Shown = { page?: ServerMessage; dialog?: ServerMessage; frame?: { jpeg: Buffer; page: { w: number; h: number } } };
 /** `stream`: the session's one screencast, open while a viewer or a watcher has it. */
-type Entry = { tag: string; id: string; token: string; cdpUrl: string; view: LiveView | null; released: boolean; viewer: Viewer | null; pending: Set<WsConn>; taking?: boolean; stream: Stream | null; watchers: Set<Watcher>; shown: Shown };
+type Entry = { tag: string; id: string; token: string; cdpUrl: string; connect: (() => WebSocket) | undefined; view: LiveView | null; released: boolean; viewer: Viewer | null; pending: Set<WsConn>; taking?: boolean; stream: Stream | null; watchers: Set<Watcher>; shown: Shown };
 
 /** A live view's requests and upgrades: false is not this view's. */
 type Routes = { handle(req: IncomingMessage, res: ServerResponse): boolean; upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean };
@@ -284,7 +285,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       entry.watchers.clear();
       for (const watcher of watchers) try { watcher.ended(); } catch { /* each watcher is told */ }
     },
-  }));
+  }, ...(entry.connect ? [entry.connect] as const : [])));
   const tell = (entry: Entry, key: "page" | "dialog", message: ServerMessage): void => {
     entry.shown[key] = message;
     if (entry.viewer) send(entry.viewer.conn, message);
@@ -468,7 +469,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   return {
     handle,
     upgrade,
-    async open(tag, cdpUrl) {
+    async open(tag, cdpUrl, connect) {
       if (closed) throw new Error("the live view is closed");
       const known = byTag.get(tag);
       if (known?.view) return known.view;
@@ -486,7 +487,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       }
       const raced = byTag.get(tag);
       if (raced?.view) return raced.view;
-      const entry: Entry = { tag, id: newViewerId(), token: newToken(), cdpUrl, view: null, released: false, viewer: null, pending: new Set(), stream: null, watchers: new Set(), shown: {} };
+      const entry: Entry = { tag, id: newViewerId(), token: newToken(), cdpUrl, connect, view: null, released: false, viewer: null, pending: new Set(), stream: null, watchers: new Set(), shown: {} };
       const url = `${origin}${prefix}/v/${entry.id}#t=${entry.token}`;
       entry.view = { fullscreen: url, framed: url, pages: [] };
       byTag.set(tag, entry);
