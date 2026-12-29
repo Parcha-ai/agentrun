@@ -1109,7 +1109,8 @@ for (const model of [CODE, CLASSIC]) {
       assert.match(text, answered ? /lookup: completed/ : /lookup: interrupted.*may have taken effect/);
       assert.match(text, /Check the actual state before repeating/);
       assert.doesNotMatch(text, /private argument|private result|followup_task|spawn_agent/);
-      assert.doesNotMatch(JSON.stringify(body.tools), /spawn_agent|followup_task|wait_agent/);
+      const offered = [body.tools, ...body.input.filter((item) => item.type === 'additional_tools')];
+      assert.doesNotMatch(JSON.stringify(offered), /spawn_agent|followup_task|wait_agent|collaboration|multi_agent_v1/);
       if (waiting) assert.match(outputs(body).join(), /Interrupted/);
 
       const c = await off.open_();
@@ -1121,6 +1122,31 @@ for (const model of [CODE, CLASSIC]) {
       assert.deepEqual([...w.ran, ...off.ran], ['private argument']);
     });
   }
+
+  test(`${model}: reopened without sub-agents, a finished answer still unread is named`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, model, async (who, k) => {
+      if (who === ROOT) return k === 0 ? [spawn('child_a')] : new Promise(() => {});
+      await until(() => w.bodies.filter((one) => one.who === ROOT).length === 2);
+      return [words('child done')];
+    });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(async () => (await kept(w)).some((p) => p.type === 'task_complete'));
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const off = world(t, model, async () => [words('done')], { subagents: false });
+    off.store = w.store;
+    const b = await off.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await b.close();
+    assert.deepEqual(off.bodies.map(({ who }) => who), [ROOT]);
+    const note = off.bodies[0].body.input.find((item) => item.role === 'developer' && JSON.stringify(item).includes('/root/child_a'));
+    assert.match(JSON.stringify(note), /finished, and their last answer did not reach you: \/root\/child_a/);
+    assert.doesNotMatch(JSON.stringify(note), /followup_task|spawn_agent|child done/);
+  });
 
   test(`${model}: reopened without sub-agents and with no earlier sub-agent, no extra request or note`, { skip, timeout: 60_000 }, async (t) => {
     const w = world(t, model, async () => [words('done')], { subagents: false });
