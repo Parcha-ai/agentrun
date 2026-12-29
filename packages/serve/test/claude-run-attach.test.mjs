@@ -17,6 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -1128,11 +1129,12 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
 });
 
 /** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
-async function claudePausedAfterEsc(t, launch, more) {
+async function claudePausedAfterEsc(t, launch, more, before) {
   const run = await idleClaude(t, launch, more);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
+  await before?.(run);
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   const { epoch } = await run.row();
@@ -1157,19 +1159,19 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
 });
 
 // AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
-test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked and no wake is set", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
   const wakes = [];
+  let standing;
   const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
     const close = store.closeToMessages.bind(store);
     store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } });
+  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
   // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
   // a wake still standing then would bring back a run its person has just stopped.
   assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
   assert.equal(run.fake.messages().length, requests);
-  const said = (await journalEntries(run.store.readJournal(run.id), BACKGROUND_CONTEXT)).filter(({ kind }) => kind === "agentrun.going_on");
-  assert.deepEqual(said.map(({ data }) => data.answer), ["esc"], "the Esc alone, no reader's answer");
+  await standing.gone();
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

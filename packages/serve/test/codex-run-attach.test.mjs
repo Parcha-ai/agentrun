@@ -13,6 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -1885,11 +1886,22 @@ async function pausedAfterEsc(t, server, extra, agentId, before) {
   const { id, tui } = await opened(t, server, extra, agentId);
   const turnId = (await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
   await until(() => server.gw.seen.length >= 1, "the turn's model request", 60_000);
-  await before?.(tui);
+  await before?.(tui, id);
   await tui.ask("turn/interrupt", { threadId: "any", turnId });
   await pausedSoon(server, id);
   return id;
 }
+
+// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
+test("a codex run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000 }, async (t) => {
+  goingOn(t);
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
+  let standing;
+  const id = await pausedAfterEsc(t, server, {}, "goer", async (_, run) => { standing = await wakesStanding(server, "goer", run); });
+  await standing.gone();
+  assert.equal(server.gw.seen.length, 1, "nothing was asked of a model after it");
+});
 
 /** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
  *  sent twice goes out on a later claim. */

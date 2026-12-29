@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { goalTarget, wakeTarget } from "../dist/run-wakes.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -65,4 +67,26 @@ export async function server(t, reading, { goes = "granted", closing, route, inP
   };
   const answers = async (run) => (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.goingOn).map(({ data }) => data);
   return { api, store, crashRunner, closes, asked, start, answers, reads, file, lines };
+}
+
+/** The environment of a server of another suite whose runs go on. */
+export const goingOn = (t) => withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+
+/** The server's wake of run `run` and one the run set itself, both to come in ten minutes. A turn that no person began (a
+ *  wake's, an event's) leaves the server's standing, so they are set once the turn is at work. `gone`: what the person's
+ *  Esc in that turn leaves, the run paused under its open terminal: the server's wake is taken away, none is set, nobody
+ *  was asked, and the run's own stands as it stood. */
+export async function wakesStanding({ store }, agentId, run) {
+  const at = new Date(Date.now() + 600_000).toISOString();
+  const own = `own-${run}`;
+  for (const [id, target] of [[goalRowId(run), goalTarget(run, "The list is old.", false)], [own, wakeTarget(run, { by: "run", reason: "Look again." })]]) {
+    await store.triggers.create({ id, agentId, name: id, enabled: true, source: { kind: "schedule", at }, target, nextAt: Date.parse(at), catchupWindowS: 3600 });
+  }
+  return { gone: async () => {
+    const [server, its] = [await store.triggers.get(goalRowId(run)), await store.triggers.get(own)];
+    assert.deepEqual([server.enabled, server.nextAt], [false, null], "the server's wake is taken away");
+    assert.deepEqual([its.enabled, its.nextAt], [true, Date.parse(at)], "the run's own stands");
+    const said = (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.goingOn);
+    assert.deepEqual(said.map(({ data }) => data.answer), ["esc"], "the Esc alone, no reader's answer");
+  } };
 }
