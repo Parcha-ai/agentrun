@@ -58,8 +58,15 @@ import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mc
 import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
 import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
 
+/** The longest start of `text` within `bytes` of UTF-8, never ending between the halves of a surrogate pair. */
+function startWithin(text: string, bytes: number): string {
+  const start = text.slice(0, new TextEncoder().encodeInto(text, new Uint8Array(Math.max(0, bytes))).read);
+  return /[\uD800-\uDBFF]$/.test(start) ? start.slice(0, -1) : start;
+}
+
 /** The longest answer the model reads whole; past it, the rest is filed in the run's work/ as lines read pages through
- *  (filed-answer.ts). Within the host's result bound (HOST_RESULT_MAX_CHARS), so every harness passes it whole. */
+ *  (filed-answer.ts). Within the host's result bound (HOST_RESULT_MAX_CHARS), so every harness passes it whole; one that
+ *  hands its model fewer bytes than that states them (McpGatewayOptions.resultMaxBytes), and the text is within them. */
 export const MCP_CLIP = 60_000;
 /** The longest answer a workflow's call node takes (McpGateway.call's `whole`): its value is the next node's input, so it
  *  is given whole or refused, never cut. */
@@ -399,6 +406,9 @@ export interface McpGatewayOptions {
   resultGuard?: ResultGuardDeps & Pick<ResultGuardAsk, "agentId" | "runId" | "labels">;
   pin: McpPin;
   credentials: McpCredentials;
+  /** The most bytes of UTF-8 of one tool result the run's harness hands its model (AdapterFacts.resultMaxBytes): each
+   *  answer's text, the note that says where the rest is included, is within them. None: MCP_CLIP characters alone. */
+  resultMaxBytes?: number;
   /** The run's Workspace, where an answer too long for the model is filed (the run's process still hands its folder's
    *  path in Mode 1). Read only when a call's answer files something, and awaited: a host may open the Workspace then,
    *  once, rather than for every claim (run-child-host.ts). A Workspace that cannot be opened files nothing, as a write
@@ -711,22 +721,29 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   /** The model's text of `result`: its text blocks and its embedded text resources (GitHub's get_file_contents answers a
    *  file as one) joined, its structured content when it has neither. Past MCP_CLIP, its start and the rest filed in the
    *  run's evidence/mcp/<server>/ as readable lines, through its Workspace (never through a link), the text saying where
-   *  and the read offset that goes on (filed-answer.ts), so read pages through it with no shell. With blocks that are
+   *  and the read offset that goes on (filed-answer.ts), so read pages through it with no shell. Past resultMaxBytes
+   *  too, where the harness states one, and then the whole text is within it. With blocks that are
    *  neither (an image, a blob), the whole result is filed there as JSON, and the text says where. `clean` scrubs every
    *  credential the call's server took or sent. */
   const textOf = async (server: string, tool: string, result: Record<string, unknown>, filedAs: (result: Record<string, unknown>) => string, answer: ReturnType<typeof answerOf>): Promise<string> => {
     const { text, other } = answer;
-    if (text.length <= MCP_CLIP && other === 0) return text;
+    const most = options.resultMaxBytes;
+    if (text.length <= MCP_CLIP && other === 0 && (most === undefined || Buffer.byteLength(text) <= most)) return text;
     const name = `${tool}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-    if (other === 0) return filedAnswer(async () => workspaceAt(await options.work()), `evidence/mcp/${server}`, name, text, MCP_CLIP);
-    const head = text.length > MCP_CLIP ? `${text.slice(0, MCP_CLIP)}\n[cut at ${MCP_CLIP} of ${text.length} characters; ` : `${text}\n[${other} block${other > 1 ? "s" : ""} that ${other > 1 ? "are" : "is"} not text; `;
+    if (other === 0) return filedAnswer(async () => workspaceAt(await options.work()), `evidence/mcp/${server}`, name, text, MCP_CLIP, most);
+    let where = `the whole answer is in the run's files at evidence/mcp/${server}/${name}.json]`;
     try {
       await workspaceAt(await options.work()).write(`evidence/mcp/${server}/${name}.json`, filedAs(result));
     } catch (error) {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
-      return `${head}the whole answer could not be saved (${workspaceErrorWords(error) ?? (error as { code?: string })?.code ?? "write failed"})]`;
+      where = `the whole answer could not be saved (${workspaceErrorWords(error) ?? (error as { code?: string })?.code ?? "write failed"})]`;
     }
-    return `${head}the whole answer is in the run's files at evidence/mcp/${server}/${name}.json]`;
+    const whole = `${text}\n[${other} block${other > 1 ? "s" : ""} that ${other > 1 ? "are" : "is"} not text; ${where}`;
+    if (text.length <= MCP_CLIP && (most === undefined || Buffer.byteLength(whole) <= most)) return whole;
+    const cutAt = (kept: number) => `\n[cut at ${kept} of ${text.length} characters; ${where}`;
+    let start = text.slice(0, MCP_CLIP);
+    if (most !== undefined) start = startWithin(start, most - Buffer.byteLength(cutAt(text.length)));
+    return `${start}${cutAt(start.length)}`;
   };
 
   /** An answer of a tool the agent's setting files (options.filed): written whole, scrubbed, at
@@ -838,8 +855,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           const kept = read.length > part.length ? read : part;
           return filedOf(filing, tool.name, kept, isError ? facts : undefined, kept.length < whole.length ? whole.length : undefined, suffix);
         }
-        const note = checked.text.slice(checked.sentChars);
-        return said(part + note + suffix, isError);
+        const after = checked.text.slice(checked.sentChars) + suffix;
+        let start = part;
+        // Past the harness's bytes, less of the checked start is shown, never the note or what follows it.
+        if (options.resultMaxBytes !== undefined) start = startWithin(start, options.resultMaxBytes - Buffer.byteLength(after));
+        return said(start + after, isError);
       }
     };
     hold(server, queryOf(server));
