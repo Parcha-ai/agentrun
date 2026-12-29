@@ -400,6 +400,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         })),
         // The host's gate, asked about each host-tool call before its intent is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),

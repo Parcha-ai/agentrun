@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, type CutSpan, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -311,6 +311,8 @@ export interface ClaudeCodeHarnessOptions {
   /** The host's gate (SessionIO.gate), asked by the tool bridge about each call of `tools` before its intent, and by the
    *  PreToolUse hook about each WebSearch (`providerTools: ['web_search']`) before its intent, by the CLI's name for it. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
   /** The session's attach point (attach.ts): told each message the CLI emits and each user message a drive sends it, for
    *  the clients attached to the session. It never answers: the harness drives every turn. */
   attach?: AttachTap;
@@ -717,6 +719,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ...(gated ? { gate: gated } : {}),
               // Each result held to the session model's share of its window, when the adapter passed it.
               ...(options.resultBudget ? { budget: id === undefined ? options.resultBudget : bound } : {}),
+              ...(options.crosses ? { crosses: options.crosses } : {}),
               ...(id !== undefined && options.childTurns ? { turnNow: () => options.childTurns!.get(id) } : {}),
               // A `never` tool runs only once the assistant entry that asked for it is in the log.
               beforeNever: ({ callId }) => logged(callId),
