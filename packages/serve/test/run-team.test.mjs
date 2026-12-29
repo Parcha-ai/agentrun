@@ -161,6 +161,25 @@ test("a worker the server keeps going has not ended: open in the list, its end t
   assert.equal((await told()).length, 1);
 });
 
+test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  const told = async (of) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${of}`)).length;
+  // One that ends after it is told, so this one's end would be by now.
+  const other = await one.worker("b");
+  await until(async () => (await one.tick(), (await told(other)) > 0), 60_000, "the lead hears of the other");
+  assert.equal(await told(run), 0);
+  assert.match(await one.state("a"), /^sleeps until /);
+  const [wake] = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
+  assert.equal((await one.api("DELETE", `/triggers/${wake.id}`)).status, 204);
+  await until(async () => (await one.tick(), (await told(run)) > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.equal(await told(run), 1);
+  assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
 test("what a lead writes to a worker, its task and a later message, is nobody's goal: no end of it is read and the server sets no wake; a person's word to it is one", { timeout: 240_000 }, async (t) => {
   const goals = await teamGoals(t);
   const one = await teamed(t, { env: goals.env, options: { faux: goals.faux } });

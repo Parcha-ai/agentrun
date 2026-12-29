@@ -58,8 +58,11 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
 export type WakesShown = { wake?: NextWake; goes_on?: true; wake_missed?: MissedWake };
 /** Whether the server's own wake of the ended run `run` is to come (runWakesOf `goes_on`). */
 export async function goesOn(store: Pick<Store, "triggers" | "commands" | "runs">, run: { readonly run_id: string; readonly agent_id: string; readonly status: string }): Promise<boolean> {
-  return (await runWakesOf(store, [run], () => Promise.reject(new Error("no reason is read")))).get(run.run_id)?.goes_on === true;
+  return (await wakesOfRun(store, run))?.goes_on === true;
 }
+/** What the ended run `run` shows of its wakes, no reason among it (runWakesOf). */
+export const wakesOfRun = async (store: Pick<Store, "triggers" | "commands" | "runs">, run: { readonly run_id: string; readonly agent_id: string; readonly status: string }): Promise<WakesShown | undefined> =>
+  (await runWakesOf(store, [run], () => Promise.reject(new Error("no reason is read")))).get(run.run_id);
 
 /** The next of the wakes `rows` of each run, and whether one of its wakes to come is the server's own (`goal`): the soonest by time, else one that waits on an event. One whose time has come
  *  and that has not reached the run yet counts, at that time; one whose events are still gathered, when they are told. The

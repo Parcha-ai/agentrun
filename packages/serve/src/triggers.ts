@@ -30,6 +30,7 @@
 // the next firing without waiting out start_by.
 // A message firing (a message_run's, a conversation's later event) is handed to the host too, as kind "message", and is
 // never delivered here: the host delivers it through the API (handedMessage), and the firing is sent when it takes it.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { overCapMessage } from "@parcha/agentrun-kernel/kernel/cap";
 import { createHash, randomBytes } from "node:crypto";
 import { type MessageOrigin, originOf, TRIGGER_LABELS, type TriggerSource } from "./timeline/index.js";
@@ -52,7 +53,9 @@ import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEP
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine } from "./wake-run.js";
-import { wakeStands } from "./runner/wake-rows.js";
+import { newestRootEntryOf } from "./runner/journal-reader.js";
+import { type EndData, KINDS } from "./runner/journal-kinds.js";
+import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import type { RunNotice } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
@@ -274,7 +277,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin"> & Partial<Pick<Store, "pairedComputers">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -972,6 +975,9 @@ export class Triggers {
       if (Date.parse(marker) < wake.createdAt) return;
       // A run that only sleeps on a wake of its own has not ended.
       if (news.status === "completed" && (await wakeStands(this.store, { runId: news.run_id, agentId: news.agent_id }, this.clock.now()))) return;
+      // Nor has one whose last turn broke off, while a wake of its own is to open it.
+      const run = await this.store.runs.get(news.run_id);
+      if (run?.state === "stopped" && (await sleeps(this.store, run, this.clock.now()))) return;
     }
     // An end or an unnamed wait of a run its cap stopped says so, so it is not read as a new failure or a question.
     const capped = !waits && overCapMessage((await this.store.runs.get(news.run_id))?.summary ?? null) !== undefined;
@@ -1239,9 +1245,11 @@ export class Triggers {
    *  waits for it is told, since no change of the run will. */
   private async sleptOut(agentId: string, runId: string): Promise<void> {
     const run = await this.store.runs.get(runId);
-    if (run?.state !== "ended") return;
+    // One whose turn broke off waits for its person now.
+    const brokeOff = run?.state === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
+    if (!run || (run.state !== "ended" && !brokeOff)) return;
     // Now's time as the marker: this end is news however long ago the run's turn ended.
-    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: run.outcome ?? "completed", title: "" }, new Date().toISOString())
+    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, new Date().toISOString())
       .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 
