@@ -315,7 +315,7 @@ test("agentrun grok: a new run, Grok started as its client with nothing of the p
   assert.deepEqual(tui.args.filter((arg) => !arg.startsWith("/")), ["--leader", "--leader-socket", "--sandbox", "off", "--resume", "run-7"]);
   assert.ok(tui.cwd.startsWith(join(dir, ".cache", "agentrun", "grok-")) && tui.env.HOME.startsWith(join(dir, ".cache", "agentrun", "grok-")), "a folder and a home of its own");
   assert.deepEqual([tui.env.XAI_API_KEY, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY], [undefined, undefined, "http://127.0.0.1:9"]);
-  assert.match(out.err, /run-7 holds a short while for a client.* To go on with it, now or later: agentrun grok --run run-7/);
+  assert.match(out.err, /run-7 keeps its conversation, so you can continue with agentrun grok --run run-7/);
   assert.equal(seen.cancels, 0);
   clean();
   const other = await cli(env, ["grok", "--agent", "coder", "--base-url", base], { cwd: dir });
@@ -353,7 +353,7 @@ test("a cache folder too long for a Unix socket: Grok connects through one in a 
   assert.equal(out.code, 0, out.err);
   const short = shortSocket(saw(), env.XDG_CACHE_HOME);
   assert.deepEqual(seen.messages.map(({ message }) => message), ["hello"], "the socket answers: Grok's message reached the run");
-  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.match(out.err, /run-7 keeps its conversation/);
   assert.equal(seen.cancels, 0);
   assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok", "last"]], "neither folder left, only which run was open");
   clean();

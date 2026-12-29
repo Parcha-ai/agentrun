@@ -17,6 +17,7 @@
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
 import type { IncomingHttpHeaders } from "node:http";
 import { addResponsesNote, BROKEN_CALLS, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, responsesSealedIn, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
+import { goRules } from "./go.js";
 
 /** The prefix OpenCode gives the adapter's MCP tools: the server is `hands`. */
 export const TOOL_PREFIX = "hands_";
@@ -48,6 +49,9 @@ export interface OpenCodePolicyOptions {
   tools: readonly string[];
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
+  /** The upstream is OpenCode Go (./go.ts): its usage is booked as the plan's (`billing: "plan"`) and never counted here,
+   *  and a request the plan does not pay for ends the turn. */
+  go?: boolean;
   /** Told of each function call an answer carries, before OpenCode has that part of the answer. */
   onCall?: (call: WatchedCall) => void;
   /** The drive uses its own project directory. The environment shown to the model names the
@@ -290,7 +294,11 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
       const asked = typeof out.max_output_tokens === "number" && out.max_output_tokens > 0 ? out.max_output_tokens : maxOutputTokens;
       return { ...out, model: options.model, store: false, max_output_tokens: Math.min(asked, maxOutputTokens) };
     },
-    usageOf,
+    usageOf: options.go ? (text) => {
+      const usage = usageOf(text);
+      return usage && { ...usage, billing: "plan" as const };
+    } : usageOf,
+    ...(options.go ? goRules : {}),
     filtered,
     brokenCalls: (body) => brokenRow(body).row,
     brokenWords: (body) => (brokenRow(body).cut ? BROKEN_CALLS : UNRUN_CALLS),
@@ -304,7 +312,7 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
     // Its bytes less the escapes in the text it carries (codex's figure: the same Responses API), or the kernel's local
     // count when that is lower, on every route.
     serverInputOverhead: responsesInputOverhead,
-    countInputLocally: responsesLocalInputTokens,
+    ...(options.go ? {} : { countInputLocally: responsesLocalInputTokens }),
     // OpenCode carries each answer's sealed reasoning back: it counts at what that answer's output billed.
     sealedIn: responsesSealedIn,
     // What the answer before it reported cached, on whichever provider the gateway reaches, never OpenAI's own rule.

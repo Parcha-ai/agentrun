@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -65,14 +65,14 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
 
 /** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
- *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
- *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
- *  range runs to the run's end, where the last copy is made, and the folder is the run's. A copy is made before that turn
- *  too, so a run read as ended while it looks back names one that failed (final-sync.ts registerComputerRelease). `at`: when,
- *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
+ *  its root says; undefined when every one landed. A later copy that lands takes none back, since the computer that held
+ *  the rest is gone, but for one: the same computer, kept at its runner's stop, taken back and saved whole (unlandedOf).
+ *  An entry in the end-of-run turn's range counts too: that range runs to the run's end, where the last copy is made, and
+ *  the folder is the run's. A copy is made before that turn too, so a run read as ended while it looks back names one that
+ *  failed (final-sync.ts registerComputerRelease). `at`: when, so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | null | undefined;
+  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | undefined;
   if (typeof data?.words !== "string") return undefined;
   return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
@@ -352,7 +352,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
 
 /** An `agentrun.budget` entry's data: the pending budget the kernel cap parked the run with (parkOf), and the cap's words
  *  as the run row's summary says them. */
-type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; whole_ask?: true }; words: string; node?: string | null };
+type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; whole_ask?: true }; words: string; node?: string | null };
 /** On a run with allowances, what the refused step could draw (the kernel's PendingAllowance). */
 export type BudgetAllowance = { provider: string | null; allowance_left_usd: number | null; pool_left_usd: number };
 
@@ -445,7 +445,7 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   const suggested = (spent: number, needs: number): number =>
     p.whole_ask && p.least_cap_usd !== undefined ? coveringRaise(suggestedCap(cap, spent, needs), p.least_cap_usd) : suggestedCap(cap, spent, needs);
   const figures = p.spent_usd !== undefined && p.needs_usd !== undefined
-    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), ...(offer ? { suggested_cap_usd: Math.min(ceiling, suggested(p.spent_usd + held, p.needs_usd)) } : {}) }
+    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.fresh_needs_usd === undefined ? {} : { fresh_needs_usd: micro(p.fresh_needs_usd) }), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), ...(offer ? { suggested_cap_usd: Math.min(ceiling, suggested(p.spent_usd + held, p.needs_usd)) } : {}) }
     : {};
   // On a run with allowances, what the refused step could draw, as the park recorded it; a park written before it was kept
   // has none.
@@ -627,7 +627,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -1010,7 +1010,7 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
  *  without the computer calls the call made, which are its own result row's alone, as a call that never waited has
  *  them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */

@@ -1447,6 +1447,32 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.ok(JSON.stringify(rows).includes("go on after the Esc"), "on the run's own timeline");
 });
 
+test("after Esc with a command running, the sender and a second terminal see the next message once under its own id", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store } = await codexServe(t);
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  const other = await attachWhenUp(t, url, token, id);
+  for (const terminal of [tui, other]) await terminal.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const threadId = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  assert.equal((await other.ask("thread/resume", { threadId })).result.thread.id, threadId);
+  const start = (clientUserMessageId, text) => tui.ask("turn/start", { threadId, clientUserMessageId, input: [{ type: "text", text }] });
+  const turnId = (await start("first", "busy item")).result.turn.id;
+  await until(() => tui.got.some((m) => m.method === "item/started" && m.params.item.type === "commandExecution"), "command running", 60_000);
+  assert.deepEqual((await tui.ask("turn/interrupt", { threadId, turnId })).result, {});
+  await until(() => completed(tui) && completed(other), "both terminals hear the stop", 60_000);
+  const before = [tui.got.length, other.got.length];
+  assert.ok((await start("second", "after the stop")).result.turn.id);
+  await until(() => completed(tui) === 2 && completed(other) === 2, "both terminals hear the reply", 60_000);
+  for (const [i, terminal] of [tui, other].entries()) {
+    const messages = terminal.got.slice(before[i]).filter((m) => m.method === "warning" || m.params?.item?.type === "userMessage");
+    assert.deepEqual(messages.map(({ method, params }) => [method, params.item?.clientId, params.item?.content[0].text]), [
+      ["item/started", "second", "after the stop"], ["item/completed", "second", "after the stop"],
+    ]);
+    await terminal.close();
+  }
+});
+
 // A message Codex would not take into its turn (the stand-in refuses every steer) waits for that turn's end: an Esc then
 // stops the turn, not the message.
 test("a message steered into a turn and not read yet when an attached TUI's Esc comes is the run's next turn, once, and the run never ends", { timeout: 240_000 }, async (t) => {

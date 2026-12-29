@@ -6,6 +6,8 @@ import {
 	type DaemonErrorKind,
 	type DaemonMethod,
 	type DaemonMethods,
+	type HolderMethods,
+	type HolderTakeResult,
 	JSONRPC_CODES,
 	MAX_LINE_BYTES,
 	type UiActParams,
@@ -176,11 +178,25 @@ export class DaemonClient implements ComputerClient {
 		writable.on("error", (error) => this.#end(`the daemon's stream failed: ${error.message}`));
 	}
 
-	async call<M extends DaemonMethod>(
+	call<M extends DaemonMethod>(
 		method: M,
 		params: DaemonMethods[M]["params"],
 		options: CallOptions = {},
 	): Promise<Result<DaemonMethods[M]["result"]>> {
+		return this.#call(method, params, options);
+	}
+
+	/**
+	 * Takes the computer for this connection's caller, numbered `holder` (HolderMethods): once it answers ok, no call or
+	 * program of a lower number is left. `refused`: a later holder has it, and this connection is of no more use.
+	 * `unsupported`: the computer's daemon is older than holders, so nothing was ended. `timeout`: something of an earlier
+	 * holder has not ended yet, and this connection's calls are denied until the same number is taken again and succeeds.
+	 */
+	takeHolder(holder: number, options: CallOptions = {}): Promise<Result<HolderTakeResult>> {
+		return this.#call("holder.take", { holder }, options);
+	}
+
+	async #call<R>(method: DaemonMethod | keyof HolderMethods, params: unknown, options: CallOptions): Promise<Result<R>> {
 		const { signal } = options;
 		if (this.#gone) return { ok: false, error: { ...this.#gone, goneReason: "not_connected" } };
 		if (signal?.aborted) return fail("aborted", `${method} was aborted before it was sent`);
@@ -203,7 +219,7 @@ export class DaemonClient implements ComputerClient {
 			this.#pending.set(id, (result) => {
 				clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
-				resolve(result as Result<DaemonMethods[M]["result"]>);
+				resolve(result as Result<R>);
 			});
 			signal?.addEventListener("abort", onAbort, { once: true });
 			if (bound !== undefined) {

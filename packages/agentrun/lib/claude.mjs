@@ -413,7 +413,7 @@ export const CLAUDE = {
       sayKept();
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
+    io.stderr.write(`${say}: run ${runId} keeps its conversation, so you can continue with ${back}\n  ${backgroundLine(runId, values)}\n`);
     sayKept();
     return left || code === 0 ? 0 : 1;
   },

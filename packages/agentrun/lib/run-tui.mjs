@@ -213,6 +213,6 @@ export async function runTui(tui, { values, env, io, cli }) {
     io.stderr.write(`${say}: ${helper.line.paused ? `run ${runId} stays paused; a message wakes it` : helper.line.away.replace("the run", `run ${runId}`)}. To attach again: ${back}\n`);
     return 0;
   }
-  io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
+  io.stderr.write(`${say}: run ${runId} keeps its conversation, so you can continue with ${back}\n  ${backgroundLine(runId, values)}\n`);
   return code === 0 ? 0 : 1;
 }

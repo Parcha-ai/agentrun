@@ -37,6 +37,8 @@ type Guarded struct {
 	// Pid is the program's, not the guard's.
 	Pid   int
 	guard *exec.Cmd
+	// holder is the number of the holder that started it (WithHolder), or 0.
+	holder int64
 	// controlMu holds the control pipe for one command at a time, a signal to a named group until it is answered.
 	controlMu sync.Mutex
 	control   *os.File
@@ -57,21 +59,24 @@ type Guarded struct {
 // GuardPid is the pid of g's guard, known from its fork: a program that ends at once leaves no trail in /proc to it.
 func (g *Guarded) GuardPid() int { return g.guard.Process.Pid }
 
+// Holder is the number of the holder that started g (WithHolder), or 0.
+func (g *Guarded) Holder() int64 { return g.holder }
+
 // groupAnswerTimeout bounds the wait for the guard's answer to a signal to a named group.
 var groupAnswerTimeout = 2 * time.Second
 
-// guards is every guard this process started and has not yet reaped, so init's sweep can tell a guard from an orphan.
-// Start holds the lock from the fork until the guard is recorded.
+// guards is every guard this process started and has not yet reaped, so init's sweep can tell a guard from an orphan,
+// and EndHeld finds every program of a holder. Start holds the lock from the fork until the guard is recorded.
 var guards = struct {
 	sync.Mutex
-	pids map[int]bool
-}{pids: map[int]bool{}}
+	pids map[int]*Guarded
+}{pids: map[int]*Guarded{}}
 
 // WithGuards calls fn while no guard starts or is forgotten; isGuard says whether a pid is one of this process's guards.
 func WithGuards(fn func(isGuard func(pid int) bool)) {
 	guards.Lock()
 	defer guards.Unlock()
-	fn(func(pid int) bool { return guards.pids[pid] })
+	fn(func(pid int) bool { return guards.pids[pid] != nil })
 }
 
 // Guards is the pid of every guard not yet reaped.
@@ -153,7 +158,8 @@ func EndAll(slack time.Duration) {
 // the program has started. The caller closes its own copies of the three files. A program that cannot start is an
 // error of the protocol's kinds; once EndAll has begun, every start is refused as unsupported. Should ctx end before the
 // guard reports the program's pid (its exec may hang on a stalled filesystem), the guard and everything under it are
-// killed and reaped: a cancel is an aborted error, a deadline that passed a *startTimedOut.
+// killed and reaped: a cancel is an aborted error, a deadline that passed a *startTimedOut. With a holder's ctx
+// (WithHolder) the program is that holder's.
 func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Guarded, error) {
 	if !admit() {
 		return nil, rpc.Errorf(rpc.KindUnsupported, "the computer is shutting down: it starts no program now")
@@ -210,13 +216,14 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
+	g := &Guarded{guard: cmd, holder: holderOf(ctx), control: specWriter, done: make(chan struct{}), over: make(chan struct{})}
 	guards.Lock()
 	err = cmd.Start()
 	if err == nil && afterGuardFork != nil {
 		afterGuardFork(cmd.Process.Pid)
 	}
 	if err == nil {
-		guards.pids[cmd.Process.Pid] = true
+		guards.pids[cmd.Process.Pid] = g
 	}
 	guards.Unlock()
 	closeAll(specReader, statusWriter)
@@ -224,7 +231,6 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 		closeAll(specWriter, statusReader)
 		return nil, fmt.Errorf("cannot start the guard for %s: %w", p.Argv[0], err)
 	}
-	g := &Guarded{guard: cmd, control: specWriter, done: make(chan struct{}), over: make(chan struct{})}
 	started := make(chan struct{})
 	go g.follow(statusReader, started)
 	if err := json.NewEncoder(specWriter).Encode(guardSpec{Path: path, Argv: p.Argv, Env: env, Dir: dir, Credential: cred, Terminal: p.Terminal, WaitGroup: p.WaitGroup, KeepOrphans: p.KeepOrphans}); err != nil {

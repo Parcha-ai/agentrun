@@ -156,6 +156,7 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   // WEB_RESULT carries the claim's result check and identity through tool environment copies. It has no process variable.
   ["serve/src/web-result.ts webResultOf (env as { [WEB_RESULT]?: WebResult })[WEB_RESULT]", 1],
   ["serve/src/chatgpt-plan.ts planOf (env as { [PLAN]?: PlanReader })[PLAN]", 1],
+  ["serve/src/opencode-go.ts goPlanOf (env as { [GO]?: GoPlan })[GO]", 1],
   ["serve/src/claude-login.ts envAtPlace (env as Record<symbol, unknown>)[LOGIN]", 1],
   ["serve/src/claude-login.ts claudeLoginOf (env as Record<symbol, RunLogin | undefined>)[LOGIN]", 1],
   // HOST_MODEL_LOGIN carries a model login the run's host supplies (model-access.ts) to its model routes. It has no process variable.

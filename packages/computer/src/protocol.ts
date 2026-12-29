@@ -992,7 +992,30 @@ export interface MountSyncResult {
 	exitCode: number;
 }
 
-/** Every method the daemon answers: its params and its result. */
+/** holder.take: the number this connection's caller holds the computer by, a whole number from 1 to 2^53 - 1. */
+export interface HolderTakeParams {
+	holder: number;
+}
+
+export interface HolderTakeResult {
+	holder: number;
+}
+
+/**
+ * What a caller that shares a computer with others, one at a time, calls first on each of its connections
+ * (DaemonClient.takeHolder). A higher number takes the computer over: when it is answered, every call and program of a
+ * lower one has ended, and that one's later calls are `refused`. A connection that never calls it is outside all of this:
+ * nothing of its is refused or ended. Apart from DaemonMethods, as it is no part of what a run or an agent calls: only
+ * whoever opens the connection does. hello does not list it: a computer without it answers `unsupported`.
+ */
+export interface HolderMethods {
+	"holder.take": { params: HolderTakeParams; result: HolderTakeResult };
+}
+
+/** HolderMethods' names, as DAEMON_METHODS is DaemonMethods'. */
+export const HOLDER_METHODS = { "holder.take": true } satisfies Record<keyof HolderMethods, true>;
+
+/** Every method the daemon answers, but holder.take (HolderMethods): its params and its result. */
 export interface DaemonMethods {
 	hello: { params: HelloParams; result: HelloResult };
 	ping: { params: PingParams; result: PingResult };

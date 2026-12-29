@@ -7,6 +7,7 @@
 //    call's id. A call no hook named, or one of a sub-agent the CLI never said it started, runs nothing.
 //  - A restart answers the calls each was cut in, in its own transcript (resume.ts). The CLI starts none of them again: the
 //    main conversation is told which were cut, and goes on with one by SendMessage.
+import { SERVER_NOTE_LABEL } from '@parcha/agentrun-kernel/kernel/cap';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { hostNoteText, type NativeJournal } from './host/process.js';
 import type { JournalSessionStore } from './store.js';
@@ -66,10 +67,17 @@ interface Child<T> {
   background: boolean;
   model?: string;
   effort?: string;
+  /** The sub-agent's owed note was already emitted as a notice in this session. */
+  noticed?: boolean;
 }
 
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 const ended = (status: unknown) => status === 'completed' || status === 'failed' || status === 'killed' || status === 'stopped';
+/** What a sub-agent is told, as its timeline row says it: after SERVER_NOTE_LABEL if it begins with one, leading with a capital. */
+const noticeWords = (told: string): string => {
+  const words = told.startsWith(SERVER_NOTE_LABEL) ? told.slice(SERVER_NOTE_LABEL.length) : told;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
 
 export interface ChildrenDeps<T> {
   ctx: DriveContext;
@@ -194,8 +202,14 @@ export class Children<T> {
   /** A SendMessage's input with what the sub-agent it goes to is still to be told before it. The CLI hands a start hook's
    *  words to a new sub-agent only, so one that goes on reads them in its message. */
   message(to: string, input: Record<string, unknown>): Record<string, unknown> | undefined {
-    const owed = this.known.get(to)?.record.owed;
-    return owed === undefined || typeof input.message !== 'string' ? undefined : { ...input, message: `${hostNoteText(owed)}\n\n${input.message}` };
+    const child = this.known.get(to);
+    const owed = child?.record.owed;
+    if (owed === undefined || typeof input.message !== 'string') return undefined;
+    if (!child!.noticed) {
+      child!.noticed = true;
+      if (!this.deps.ctx.signal.aborted) this.deps.ctx.live({ type: 'notice', text: noticeWords(owed), conversation: to });
+    }
+    return { ...input, message: `${hostNoteText(owed)}\n\n${input.message}` };
   }
 
   /** The run of a sub-agent that works now (the CLI's id, a new one each time it is sent work). */

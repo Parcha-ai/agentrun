@@ -2,6 +2,7 @@
 // rule as the Timeline (learning's redactSecrets over the values the server holds and handed the run), over the WHOLE
 // answer, never cut. The stored record stays as the run wrote it.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { agent, flowAgent, follow, serve, withEnv } from "./support.mjs";
@@ -297,6 +298,20 @@ test("where a call's read stops inside a run cut at a quote, the rest of that ru
   const shown = cut(refusal.redactedCall(text, [key], CALL_RESULT_CHARS, scrubUrls), CALL_RESULT_CHARS);
   assert.ok(!shown.includes("hunterTWO"), shown.slice(-80));
   assert.ok(!resultTextOf(text, [key]).includes("hunterTWO"));
+});
+
+test("long runs of whitespace are read in bounded steps", () => {
+  // The engine reads one long match on its stack once a process holds much regexp code; the flag puts a new process there.
+  const run = `
+    const { redactedCall } = await import(${JSON.stringify(new URL("../dist/key-refusal.js", import.meta.url).href)});
+    const { squeeze } = await import(${JSON.stringify(new URL("../dist/redact/match.js", import.meta.url).href)});
+    const key = ["held", "0123456789abcdef", "ghijklmnop"].join("-");
+    const long = 8_000_000;
+    const text = "y ".repeat(59_990) + key.slice(0, 16) + " ".repeat(long) + key.slice(16) + " end";
+    console.log(JSON.stringify([redactedCall(text, [key], 120_000), ...["\\u3000", "\\u200b", "\\u0301"].map(one => squeeze("a" + one.repeat(long) + "b"))]));`;
+  const ran = spawnSync(process.execPath, ["--no-regexp-optimization", "--input-type=module", "-e", run], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout), ["[redacted]", "ab", "ab", "ab"]);
 });
 
 test("a held value split where a call's read stops, its rest past \"+\" or percent-encoded whitespace, shows none of it; whitespace runs read as one space, in time", () => {

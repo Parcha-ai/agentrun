@@ -32,12 +32,14 @@ export const TEAM_STOPPED = "team_stopped";
 
 /** What a stop's command holds where the worker's team stopped it. Only the server writes it. */
 export const BY_TEAM = { by_team: true } as const;
-/** Whether what stopped a run, by its command rows, is its team alone: every stop since the last message or raise that
- *  went on with it is the team's, and one of them reached its turn. A stop that found the turn over is refused: it stopped
- *  nothing, so it neither makes a turn that ended by itself the team's stop nor takes that from one the team stopped before. */
+/** Whether what stopped a run, by its command rows, is its team alone: every stop that no message or raise went on after
+ *  is the team's, and one of them reached its turn. A stop that found the turn over is refused: it stopped nothing, so it
+ *  neither makes a turn that ended by itself the team's stop nor takes that from one the team stopped before. A message
+ *  went on after a stop where it was written after it, or where the stop's row says so (`went_on`): a person's that was
+ *  waiting as the stop ended the turn is the run's next one (run-patch.ts refuseLeftovers). */
 export function stoppedByTeam(commands: readonly { readonly id: number; readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): boolean {
   const opened = commands.findLast(({ kind, refused }) => (kind === "steer" || kind === "raise") && !refused)?.id ?? 0;
-  const stops = commands.filter(({ id, kind }) => kind === "stop" && id > opened);
+  const stops = commands.filter(({ id, kind, body }) => kind === "stop" && id > opened && !(isObject(body) && body.went_on === true));
   return stops.every(({ body }) => isObject(body) && body.by_team === true) && stops.some(({ refused }) => !refused);
 }
 

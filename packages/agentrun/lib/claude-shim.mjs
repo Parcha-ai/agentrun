@@ -39,6 +39,7 @@ const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.pat
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
 export const NATIVE_TOOLS = {
   bash: ["Bash"],
+  bash_background: ["Bash", ({ command, description }) => ({ command, ...(typeof description === "string" ? { description } : {}), run_in_background: true })],
   read: ["Read", filePath],
   write: ["Write", filePath],
   edit: ["Edit", (input) => ({ file_path: filePath(input).file_path, old_string: edited(input, "old"), new_string: edited(input, "new") })],
@@ -172,8 +173,21 @@ const hunksOf = (result) => {
   return Array.isArray(hunks) && hunks.length > 0 && hunks.every(isHunk) ? hunks : undefined;
 };
 
+// The pinned TUI has no native tool for reading a background command's output.
+function backgroundLine(name, input) {
+  const command = typeof input.id === "string" && /^\d+$/.test(input.id) ? `background command ${input.id}` : "the background command";
+  switch (name) {
+    case "bash_output": return `Read the output of ${command}`;
+    case "bash_input":
+      if (input.close !== true) return `Send input to ${command}`;
+      return input.text ? `Send input to ${command}, then close its input` : `Close input to ${command}`;
+    case "bash_signal": return `Send ${["TERM", "INT", "KILL"].includes(input.signal) ? input.signal : "a signal"} to ${command}`;
+    case "bash_list": return "List background commands";
+  }
+}
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
- *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
+ *  with no native tool becomes a line of text, the one way the TUI shows it at all (its result
  *  then matches no call, and the TUI passes over it). `tools` remembers each native call by id: a Bash call's result
  *  gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads, and an edit's
  *  result that came with the run's hunks gets Edit's own, from which the TUI draws the changed lines. */
@@ -184,7 +198,7 @@ export function shownAs(message, tools) {
       if (!host) return block;
       const input = isObject(block.input) ? block.input : {};
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
-      if (!native) return { type: "text", text: `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
+      if (!native) return { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
       const call = { ...block, name: native[0], input: native[1] ? native[1](input) : input };
       tools.set(block.id, call);
       return call;
@@ -200,7 +214,21 @@ export function shownAs(message, tools) {
       const { input } = tools.get(edit.tool_use_id);
       return { ...message, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
     }
-    if (bash) return { ...message, tool_use_result: { stdout: bash.is_error ? "" : textOf(bash.content), stderr: bash.is_error ? textOf(bash.content) : "", interrupted: false } };
+    if (bash) {
+      const text = textOf(bash.content);
+      if (tools.get(bash.tool_use_id).input.run_in_background) {
+        // The process limit error suggests other host tools by name.
+        if (bash.is_error) {
+          const stderr = text.replaceAll("bash_signal", "a signal").replaceAll("bash_list", "the background command list");
+          const content = message.message.content.map((block) => block === bash ? { ...block, content: stderr } : block);
+          return { ...message, message: { ...message.message, content }, tool_use_result: { stdout: "", stderr, interrupted: false } };
+        }
+        // The start receipt carries instructions for the model, not stdout from the command.
+        const id = /^Started background process (\d+)\b/.exec(text)?.[1];
+        if (id) return { ...message, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id } };
+      }
+      return { ...message, tool_use_result: { stdout: bash.is_error ? "" : text, stderr: bash.is_error ? text : "", interrupted: false } };
+    }
   }
   return message;
 }

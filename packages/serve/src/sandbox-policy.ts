@@ -30,10 +30,28 @@ export function denial(reason: Refusal["reason"], replayed = false): Refusal {
   };
 }
 
-/** A protocol error, even "denied", cannot prove that none of the operation ran. */
-export function computerObservation(code: string | undefined): Observation | undefined {
+/** Computer protocol methods that only read and cannot leave an effect behind. */
+const READ_ONLY_METHODS: ReadonlySet<string> = new Set([
+  "apps.list",
+  "files.list",
+  "files.read",
+  "files.stat",
+  "hello",
+  "ping",
+  "process.list",
+  "process.read",
+  "process.wait",
+  "screen.read",
+  "screen.shot",
+  "ui.observe",
+]);
+
+/** A protocol error, even "denied", cannot prove that none of the operation ran. An unknown outcome on a read-only
+ *  method cannot have changed the computer, so it emits no uncertain-outcome warning. */
+export function computerObservation(code: string | undefined, method?: string): Observation | undefined {
   const refused = code === "denied" || code === "refused";
   if (!refused && code !== "timeout" && code !== "unreachable" && code !== "gone" && code !== "unfinished") return;
+  if (!refused && method !== undefined && READ_ONLY_METHODS.has(method)) return;
   return {
     operation_id: crypto.randomUUID(), layer: "computer", surface: "computer", phase: "response", managed_by: "unknown",
     evidence: "observation", reason: refused ? "reported_denial" : "outcome_unknown", dispatch: "unknown", next: "reconcile",

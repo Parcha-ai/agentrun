@@ -51,6 +51,8 @@ export interface SdkSandbox {
 	/** The ports its own services publish (T SandboxEndpoint). */
 	endpoints?: unknown[];
 	createdAt?: Date;
+	/** When its last session ended. Archil's reference gives the field no words of its own. */
+	finishedAt?: Date;
 	exitReason?: string;
 	run(command: string, options: { env: Record<string, string>; collectOutput: false }): Promise<SdkProcess>;
 	start(options: { wait: false }): Promise<unknown>;

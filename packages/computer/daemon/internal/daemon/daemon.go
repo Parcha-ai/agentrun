@@ -20,6 +20,7 @@ import (
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/desktop"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/egress"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/execrun"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/holder"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/isolate"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/lifetime"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/methods"
@@ -38,6 +39,8 @@ const DefaultSocket = "/run/agentrun/computerd.sock"
 const (
 	// sweepEvery is how often init looks for orphans when no SIGCHLD has asked it to.
 	sweepEvery = time.Second
+	// orphansEnd bounds a holder's take's wait for the orphans init has sent SIGKILL.
+	orphansEnd = 5 * time.Second
 	// stopSlack is how long past the guards' KillGrace init waits for them on SIGTERM before it kills what is left.
 	stopSlack = 3 * time.Second
 	// dialFor is how long the bridge waits for init's socket to appear, as it may when a computer has just started.
@@ -103,7 +106,9 @@ func Init(version, socket string, deadline *lifetime.Deadline, relay Egress, fen
 	defer cancel()
 	display := desktop.New(os.Getenv("DISPLAY"))
 	defer display.Close()
-	server := rpc.NewServer(methods.Handlers(version, process.NewTable(process.Options{}), methods.Options{Display: display, Deadline: deadline, Fence: fence, WindowManager: manager}), logger)
+	table := process.NewTable(process.Options{})
+	holders := holder.NewGate(func(int64) error { return sweepAll(relay.Proxy, manager.Pid) }, table.EndLogs)
+	server := rpc.NewServer(methods.Handlers(version, table, methods.Options{Display: display, Deadline: deadline, Fence: fence, WindowManager: manager, Holders: holders}), logger)
 	go manager.Run(ctx, func() bool { return len(display.Groups()) > 0 })
 	go func() {
 		for {
@@ -112,7 +117,9 @@ func Init(version, socket string, deadline *lifetime.Deadline, relay Egress, fen
 				return
 			}
 			go func() {
-				if err := server.Serve(ctx, conn, conn); err != nil {
+				served, ended := holders.Connect(ctx, peerOf(conn))
+				defer ended()
+				if err := server.Serve(served, conn, conn); err != nil {
 					logger.Printf("init: a connection failed: %v", err)
 				}
 				_ = conn.Close()
@@ -191,11 +198,27 @@ func listen(socket string) (net.Listener, error) {
 	return listener, nil
 }
 
+// peerOf is the pid of the process that opened conn, as the kernel gives it (SO_PEERCRED), or -1 where it gives none.
+func peerOf(conn net.Conn) int {
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return -1
+	}
+	var cred *syscall.Ucred
+	_ = raw.Control(func(fd uintptr) {
+		cred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	})
+	if cred == nil {
+		return -1
+	}
+	return int(cred.Pid)
+}
+
 // sweep reaps every child that has ended and is no guard, and kills every other child that is no guard, with all under
 // it: such a child is an orphan handed to init because the guard above it died. The egress proxy init started (spare;
 // 0 is none) is reaped once it has ended, and never killed. The window manager's start (manager; 0 is none) is neither:
-// its own waiter reaps it.
-func sweep(spare, manager int) {
+// its own waiter reaps it. It returns how many orphans it found, ended or not.
+func sweep(spare, manager int) (found int) {
 	execrun.WithGuards(func(isGuard func(int) bool) {
 		self := os.Getpid()
 		children := proctree.Children()
@@ -204,18 +227,40 @@ func sweep(spare, manager int) {
 				continue
 			}
 			if proctree.Zombie(child) {
-				_, _ = syscall.Wait4(child, nil, syscall.WNOHANG, nil)
-				continue
+				// 0: its first thread has ended and another runs on, so it is no more over than any other child.
+				if reaped, _ := syscall.Wait4(child, nil, syscall.WNOHANG, nil); reaped != 0 {
+					found++
+					continue
+				}
 			}
 			if child == spare {
 				continue
 			}
+			found++
 			for _, d := range proctree.Descendants(child) {
 				_ = syscall.Kill(d, syscall.SIGKILL)
 			}
 			_ = syscall.Kill(child, syscall.SIGKILL)
 		}
 	})
+	return found
+}
+
+// sweepAll sweeps until a sweep finds no orphan: SIGKILL lands a moment after it is sent, and what a killed orphan had
+// started is init's child only then. Only init reaps an orphan, so none can end between two sweeps and leave a child
+// that neither sees. Which program an orphan came from is not known, and need not be: init ends every one.
+func sweepAll(spare int, manager func() int) error {
+	deadline := time.Now().Add(orphansEnd)
+	for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
+		left := sweep(spare, manager())
+		if left == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return rpc.Errorf(rpc.KindTimeout, "%d processes whose guard has ended still run %v after SIGKILL", left, orphansEnd)
+		}
+		time.Sleep(pause)
+	}
 }
 
 // shutdown asks every guard to end its program (SIGTERM, then the guard's SIGKILL KillGrace later), waits for them,

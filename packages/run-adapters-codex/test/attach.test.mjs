@@ -1071,6 +1071,38 @@ test("a person's command's record goes into the run's thread as Codex keeps one,
   assert.equal(asked.length, 1);
 });
 
+for (const [clientId, text] of [['recover:3', 'Continue.'], ['harness:retry:1', 'Retry the call.'], ['recover:3:first', 'A runner note.\n\nOne.']]) {
+  test(`a runner note under ${clientId} remains a warning`, async () => {
+    const hub = new CodexAttachHub({ submissions: () => [{ id: 'first', text: 'One.' }] });
+    hub.link({ init: {}, threadId: 'th', request: async () => ({ thread: { id: 'th' } }) });
+    const tui = client({ attach: hub.join.bind(hub) }, { submit: async () => {}, interrupt: async () => {} });
+    await tui.ask('thread/resume');
+    for (const method of ['item/started', 'item/completed']) hub.notify({ method, params: { threadId: 'th', item: { type: 'userMessage', id: 'i', clientId, content: [{ type: 'text', text }] } } });
+    assert.deepEqual(tui.got.filter((m) => m.method), [{ method: 'warning', params: { threadId: 'th', message: text } }]);
+    tui.close();
+  });
+}
+
+test('both clients receive each recovered message once with its own paragraphs and id', async () => {
+  const submissions = [{ id: 'first', text: 'One.\n\nStill one.' }, { id: 'second', text: 'Two.' }];
+  const hub = new CodexAttachHub({ submissions: () => submissions });
+  hub.link({ init: {}, threadId: 'th', request: async () => ({ thread: { id: 'th' } }) });
+  const clients = [1, 2].map(() => client({ attach: hub.join.bind(hub) }, { submit: async () => {}, interrupt: async () => {} }));
+  for (const tui of clients) await tui.ask('thread/resume');
+  const item = { type: 'userMessage', id: 'i', clientId: 'recover:3:first,second', content: [{ type: 'text', text: 'One.\n\nStill one.\n\nTwo.' }] };
+  for (const method of ['item/started', 'item/completed']) hub.notify({ method, params: { threadId: 'th', turnId: 'turn', item } });
+  for (const tui of clients) {
+    assert.ok(!tui.got.some((m) => m.method === 'warning'));
+    const items = (method) => tui.got.filter((m) => m.method === method).map((m) => m.params.item);
+    const done = items('item/completed');
+    assert.deepEqual(items('item/started'), done);
+    assert.equal(new Set(done.map((m) => m.id)).size, 2);
+    assert.deepEqual(done.map((m) => [m.type, m.clientId, m.content]), submissions.map(({ id, text }) => ['userMessage', id, [{ type: 'text', text }]]));
+    tui.close();
+  }
+  assert.equal(item.clientId, 'recover:3:first,second');
+});
+
 test('the runner\'s own user message (a recovery note, a nudge, a background process\'s end) is a warning to a client, never a user message it is shown as typed', () => {
   const hub = new CodexAttachHub();
   hub.link({ init: {}, threadId: 'th', request: async () => ({ thread: { id: 'th' } }) });
