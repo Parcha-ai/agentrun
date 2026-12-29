@@ -676,7 +676,7 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   const { base, seen } = await counted(t, {
     answer: (n, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(states[n - 1])),
     up: (reads) => {
-      if (reads.length) t.mock.timers.tick(10_000);
+      if (reads.length) for (let second = 0; second < 10; second++) t.mock.timers.tick(1000);
       return reads.length === states.length;
     },
   });
