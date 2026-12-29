@@ -1,4 +1,4 @@
-import { visibleQuestionPlaces } from "../../../../packages/serve/src/questions";
+import { visibleQuestionPlaces } from "@timeline/question-places";
 import type { TimelinePage, TimelineRow } from "./v2";
 
 /** The rows held after one timeline page: a reset replaces them, `drop` removes rows by id, and a row sent again (a

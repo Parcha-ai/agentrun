@@ -1,3 +1,5 @@
+import { visibleQuestionPlaces } from "./timeline/question-places.js";
+
 export type Answer = { question: number; picked?: string[]; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
 export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[] };
@@ -141,19 +143,6 @@ export function fitQuestions(questions: Question[]) {
     size -= n - length(q.question);
     if (size <= max) return;
   }
-}
-
-/** Keep the original places for answers. Only a plain question can yield to a later copy. */
-export function visibleQuestionPlaces(questions: readonly Question[]): number[] {
-  const later = new Set<string>();
-  const places: number[] = [];
-  for (let i = questions.length - 1; i >= 0; i--) {
-    const q = questions[i]!;
-    const text = q.question.trim();
-    if (q.header || q.options?.length || !later.has(text)) places.push(i);
-    later.add(text);
-  }
-  return places.reverse();
 }
 
 export const questionText = (questions: Question[]) => visibleQuestionPlaces(questions).map((place, i, places) => {

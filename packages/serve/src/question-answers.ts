@@ -1,6 +1,7 @@
 import { ApiError, invalid } from "./errors.js";
-import { type Answer, type Question, visibleQuestionPlaces } from "./questions.js";
+import type { Answer, Question } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
+import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
 function refuse(field: string, reason: string): never {
   throw invalid([{ field, reason, message: "Send a valid answer to the pending questions." }]);
@@ -79,7 +80,7 @@ const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf
 export function answerText(questions: Question[], answers: Answer[]): string {
   const visible = new Set(visibleQuestionPlaces(questions));
   const byPlace = new Map(answers.filter(a => picks(a).length || words(a).length).map(a => [a.question, a]));
-  // A client can answer the earlier plain copy. Don't report its later copy as unanswered.
+  // A client can answer the earlier plain copy. The next drawn copy it stands for is then not reported as unanswered.
   const answeredPlain = new Set<string>();
   let number = 0;
   const lines = ["The person answered the agent's questions:"];
@@ -88,8 +89,7 @@ export function answerText(questions: Question[], answers: Answer[]): string {
     if (!visible.has(i)) {
       if (!a) continue;
       answeredPlain.add(q.question.trim());
-    }
-    if (!a && answeredPlain.has(q.question.trim())) continue;
+    } else if (answeredPlain.delete(q.question.trim()) && !a) continue;
     lines.push(`Question ${++number}: ${quote(q.question)}`);
     if (!a) {
       lines.push("not answered");

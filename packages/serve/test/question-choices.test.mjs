@@ -57,6 +57,12 @@ test("report a reply at the plain place, including when both places were answere
     [...said, 'Question 2: "Where?"', 'Picked: "Stay"'].join("\n"));
 });
 
+test("a reply at the plain place stands for the next copy alone: a further set of choices reads as not answered", () => {
+  const letters = (...labels) => ({ ...choice, options: labels.map((label) => ({ label })) });
+  assert.equal(answerText([plain("Where?"), letters("A", "B"), letters("C", "D")], [{ question: 0, text: "Here" }]),
+    [introduction, 'Question 1: "Where?"', 'Text: "Here"', 'Question 2: "Where?"', "not answered"].join("\n"));
+});
+
 test("keep single questions, distinct wording, headers and separate sets of choices", async () => {
   await checkAsk({ question: "Where?" }, undefined, "Where?");
   await checkAsk({ questions: [one] }, [choice], "Where? [Move, Stay]");
