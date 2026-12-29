@@ -30,7 +30,7 @@ import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, 
 import { toolCallsIn, toolCallsInBody, type ChildTurns, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf, capRefusal } from "../process/cap-cuts.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
-import { askLineOf } from "./ask-again.js";
+import { askLineOf, mayAskLater } from "./ask-again.js";
 
 /** The session proxy's own before-send verdict. Provider headers never pass it through. */
 export const REQUEST_OUTCOME_HEADER = "x-agentrun-request-outcome";
@@ -863,8 +863,12 @@ export interface ModelProxyHooks {
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
    *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when an answer to
    *  one of them completes without an error, as a refusal before that answer no longer stands. On every host a refusal
-   *  while other requests of the run are open waits for them and is asked once more first (ask-again.ts); a block is not. */
+   *  while other requests of the run are open waits for them and is asked once more first, and one the
+   *  words and the run's spend (spentUsd) allow is asked again a few times (ask-again.ts mayAskLater); a block is neither. */
   keySpent?(said?: string): void;
+  /** What the run's answered requests have cost (ModelPort.spentUsd); null when one's price is unknown. Read when the
+   *  gateway refuses the key (above). Absent: as unknown. */
+  spentUsd?(): number | null;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -3267,31 +3271,53 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (upstream.status === 401) await renewedAfter(next, true);
         }
       }
-      // The gateway refused the run's key, spent, while others of the run are open: asked once more after them. A client that
-      // leaves during the wait leaves a refused request, booked at nothing.
-      if (!route.free && !upstream.ok && upstream.status < 500) {
+      // The gateway refused the run's key, spent: asked once more after what else of the run is open, and then, where its
+      // words allow it (ask-again.ts mayAskLater, read of each refusal anew), a few times more.
+      /** The gateway's words where it refused this request for the key's budget, and not for a block. */
+      const refusedSpent = async (): Promise<string | undefined> => {
+        if (route.free || upstream.ok || upstream.status >= 500) return undefined;
+        const words = gatewayKeyRefusalOf(upstream.status, await upstream.clone().text().catch(() => ""));
+        return words === undefined || keyBlocked(upstream.status, words) ? undefined : words;
+      };
+      let spentKeyWords = await refusedSpent();
+      if (spentKeyWords !== undefined) {
         const { status } = upstream;
-        // A copy is read: the answer itself is taken below as it came, one whose body breaks off too.
-        const words = gatewayKeyRefusalOf(status, await upstream.clone().text().catch(() => ""));
-        if (words !== undefined && !keyBlocked(status, words)) {
-          downstream.holdStall();
-          const again = await atGateway.again(controller, controller.signal);
-          if (controller.signal.aborted) {
-            move({ kind: "headers", reply: { ok: false, status } });
-            throw controller.signal.reason;
-          }
-          if (again) {
-            say(`model proxy (${policy.id}): refused while others of the run were open; asked once more after them`, { status, ...(ownIndex === undefined ? {} : { request: ownIndex }) });
-            tellResponse(status);
-            await upstream.body?.cancel().catch(() => {});
-            move({ kind: "send", at: clock() });
-            downstream.waitProvider();
-            upstream = await send();
-            atGateway.answered(controller);
-          }
+        /** After a wait: a client that left during it leaves a refused request, booked at nothing. */
+        const stopHere = (): void => {
+          if (!controller.signal.aborted) return;
+          move({ kind: "headers", reply: { ok: false, status } });
+          throw controller.signal.reason;
+        };
+        const askAgain = async (): Promise<void> => {
+          tellResponse(upstream.status);
+          await upstream.body?.cancel().catch(() => {});
+          move({ kind: "send", at: clock() });
           downstream.waitProvider();
+          upstream = await send();
+          spentKeyWords = await refusedSpent();
+          downstream.holdStall();
+        };
+        downstream.holdStall();
+        const after = await atGateway.again(controller, controller.signal);
+        stopHere();
+        const of = ownIndex === undefined ? {} : { request: ownIndex };
+        if (after) {
+          say(`model proxy (${policy.id}): refused while others of the run were open; asked once more after them`, { status, ...of });
+          await askAgain();
         }
+        const since = clock();
+        let asks = 0;
+        while (spentKeyWords !== undefined && mayAskLater(spentKeyWords, hooks.spentUsd?.()) && await atGateway.later(controller, controller.signal)) {
+          asks += 1;
+          await askAgain();
+        }
+        const waitedMs = Math.round(clock() - since);
+        if (asks > 0) say(`model proxy (${policy.id}): asked again after gaps`, { status: upstream.status, asks, waited_ms: waitedMs, ...of });
+        stopHere();
+        atGateway.answered(controller);
+        downstream.waitProvider();
       }
+      if (!route.free && upstream.ok) atGateway.accepted();
       const turnsOwn = answering && host === undefined && !route.free && asked === model;
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
