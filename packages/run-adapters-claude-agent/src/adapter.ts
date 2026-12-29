@@ -839,11 +839,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
           // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
-          // the text is no person's (attach.ts). One placed before is new, the runner's still told as its.
+          // the text is no person's (attach.ts). One placed before is sent under a new id that names the first (attach.ts sentAs).
           const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
           const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
-          const placed = kept !== undefined && drive.state().submissions.some((one) => one.id === kept);
-          const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
+          const placed = hub !== undefined && sent?.id !== undefined && drive.state().submissions.some((one) => one.id === sent.id);
+          const id = placed ? `${sent!.id}:${randomUUID()}` : (kept ?? randomUUID());
           await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();
