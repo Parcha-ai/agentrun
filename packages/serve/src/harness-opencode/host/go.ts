@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { PLAN_LIMIT_CODE, type PlanLimit, type PlanRefusal } from "@parcha/agentrun-kernel";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { textUpTo } from "../../answer-text.js";
 
 /** The header Go routes and caches a conversation by. */
 export const GO_SESSION_HEADER = "x-opencode-session";
@@ -27,7 +28,7 @@ const GO_LIMIT_ERROR = "opencode_go_limit";
 const METERS: Readonly<Record<string, string>> = Object.freeze({ rolling: "5-hour", weekly: "weekly", monthly: "monthly" });
 /** How long the usage endpoint has to answer, and the most of its answer that is read. */
 const USAGE_MS = 10_000;
-const USAGE_MAX_CHARS = 64 * 1024;
+const USAGE_MOST_BYTES = 64 * 1024;
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -58,8 +59,8 @@ export function goFetch(origin: string, forward: typeof fetch, say: (message: st
       const headers: Record<string, string> = { accept: "application/json" };
       for (const name of ["authorization", "user-agent"]) if (sent.has(name)) headers[name] = sent.get(name)!;
       const response = await forward(goUsageUrl(origin), { headers, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(USAGE_MS), ...(init?.signal ? [init.signal] : [])]) });
-      const text = await response.text();
-      if (response.ok && text.length <= USAGE_MAX_CHARS) return goLimitIn(JSON.parse(text));
+      const text = await textUpTo(response, USAGE_MOST_BYTES);
+      if (response.ok && text !== undefined) return goLimitIn(JSON.parse(text));
       say("opencode go: its usage could not be read after a refusal", { status: response.status });
     } catch (error) {
       say("opencode go: its usage could not be read after a refusal", { error: String((error as Error)?.name ?? "error") });

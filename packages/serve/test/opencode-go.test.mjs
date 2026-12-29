@@ -13,7 +13,7 @@ import { opencodeOf, OPENCODE_STANDIN_ENV } from "../dist/adapters.js";
 import { FETCH_USER_AGENT } from "../dist/fetch-user-agent.js";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 import { openCodePolicy } from "../dist/harness-opencode/host/policy.js";
-import { goLimitIn } from "../dist/harness-opencode/host/go.js";
+import { goFetch, goLimitIn } from "../dist/harness-opencode/host/go.js";
 import { harnessOf } from "../dist/harness-table.js";
 import { GO_DEFAULT_MODEL, GO_LOGIN_PROVIDER, GO_MODELS, goLimits, withGoPlan } from "../dist/opencode-go.js";
 import { providerFor } from "../dist/provider.js";
@@ -272,6 +272,15 @@ test("an answer the balance paid for is cut before its last event, however it is
     // Off Go, the same answer is passed on as it came: the rule is this route's alone.
     assert.deepEqual(await received(t, SAID + event(balance), size, { go: false }), { text: SAID + event(balance), finals: [] });
   }
+});
+
+test("a usage answer with no end is read to its bound and let go, and the 429 is passed on as it came", { timeout: 20_000 }, async () => {
+  let [sent, left] = [0, false];
+  const endless = () => new ReadableStream({ pull(c) { if (++sent > 100) c.close(); else c.enqueue(new Uint8Array(16 * 1024)); }, cancel() { left = true; } });
+  const forward = async (url) => (String(url).endsWith("/v1/usage") ? new Response(endless()) : new Response("slow down", { status: 429 }));
+  const answer = await goFetch("https://provider.invalid/openai", forward)("https://provider.invalid/openai/v1/responses", { method: "POST" });
+  assert.deepEqual([answer.status, await answer.text()], [429, "slow down"]);
+  assert.ok(left && sent < 10, `${sent} pieces read`);
 });
 
 test("a usage answer of another shape names no limit", () => {
