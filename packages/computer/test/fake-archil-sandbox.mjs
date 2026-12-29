@@ -148,7 +148,9 @@ function deferred() {
  * the call answers only once the function fail() gives is called; `after` calls go through first. seed(fields) puts a
  * sandbox on the account as it is (services: what `archil services create` left in it, which its forks have too;
  * servicesSaid: { exitCode, stdout, stderr }, what Archil's tool answers of them instead), settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
- * resume in its passing state until settle.
+ * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
+ * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
+ * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start.
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -158,7 +160,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	/** Each shell not yet exited, by its exit promise: what it runs and how far it got. */
 	const pending = new Map();
 	const fake = fakeHost(hostOptions);
-	const held = { pauses: false, moves: false };
+	const held = { pauses: false, moves: false, lag: 0 };
+	/** What the next reads of a sandbox answer in place of what it is now, by its id (lag). */
+	const behind = new Map();
 	/** The faults waiting, by the call's name (fail). */
 	const faults = new Map();
 	/** The SDK's error for a request whose answer never came: no HTTP status. */
@@ -376,6 +380,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			memSizeMiB: rec.memSizeMiB,
 			createdAt: rec.createdAt,
 			...(rec.exitReason === undefined ? {} : { exitReason: rec.exitReason }),
+			...(rec.finishedAt === undefined ? {} : { finishedAt: rec.finishedAt }),
 			maxTtlSeconds: rec.maxTtlSeconds,
 			idleTtlSeconds: rec.idleTtlSeconds ?? 0,
 			onTimeout: rec.onTimeout,
@@ -393,9 +398,12 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				calls.push(["start", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "running") return sandboxOf(now);
-				if (now.status !== "stopped") throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}, not stopped`);
+				if (!["stopped", "failed", "exited"].includes(now.status)) throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}, not stopped`);
+				if (held.lag > 0) behind.set(rec.id, { reads: held.lag, as: { ...now } });
 				now.status = held.moves && options.wait === false ? "pending" : "running";
-				return sandboxOf(now);
+				const answer = sandboxOf(now);
+				held.started?.(now);
+				return answer;
 			},
 			async stop(options = {}) {
 				calls.push(["stop", rec.id]);
@@ -525,7 +533,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		get: (id) =>
 			faulty("get", async () => {
 				calls.push(["get", id]);
-				return sandboxOf(record(id));
+				const old = behind.get(id);
+				return sandboxOf(old !== undefined && old.reads-- > 0 ? old.as : record(id));
 			}),
 		list: (options = {}) =>
 			faulty("list", async () => {
@@ -558,6 +567,12 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		},
 		set moves(hold) {
 			held.moves = hold;
+		},
+		set lag(reads) {
+			held.lag = reads;
+		},
+		set onStart(hook) {
+			held.started = hook;
 		},
 		/** Called as a resume takes, before it answers. */
 		set onResume(hook) {
