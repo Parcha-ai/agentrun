@@ -1491,12 +1491,14 @@ __all__ = [
     "RunSummarySdk2",
     "RunSummarySdk2Usage",
     "RunSummarySdkUsage",
+    "RunSummaryTeam",
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
     "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunTeam",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
@@ -4364,6 +4366,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     wake: RunSummaryWake
     goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
+    team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4487,6 +4490,12 @@ class RunSummaryWakePullRequestsItem(TypedDict):
 class RunSummaryWakeMissed(TypedDict):
     at: str
     reason: str
+
+
+class RunSummaryTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -8401,6 +8410,7 @@ class Run(_RunRequired, total=False):
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
+    team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8680,6 +8690,12 @@ class RunWakePullRequestsItem(TypedDict):
 class RunWakeMissed(TypedDict):
     at: str
     reason: str
+
+
+class RunTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})

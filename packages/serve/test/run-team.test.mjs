@@ -20,6 +20,7 @@ import { fauxTable } from "./fixtures/faux-table.mjs";
 import { teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { openStore } from "../dist/store/index.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -573,6 +574,9 @@ test("a label alone gives no right, and with the setting off the label is the ca
   // It is no worker: not of the lead's list, and nothing of the lead's team is its to reach.
   assert.deepEqual((await one.call({ action: "list" })).workers, []);
   assert.match(await one.call({ action: "message", to: "lead", content: "c" }, { run: forged }), /not one of your workers/);
+  const teamsOfList = async () => (await one.api("GET", `/runs?label=started_by:${one.lead}`)).body.runs.map((run) => [run.run_id, run.team]);
+  assert.deepEqual(await teamsOfList(), [[forged, undefined]]);
+  for (const run of [forged, one.lead]) assert.ok(!("team" in (await one.api("GET", `/runs/${run}`)).body));
   // Nor beside a real worker of the same name.
   assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: "Hello." })).name, "a");
   const real = await until(async () => {
@@ -582,6 +586,8 @@ test("a label alone gives no right, and with the setting off the label is the ca
   await one.is(real);
   assert.equal((await one.call({ action: "list" })).workers[0].run_id, real);
   assert.deepEqual((await one.call({ action: "list" }, { run: forged })).workers, []);
+  assert.deepEqual(new Map(await teamsOfList()), new Map([[real, { lead: one.lead, name: "a" }], [forged, undefined]]));
+  assert.deepEqual((await one.api("GET", `/runs/${one.lead}`)).body.team, { workers: 1 });
   await one.say(`Tag f.\n${calls([team({ action: "message", to: "lead", content: "c" })])}`, forged);
   await until(async () => (await one.messages(forged)).length >= 2, 30_000, "said");
   await one.is(forged);
@@ -931,6 +937,59 @@ test("two workers with the same call id both reach a third", { timeout: 240_000 
   assert.equal((await one.store().triggers.all()).filter((row) => row.target.kind === "message_run" && row.target.run_id === c).length, 2);
   await one.stop();
   await writeFile(hold, "");
+});
+
+test("a run says how many workers it started, and a worker whose it is, on its own read and in a list read once for the page: proven workers alone, in its workspace; none, a shared run and a server without teams say nothing", { timeout: 240_000 }, async (t) => {
+  // Each read of a team, as the server's own store is asked for it.
+  const asked = [];
+  const counting = async (...args) => {
+    const store = await openStore(...args);
+    for (const name of ["workersOf", "leadsOf"]) {
+      const read = store.triggers[name];
+      store.triggers[name] = (...of) => (asked.push(name), read.apply(store.triggers, of));
+    }
+    return store;
+  };
+  const one = await teamed(t, { options: { openStore: counting } });
+  const alone = await one.start("other");
+  await one.is(alone);
+  const read = async (run) => (await one.api("GET", `/runs/${run}`)).body;
+  const listed = async () => new Map((await one.api("GET", "/runs?limit=100")).body.runs.map((run) => [run.run_id, run.team]));
+  // The ended lead is read before its first worker: what is kept of that read says nothing of a later one.
+  assert.ok(!("team" in (await read(one.lead))));
+  const [a, b] = [await one.worker("a"), await one.worker("b", "Hello.", { agentId: "w2" })];
+  await Promise.all([one.is(a), one.is(b)]);
+  await one.call({ action: "message", name: "a", content: "One more thing." });
+  assert.deepEqual((await read(one.lead)).team, { workers: 2 });
+  asked.length = 0;
+  const page = await listed();
+  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
+  assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
+  assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
+  assert.ok(!("team" in (await read(alone))));
+  const shared = await one.api("GET", `/runs/${one.lead}/export`);
+  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  const sharedWorker = await one.api("GET", `/runs/${a}/export`);
+  assert.equal(sharedWorker.status, 200, JSON.stringify(sharedWorker.body));
+  for (const { body } of [shared, sharedWorker]) assert.deepEqual([typeof body.run, "team" in body.run, "team" in body], ["object", false, false]);
+  const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+  try {
+    // A run of another workspace is no worker of it.
+    await db.run("UPDATE runs SET workspace = ? WHERE id = ?", "elsewhere", b);
+    assert.deepEqual([(await read(one.lead)).team, (await listed()).get(one.lead)], [{ workers: 1 }, { workers: 1 }]);
+    assert.deepEqual([(await read(b)).team, (await listed()).get(b)], [undefined, undefined], "nor is its lead named");
+    await db.run("UPDATE runs SET workspace = NULL WHERE id = ?", b);
+    // One that was purged is not there.
+    await db.run("UPDATE runs SET purged_at = ? WHERE id = ?", Date.now(), b);
+    assert.deepEqual((await read(one.lead)).team, { workers: 1 });
+  } finally {
+    await db.close();
+  }
+  process.env.AGENTRUN_RUN_TEAMS = "";
+  await one.restart();
+  assert.ok(!("team" in (await read(one.lead))));
+  assert.ok(!("team" in (await read(a))));
+  assert.deepEqual([...(await listed()).values()].filter(Boolean), []);
 });
 
 test("no saved file takes a name a harness reads as instructions", { timeout: 240_000 }, async (t) => {

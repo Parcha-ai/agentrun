@@ -1394,6 +1394,11 @@ export interface components {
       at: string;
       reason: string;
     };
+    team?: {
+      workers?: number;
+      lead?: string;
+      name?: string;
+    };
     waiting?: {
       for: "runner";
       ahead: number;
@@ -2031,6 +2036,11 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+    };
+    team?: {
+      workers?: number;
+      lead?: string;
+      name?: string;
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
