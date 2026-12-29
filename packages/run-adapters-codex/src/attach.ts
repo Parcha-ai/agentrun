@@ -36,7 +36,7 @@ export interface AttachDoor {
    *  `send(text, { id })`. Resolves once it is queued; a rejection is the client's answer. */
   submit(text: string, id: string): Promise<void>;
   /** A client's `turn/interrupt`: the run's turn stopped, as a person's stop-turn does. */
-  interrupt(): Promise<void>;
+  interrupt(): Promise<boolean | void>;
 }
 
 /** A client joined: the host hands it each message the client sent, and closes it when the client goes. */

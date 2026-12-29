@@ -132,8 +132,8 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
 
 /** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
  *  stop took it out of pi's queue unread, and what comes after it waits behind it. `answersNothing`: a trigger's, never a
- *  person's answer. No `commandId`: the runner's own text, with no row. */
-type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true };
+ *  person's answer. No `commandId`: the runner's own text, with no row. `client`: the id its client sent it under. */
+type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; client?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true };
 
 type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
 
@@ -151,6 +151,9 @@ export function createTurnMessages(live: {
   readonly session: AdapterSession | undefined;
   readonly specNow: { readonly attached?: { held?(now?: number): boolean; readonly woken?: boolean }; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
   flush(): Promise<void>;
+  /** Stops the turn that begins with a client's message, where the client's stop of it came first. What it returns is
+   *  called once the message is on the record (adapter-loop.ts). */
+  stopIfStopped(id: string | undefined): (() => Promise<void>) | undefined;
 }) {
   /** The messages a harness with no mid-turn steer (a CLI's: claude-agent, codex, opencode) took while its turn ran, in the
    *  order they came: each is sent as a turn of its own once the turn in flight ends, its row taken once the session holds
@@ -214,12 +217,14 @@ export function createTurnMessages(live: {
         // One the session holds all the same is placed: sent again by a later claim, the model would read it twice.
         if (theGate.sealed || !theSession.holds?.(steerId)) return steerFailure(theGate, error);
       }
+      const stopping = live.stopIfStopped(clientId);
       await live.specNow?.hooks?.afterSteerPlaced?.();
       const recorded = took.then(() => theRecord.steered(text, requestId, origin));
       recorded.catch(() => undefined);
       cliSteers.set(steerId, { ...(commandId === undefined ? {} : { commandId }), text, ...(origin ? { origin } : {}), recorded });
       // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
       steeredIn.push(steerId);
+      await stopping?.();
       return { taken: true };
     };
     return place ? place(attempt) : attempt();
@@ -432,8 +437,10 @@ export function createTurnMessages(live: {
     else theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
+    const stopping = live.stopIfStopped(next.client);
     await live.specNow?.hooks?.afterMessageSent?.();
     if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.commandId, next.requestId);
+    await stopping?.();
     return live.session!.turnEnd();
   };
 
