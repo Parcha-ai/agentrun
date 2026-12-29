@@ -221,6 +221,33 @@ test("a worker its own wakes opened three times with no answer waits for its per
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });
 
+test("a worker with a model key of its own whose turn broke off is not opened by its wake, which brings none: its lead hears of the stop, once", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
+  assert.deepEqual(await ends(), [true]);
+  // The key comes with a person's message, for that message's turn alone.
+  const sent = await one.api("POST", `/runs/${run}/messages`, { content: "And now?", model_key: `not-a-secret-${"worker-key"}-9d02` });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await ends()).length === 2, 60_000, "that turn breaks off too");
+  await stoppedOf(one, run);
+  assert.deepEqual(await ends(), [true, true]);
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`));
+  assert.deepEqual(await told(), []);
+  const { epoch } = await one.store().runs.get(run);
+  const before = (await one.store().commands(run, 0)).length;
+  await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.equal((await told()).length, 1);
+  assert.ok((await told())[0].includes(`Run ${run} waits: stopped.`));
+  const wakes = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
+  const firings = (await Promise.all(wakes.map(({ id }) => one.store().triggers.firings(id)))).flat();
+  assert.ok(firings.length > 0 && firings.every(({ status, reason }) => status === "skipped" && /has a model key of its own/.test(reason)), JSON.stringify(firings));
+  assert.deepEqual([(await one.store().runs.get(run)).epoch, (await one.store().commands(run, 0)).length, (await ends()).length], [epoch, before, 2], "no turn began, so no model was asked");
+});
+
 test("a stop that is told once the worker stands at another one is no news: its lead hears of the stop it stands at, once", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const run = await one.worker("a", calls([team({ action: "list" })], `Hold until ${join(one.dir, "never")}.`));
