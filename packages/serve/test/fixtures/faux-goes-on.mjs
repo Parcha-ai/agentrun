@@ -40,13 +40,15 @@ export default async function reply(context, faux) {
 
 export function script(spec) {
   const text = spec.system.join("\n");
-  if (/^End interrupted\.$/m.test(text)) return [{ say: "I begin.", usd: 0.001 }, { end: true, turn: "interrupted", usd: 0.001 }];
+  const calls = JSON.parse(/^Calls (\[.*\])$/m.exec(text)?.[1] ?? "[]").map(([call, args]) => ({ call, args, usd: 0.001 }));
+  // "Every turn so.": each of its turns ends as its first.
+  const turns = (steps) => (/^Every turn so\.$/m.test(text) ? Array(8).fill(steps).flat() : steps);
+  if (/^End interrupted\.$/m.test(text)) return turns([...calls, { say: "I begin.", usd: 0.001 }, { end: true, turn: "interrupted", usd: 0.001 }]);
   const fails = /^Fail with (.+)$/m.exec(text)?.[1];
-  if (fails) return [{ fail: fails }];
+  if (fails) return turns([...calls, { fail: fails }]);
   const each = JSON.parse(/^Turn by turn (\[.*\])$/m.exec(text)?.[1] ?? "[]");
   if (each.length > 0) return each.flatMap(([call, args]) => [{ call, args, usd: 0.001 }, { say: "Turn over.", usd: 0.001 }, { end: true, usd: 0.001 }]);
   if (/^Cost all\.$/m.test(text)) return [{ say: "Turn over.", usd: 1, until: /^Wait for (.+)$/m.exec(text)[1] }];
-  const calls = JSON.parse(/^Calls (\[.*\])$/m.exec(text)?.[1] ?? "[]");
   const over = /^Say nothing\.$/m.test(text) ? "" : "Turn over.";
-  return [...calls.map(([call, args]) => ({ call, args, usd: 0.001 })), { say: over, usd: 0.001 }, { say: over, usd: 0.001 }];
+  return [...calls, { say: over, usd: 0.001 }, { say: over, usd: 0.001 }];
 }

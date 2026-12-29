@@ -1449,6 +1449,8 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Whether the wake `id` may open run `runId` at its failed or broken-off end (goal-row.ts opensAt): the opening write asks again. */
+  opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
   wakesBack(now: number): Promise<void>;
@@ -1787,12 +1789,12 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
-  /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
-   *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
-   *  host hands it a key on its own. `body`: the command's. Whether the run waits on its key is judged here, on the run as it stands.
-   *  True when such a stop is on it, this call's or an earlier one's (nothing written again); false where the run is over
-   *  and waits on no key; undefined where it is under way again or has a message newer than `after` (its newest steer as
-   *  the caller read it), nothing written. */
+  /** A person's stop of a run that waits on its spent key, or whose last turn broke off by itself. Its row is final, as a
+   *  stopped run's is, so no stop command reaches it: one is written here already refused by the stop, which the read takes
+   *  as stopped (store-view.ts), so no host hands it a key on its own and no wake of its own opens it. `body`: the
+   *  command's. Whether the run is one of the two is judged here, on the run as it stands. True when such a stop is on it,
+   *  this call's or an earlier one's (nothing written again); false where the run is over and is neither; undefined where
+   *  it is under way again or has a message newer than `after` (its newest steer as the caller read it), nothing written. */
   stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any

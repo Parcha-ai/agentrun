@@ -180,7 +180,7 @@ test("a cancel accepted as a CLI turn ends interrupted on its own, before the ru
     };
     return session;
   };
-  const createLoop = createAdapterLoop(() => ({ adapter: cli, session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, input: "Answer.", record: "loop", hooks: quiet }));
+  const createLoop = createAdapterLoop(() => ({ adapter: cli, session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, input: "Answer.", record: "loop", hooks: quiet, runCap: { capUsd: () => undefined } }));
   const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...{ ...TIMING, commandPollMs: 400, pollMs: 400 } });
   t.after(async () => {
     await runner.close();

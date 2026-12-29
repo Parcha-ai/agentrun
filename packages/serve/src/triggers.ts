@@ -58,7 +58,7 @@ import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_ST
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { goalTarget, lastOf, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { goalTarget, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import type { GoalTold } from "./goal-told.js";
 import { goalRowId } from "./store/goal-row.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -1938,14 +1938,18 @@ export class Triggers {
     if (!isFinalRunState(run.state)) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state !== "ended") {
-      // A goal's wake alone opens a turn that failed or broke off, the one it was set at.
+      // A goal's wake opens the failed or broken-off turn it was set at, one of the run's own a turn that broke off.
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
-      const opener = due.find((f) => opensEnd(wakeOf(rows.get(f.triggerId)!.target), run));
-      if (!opener) return rest(why);
-      const resting = due.filter((f) => f.triggerId !== opener.triggerId);
+      const opening = new Set<string>();
+      for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
+      const opener = due.find((f) => opening.has(f.triggerId));
+      const resting = due.filter((f) => !opening.has(f.triggerId));
       if (resting.length) {
+        // A message may have opened the run since it was read: then none of them opens it now, and nobody stopped it.
+        const now = await this.store.runs.get(runId);
+        if (now?.state !== run.state || now.epoch !== run.epoch) return behind();
         await rest(why, resting);
-        return this.wakeRun(runId, opener.key);
+        return opener && this.wakeRun(runId, opener.key);
       }
     }
     if (run.archivedAt !== null) return rest(WAKE_ARCHIVED);
@@ -2024,7 +2028,7 @@ export class Triggers {
     }
     let answer: void | { skipped: string; working?: true };
     try {
-      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { ...(run.state === "ended" ? {} : { opens: true as const }), told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
+      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
     } catch (error) {
       // Another server settled the firing meanwhile: nothing was written.
       if (this.closed || error instanceof FiringMoved) return;

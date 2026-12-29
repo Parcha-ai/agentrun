@@ -1,0 +1,101 @@
+// A wake that a run set on itself, once the run's last turn broke off with nobody stopping it (at its model login's plan
+// limit: host-model-login.test.mjs): it opens the run, on servers that keep no run going, with the scripted command line harnesses.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { goalOf } from "../dist/going-on.js";
+import { goalAside } from "../dist/runner/wake-rows.js";
+import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
+import { openStore } from "../dist/store/index.js";
+import { GOAL, runEntries, server } from "./goes-on-support.mjs";
+import { until } from "./trigger-support.mjs";
+
+const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 3600 }]])}`;
+
+/** A run whose every turn sets a wake an hour off and ends as `more` says. */
+async function broken(t, harness, more, options = {}) {
+  const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
+  const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
+  const { api, store, lines } = at;
+  /** Its end after `n` messages. */
+  const over = (n) => until(async () => (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length >= n && (await store.runs.get(run)).endedAt !== null, 60_000, `end ${n}`).catch((error) => { throw new Error(`${error.message}\n${lines.slice(-12).join("\n")}`); });
+  let made = 0;
+  /** The firing of a wake of the run's own that is due now. */
+  const wake = async () => {
+    const id = `own-${++made}`, nextAt = Date.now() + 300;
+    await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt, catchupWindowS: 3_600 });
+    const [{ status, reason }] = await until(async () => { const fired = await store.triggers.firings(id); return fired.length > 0 && fired[0].status !== "due" && fired; }, 60_000, `the firing of ${id}`);
+    return [status, reason];
+  };
+  const view = async () => (await api("GET", `/runs/${run}`)).body;
+  const ends = async () => (await runEntries(store, run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data);
+  await over(0);
+  return { ...at, run, over, wake, view, ends };
+}
+
+for (const [harness, what, more, summary] of [
+  ["claude-agent", "broke off", "End interrupted.", "the turn was interrupted"],
+  ["codex", "broke off", "End interrupted.", "the turn was interrupted"],
+]) {
+  test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most, and again after the person's message`, { timeout: 280_000 }, async (t) => {
+    const { api, run, over, wake, view, ends } = await broken(t, harness, more);
+    const first = await view();
+    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.goes_on], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
+    for (let n = 1; n <= 3; n++) {
+      assert.deepEqual(await wake(), ["sent", null], `opening ${n}`);
+      await over(n);
+    }
+    assert.deepEqual((await ends()).map(({ brokeOff, summary }) => [brokeOff, summary]), [[true, summary], [true, summary], [true, summary], [undefined, `${summary}. It woke three times and gave no answer, so it waits for you.`]]);
+    assert.deepEqual([(await view()).wake, await wake()], [undefined, ["skipped", RUN_STOPPED]]);
+    assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+    await over(4);
+    assert.deepEqual([(await ends()).at(-1).brokeOff, await wake()], [true, ["sent", null]]);
+    await over(5);
+  });
+}
+
+for (const [what, more, act] of [
+  ["a Stop at rest", "End interrupted.", "stop"],
+  ["a cancel at rest", "End interrupted.", "cancel"],
+]) {
+  test(`${what}: the run's own wake opens nothing`, { timeout: 150_000 }, async (t) => {
+    const { api, store, run, wake, view } = await broken(t, "claude-agent", more);
+    assert.ok((await api("POST", `/runs/${run}/${act}`)).status < 300);
+    const before = (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length;
+    assert.equal((await view()).wake, undefined);
+    assert.equal((await wake())[0], "skipped");
+    assert.equal((await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length, before);
+  });
+}
+
+for (const [by, query, stays] of [["host", "?by_host=true", true], ["person", "", false]]) {
+  test(`a stop at rest by the run's ${by} ${stays ? "leaves" : "ends"} its goal: the next message goes on ${stays ? "with it" : "without it"}`, { timeout: 150_000 }, async (t) => {
+    const { api, store, run, over } = await broken(t, "claude-agent", "End interrupted.");
+    assert.equal((await api("POST", `/runs/${run}/stop${query}`)).body.stopped, true);
+    assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+    await over(1);
+    const { stopped } = await goalAside(store, run, false);
+    assert.deepEqual(goalOf(await runEntries(store, run), { stopped, host: new Set() }).goal.map(({ text }) => text.split("\n")[0]), [...(stays ? [GOAL] : []), "Go on."]);
+  });
+}
+
+test("a person who writes just as a wake looks at the run stops nothing: the wake comes after that turn", { timeout: 150_000 }, async (t) => {
+  // The server's own store: `between` runs once the run was read for the wake that came due, before the store is asked
+  // whether that wake opens it. Reads of the run ask too, about any of its wakes: not those.
+  let between;
+  const { api, store, run, over, wake } = await broken(t, "claude-agent", "End interrupted.", { openStore: async (options) => {
+    const opened = await openStore(options);
+    const { opensEnd } = opened.triggers;
+    opened.triggers.opensEnd = async (id, ...asked) => {
+      const first = id.startsWith("own-") && (await opened.triggers.pending(id)).length > 0 ? between : undefined;
+      if (first) between = undefined;
+      await first?.();
+      return opensEnd.call(opened.triggers, id, ...asked);
+    };
+    return opened;
+  } });
+  let written;
+  between = async () => { written = (await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status; };
+  assert.deepEqual([await wake(), written], [["sent", null], 202]);
+  await over(2);
+  assert.deepEqual((await store.commands(run, 0)).filter(({ kind }) => kind === "steer").map(({ body }) => body.origin?.kind), [undefined, "trigger"]);
+});
