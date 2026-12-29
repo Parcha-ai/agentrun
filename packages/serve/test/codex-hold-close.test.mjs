@@ -608,3 +608,85 @@ test("a hold entry whose write fails costs only that entry: the run goes on and 
   assert.deepEqual(unhandled, []);
   assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN], "the first turn's entry was lost, the second's written");
 });
+
+/** A run held for its client on a claim that left the server `gw` out of its tools (ClaimMcp.leftOut). `connected`: a
+ *  message is read as one that hands gw's credential (`fresh` no longer names it). `more` is the spec's and `clientMore`
+ *  its client's. Sends one message once held, unless `send` is false. */
+async function leftOutHold(t, { connected = true, send = true, more = {}, clientMore = {} } = {}) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const holding = Promise.withResolvers();
+  let release = false;
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "text", delta: "Answer." });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const mcp = { tools: [], unconnected: ["gw"], leftOut: ["gw"], catalogOf: () => undefined, argumentsOf: () => undefined, priceOf: () => undefined, effectOf: () => undefined, fresh: async () => (connected ? [] : ["gw"]), release: () => {} };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1", mcp,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    attached: { held: () => (holding.resolve(), !release), used: () => {}, ...clientMore },
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    ...more,
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  let over = false;
+  const ended = loop.start(claim).finally(() => (over = true));
+  await holding.promise;
+  const row = send ? await store.command("run-1", { kind: "steer", body: { text: "with a sign-in", answers: false } }) : undefined;
+  const outcome = row && (await loop.command(row));
+  const taken = async () => (await store.commands("run-1", 0)).find((one) => one.id === row.id).takenAt !== null;
+  // A hold left open by a failed row would keep the process from ending.
+  t.after(() => void (release = true));
+  const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  return { ended, sends, outcome, taken, after, over: () => over, letGo: () => ((release = true), ended) };
+}
+
+test("a message that hands the credential of a server the claim left out ends a hold for clients: the run parks, the message untaken and not sent on the old session", { timeout: 30_000 }, async (t) => {
+  const run = await leftOutHold(t);
+  assert.ok("later" in run.outcome, JSON.stringify(run.outcome));
+  const ended = await Promise.race([run.ended, run.after(2_000).then(() => "still held")]);
+  assert.equal(ended === "still held" ? ended : ended.state, "parked");
+  assert.equal(await run.taken(), false);
+  assert.deepEqual(run.sends, ["Job"]);
+});
+
+test("a message that hands no credential goes into the held session at once", { timeout: 30_000 }, async (t) => {
+  const run = await leftOutHold(t, { connected: false });
+  for (let tries = 0; run.sends.length < 2 && tries < 40; tries++) await run.after(50);
+  assert.deepEqual(run.sends, ["Job", "with a sign-in"]);
+  await run.letGo();
+});
+
+for (const [name, options] of [
+  ["a held run with no message stays held", { send: false }],
+  ["a person who holds the run's computer keeps it held", { more: { computer: { kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: () => "agent", finish: () => {} } } } }],
+  ["a run that never waits stays held", { more: { neverWaits: "Nothing waits here." } }],
+  ["a command still running for the client keeps the run held", { clientMore: { busy: () => true } }],
+]) {
+  test(`${name}, a sign-in's message or not`, { timeout: 30_000 }, async (t) => {
+    const run = await leftOutHold(t, options);
+    await run.after(1_000);
+    assert.equal(run.over(), false);
+    assert.deepEqual(run.sends, ["Job"]);
+    await run.letGo();
+  });
+}
