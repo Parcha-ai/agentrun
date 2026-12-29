@@ -568,13 +568,13 @@ export class PiScreen {
   }
 
   /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. One the run
-   *  cut a held value from ("[redacted]") is known by its order alone. */
+   *  cut a held value from, or withheld as too large, is known by its order alone. */
   placed(message) {
     if (message.role === "assistant") return this.turned();
     if (message.role !== "user") return;
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
-    const own = out.find((one) => one.text === text) ?? (text.includes("[redacted]") ? out[0] : undefined);
+    const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
     if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
   }
 

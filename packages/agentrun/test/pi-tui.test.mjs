@@ -409,16 +409,18 @@ test("Esc right after a message stops that message: one stop a message, none onc
   hub.live({ type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted" } });
   await settle();
 
-  // It comes back without a value the run holds: its turn is seen all the same.
-  await say("the word is hunter");
-  back("the word is [redacted]");
-  hub.live({ type: "agent_start" });
-  hub.live({ type: "agent_settled" });
-  await settle();
-  const done = hub.got.length;
-  await term.type("\x1b");
-  await settle();
-  assert.equal(hub.got.length, done, "a cut message's turn is over");
+  // It comes back without a value the run holds, or withheld whole: its turn is seen all the same.
+  for (const cut of ["the word is [redacted]", "[too large to show]"]) {
+    await say("the word is hunter");
+    back(cut);
+    hub.live({ type: "agent_start" });
+    hub.live({ type: "agent_settled" });
+    await settle();
+    const done = hub.got.length;
+    await term.type("\x1b");
+    await settle();
+    assert.equal(hub.got.length, done, `${cut}: its turn is over`);
+  }
 
   // Sent while a turn runs: the first Esc is the turn's, the next the message's once that turn is over.
   hub.live({ type: "agent_start" });
