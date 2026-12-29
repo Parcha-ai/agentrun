@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isCommand } from "../dist/entry.js";
 
 /** main.js and gate.js, and everything they import, in dist/. */
 export const PROGRAMS = [
@@ -35,4 +36,4 @@ export function browserRecipeHash(root = PACKAGE) {
 	return hash.digest("hex").slice(0, 12);
 }
 
-if (import.meta.main) console.log(process.argv[2] === "files" ? RECIPE.join("\n") : browserRecipeHash());
+if (isCommand(import.meta)) console.log(process.argv[2] === "files" ? RECIPE.join("\n") : browserRecipeHash());

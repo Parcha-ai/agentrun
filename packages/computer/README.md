@@ -3339,8 +3339,9 @@ What holds inside the sandbox:
 
 - The gate runs as a user of its own. It holds the only way out (the egress proxy of
   [the local browser](#a-local-browser-this-machines-chrome-no-keys), with your list) and the only way in (the relay with the secret).
-- Chromium runs as another user, with its own sandbox on. Neither user has a capability or can gain one. Chromium's user
-  can't read the secret, the gate's files or its memory.
+- Chromium runs as another user, with its own sandbox on. Neither user has a capability in your sandbox or can gain one;
+  Chromium's sandbox has them only inside the user namespaces it makes. Chromium's user can't read the secret, the gate's
+  files or its memory.
 - The supervisor ends the gate first, then every process of Chromium's user, at the deadline, on SIGTERM, or when either
   ends.
 - A sandbox takes one browser in its life. A second start is refused, so nothing a page left behind reaches another browser.

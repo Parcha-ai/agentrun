@@ -57,8 +57,8 @@ export function configOf(text: string, now = Date.now()): ListedBrowserConfig {
 	if (typeof given.secret !== "string" || !/^[A-Za-z0-9_-]{43,128}$/.test(given.secret)) throw new Error("secret is 43 to 128 base64url characters");
 	const left = typeof given.deadline === "string" ? Date.parse(given.deadline) - now : Number.NaN;
 	if (!(left > 0 && left <= MAX_LIFETIME_MS)) throw new Error("deadline is an ISO time from now to a day from now");
-	const window = given.window ?? WINDOW;
+	const size = given.window ?? WINDOW;
 	const side = (value: unknown) => Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_SIDE;
-	if (!isObject(window) || Object.keys(window).length !== 2 || !side(window.width) || !side(window.height)) throw new Error(`window is { width, height }, each 1 to ${MAX_SIDE} pixels`);
-	return { only, secret: given.secret, deadline: given.deadline as string, window: { width: window.width as number, height: window.height as number } };
+	if (!isObject(size) || Object.keys(size).length !== 2 || !side(size.width) || !side(size.height)) throw new Error(`window is { width, height }, each 1 to ${MAX_SIDE} pixels`);
+	return { only, secret: given.secret, deadline: given.deadline as string, window: { width: size.width as number, height: size.height as number } };
 }
