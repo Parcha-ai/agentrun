@@ -250,7 +250,7 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   await run.call("run_model", { endpoint_id: kling3, input: start });
   near(run.admits[2].holdUsd, 0.168 * 5, "no generate_audio: audio on, its default");
   await run.call("run_model", { endpoint_id: kling3, input: { ...start, generate_audio: false } });
-  near(run.admits[3].holdUsd, 0.14 * 5, "audio off: the page's $0.112 is under get_pricing's $0.14, held at $0.14");
+  near(run.admits[3].holdUsd, 0.112 * 5, "audio off: the page's $0.112, as fal bills it");
   await run.call("run_model", { endpoint_id: kling3, input: { ...start, elements: [{ voice_id: "v1" }] } });
   near(run.admits[4].holdUsd, 0.196 * 5, "voice control");
   await run.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "a poster", enable_web_search: true } });
