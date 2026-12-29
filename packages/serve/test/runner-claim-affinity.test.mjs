@@ -757,7 +757,8 @@ for (const [by, runnerA] of [["count", {}], ["memory", BY_MEMORY]]) test(`a drai
   assert.deepEqual(await intervals(one), ["a-d1"], "one desktop, paid once");
 });
 
-/** run-1 stopped by a person, ended by whichever runner takes the stop, then opened again by a message. */
+/** run-1 stopped by a person, then opened again by a message. A's polls claim nothing meanwhile, so B takes the stop: it
+ *  ends the run with no loop, and A's desktop stays kept. A stop A takes itself lets its desktop go. */
 const openAgain = async (one) => {
   await one.server.command(RUN, { kind: "stop" });
   await until(one.changed, async () => {
@@ -767,7 +768,13 @@ const openAgain = async (one) => {
   await one.server.runs.reopen(RUN, { kind: "steer", body: { content: "Go on." } });
 };
 
-for (const [when, how] of [["in it", (t) => parkedInDrain(t).then(async (one) => (await openAgain(one), one))], ["as it closed, its poll already under way", (t) => parkedInDrain(t, { atTheClose: openAgain })]]) {
+for (const [when, how] of [["in it", async (t) => {
+  const one = await parkedInDrain(t);
+  await one.gate.close();
+  await openAgain(one);
+  one.gate.open();
+  return one;
+}], ["as it closed, its poll already under way", (t) => parkedInDrain(t, { atTheClose: openAgain })]]) {
   test(`a drain: a run opened again ${when} goes on on the runner that keeps its desktop, while another runner polls`, { timeout: 120_000 }, async (t) => {
     const one = await how(t);
     const from = one.parkedEpoch + 2;
