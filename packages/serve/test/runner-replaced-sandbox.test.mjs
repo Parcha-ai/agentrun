@@ -25,7 +25,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { ARCHIL_API_KEY_ROW, claimComputer } = await import("../dist/workspace/index.js");
 const { goalTold } = await import("../dist/goal-told.js");
-const { COMPUTER_GONE, wakeInput } = await import("../dist/run-wakes.js");
+const { wakeInput } = await import("../dist/run-wakes.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
@@ -436,11 +436,13 @@ test("a wake the server sets for a goal still open, at a run whose sandbox went 
   const wake = { id: "trg_1", source: "schedule", reason: "The notes are not checked.", times: [new Date().toISOString()], goal: true };
   const { content } = wakeInput([wake], told.shown, told.computerGone);
   const after = [];
-  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: content, origin: { kind: "trigger", id: wake.id } } });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: content, answers: false, origin: { kind: "trigger", trigger_id: wake.id, source: wake.source, owner: false } } });
   await run.start("runner-b", scriptedOrigin([WRITE, { say: "done" }, READ, { say: "done" }], after));
   await until(async () => after.length >= 2 && (await run.isSettled(["ended"])), "the woken turn ends");
   const last = JSON.stringify(after.at(-1));
-  assert.ok(last.includes(COMPUTER_GONE), "the wake's words on the folder");
+  assert.ok(last.includes("files outside your folder are gone. Your folder is as you left it."), "the wake's words on the folder");
+  const woken = (await runTimeline(run.server, RUN, ctx)).filter((row) => row.origin === "trigger");
+  assert.equal(woken.length, 1, "the message came as the trigger's, no person's");
   keepsItsPlace(after, "the woken turn");
   assert.ok(!last.includes("Check its files again"), "nothing says otherwise");
   assert.match(answersOf(after), /written before the change/, "the file is there");
