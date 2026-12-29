@@ -16,7 +16,7 @@ import { boxImageRef } from "./box-image.js";
 import { mountsOf } from "./descriptor.js";
 import { GROUNDBOX, GROUNDBOX_ARCHIL_MOUNT, GROUNDBOX_OWN_IMAGE } from "./descriptors/groundbox.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { boundOf, orThrow, pause, seconds } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
@@ -356,7 +356,7 @@ class Unopened extends Error {
 	override name = "Unopened";
 }
 class GroundboxHost implements MachineHost {
-	readonly descriptor: MachineHost["descriptor"];
+	readonly descriptor: HostDescriptor = GROUNDBOX;
 	readonly facts: HostFacts = {
 		daemon: "child",
 		isolation: "microvm",
@@ -379,7 +379,7 @@ class GroundboxHost implements MachineHost {
 	readonly #jitter: ((ms: number) => number) | undefined;
 	readonly #api: Rest;
 
-	constructor(options: { descriptor: MachineHost["descriptor"]; apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds>; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; jitter?: (ms: number) => number }) {
+	constructor(options: { descriptor: HostDescriptor; apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds>; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; jitter?: (ms: number) => number }) {
 		this.descriptor = options.descriptor;
 		this.#apiKey = options.apiKey;
 		this.#apiUrl = options.apiUrl;
