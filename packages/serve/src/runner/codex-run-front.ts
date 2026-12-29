@@ -61,10 +61,10 @@ export interface AttachableSession {
  *  read, cut once), and a rejection is its refusal, in words: it never runs. `stopTask` stops one background command
  *  (a Claude Code terminal's list): whoever may stop the turn here may, and nobody else.
  *  `interrupt` answers true when it stopped one thing: the turn running, or, with none running, the oldest message whose
- *  turn has not begun (unbegun-messages.ts). */
+ *  turn has not begun (unbegun-messages.ts). `named`: the client named the turn it stops, which is no waiting message's. */
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
-  interrupt(): Promise<boolean | void>;
+  interrupt(named?: boolean): Promise<boolean | void>;
   stopTask?(id: string): Promise<void>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
 }
@@ -275,11 +275,11 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
   const unbegun = unbegunMessages();
-  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. A session that cannot
-   *  tell whether a turn runs is told to stop, as ever. */
-  const interrupt = async (): Promise<boolean> => {
+  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. One that names its
+   *  turn is that turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+  const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (turning === false && unbegun.stopNext()) return true;
+    if (!named && turning === false && unbegun.stopNext()) return true;
     await opts.pressed?.();
     await stopTold(() => given.interrupt());
     return turning === true;
@@ -440,7 +440,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         noticed.set(ws, (words, sent) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent));
         tellNotice();
       }
-    } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });
+    } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: (named) => opts.door.interrupt(named) });
     let gone = false;
     const leave = () => {
       if (gone) return;

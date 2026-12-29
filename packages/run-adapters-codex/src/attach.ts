@@ -35,8 +35,9 @@ export interface AttachDoor {
   /** A client's turn: queue `text` as the run's next message, under `id`, which the host sends to the session as
    *  `send(text, { id })`. Resolves once it is queued; a rejection is the client's answer. */
   submit(text: string, id: string): Promise<void>;
-  /** A client's `turn/interrupt`: the run's turn stopped, as a person's stop-turn does. */
-  interrupt(): Promise<boolean | void>;
+  /** A client's `turn/interrupt`: the run's turn stopped, as a person's stop-turn does. `named`: the client named the turn
+   *  running, so the stop is that turn's and no waiting message's. */
+  interrupt(named?: boolean): Promise<boolean | void>;
 }
 
 /** A client joined: the host hands it each message the client sent, and closes it when the client goes. */
@@ -496,7 +497,7 @@ export class CodexAttachHub implements AttachPoint {
         if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
         if (!(await this.live?.interrupt?.())) {
           this.options.stopping?.();
-          await door.interrupt();
+          await door.interrupt(typeof named === 'string');
         }
         return {};
       }

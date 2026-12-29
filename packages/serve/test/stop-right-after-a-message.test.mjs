@@ -11,12 +11,14 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocket } from "ws";
+import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
+import { startRunFront } from "../dist/runner/codex-run-front.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -141,8 +143,10 @@ const SUBJECTS = {
       const threadId = (await ask("thread/resume", { threadId: "any" })).result.thread.id;
       return {
         say: async (words) => (await ask("turn/start", { threadId, clientUserMessageId: randomUUID(), input: [{ type: "text", text: words }] })).error,
+        steer: async (words, turnId) => (await ask("turn/steer", { threadId, expectedTurnId: turnId, clientUserMessageId: randomUUID(), input: [{ type: "text", text: words }] })).error,
         // With no turn named: a client that has not heard of its message's turn yet has none to name.
-        stop: async () => JSON.stringify((await ask("turn/interrupt", { threadId })).result),
+        stop: async (turnId) => JSON.stringify((await ask("turn/interrupt", { threadId, ...(turnId ? { turnId } : {}) })).result),
+        turn: () => client.got.findLast((frame) => frame.method === "turn/started")?.params.turn.id,
       };
     },
     stopped: "{}",
@@ -265,3 +269,73 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     for (const words of ["drop 2", "drop 3"]) assert.equal(once1(await talk.last(), words), 1, `${words} is carried once`);
   });
 }
+
+test("a stop while a message's check is out ends with the message when the check refuses it: the next message is answered", { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
+  const secret = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    const refused = sent.kind === "message_check" && sent.text === "refuse 2";
+    if (refused) await pause(1_000);
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(sent.kind !== "message_check" ? {} : refused ? { verdict: "refuse", message: "Not here." } : { verdict: "allow" }));
+  });
+  const talk = await talking(t, SUBJECTS["Claude Code"], { launchHook: { url: hook.url, secret }, messageCheck: true });
+  const said = talk.say("refuse 2");
+  await pause(200);
+  assert.equal(await talk.stop(), SUBJECTS["Claude Code"].stopped);
+  assert.match((await said)?.message ?? "", /Not here\./, "the message is refused in the host's words");
+  for (const words of ["say 3", "say 4"]) {
+    assert.equal(await talk.say(words), undefined);
+    await talk.answered(words);
+    await talk.rested(words);
+  }
+  assert.deepEqual(await talk.asked(), ["say 1", "say 3", "say 4"], "the next message is asked for, and none is stopped");
+  assert.equal(once1(await talk.last(), "refuse 2"), 0, "the refused message is in no later request");
+  assert.ok(!(await talk.texts("user_message")).some((text) => text.includes("refuse 2")), "nor on the run's record");
+});
+
+test("a stop that names a turn is that turn's alone: pressed twice while a message's check is out, the message is answered", { timeout: 300_000 }, async (t) => {
+  const secret = mintSecret();
+  let slow = 0;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === "message_check") await pause(slow);
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(sent.kind === "message_check" ? { verdict: "allow" } : {}));
+  });
+  const talk = await talking(t, SUBJECTS.Codex, { launchHook: { url: hook.url, secret }, messageCheck: true });
+  assert.equal(await talk.say("drop 2"), undefined);
+  await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked for drop 2");
+  const turn = talk.turn();
+  slow = 1_000;
+  const steered = talk.steer("say 3", turn);
+  await pause(200);
+  assert.equal((await Promise.all([talk.stop(turn), talk.stop(turn)]))[0], SUBJECTS.Codex.stopped);
+  assert.equal(await steered, undefined);
+  await talk.answered("say 3");
+  await talk.rested("say 3");
+  assert.deepEqual(await talk.asked(), ["say 1", "drop 2", "say 3"], "the turn is stopped, and the message behind it is asked for once");
+});
+
+test("while a stopped turn is ending, a stop that names it is not kept for the message behind it; one that names none is", { timeout: 60_000 }, async (t) => {
+  const hub = new CodexAttachHub();
+  hub.link({ init: {}, threadId: "th-1", request: async () => ({}) });
+  let stops = 0;
+  // The turn is on its way out (no turn "running"), and the message's check stays out.
+  const session = { turning: false, attach: (client, door) => hub.join(client, door) };
+  const front = await startRunFront({ session, door: { submit: () => new Promise(() => {}), interrupt: async () => void stops++ }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  const got = [];
+  ws.on("message", (data) => got.push(JSON.parse(String(data))));
+  await once(ws, "open");
+  hub.notify({ method: "turn/started", params: { threadId: "th-1", turn: { id: "tu-1" } } });
+  const message = randomUUID();
+  ws.send(JSON.stringify({ id: 1, method: "turn/steer", params: { threadId: "th-1", expectedTurnId: "tu-1", clientUserMessageId: message, input: [{ type: "text", text: "say 3" }] } }));
+  const stop = async (id, named) => {
+    ws.send(JSON.stringify({ id, method: "turn/interrupt", params: { threadId: "th-1", ...named } }));
+    await until(() => got.some((frame) => frame.id === id), "the stop answered");
+    assert.deepEqual(got.find((frame) => frame.id === id).result, {});
+  };
+  await stop(2, { turnId: "tu-1" });
+  assert.deepEqual([stops, front.stopped(message)], [1, false], "the turn's own stop");
+  await stop(3, {});
+  assert.deepEqual([stops, front.stopped(message)], [1, true], "the message's stop");
+});
