@@ -865,7 +865,7 @@ test("a claim that lost the run while it waited for the box leaves the row marke
   assert.equal(row.taking, 5, "never put back as kept");
   account.endPause(kept.id);
   await claim(9);
-  assert.equal(account.named("resume").length, 0, "the old box never runs again");
+  assert.deepEqual(account.calls.filter(([name, id]) => ["resume", "delete"].includes(name) && id === kept.id).map(([name]) => name), ["resume", "delete"], "the old box ran again only to let its folder go, and was deleted");
 });
 
 test("an idle pause that outlasts its request counts as parked, and the next message's claim waits for it and takes the same box", async t => {
@@ -1249,6 +1249,49 @@ test("Mode 2, a claim that began a kept desktop's end and died before its delete
   const swept = await one.janitor();
   assert.deepEqual([swept.ended, swept.failed], [["c1"], []]);
   assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"]);
+});
+
+for (const [how, release, said] of [
+  ["fails", async () => ({ ok: false, error: { code: "vendor", message: "the vendor is down" } }), /the vendor is down/],
+  ["never answers", () => new Promise(() => {}), /did not answer within 0\.05 s/],
+])
+  test(`Mode 2, a kept desktop past its time whose delete ${how}: its mount credential is removed all the same, and the row is left ending until a pass deletes it`, async () => {
+    const archil = mountUsers();
+    const one = await server({ mode: 2, archil });
+    await (await one.claim(3)).park();
+    const real = one.account.provider.release;
+    one.clock.now = T0 + KEEP_MS - 1;
+    one.account.provider.release = release;
+    await one.janitor({ deleteMs: 50 });
+    assert.ok(nicknames(archil).includes("agentrun:run-1:3"), "within its time the run may still wake: its credential stands");
+    one.clock.now = T0 + KEEP_MS;
+    const first = await one.janitor({ deleteMs: 50 });
+    assert.deepEqual(first.ended, []);
+    assert.match(first.failed.join("\n"), said);
+    assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"], "the credential removed, the machine still there");
+    assert.equal((await readKept(one.store.settings, "run-1"))?.ending, true, "left ending: no resume takes it");
+    one.account.provider.release = real;
+    assert.deepEqual((await one.janitor()).ended, ["c1"]);
+    assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true);
+  });
+
+test("Mode 2, the parking runner's own timer whose delete fails removes the mount credential all the same, and leaves the row ending", async (t) => {
+  const one = await server({ mode: 2 });
+  const logged = [];
+  const first = await one.claim(3, { log: (line) => void logged.push(line) });
+  one.account.provider.release = async () => ({ ok: false, error: { code: "vendor", message: "the vendor is down" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    assert.equal(await first.park("approval"), true, "kept");
+    assert.equal(one.mounts.revoked, 0, "kept with its credential");
+    t.mock.timers.tick(KEEP_MS);
+  } finally {
+    t.mock.timers.reset();
+  }
+  for (let turn = 0; turn < 10; turn += 1) await new Promise((done) => setImmediate(done));
+  assert.equal(one.mounts.revoked, 1);
+  assert.equal((await readKept(one.store.settings, "run-1"))?.ending, true);
+  assert.equal(logged.filter((line) => line.includes("the vendor is down")).length, 1, logged.join("\n"));
 });
 
 test("Mode 2, the janitor's pass whose mount remove Archil refuses: the kept desktop is deleted, the row left ending and said, and the next pass removes it", async () => {
@@ -3416,6 +3459,20 @@ test("a run's desktop has an interval: opened at its create by the provider's id
   one.clock.now = T0 + 30_000 + KEEP_MS;
   assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
   assert.deepEqual(await intervalsOf(one), [{ ...opened, kept: true, endedAt: T0 + 30_000 + KEEP_MS, bookedMs: 0 }], "ended when its delete answered ok");
+});
+
+test("the seconds a kept computer's delete runs it again for its folder open no interval and no hold: the same one ends later, and nothing more is booked", async () => {
+  const one = await server();
+  await (await one.claim(3)).park();
+  const [parked] = await intervalsOf(one);
+  one.clock.now = T0 + KEEP_MS;
+  const release = one.account.provider.release;
+  one.account.provider.release = async (...args) => {
+    one.clock.now += 20_000;
+    return release.apply(one.account.provider, args);
+  };
+  assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
+  assert.deepEqual(await intervalsOf(one), [{ ...parked, endedAt: T0 + KEEP_MS + 20_000 }]);
 });
 
 test("a run's sandbox released at its end is ended at that moment; a release whose delete fails leaves it open, never a guessed end", async () => {

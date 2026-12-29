@@ -152,6 +152,31 @@ for (const [when, looked] of [["after the server looked at it", true], ["before 
   });
 }
 
+test("a run asleep when its agent is archived says at once that its wake is off, on its read and in the list, and goes on with a message once the agent is back", { timeout: 180_000 }, async (t) => {
+  const { api, on } = await server(t);
+  const run = await asleep(api, "shelved", [setIn(600), setIn(1200, "Look a second time.")]);
+  const taken = await asleep(api, "taken", [setIn(600)]);
+  assert.equal((await api("DELETE", `/triggers/${(await wakesOf(api, taken))[0].id}`)).status, 204);
+  const last = (await wakesOf(api, run)).map((one) => one.source.at).sort().at(-1);
+  assert.equal((await read(api, run)).wake_missed, undefined, "asleep, nothing missed");
+  for (const id of ["shelved", "taken"]) assert.equal((await api("POST", `/agents/${id}/archive`)).status, 200);
+  const said = { at: new Date(last).toISOString(), reason: "Its agent was archived, so this wake was turned off." };
+  const shown = await read(api, run);
+  assert.equal(shown.wake, undefined);
+  assert.deepEqual(shown.wake_missed, said);
+  const listed = (await api("GET", "/agents/shelved/runs?archived=true")).body.runs.find((one) => one.run_id === run);
+  assert.deepEqual(listed.wake_missed, said);
+  assert.equal((await read(api, taken)).wake_missed, undefined, "a wake a person removed stays unsaid");
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status, 409, "an archived agent's run takes no message, so its page doesn't offer one");
+  assert.equal((await api("POST", "/agents/shelved/unarchive")).status, 200);
+  assert.deepEqual((await read(api, run)).wake_missed, said, "bringing the agent back turns no wake on");
+  await on(1300, { idle: true });
+  assert.equal((await messages(api, run, 1)).length, 1, "and none comes");
+  assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+  assert.equal((await messages(api, run, 2)).length, 2);
+  assert.equal((await read(api, run)).wake_missed, undefined);
+});
+
 test("a deleted run's wakes go with it, the one a person removed too", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
   const run = await asleep(api, "sleeper", [setIn(60, "Kept."), setIn(90, "Removed.")]);

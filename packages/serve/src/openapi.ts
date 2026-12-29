@@ -175,7 +175,7 @@ const TOOL_QUOTA_FIELDS: Json = {
 };
 
 /** GET /runs' and GET /agents/{agent_id}/runs' word on a page's order against each run's `created_at`. */
-const RUN_LIST_ORDER = "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it.";
+const RUN_LIST_ORDER = "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.";
 
 /** runlabels/1: GET /runs' and GET /agents/{agent_id}/runs' filter on a run's labels. */
 const LABEL_PARAMETER: Json = {
@@ -2036,10 +2036,10 @@ const RUN_WAKE: Json = {
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closed({
-    at: { type: "string", format: "date-time", description: "When the wake was due." },
+    at: { type: "string", format: "date-time", description: "When the wake was due; for one turned off with its agent's archive that had no one time, when that was." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
   }),
-  description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+  description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
 };
 /** A run's `trigger`, on Run and on RunSummary alike. */

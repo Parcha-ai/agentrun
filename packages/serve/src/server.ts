@@ -1956,6 +1956,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     log: (what, error) => log?.(logLine(what, { error: error.message, level: "error" })),
     // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
     relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
+    // Once per walk that built listings out of date with no write of their run (a lasting secret changed, say): counts.
+    renewed: ({ read, built }) => log?.(logLine("run_listing_renewed", { read, built })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
     minMs: checked.listerTimes.minMs,
     passMs: checked.listerTimes.passMs,

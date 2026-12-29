@@ -1652,7 +1652,7 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it.",
+        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.",
         "x-agentrun-serve-changed": {
           "scope": "factory/1",
           "label": "runlabels/1",
@@ -3847,7 +3847,7 @@
           "runs"
         ],
         "summary": "Every agent's runs, newest first",
-        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it.",
+        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Limit"
@@ -73427,14 +73427,14 @@
               "at": {
                 "type": "string",
                 "format": "date-time",
-                "description": "When the wake was due."
+                "description": "When the wake was due; for one turned off with its agent's archive that had no one time, when that was."
               },
               "reason": {
                 "type": "string",
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
               }
             },
-            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "waiting": {
@@ -75762,14 +75762,14 @@
               "at": {
                 "type": "string",
                 "format": "date-time",
-                "description": "When the wake was due."
+                "description": "When the wake was due; for one turned off with its agent's archive that had no one time, when that was."
               },
               "reason": {
                 "type": "string",
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
               }
             },
-            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "computer": {

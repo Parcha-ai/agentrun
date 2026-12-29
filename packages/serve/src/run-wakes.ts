@@ -112,6 +112,9 @@ export const wakeToldWith = (key: string): string => `Told to the run in one mes
 export const WAKE_KEPT_TOO_LONG = "It could not wake the run in the time it is kept for, so it was dropped.";
 export const WAKE_MOVED = "The pull request has a newer commit since: this is no news of it.";
 export const WAKE_UNHEARD = "Nothing was heard of its pull request by then.";
+/** Why a wake doesn't come whose trigger went off with its agent's archive (`disabled.reason` AGENT_ARCHIVED). */
+export const WAKE_AGENT_ARCHIVED = "Its agent was archived, so this wake was turned off.";
+export const AGENT_ARCHIVED = "agent_archived";
 export const WAKE_REMOVED = "A person removed this wake.";
 export const WAKE_TURNED_OFF = "A person turned this wake off.";
 /** `disabled.reason` of a wake the server put to rest: the run can't be woken, `detail` says why. */
