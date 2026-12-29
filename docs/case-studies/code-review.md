@@ -43,7 +43,11 @@ serious. Cost is what OpenRouter billed.
 ## Run your own
 
 Start AgentRun with `npx @parcha/agentrun`, or deploy your own server to Render from the button at the top of the
-[README](../../README.md). Then, in the console, **Templates → Apply → code-review**. Add a `docs/CODEREVIEW.md` to your repo with what matters and what
-to never flag, and turn on `"learning": true`.
+[README](../../README.md). Connect GitHub and add its MCP server with
+[the built-in GitHub App](../connect-tools.md#2-github-through-the-built-in-github-app). Then, in the console, open
+**Templates**, press **Configure** on **Code review**, fill in `owner` and `repo` and tick the GitHub tools. **Run**
+hands the setup to your coding agent. To apply it yourself, press the arrow beside **Run**, choose **API playground**,
+and press **Apply** there. Add a `docs/CODEREVIEW.md` to your repo with what matters and what to never flag, and turn
+learning on in the agent's **Learning** tab.
 
 Want it sharper on your code? [Tune a template on your own code](../tutorials/tune-a-template.md).

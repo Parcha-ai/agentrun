@@ -17,10 +17,10 @@ grant, so set it before saving the agent.
 
 ## 2. Grant Browser Use to an agent
 
-In the console, create an agent. In **Tools & skills**, enter
-`monid:browseruse/agent/run` in the Monid grant field, choose **Grant**, and
-save. This grants the `/agent/run` endpoint of the `browseruse` provider, the
-same Tools & skills step as in
+In the console, create an agent. In its **Tools** step, under **monid · paid
+endpoints**, enter `monid:browseruse/agent/run`, choose **Grant**, and save the
+agent. This grants the `/agent/run` endpoint of the `browseruse` provider, in the
+same Tools step as in
 [Connect Composio tools and triggers](composio.md). Keep the tool set to ask so
 you can review the task before sending it.
 
