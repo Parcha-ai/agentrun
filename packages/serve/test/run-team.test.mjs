@@ -11,7 +11,7 @@ import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
-import { startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -372,6 +372,23 @@ test("a worker its team stopped says so, from the stop's answer on; one its pers
   await writeFile(hold, "");
 });
 
+const TEAMS = ["stop", { by_team: true }];
+const LATE = [...TEAMS, "the run ended before it was taken"];
+for (const [what, says, ...commands] of [
+  ["the team's, taken", true, TEAMS],
+  ["the team's that found the turn over", false, LATE],
+  ["the team's, and a later one of the team's that found the turn over", true, TEAMS, LATE],
+  ["the team's and a person's", false, TEAMS, ["stop", {}]],
+  ["the team's, and a person's that found the turn over", false, TEAMS, ["stop", {}, "the run ended before it was taken"]],
+  ["a person's that says it is the team's in some other way", false, ["stop", { by_team: "true", goal: { by_team: true } }]],
+  ["the team's before a message that went on", false, TEAMS, ["steer", {}]],
+  ["the team's before a message that went on, then the team's that found the turn over", false, TEAMS, ["steer", {}], LATE],
+  ["the team's before a message that was refused", true, TEAMS, ["steer", {}, "the run is over"]],
+  ["none", false],
+]) test(`what stopped a worker: ${what}: ${says ? "its team" : "not its team"}`, () => {
+  assert.equal(stoppedByTeam(commands.map(([kind, body, refused = null], n) => ({ id: n + 1, kind, body, refused }))), says);
+});
+
 test("a worker's turn that ended by itself is not its team's stop: with its lead's stop just behind it, or after one, once its person went on", { timeout: 300_000 }, async (t) => {
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", instructions: "End interrupted." } } });
   const ended = await one.worker("ended", "Hello.", { agentId: "w2" });
@@ -386,7 +403,7 @@ test("a worker's turn that ended by itself is not its team's stop: with its lead
   await one.store().triggers.update(startRowId(one.lead, "late"), { enabled: false, nextAt: null, disabled: { at: new Date().toISOString(), reason: TEAM_STOPPED, detail: "" } });
   await one.restart({ runner: true });
   await stoppedOf(one, late);
-  assert.deepEqual(await pendingOf(one, late), { kind: "stopped", by_team: true });
+  assert.deepEqual((await one.store().commands(late, 0)).map(({ kind, body, refused }) => [kind, body, refused]), [["stop", { by_team: true }, null]]);
   const before = (await one.store().runs.get(late)).epoch;
   await one.say("Go on.", late);
   await until(async () => ((row) => row.state === "stopped" && row.epoch > before)(await one.store().runs.get(late)), 60_000, "its next turn ended");
