@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
+async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, stopped, waitStallMs } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -117,7 +117,7 @@ async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, r
     }
     await inner.append(records);
   } };
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(writer);
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined, ...(stopped && { stopped }), ...(waitStallMs && { waitStallMs }) }).tools(writer);
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
@@ -927,7 +927,7 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
     assert.equal(skip.request_id, undefined);
     assert.deepEqual(run.admits.filter((r) => !r.hold).map((r) => r.holdUsd), [0.03, 0.01]);
     await run.settleOpen();
-    near(run.spent(), 0.04);
+    near(run.spent(), 0, "both finished with no price stated");
   }
 });
 
@@ -1403,6 +1403,128 @@ test("a wait settles the original unknown job once, from reported cost or known 
     await run.settleOpen();
     assert.deepEqual(await run.turns(), [expected]);
     near(run.spent(), expected ?? 1, "only a reported cost replaces a hold");
+  }
+});
+
+const FINISHED = { text: "hello" };
+
+test("an unpriced job that finished stating no price counts at $0 with its cost unknown: at once, submitted then awaited, and in a batch", async (t) => {
+  const ends = ({ request_ids }) => waitedReply(...request_ids.map((id) => ({ ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id, result: FINISHED })));
+  const roads = {
+    run_model: async (run) => run.call("run_model", unknownJob),
+    submit_job: async (run) => { await run.call("submit_job", unknownJob); await run.call("wait_for_jobs", { request_ids: ["req-1"] }); },
+    submit_jobs: async (run) => { await run.call("submit_jobs", { requests: [unknownJob, unknownJob] }); await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] }); },
+  };
+  for (const [road, go] of Object.entries(roads)) {
+    const run = await setup(t, { capUsd: 0.67, ends, run: (args, tool) => tool === "run_model" ? reply(args, { result: FINISHED }) : tool === "submit_job" ? submittedReply("req-1", unknownJob.endpoint_id) : submittedBatch(args) });
+    await go(run);
+    await run.settleOpen();
+    near(run.spent(), 0, road);
+    assert.deepEqual(await run.turns(), road === "submit_jobs" ? [null, null] : [null], `${road}: unknown, never $0`);
+    assert.equal((await run.cost()).usd, null, road);
+    const usage = await batchUsage(run);
+    assert.equal(usage.usd, null, road);
+    await go(run);
+    assert.equal(run.received(road), 2, `${road}: the room is back for the next job`);
+  }
+});
+
+test("a finished job that states a price, or one that can't be read, keeps today's booking", async (t) => {
+  const answered = (args, over) => asText({ status: "completed", endpoint_id: args.endpoint_id, request_id: "req-1", has_result: true, result: FINISHED, ...over });
+  for (const [over, spent] of [
+    [{ result: { ...FINISHED, usage: { cost: 0.2 } } }, 0.2],
+    [{ billable_units: 9 }, 0.01],
+    [{ result: { ...FINISHED, usage: { cost: "0.2" } } }, 1],
+    [{ result: { ...FINISHED, billable_units: "many" } }, 1],
+    [{ result: { ...FINISHED, status: "IN_PROGRESS" } }, 1],
+    [{ result: null }, 1],
+    [{ status: "failed", result: undefined, has_result: false }, 1],
+    [{ status: "in_progress", result: undefined, has_result: false }, 1],
+  ]) {
+    const run = await setup(t, { run: (args) => answered(args, over) });
+    await run.call("run_model", unknownJob);
+    await run.settleOpen();
+    near(run.spent(), spent, JSON.stringify(over));
+  }
+});
+
+test("while an unpriced job runs its hold stays: a second beside it goes with what is left, from one cent, or waits unsent for the first to end", async (t) => {
+  for (const [capUsd, second] of [[0.67, undefined], [3, undefined], [3.01, 0.01], [3.4, 0.4]]) {
+    let end;
+    let sent;
+    let asked;
+    const ending = new Promise((done) => { end = done; });
+    const first = new Promise((done) => { sent = done; });
+    const secondAsked = new Promise((done) => { asked = done; });
+    const run = await setup(t, { capUsd, run: async (args) => {
+      if (args.input.first) { sent(); await ending; }
+      return reply(args, { result: FINISHED });
+    } });
+    const one = run.call("run_model", { ...unknownJob, input: { ...unknownJob.input, first: true } });
+    await first;
+    const push = run.admits.push.bind(run.admits);
+    run.admits.push = (request) => (asked(), push(request));
+    const two = run.call("run_model", unknownJob);
+    if (second === undefined) await secondAsked;
+    else await two;
+    assert.equal(run.received("run_model"), second === undefined ? 1 : 2, `$${capUsd}: sent while the first runs`);
+    end();
+    for (const answer of [await one, await two]) assert.notEqual(answer.isError, true, textOf(answer));
+    assert.equal(run.received("run_model"), 2, "each job left once");
+    const holds = (await run.records()).filter((r) => r.kind === "runner.request").map((r) => r.data.heldUsd);
+    assert.equal(holds.length, 2);
+    near(holds[0], Math.min(capUsd, 3), "the first");
+    near(holds[1], second ?? Math.min(capUsd, 3), "the second");
+    near(run.spent(), 0, "both finished");
+  }
+});
+
+test("a job waiting for the first one's room ends its wait unsent when that room stays held, when nothing ends in time, or at the run's stop", { timeout: 60_000 }, async (t) => {
+  for (const ending of ["failed", "never seen", "stalled", "stopped"]) {
+    const stop = new AbortController();
+    let end;
+    let sent;
+    let asked;
+    const ended = new Promise((done) => { end = done; });
+    const first = new Promise((done) => { sent = done; });
+    const secondAsked = new Promise((done) => { asked = done; });
+    const run = await setup(t, { capUsd: 0.67, stopped: stop.signal, ...(ending === "stalled" && { waitStallMs: 200 }), run: async (args) => {
+      sent();
+      await ended;
+      return ending === "never seen" ? asText("NO JSON") : { ...reply(args, { status: "failed" }), isError: true };
+    } });
+    const one = run.call("run_model", unknownJob);
+    await first;
+    const push = run.admits.push.bind(run.admits);
+    run.admits.push = (request) => (asked(), push(request));
+    const two = run.call("run_model", unknownJob).then((answer) => answer.isError === true, () => true);
+    await secondAsked;
+    if (ending === "stopped") stop.abort(new Error("STOPPED"));
+    if (ending === "failed" || ending === "never seen") end();
+    assert.equal(await two, true, `${ending}: refused`);
+    assert.equal(run.received("run_model"), 1, `${ending}: never sent`);
+    end();
+    await one;
+    near(run.spent(), 0.67, `${ending}: the first keeps its hold`);
+  }
+});
+
+test("a cost stated after a job counted at $0 is booked once, in this claim or the next", async (t) => {
+  for (const again of [false, true]) {
+    const store = memorySessionStore();
+    let result = FINISHED;
+    const open = () => setup(t, { store, runId: "same-run", run: () => submittedReply("req-1", unknownJob.endpoint_id),
+      ends: () => waitedReply({ ...completedEntry("req-1", 0), endpoint_id: unknownJob.endpoint_id, result }) });
+    const first = await open();
+    await first.call("submit_job", unknownJob);
+    await first.call("wait_for_jobs", { request_ids: ["req-1"] });
+    near(first.spent(), 0);
+    const next = again ? await open() : first;
+    near(next.spent(), 0, "a new claim reads the same figure");
+    result = { ...FINISHED, usage: { cost: 0.2 } };
+    for (let i = 0; i < 2; i += 1) await next.call("wait_for_jobs", { request_ids: ["req-1"] });
+    near(next.spent(), 0.2);
+    assert.equal((await batchUsage(next)).usd, 0.2);
   }
 });
 

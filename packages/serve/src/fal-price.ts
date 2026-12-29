@@ -22,7 +22,8 @@
 // request: a server at fal's own host scopes each key to the run before it leaves (falKeys).
 import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
+import type { JobCharge, McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
+import { UNSTATED } from "./paid-calls.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalSizeDefault, type FalWorst } from "./fal-length-rule.js";
 import { jsonKey, shownJson } from "./fal-shown.js";
@@ -3114,16 +3115,31 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
   return reportedFalCost(item.result, units, unitUsd);
 }
 
+/** Whether a finished job's `result` states no price evidence at all, on either route: it is the result itself (an
+ *  object, any `status` in it "COMPLETED") and carries no `billable_units` (of any value) and no `usage` but an object
+ *  with no `cost`. Its cost is then unknown, and the cap counts it at $0. */
+export function statesNoPrice(result: unknown): boolean {
+  if (!isObject(result)) return false;
+  if (Object.hasOwn(result, "status") && result.status !== "COMPLETED") return false;
+  if (Object.hasOwn(result, "usage") && (!isObject(result.usage) || "cost" in result.usage)) return false;
+  return !Object.hasOwn(result, "billable_units");
+}
+
+/** A completed entry of fal's connection that states no price, beside its result or in it (statesNoPrice). */
+const unstatedEntry = (item: Record<string, unknown>): boolean =>
+  item.status === "completed" && statesNoPrice(item.result) && !["billable_units", "cost", "usage"].some((field) => Object.hasOwn(item, field));
+
 /** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
  *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
  *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
  *  states no units after); a completed job's stated units at its unit price (its settings' rate, RATE_TIERS; in whole
- *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
- *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
+ *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). For a job with no
+ *  price: UNSTATED when it completed and states none (unstatedEntry), else null. A talking head whose output states no
+ *  length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. One held at an estimated length
  *  (Priced.estimated) is booked by estimatedJobCharge, before any fractional-units judgment. `onKept`: told why a job's
  *  fractional units left it at its charge. `unpriced`: told why an estimated job's units priced nothing. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): number | null {
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): JobCharge {
   if ("holdUsd" in quote && quote.estimated) return estimatedJobCharge(quote, item, unpriced);
   const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
@@ -3152,9 +3168,10 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: 
   // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
   if (!("holdUsd" in quote) || quote.admissionOnly) {
     if (item.status !== "completed") return null;
-    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
+    const unknown = unstatedEntry(item) ? UNSTATED : null;
+    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return unknown;
     const units = unitsAfter(quote.unit, item.result);
-    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : unknown;
   }
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
@@ -4175,7 +4192,9 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
             const charge = chargeOfJob(quote, items[at], kept, unpricedUnits);
-            if (charge === null) return null;
+            // One job's answer alone says it states no price; a sum with such a job is unknown.
+            if (charge === UNSTATED && quotes.length === 1) return UNSTATED;
+            if (charge === null || charge === UNSTATED) return null;
             total += charge;
           }
           return micro(total);

@@ -726,6 +726,9 @@ export function turnCostOf(data: { usd?: unknown; bookedUsd?: unknown; cut?: unk
   return { usd: data.usd === undefined ? 0 : (heldFigure(data.usd) ?? null), atMost: false };
 }
 
+/** A paid step that finished with no price stated: $0 for the cap, an unknown cost (answeredUnpriced). */
+export const UNSTATED_RULE = "answered:unstated";
+
 /** Whether a request ended with no price of its own (usd null) under a rule that books it at a figure of the host's: an
  *  answer with no cost (bookRequest's rule `answered`, or `answered:<label>`: its hold), or one lost (`lost`,
  *  `lost:<label>`: its hold). Each counts for the cap at that figure, but as a cost it is unknown, never an estimate
@@ -1121,7 +1124,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // before, its own cost, else what streamed of a stop, else the hold.
       const usedInput = ended?.end === "stopped" ? bases.usedInput(turn, ended, flight?.inputTokensMax, cachedShares.get(turn)) : undefined;
       const booking = ended ? bookRequest(ended, { ...(usedInput ? { usedInput } : {}), ...(hold === undefined ? (plan ? { hold: 0 } : {}) : { hold }), ...(noUsage === undefined ? {} : { noUsage }), ...(stoppedUsd ? { stoppedPrice: stoppedUsd } : {}), ...(free ? { free } : {}) }) : undefined;
-      const figure = booking ? booking.usd : usage.usd !== null ? usage.usd : stopped === undefined ? unmeteredHold : Math.min(unmeteredHold!, stopped);
+      // A paid step that finished and states no price counts at $0; its record keeps the cost unknown (turnCostOf).
+      const unstated = usage.unstated === true && usage.usd === null && !booking && paidTurns.has(turn);
+      const figure = unstated ? 0 : booking ? booking.usd : usage.usd !== null ? usage.usd : stopped === undefined ? unmeteredHold : Math.min(unmeteredHold!, stopped);
       // Counted once: an ask again takes back the figure the failed one counted, unless it is the same. One that counted
       // an unknown left the spend unknown, and it stays so.
       if (!again) spentUsd = spent(spentUsd, figure ?? undefined);
@@ -1143,6 +1148,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
+      if (unstated) Object.assign(data, { bookedUsd: 0, rule: UNSTATED_RULE });
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
       // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
       if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
@@ -1446,7 +1452,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const records = reportedTurns(await writer.read());
       for (const record of records) {
         if (record.kind !== RUNNER_RECORDS.turn) continue;
-        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge; reservationId?: string; unpricedReservation?: boolean } | null;
+        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge; reservationId?: string; unpricedReservation?: boolean; rule?: string } | null;
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
         // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
@@ -1465,13 +1471,15 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
           }
           return;
         }
-        const previous = held.get(turn);
+        const hold = held.get(turn);
+        // What the spend counts it at until now: its hold, or $0 for one that finished with no price stated.
+        const previous = data.rule === UNSTATED_RULE ? 0 : hold;
         // The rate calculation may be a callback across the runner channel.
         // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
         // the limits its report is priced within (ReceiptLimits) go with any receipt that names them.
         const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
-        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
+        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, hold);
         if (!report) return;
         const { usd } = report;
         const update = { kind: "runner.charge", data: { turn, key, ...report } };
