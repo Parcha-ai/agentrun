@@ -23,8 +23,9 @@ import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision
 import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runWakes } from "../env-switch.js";
+import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
+import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
+import { runGoesOn, runWakes } from "../env-switch.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -44,7 +45,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -115,7 +116,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
     // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
     const trigger = await store.triggers.get(origin.trigger_id);
-    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
+    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && (text.startsWith(WAKE_WORDS) || text.startsWith(GOAL_OPENS)))) return undefined;
     if (request.lastMessageId !== undefined) return end(now, request);
     try {
       return await end(now, { ...request, lastMessageId: messageId });
@@ -131,6 +132,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    if (!stopped && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed };
   }
@@ -230,6 +232,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // `revision`: the run goes on with that version of its agent, the host's decision alone.
     const versioned = body.revision !== undefined;
     if ((versioned || body.effort !== undefined) && !byHost(req)) throw new ApiError("forbidden", HOST_REVISION_ONLY, { fields: [{ field: versioned ? "revision" : "effort", reason: "forbidden", message: HOST_REVISION_ONLY }] });
+    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
+    const goalSaid = goalIssues(body.goal, sent.model_key !== undefined);
+    if (goalSaid.length) throw invalid(goalSaid);
+    const says = goalRow(body.goal, { cap: body.max_cost_usd !== undefined, key: sent.model_key !== undefined });
     const versionIssues = revisionBodyIssues(body);
     if (versionIssues.length) throw invalid(versionIssues);
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
@@ -317,7 +323,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const now = versioned ? await needRun(run.id) : run;
           const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
           const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
-          return targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+          return targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
         });
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
@@ -397,7 +403,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           env,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
-          ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
+          ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says,
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

@@ -536,6 +536,7 @@ export type RunSummary = {
       number: number;
     }>;
   };
+  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1109,6 +1110,7 @@ export type Run = {
       number: number;
     }>;
   };
+  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1483,6 +1485,10 @@ export type RunCreateInline = {
     connection_id: string;
     generation: number;
   };
+  goal?: {
+    cap_by_person?: boolean;
+    host_key?: boolean;
+  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   on_model_key_spent?: "wait" | "fail";
@@ -1552,6 +1558,10 @@ export type MessageCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
+  goal?: {
+    cap_by_person?: boolean;
+    host_key?: boolean;
+  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
@@ -1591,6 +1601,10 @@ export type QuestionAnswerCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
+  goal?: {
+    cap_by_person?: boolean;
+    host_key?: boolean;
+  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "answer";
@@ -1671,6 +1685,10 @@ export type RunCreate = {
     provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
+  };
+  goal?: {
+    cap_by_person?: boolean;
+    host_key?: boolean;
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -2205,6 +2223,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  run_goes_on?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -7501,6 +7520,9 @@ export type PauseRunResponse = {
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
   ceiling_usd?: number;
+  goal?: {
+    cap_by_person?: boolean;
+  };
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;

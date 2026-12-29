@@ -34,6 +34,8 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
+import { goalSaysNow } from "../goal-says.js";
+import { serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
@@ -51,7 +53,7 @@ import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, resultGuardFrom, runWakes, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, runGoesOn, runWakes, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -1829,6 +1831,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
+    stoppedAsleep: async () => (await import("./wake-rows.js")).stoppedAsleep(store, claim.runId),
+    goalSays: async () => goalSaysNow(launch.goal, await store.commands(claim.runId, 0)),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -3006,7 +3010,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               case "deliverNow":
                 return loopDeps.deliverNow?.();
               case "closeToMessages":
-                return loopDeps.closeToMessages?.() ?? true;
+                // What the run's process asks for is no more than a wake of its own run (serverWakeOf): anything else is dropped.
+                return loopDeps.closeToMessages?.(serverWakeOf(args[0], claim.runId, runGoesOn(deps.env) !== undefined)) ?? true;
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "take":

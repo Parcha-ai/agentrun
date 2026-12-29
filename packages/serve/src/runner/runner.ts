@@ -38,7 +38,7 @@ import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { startTimeSampler, watchReleasedTime } from "../usage-sampler.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { KEPT_PREFIX, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { type ServerWake, KEPT_PREFIX, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
@@ -112,6 +112,9 @@ export const RUNNER_RENEWAL_BOUND_MS = RUNNER_RENEWALS_SERVED_MS + RUNNER_LEASE_
 export const RUNNER_RENEW_EVERY_MS = 10_000;
 /** How often a free runner asks the store for claimable runs, on average, unless told (RunnerOptions.pollMs). */
 export const RUNNER_POLL_MS = 1_000;
+/** How often a close that sets a wake is tried where the store fails it, and how long after (closeToMessages). */
+const CLOSE_WITH_WAKE_TRIES = 3;
+const CLOSE_AGAIN_MS = 1_000;
 /** What a woken runner waits per share of its capacity held (wakeWait): with 4 loops, 50 ms a run. */
 export const RUNNER_WAKE_SPREAD_MS = 200;
 /** The random part of a woken runner's wait (wakeWait): a loop's share of the spread at 4 loops, well above the few ms
@@ -817,13 +820,17 @@ export function startRunner(options: RunnerOptions): Runner {
   let unwatchCommands: (() => void) | undefined;
   let polling = false;
 
-  /** Store.closeToMessages, never rejecting: a run that cannot be closed ends as it would have. */
-  const closeToMessages = async (claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean> => {
+  /** Store.closeToMessages, never rejecting: a run that cannot be closed ends as it would have. One whose close sets a wake
+   *  is tried again first: ended without it, nothing would open the run. */
+  const closeToMessages = async (claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }, tries = options?.wake ? CLOSE_WITH_WAKE_TRIES : 1): Promise<boolean> => {
     try {
       return (await store.closeToMessages?.(claim, options)) ?? true;
     } catch (error) {
-      if (!isFenced(error)) emit({ type: "error", runId: claim.runId, step: "close to messages", message: message(error) });
-      return true;
+      if (isFenced(error)) return true;
+      emit({ type: "error", runId: claim.runId, step: "close to messages", message: message(error) });
+      if (tries <= 1) return true;
+      await new Promise((resolve) => setTimeout(resolve, CLOSE_AGAIN_MS));
+      return closeToMessages(claim, options, tries - 1);
     }
   };
 
@@ -2212,7 +2219,7 @@ export function startRunner(options: RunnerOptions): Runner {
         await heldNow.inFlight?.catch(() => undefined);
         await deliver(heldNow);
       },
-      closeToMessages: () => closeToMessages(claim),
+      closeToMessages: (wake) => closeToMessages(claim, wake === undefined ? undefined : { wake }),
       refuse: (commandId, reason) => settle(commandId, reason),
       take: (commandId) => settle(commandId),
       redact,

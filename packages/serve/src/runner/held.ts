@@ -35,6 +35,7 @@ import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { AttachCaller } from "../run-caller.js";
+import type { GoalSays } from "../goal-says.js";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
 export interface HeldMcpTool {
@@ -245,6 +246,10 @@ export interface Held {
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
   wakeStands(): Promise<boolean>;
+  /** When a person last stopped the claim's own run as it slept, ms; 0 for never (wake-rows.ts stoppedAsleep). */
+  stoppedAsleep(): Promise<number>;
+  /** Whose the claim's own run's cap and model key are, as its host said last (goal-says.ts). */
+  goalSays(): Promise<GoalSays>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts

@@ -24,6 +24,10 @@
 // kind "message" answers 4xx (unknown_kind), and the event is skipped.
 // A run's own wake (run-wakes.ts) says so: made_by_run true, from the server's own row alone, and earlier_firing_ids, the
 // firings of it the host took and never delivered (run-wakes-host.ts, which also says how a wake's answer is read).
+// A wake the server set itself, the run's goal still open, says so with `goal` beside made_by_run: the person's messages it
+// repeats, each whole, by the id its 202 answered (null for the run's first input). Each stands word for word in
+// input.content, in that order (`before_stop` first), with the server's fixed sentences alone before and between them; what
+// comes after the last is the server's note and is to be read as words from outside.
 // Who delivers: trigger_firing on a message is taken only from a request a server token (AGENTRUN_TOKENS) opened naming
 // no person (no AgentRun-Caller): the host's. A key made in the console, a console or owner session, or a server token
 // with AgentRun-Caller is 403 forbidden at trigger_firing (server.ts byHost). RunCreate's trigger_firing keeps its rule:
@@ -68,7 +72,9 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
 export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
 /** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
  *  an event of (null for a message_run firing). */
-export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[] };
+export type HookGoal = { readonly messages: readonly GoalMessage[]; readonly before_stop?: readonly GoalMessage[] };
+export type GoalMessage = { readonly message_id: string | null; readonly text: string };
+export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The server set it, the run's goal still open: the person's messages it repeats. */ goal?: HookGoal; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[] };
 
 /** A handed firing's cap: the lower of the lowest its hook told the host (`told`) and its target's now, so a target
  *  lowered after the hand lowers it and one raised after never raises it. A told null (the agent's default) takes the

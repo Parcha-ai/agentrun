@@ -7,6 +7,7 @@
 import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { RUN_EGRESS_OPEN } from "./run-egress.js";
+import type { GoalRow } from "./goal-says.js";
 import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
@@ -201,10 +202,10 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
 /** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
  *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
  *  text. */
-export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey };
+export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey; readonly says?: { readonly goal?: GoalRow } };
 
-/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
-export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
+/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. `opens`: a goal's wake that opens a turn which failed or broke off (run-wakes.ts opensEnd); the store reads that again in the write. */
+export type WakeSend = { readonly opens?: true; readonly told: NonNullable<MessageFiring["told"]> };
 
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
@@ -275,7 +276,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    if (await stopped()) return { skipped: RUN_STOPPED };
+    if (!wake?.opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -289,7 +290,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
         seen = now;
-        if (wake && !now.terminal) throw new RunFinal(run.id);
+        if (wake && !wake.opens && !now.terminal) throw new RunFinal(run.id);
         if (move && !now.terminal) throw modeNotExpected(modeOf(now));
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
@@ -298,11 +299,12 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
+        ...(handed?.says ? { says: handed.says } : {}),
         ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...(now.terminal && !steerOnly ? { firing } : {}),
+        queue, ...((now.terminal || wake?.opens) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
@@ -448,6 +450,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           origin: from,
           requestId: key,
           ...(options?.handed?.newKey ? { newKey: options.handed.newKey } : {}),
+          ...(options?.handed?.says ? { says: options.handed.says } : {}),
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           // A delivery sent as a steer never opens a run that ended before its write.
           ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}),

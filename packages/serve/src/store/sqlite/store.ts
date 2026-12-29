@@ -22,10 +22,11 @@ import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
-import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
+import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
+import { holdGoalRow, opensAt, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -2786,7 +2787,9 @@ class SqliteStore implements Store, LeaseStore {
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
-          if (firing?.completedOnly && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
+          // But a goal's wake opens the one failed or broken-off end it names.
+          const failedAt = firing?.completedOnly ? await opensAt(tx, firing.triggerId, runId) : undefined;
+          if (firing?.completedOnly && failedAt === undefined && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
           if (revision) {
             const now = await tx.get<{ revision_id: string; agent_id: string }>("SELECT revision_id, agent_id FROM runs WHERE id = ? AND state = 'ended'", runId);
             if (!now) throw new RunFinal(runId);
@@ -2821,7 +2824,7 @@ class SqliteStore implements Store, LeaseStore {
             acknowledgement = turn.acknowledge(cut);
           }
           const end = relaunch && await tx.get<{ epoch: number; ended_at: number | null }>("SELECT epoch, ended_at FROM runs WHERE id = ?", runId);
-          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
+          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch, failedAt });
           if (reopened === 0) throw new RunFinal(runId);
           if (revision && revision.to !== revision.from) await tx.run("UPDATE runs SET revision_id = ? WHERE id = ?", revision.to, runId);
           if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
@@ -4561,17 +4564,21 @@ class SqliteStore implements Store, LeaseStore {
     }, { full: true });
   }
 
-  async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now }: { readonly now?: true } = {}): Promise<boolean> {
+  async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now, wake }: { readonly now?: true; readonly wake?: ServerWake } = {}): Promise<boolean> {
     const { runId, epoch } = claim;
     return this.#db.transaction(async (tx) => {
+      if (wake) await holdGoalRow(tx, runId);
       await lockCommandsOf(tx, runId);
       await this.#holdRun(tx, runId);
       const at = this.#now();
       const fence = claimFence(claim, storeNow(tx.dialect, () => at));
       if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(runId, epoch);
-      if (await isClosing(tx, runId)) return true;
-      if (!now && (await messageWaits(tx, runId))) return false;
-      await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, ?, ?, ?, ?)", runId, CLOSING, json({ epoch }), at, at);
+      const closed = await isClosing(tx, runId);
+      // A failed end refuses what waits: its wake is set all the same.
+      const fails = wake !== undefined && "set" in wake && wake.set.opens === true;
+      if (!closed && !now && !fails && (await messageWaits(tx, runId))) return false;
+      if (wake) await writeGoalRow(tx, runId, epoch, wake, at);
+      if (!closed) await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, ?, ?, ?, ?)", runId, CLOSING, json({ epoch }), at, at);
       return true;
     });
   }

@@ -8,6 +8,7 @@ import { type MessageOrigin, originOf } from "../timeline/index.js";
 import type { ConversationId, ConversationRecord, EntryId, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { inReflect, reflectRanges } from "./end-of-run.js";
+import { commandRequest } from "./loop.js";
 import { type CallEndData, type CallStartData, KINDS, type MessageData, type MessageRole, type SessionKeyData } from "./journal-kinds.js";
 // Reads only (JournalReads): a run's live journal (journal(claim)) and the server's read-only view (store.readJournal) both
 // satisfy it, so the same reader runs over either. A full Journal is assignable, so the runner's callers are unchanged.
@@ -67,6 +68,21 @@ export async function journalRecords(journal: JournalReads, context: Context): P
   const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
   const submissions = await journalSubmissions(journal, context);
   return { entries, tasks, submissions, ...(journal.keep !== undefined ? { keep: journal.keep } : {}) };
+}
+
+/** The request each message's entry came under, by the entry's id: pi's from its submission, a CLI's from the entry itself. One
+ *  taken again after a lost runner, or put back by a stop, is the same request. */
+export function requestsOf({ entries, submissions }: JournalRecords): Map<number, string> {
+  const requests = new Map<number, string>();
+  for (const item of submissions ?? []) if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
+  for (const entry of entries) {
+    if (entry.kind !== KINDS.message) continue;
+    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
+    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
+    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
+  }
+  for (const [id, request] of requests) requests.set(id, request.replace(/(:again)+$/, ""));
+  return requests;
 }
 
 /** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts

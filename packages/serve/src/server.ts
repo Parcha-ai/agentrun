@@ -176,6 +176,9 @@ import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
+import { goalHostOnly, goalIssues } from "./goal-says.js";
+import { goalTold } from "./goal-told.js";
+import { goesOn } from "./run-wake-view.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
@@ -1215,6 +1218,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
+      /** A run's start, a message and a raise take `goal` (goal-says.ts): whose the run's cap and model key are. */
+      run_goes_on: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -3178,6 +3183,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
+    goalOf: (runId) => goalTold(store, runId, BACKGROUND_CONTEXT),
     onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
@@ -4101,6 +4107,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
+    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4190,6 +4197,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
+    // Whose its cap and its model key are; who may say it is the route's check (runStartBody).
+    issues.push(...goalIssues(body.goal, true));
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.on_model_key_spent !== undefined && body.on_model_key_spent !== "wait" && body.on_model_key_spent !== "fail") issues.push({ field: "on_model_key_spent", reason: "not_an_option", message: `on_model_key_spent is "wait" or "fail" (the default): what the run does when the model gateway refuses its own model_key for a spent budget.` });
@@ -4875,6 +4884,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
+        const goalSaid = goalIssues(body.goal, false);
+        if (goalSaid.length) throw invalid(goalSaid);
         if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
           const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
           if (extra.length) throw invalid(extra);
@@ -4904,7 +4916,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after);
+        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after, body.goal);
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
@@ -5741,6 +5753,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
+    ...(runWakes(env) ? { goesOn: (run) => goesOn(store, run) } : {}),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
   const usageFeed = options.usageAdapters && !options.shareHost

@@ -1045,7 +1045,7 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}, more = {}) {
+async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
   const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
@@ -1074,7 +1074,7 @@ async function idleClaude(t, launch = {}, more = {}) {
     return box;
   } });
   await releasedRunners(server);
-  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
+  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background", ...tools] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
   await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ ...launch, input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
@@ -1125,8 +1125,8 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
 });
 
 /** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
-async function claudePausedAfterEsc(t, launch) {
-  const run = await idleClaude(t, launch);
+async function claudePausedAfterEsc(t, launch, more) {
+  const run = await idleClaude(t, launch, more);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
@@ -1151,6 +1151,19 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   // one, said to be stopped. Never as a turn of their own.
   const sent = JSON.stringify(run.fake.messages().at(-1).body.messages.findLast((message) => message.role === "user").content);
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
+});
+
+// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
+test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked and no wake is set", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+  const wakes = [];
+  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
+    const close = store.closeToMessages.bind(store);
+    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
+  } });
+  assert.deepEqual(wakes.filter((wake) => wake !== undefined), []);
+  assert.equal(run.fake.messages().length, requests);
+  assert.ok(!(await journalEntries(run.store.readJournal(run.id), BACKGROUND_CONTEXT)).some(({ kind }) => kind === "agentrun.going_on"));
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -303,8 +303,9 @@ export async function refuseMovedOn(tx: Pick<SqliteExecutor, "all">, runId: stri
  *  outcome 'stopped': its turn ended, never the run, as main's stop leaves one), not imported and not a learning run. A
  *  cancelled run, a failed one and a workflow run are over for good. */
 export const REOPEN_SET = "state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL";
-export const reopenableWhere = (d: Dialect): string =>
-  reopenableRun(d.jsonText(readableJson(d, "run_launch.body"), ["harness"]));
+/** `failedAt`: the wake of a goal still open names this failed turn of the run (goal-row.ts opensAt), which it opens too. */
+export const reopenableWhere = (d: Dialect, failedAt?: number): string =>
+  reopenableRun(d.jsonText(readableJson(d, "run_launch.body"), ["harness"]), failedAt === undefined ? "" : ` OR (state = 'failed' AND epoch = ${Number(failedAt)})`);
 
 /** After a write that made the run final has taken its own rows: every command row of the run still untaken is refused
  *  with the end's reason, in that same transaction. The store takes no new row on a final run (RunFinal), so a row the
@@ -420,7 +421,7 @@ async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all"
   const trigger = dialect.jsonText(body, ["origin", "trigger_id"]);
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
     AND (EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger} AND ${dialect.jsonText("triggers.target", ["wake", "by"])} = 'run')
-      OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND substr(${dialect.jsonText(body, ["text"])}, 1, ${WAKE_OPENS.length}) = ?))`, now, endedReason("stopped"), runId, WAKE_OPENS);
+      OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND (${[WAKE_OPENS, GOAL_WAKE_OPENS].map((opens) => `substr(${dialect.jsonText(body, ["text"])}, 1, ${opens.length}) = ?`).join(" OR ")})))`, now, endedReason("stopped"), runId, WAKE_OPENS, GOAL_WAKE_OPENS);
   // A person's untaken message before the stop: a steer naming no origin and no feedback. An answer to a question (`reopens:
   // false`) is one too, but only a marked send refuses it here; the others are the end's usual handling.
   const person = `commands.run_id = ? AND commands.id < ? AND commands.taken_at IS NULL AND commands.refused IS NULL AND commands.kind = 'steer'

@@ -48,9 +48,14 @@ export function stopHolds(commands: readonly { readonly kind: string; readonly r
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
-/** How the server's message for a run's own wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process
- *  can't import here. */
+/** What a run's close does with the wake the server sets on it (closeToMessages `wake`): the one row, set or moved, or
+ *  taken away (goal-row.ts). `nextAt`: ms, the same for the same answer, whichever claim writes it. `opens`: this turn ends the
+ *  run failed, or stopped by itself, and the wake may open it at that end. */
+export type ServerWake = { readonly set: { readonly target: ReturnType<typeof import("../run-wakes.js").wakeTarget>; readonly nextAt: number; readonly opens?: true } } | { readonly clear: true };
+/** How the server's message for a wake opens, the run's own and the server's (Wake.goal): the first sentences of run-wakes.ts
+ *  WAKE_WORDS and GOAL_OPENS, which a run's process can't import here. */
 export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
+export const GOAL_WAKE_OPENS = "The server woke you because the goal you were given is still open. ";
 
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
@@ -2873,8 +2878,10 @@ export interface Store {
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
   /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
    *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
-   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). Fenced on a lost claim. */
-  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean>;
+   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). `wake`: settled in the same
+   *  write, on a run closed before too; one that `opens` a failed end closes as `now` does, since that end refuses what waits.
+   *  Fenced on a lost claim. */
+  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;

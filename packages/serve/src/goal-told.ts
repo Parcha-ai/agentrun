@@ -1,0 +1,42 @@
+// The goal of a run as a wake the server sets tells it (triggers.ts wakeRun): read from the run's journal as it is woken,
+// for the message (run-wakes.ts wakeInput) and for the launch hook's host, which is told whose words each part is.
+import type { Context } from "@earendil-works/chord/context";
+import { PROVIDERS } from "@parcha/agentrun-computer";
+import { goalOf, type GoalShown, goalShown, type GoalWords } from "./going-on.js";
+import { readLaunchBody } from "./run-launch.js";
+import { journalRecords, requestsOf } from "./runner/journal-reader.js";
+import { commandRequest } from "./runner/loop.js";
+import { stoppedAsleep } from "./runner/wake-rows.js";
+import { type Store, StoreLaunchMissing } from "./store/store.js";
+import type { HookGoal } from "./trigger-launch-hook.js";
+import { isObject } from "./validate.js";
+import { settingOf } from "./workspace/computer-for-claim.js";
+
+/** `computerGone`: the run's computer was its own for that turn alone, so it went as the run slept, and all on it but the run's folder. */
+export type GoalTold = { readonly shown: GoalShown; readonly mark: HookGoal; readonly computerGone: boolean };
+
+/** Whether run `runId`'s computer goes at each of its ends (workspace/run-end-computers.ts): one a provider made for the run,
+ *  not the agent's own (`persistent`), a paired one or a board. */
+async function goesAtItsEnd(store: Pick<Store, "runs" | "agents">, runId: string): Promise<boolean> {
+  const run = await store.runs.get(runId);
+  const row = run && (await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error))));
+  if (!row) return false;
+  const launch = readLaunchBody(row.body);
+  const setting = await settingOf({ revisionId: run.revisionId, ...(launch?.place ? { place: launch.place } : {}) }, store);
+  return setting !== undefined && setting.kind !== "none" && setting.kind !== "embedded" && setting.persistent !== true && PROVIDERS.some(({ id }) => id === setting.provider);
+}
+
+export async function goalTold(store: Pick<Store, "readJournal" | "commands" | "triggers" | "runs" | "agents">, runId: string, context: Context): Promise<GoalTold | undefined> {
+  const records = await journalRecords(store.readJournal(runId), context);
+  const goal = goalOf(records.entries, await stoppedAsleep(store, runId));
+  if (!goal) return undefined;
+  const shown = goalShown(goal);
+  const requests = requestsOf(records);
+  // By the request its command came under, or, sent by a client on the session, by its own id.
+  const ids = new Map((await store.commands(runId, 0)).flatMap(({ id, body }) => {
+    const sent = isObject(body) && typeof body.message_id === "string" ? body.message_id : undefined;
+    return sent === undefined ? [] : [[commandRequest(id), sent] as const, [sent, sent] as const];
+  }));
+  const marked = ({ entry, text }: GoalWords) => ({ message_id: ids.get(requests.get(entry ?? -1) ?? "") ?? null, text });
+  return { shown, computerGone: await goesAtItsEnd(store, runId), mark: { messages: shown.messages.map(marked), ...(shown.before.length ? { before_stop: shown.before.map(marked) } : {}) } };
+}

@@ -8,6 +8,7 @@ import { CommandRaced, RunFinal, TurnConflict, type Store } from "./store/store.
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable, TURN_GUARD_MICROS } from "./turn-budget.js";
 import { checkTurnAmount, splitCap } from "./turn-limits.js";
+import { goalRow } from "./goal-says.js";
 import type { Json } from "./validate.js";
 
 const issue = (field: string, message: string) => invalid([{ field, reason: "invalid", message }]);
@@ -57,7 +58,7 @@ export async function raiseTurn(store: Store, runId: string, body: Json, key: Mu
   await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   const view = moment.paused ? { status: "queued", state: "working" } : await status(runId);
   try {
-    const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd } }, {
+    const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd, ...(body.goal !== undefined ? goalRow(body.goal, { cap: true }) : {}) } }, {
       after: { kind: "raise", id: last?.id ?? 0 },
       turnRaise: {
         key, expectedTurnId: turn, epoch: row.epoch, state: row.state,

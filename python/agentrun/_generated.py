@@ -1150,6 +1150,7 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
+    "MessageCreateGoal",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1239,11 +1240,13 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
+    "QuestionAnswerCreateGoal",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
     "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyGoal",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
@@ -1338,9 +1341,11 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -4333,6 +4338,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
+    goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -8367,6 +8373,7 @@ class Run(_RunRequired, total=False):
     raises: Literal["never"]
     idle_paused: Literal[True]
     wake: RunWake
+    goes_on: Literal[True]
     wake_missed: RunWakeMissed
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -10833,6 +10840,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     model_access: RunCreateInlineModelAccess
+    goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -10901,6 +10909,11 @@ class RunCreateInlineModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
+
+
+class RunCreateInlineGoal(TypedDict, total=False):
+    cap_by_person: bool
+    host_key: bool
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11404,6 +11417,7 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
+    goal: MessageCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11417,6 +11431,11 @@ class MessageCreate(_MessageCreateRequired, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
+
+
+class MessageCreateGoal(TypedDict, total=False):
+    cap_by_person: bool
+    host_key: bool
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11448,6 +11467,7 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
+    goal: QuestionAnswerCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
@@ -11470,6 +11490,11 @@ class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, 
     picked: list[str]
     text: str
     note: str
+
+
+class QuestionAnswerCreateGoal(TypedDict, total=False):
+    cap_by_person: bool
+    host_key: bool
 
 
 class QuestionAnswerCreateModelAccess1(TypedDict):
@@ -11518,8 +11543,13 @@ class PauseRunResponse(TypedDict):
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
     ceiling_usd: float
+    goal: RaiseRunCapBodyGoal
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyGoal(TypedDict, total=False):
+    cap_by_person: bool
 
 
 class RaiseRunCapBodyLimits(TypedDict, total=False):
@@ -11622,6 +11652,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     model_access: RunCreateModelAccess
+    goal: RunCreateGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -11685,6 +11716,11 @@ class RunCreateModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
+
+
+class RunCreateGoal(TypedDict, total=False):
+    cap_by_person: bool
+    host_key: bool
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -12443,6 +12479,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    run_goes_on: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool

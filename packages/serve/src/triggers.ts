@@ -37,7 +37,7 @@ import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
 import { isTerminalStatus } from "./run-status.js";
-import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type StartRefusal, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
+import { AgentArchived, AgentDeleting, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type StartRefusal, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, EVENT_INPUT, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import type { MutationKey } from "./store/mutation-receipt.js";
@@ -50,7 +50,9 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { goalTarget, lastOf, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import type { GoalTold } from "./goal-told.js";
+import { goalRowId } from "./store/goal-row.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -288,6 +290,8 @@ export type TriggerDeps = {
   /** An adapter's sealed settings (over the store): a trigger's minted secret made (at its create or a rotation) and shown
    *  once, durable before it is answered; a trigger's settings removed with it. Undefined for an adapter that keeps none. */
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
+  /** The goal of a run the server wakes, for its message and its host (goal-told.ts); undefined when nobody wrote one. */
+  goalOf?(runId: string): Promise<GoalTold | undefined>;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
@@ -1161,6 +1165,20 @@ export class Triggers {
     }
   }
 
+  /** Keeps that a person stopped run `runId` while no turn of it was at work, which its journal does not say: what they wrote
+   *  before is no goal of the run's any more (going-on.ts goalOf). On the goal's one row, made at rest where there is none. */
+  async stoppedAsleep(agentId: string, runId: string): Promise<void> {
+    const id = goalRowId(runId), stopped = this.clock.now();
+    const row = await this.store.triggers.get(id);
+    const target = row ? (row.target as ReturnType<typeof goalTarget>) : goalTarget(runId, "", false);
+    const kept = { ...target, wake: { ...target.wake, stopped } };
+    if (row) return void (await this.store.triggers.update(id, { target: kept }));
+    const at = iso(stopped);
+    await this.store.triggers.create({ id, agentId, name: `wake ${id.slice(4, 16)}`, enabled: false, source: { kind: "schedule", at }, target: kept, nextAt: null, catchupWindowS: CATCHUP_WINDOW_S }).catch((error: unknown) => {
+      if (!(error instanceof AgentArchived || error instanceof AgentDeleting)) throw error;
+    });
+  }
+
   /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
   async forgetWakes(runId: string): Promise<void> {
     for (const trigger of await this.all(runId)) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
@@ -1835,8 +1853,17 @@ export class Triggers {
     if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
     if (!isFinalRunState(run.state)) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
-    if (run.state === "stopped") return rest(RUN_STOPPED);
-    if (run.state === "failed") return rest("The run failed: no wake goes on with it.");
+    if (run.state !== "ended") {
+      // A goal's wake alone opens a turn that failed or broke off, the one it was set at.
+      const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
+      const opener = due.find((f) => opensEnd(wakeOf(rows.get(f.triggerId)!.target), run));
+      if (!opener) return rest(why);
+      const resting = due.filter((f) => f.triggerId !== opener.triggerId);
+      if (resting.length) {
+        await rest(why, resting);
+        return this.wakeRun(runId, opener.key);
+      }
+    }
     if (run.archivedAt !== null) return rest(WAKE_ARCHIVED);
     const trigger = rows.get(lead.triggerId)!;
     const target = trigger.target as Extract<Target, { kind: "message_run" }>;
@@ -1851,7 +1878,9 @@ export class Triggers {
       const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
       return mine.length ? [wakeTold(row, mine, now)] : [];
     });
-    const input = wakeInput(told);
+    // Told with a wake of the run's own, the server's says nothing (wakeInput).
+    const goal = told.every((one) => one.goal) ? await this.deps.goalOf?.(runId) : undefined;
+    const input = wakeInput(told, goal?.shown, goal?.computerGone);
     // A failed try of the first wake is one of them all: tried again together.
     const failedTry = async (error: unknown) => {
       await this.failedTry(lead.triggerId, lead.key, error);
@@ -1873,7 +1902,7 @@ export class Triggers {
       const earlier = earlierFirings([...histories.values()]);
       const sent: HookMessage = {
         kind: "message", firing_id: lead.key, trigger_id: lead.triggerId, agent_id: trigger.agentId, run_id: runId, conversation: null,
-        input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}),
+        input, fired_at: second(lead.nominalAt), made_by_run: true, ...(goal ? { goal: goal.mark } : {}), ...(earlier.length ? { earlier_firing_ids: earlier } : {}),
       };
       const handed: Handed | HookFailed = await handToHost(this.deps.launchHook, sent, this.stopping.signal, () => this.clock.now()).catch((error: unknown) => (error instanceof HookFailed ? error : Promise.reject(error)));
       if (this.closed || "stopped" in handed) return;
@@ -1911,7 +1940,7 @@ export class Triggers {
     }
     let answer: void | { skipped: string; working?: true };
     try {
-      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
+      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { ...(run.state === "ended" ? {} : { opens: true as const }), told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
     } catch (error) {
       // Another server settled the firing meanwhile: nothing was written.
       if (this.closed || error instanceof FiringMoved) return;
@@ -2847,7 +2876,7 @@ export class Triggers {
 function wakeTold(trigger: Trigger, mine: readonly (Pick<FiringRow, "nominalAt" | "payload"> & { attrs?: unknown })[], now: number): WakeTold {
   const wake = wakeOf(trigger.target)!;
   const lines = mine.flatMap((f) => (f.payload === null ? [] : [f.payload]));
-  const told = { id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: mine.map((f) => second(f.nominalAt)) };
+  const told = { id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: mine.map((f) => second(f.nominalAt)), ...(wake.goal ? { goal: true as const } : {}), ...(wake.asks ? { asks: true as const } : {}) };
   if (!connectionOf(trigger.source)) return { ...told, news: lines };
   const gone = mine.some((f) => isObject(f.attrs) && f.attrs.closed !== undefined);
   return { ...told, heard: lines, more: lines.length >= DUE_KEPT, ...(gone ? { ended: "connection" as const } : !trigger.enabled && now >= lastOf(wake) ? { ended: "day" as const } : {}) };
