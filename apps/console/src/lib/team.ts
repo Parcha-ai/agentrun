@@ -1,0 +1,141 @@
+import type { Client } from "./client";
+import { soFar } from "./format";
+import { appendRuns } from "./idempotency";
+import { asksPerson } from "./needs";
+import type { Run, TimelineRow, Trigger } from "./v2";
+import { wakeOf } from "./wake";
+
+// A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. A worker's run
+// says whose it is in two labels the server writes: the lead's run, and the worker's name in its team.
+const STARTED_BY = "started_by";
+const WORKER = "worker";
+
+export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped";
+/** The states in the order the wall shows them: what a person can act on first. */
+export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "asleep", "done", "stopped"];
+export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Failed", not_started: "Did not start", working: "Working", starting: "Starting", asleep: "Asleep", done: "Done", stopped: "Stopped" };
+
+/** Whose worker a run is, and its name there; null for a run no run started. */
+export function workerOf(run: Pick<Run, "labels">): { lead: string; name: string } | null {
+  const lead = run.labels?.[STARTED_BY], name = run.labels?.[WORKER];
+  return lead && name ? { lead, name } : null;
+}
+export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;
+
+/** How many workers a run started, where the server says so (the run's `team`); 0 for a run that leads nobody. */
+export function workersCount(run: Run): number {
+  const n = (run as { team?: { workers?: unknown } }).team?.workers;
+  return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
+}
+export const workersWords = (n: number) => `${n} ${n === 1 ? "worker" : "workers"}`;
+
+/** Whether a run may lead a team: the server counts its workers, or it has used the tool. Only then is its team read. */
+export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
+  !workerOf(run) && (workersCount(run) > 0 || rows.some((r) => r.tool_name != null && /(^|__)team$/.test(r.tool_name)));
+
+export function teamState(run: Run): TeamState {
+  if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
+  if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : "stopped";
+  if (run.status === "failed") return "failed";
+  if (run.status === "cancelled" || run.status === "paused") return "stopped";
+  if (run.status === "queued") return "starting";
+  if (run.status === "working") return "working";
+  return wakeOf(run) ? "asleep" : "done";
+}
+/** Whether a worker still has something to do by itself, or waits for somebody: what stopping its team would end. */
+export const isOpen = (run: Run): boolean => ["needs_you", "working", "starting", "asleep"].includes(teamState(run));
+const moving = (run: Run) => ["working", "starting"].includes(teamState(run));
+/** Whether the team may change by itself soon: its page then reads it often. */
+export const teamMoves = (workers: readonly Run[]): boolean => workers.some(moving);
+
+/** When a worker came to stand as it does: it asked, it ended, or it started. Never its last step, or the tiles of the
+ *  workers at work would change places with every one. */
+function changedAt(run: Run): number {
+  const p = run.pending as { asked_at?: string; requested_at?: string; at?: string } | null | undefined;
+  const at = Date.parse(p?.asked_at ?? p?.requested_at ?? p?.at ?? run.ended_at ?? run.created_at);
+  return Number.isFinite(at) ? at : 0;
+}
+
+/** The workers as the wall shows them: by state, and inside a state the newest change first. */
+export const inOrder = (workers: readonly Run[]): Run[] =>
+  [...workers].sort((a, b) => TEAM_STATES.indexOf(teamState(a)) - TEAM_STATES.indexOf(teamState(b)) || changedAt(b) - changedAt(a) || a.run_id.localeCompare(b.run_id));
+
+/** `next`, with each of `pinned` left where `before` had it: the worker somebody has open or is writing to never moves. */
+export function keepPlace(next: readonly string[], before: readonly string[], pinned: readonly string[]): string[] {
+  const held = pinned.filter((id) => next.includes(id) && before.includes(id)).sort((a, b) => before.indexOf(a) - before.indexOf(b));
+  const out = next.filter((id) => !held.includes(id));
+  for (const id of held) out.splice(Math.min(before.indexOf(id), out.length), 0, id);
+  return out;
+}
+
+/** A worker its lead asked for that has no run: about to start, or refused before it had one. */
+export type Start = { id: string; name: string; agent_id: string; state: "starting" | "not_started"; why: string | null };
+
+/** The starts of run `lead` that never became a run, out of the server's triggers: a team's start is a row of its own there,
+ *  with its lead and the worker's name in its target, and what refused it in its last firing. One whose run began is left
+ *  out, also where this person may not read that run: it did start. */
+export function startsOf(triggers: readonly Trigger[], lead: string): Start[] {
+  const out: Start[] = [];
+  for (const row of triggers) {
+    const { kind, team, agent_id } = row.target as { kind: string; agent_id?: string; team?: { lead?: unknown; name?: unknown } };
+    if (kind !== "start_run" || team?.lead !== lead || typeof team.name !== "string" || row.last_run_id !== null) continue;
+    const last = row.last_firing as { status?: string; reason?: string | null; error?: { message?: string } | null } | null | undefined;
+    const refused = !!last && ["failed", "skipped", "missed"].includes(last.status ?? "");
+    const waits = row.next_at !== null || (!refused && (!!last || !(row as { disabled?: unknown }).disabled));
+    out.push({ id: row.id, name: team.name, agent_id: agent_id ?? "", state: waits ? "starting" : "not_started", why: waits ? null : last?.error?.message ?? last?.reason ?? "It was stopped before it started." });
+  }
+  return out;
+}
+
+/** `order`, the runs' as `inOrder` gives them, with each start put behind the last worker of its state or one before it. */
+export function withStarts(order: readonly string[], states: ReadonlyMap<string, TeamState>, starts: readonly Start[]): string[] {
+  const out = [...order], rank = (id: string) => TEAM_STATES.indexOf(states.get(id) ?? starts.find((s) => s.id === id)!.state);
+  for (const start of starts) {
+    const at = out.findIndex((id) => rank(id) > TEAM_STATES.indexOf(start.state));
+    out.splice(at < 0 ? out.length : at, 0, start.id);
+  }
+  return out;
+}
+
+export type TileSize = "large" | "middle" | "small";
+export const tileSize = (workers: number): TileSize => (workers <= 4 ? "large" : workers <= 12 ? "middle" : "small");
+
+/** What the lead and its workers cost together. One whose cost isn't known in full makes the sum the least it can be. */
+export function teamCost(runs: readonly Run[]): { usd: number; atLeast: boolean } {
+  let usd = 0, atLeast = false;
+  for (const { cost } of runs) {
+    const known = soFar(cost);
+    if (known) { usd += known.so_far_usd; atLeast = true; }
+    else if (typeof cost?.usd === "number" && Number.isFinite(cost.usd)) usd += cost.usd;
+    else atLeast = true;
+  }
+  return { usd, atLeast };
+}
+export function teamCostWords(runs: readonly Run[]): string {
+  const { usd, atLeast } = teamCost(runs);
+  const said = usd > 0 && usd < 0.01 ? "less than $0.01" : `$${usd.toFixed(2)}`;
+  return atLeast ? (usd > 0 ? `at least ${usd < 0.01 ? "$0.00" : said}` : "Cost unknown") : said;
+}
+
+const PAGE = 50, MOST_PAGES = 20;
+/** Every worker of run `lead` this reader may read, the archived ones too: their cost is the team's. */
+export async function readTeam(v2: Pick<Client, "listRuns">, lead: string): Promise<Run[]> {
+  const all = async (archived: boolean) => {
+    let runs: Run[] = [], cursor: string | null = null;
+    for (let page = 0; page < MOST_PAGES; page++) {
+      const read = await v2.listRuns(PAGE, cursor, { label: `${STARTED_BY}:${lead}`, ...(archived ? { archived } : {}) });
+      runs = appendRuns(runs, read.runs);
+      cursor = read.next_cursor;
+      if (!cursor) break;
+    }
+    return runs;
+  };
+  const [shown, archived] = await Promise.all([all(false), all(true)]);
+  return appendRuns(shown, archived).filter((run) => workerOf(run)?.lead === lead);
+}
+
+/** The newest words an agent wrote for a person: its answer, or what it said between two steps. A sub-agent's aren't its. */
+export function lastWords(rows: readonly TimelineRow[], run?: Pick<Run, "result">): string | null {
+  const row = rows.findLast((r) => (r.kind === "final_answer" || r.kind === "text_block") && !r.parent_tool_use_id && !!r.text?.trim());
+  return (row?.text ?? run?.result?.final_answer)?.trim() || null;
+}

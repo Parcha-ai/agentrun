@@ -327,8 +327,9 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
     readFile: async (id: string, path: string) => call<string>("GET", `${runFile(id, path)}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
-    sendMessage: (id: string, content: string, idempotencyKey: string) =>
-      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),
+    /** `askedAt`: the question this answers, by when it was asked: refused (412) once the run waits on another, or on none. */
+    sendMessage: (id: string, content: string, idempotencyKey: string, askedAt?: string) =>
+      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, headers: { "idempotency-key": idempotencyKey } }),
     /** A workflow run's graph, live: each node's state, its decisions and tool calls, and the totals. */
     getRunGraph: (id: string, signal?: AbortSignal) => call<RunGraph>("GET", `${run(id)}/graph`, { signal }),
     /** A run's trace: each model request and tool call as a span, with its time, tokens and cost. */

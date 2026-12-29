@@ -39,6 +39,12 @@ describe("createClient", () => {
     expect(a.init?.credentials).toBe("same-origin");
   });
 
+  it("names the question an answer is for by when it was asked", async () => {
+    const { fn, calls } = fakeFetch(() => json(202, { mode: "answer", message_id: "m1" }));
+    await createClient({ fetch: fn }).sendMessage("r1", "EUR", "k-1", "2026-11-18T10:37:00Z");
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ content: "EUR", question_asked_at: "2026-11-18T10:37:00Z" });
+  });
+
   it("sends a tool key's PUT and its bodiless DELETE as same-origin JSON, so the server takes the session cookie", async () => {
     const { fn, calls } = fakeFetch(() => new Response(null, { status: 204 }));
     const v2 = createClient({ fetch: fn });

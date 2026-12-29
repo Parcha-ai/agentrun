@@ -6,6 +6,7 @@ import { LearningChips } from "@/components/LearningChips";
 import { RunKind } from "@/components/RunKind";
 import { capWords, leastCap, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { ScheduleChip } from "@/components/ScheduleChip";
+import { Face } from "@/components/Face";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
@@ -25,6 +26,12 @@ import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 /** `onRaiseCap`: raises the run's spend cap (PATCH /v2/runs/{id}) and reads the run again; offered on a capped agentic
  *  run that has not ended, here and beside a budget pause's banner. */
 export type RunActions = { onStop?: () => void; onCancel?: () => void; onArchive?: () => void; onRaiseCap?: (usd: number) => Promise<RaiseAnswer>; onRemoveWake?: (triggerId: string) => void; busy?: "stop" | "cancel" | "archive" | "wake" | null };
+
+/** A run that leads a team, as its header says it: what it said last (`said`, where the page shows the team), and whether a
+ *  stop would still end anything of it (`open`). */
+export type LeadsTeam = { said?: string | null; open: boolean };
+/** The run that started this one, as the way back to it, and this one's name in its team. */
+export type LedBy = { run_id: string; title: string; name: string };
 
 /** The cost's hover note: how a known cost was reached (a local estimate is not a bill; a reported one is the provider's
  *  or gateway's own figure; nothing priced says so); a cost known so far is not the whole cost. */
@@ -48,7 +55,7 @@ const TOKENS_TITLE = "The run's model requests' tokens, as the provider or gatew
  *  Raise the cap button then takes the person to that form instead of opening a second one above it. */
 /** `readUsage`: reads the run's cost line by line (GET /v2/runs/{id}/usage), where the header finds the model an agentic run
  *  ran on (runModel): read again as its requests grow, so a run on the host's default model names it too. */
-export function RunHeader({ run, agentName, embedded = false, actions = {}, costText, raiseBelow, readUsage }: { run: Run; agentName: string; embedded?: boolean; actions?: RunActions; costText?: string; raiseBelow?: () => void; readUsage?: () => Promise<RunUsage> }) {
+export function RunHeader({ run, agentName, embedded = false, actions = {}, costText, raiseBelow, readUsage, team, ledBy }: { team?: LeadsTeam; ledBy?: LedBy; run: Run; agentName: string; embedded?: boolean; actions?: RunActions; costText?: string; raiseBelow?: () => void; readUsage?: () => Promise<RunUsage> }) {
   // Where it ran, as its start resolved it.
   const sdk = backendSdkOf(run);
   const cli = cliRunOf(run);
@@ -60,6 +67,8 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
+  const stopsTeam = !!team && (view.canStop || team.open);
+  const [stopping, setStopping] = useState(false);
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
   const cap = run.cost?.cap_usd;
   // A run that waits on the person for something other than its cap (its served `pending`: an approval, a question, its
@@ -82,9 +91,15 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
         <button type="button" aria-label="Back" title="Back" onClick={() => goBack(agentHash(run.agent_id))} className="-m-1.5 shrink-0 p-1.5 hover:text-foreground">
           <ArrowLeft className="size-3.5" aria-hidden />
         </button>
-        <a href={agentHash(run.agent_id)} className="-my-1 truncate py-1 hover:text-foreground hover:underline">{agentName}</a>
-        <span aria-hidden>/</span>
-        <span className="truncate">Run {runLabel(run.run_id)}</span>
+        {ledBy ? <>
+          <a href={`#/runs/${encodeURIComponent(ledBy.run_id)}`} title={ledBy.title} className="-my-1 truncate py-1 hover:text-foreground hover:underline">Team: {ledBy.title}</a>
+          <span aria-hidden>/</span>
+          <span className="shrink-0 truncate normal-case">{ledBy.name}</span>
+        </> : <>
+          <a href={agentHash(run.agent_id)} className="-my-1 truncate py-1 hover:text-foreground hover:underline">{agentName}</a>
+          <span aria-hidden>/</span>
+          <span className="truncate">Run {runLabel(run.run_id)}</span>
+        </>}
       </nav>}
       <div data-title-block className="border-b px-5 py-4 max-sm:py-3 md:px-8">
       {/* On a phone the title's column and the facts' box step aside (display: contents), so the facts and the actions
@@ -92,6 +107,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
       <div data-phone-row className="flex flex-col items-start gap-x-6 gap-y-3 max-sm:mt-2 max-sm:flex-row max-sm:flex-wrap max-sm:items-center max-sm:gap-x-3 max-sm:gap-y-2 sm:flex-row sm:flex-wrap">
         {/* The title's column keeps 16rem to itself (sm:basis-64): when the actions would squeeze it below that, they wrap onto
             their own row (a Playground's half page at 1500 px, four actions while the run works). */}
+        {team && <Face name={agentName} className="size-10 max-sm:hidden" />}
         <div className="min-w-0 flex-1 self-stretch max-sm:contents sm:basis-64">
           {/* A workflow run's title can be its input as JSON: then the agent's name reads better. */}
           {/* The page's one h1 is this title on the run's own page; beside another page it is a section's heading. */}
@@ -116,6 +132,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             <LearningChips run={run} link />
             <ScheduleChip run={run} />
           </div>
+          {team?.said && <p className="mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full" title={team.said}>{team.said}</p>}
           {run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{run.status === "completed" && "Needs review: "}{run.review.reason}</p>}
           {wake && (
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
@@ -129,14 +146,20 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
           )}
           {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)}{!archived && " You can still write to it."}</p>}
         </div>
-        {(view.canStop || view.canCancel || actions.onArchive || raisable) && (
+        {(view.canStop || stopsTeam || view.canCancel || actions.onArchive || raisable) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {raisable && (
               <Button size="sm" onClick={raiseBelow ?? (() => setRaising((r) => !r))} aria-expanded={raiseBelow ? undefined : raising} title={`Raise its ${capWords(cap!)} spend cap.`}>
                 <CircleDollarSign aria-hidden /> Raise the cap
               </Button>
             )}
-            {view.canStop && (
+            {stopsTeam && <>
+              <Button size="sm" onClick={() => setStopping(true)} disabled={!actions.onStop || !!actions.busy}><Square aria-hidden /> {actions.busy === "stop" ? "Stopping" : "Stop team"}</Button>
+              <ConfirmDialog open={stopping} title="Stop the whole team?" confirm="Stop team" onConfirm={() => { setStopping(false); actions.onStop?.(); }} onCancel={() => setStopping(false)}>
+                The lead and all its workers stop, and none of them wakes by itself any more. You can still write to the lead.
+              </ConfirmDialog>
+            </>}
+            {view.canStop && !stopsTeam && (
               <Button size="sm" onClick={actions.onStop} disabled={!actions.onStop || !!actions.busy} title={run.native ? "Stop this native turn. Start a new run for another task." : "End this turn. The run stays open and waits for your next message."}>
                 <Square aria-hidden /> {actions.busy === "stop" ? "Stopping" : "Stop"}
               </Button>
