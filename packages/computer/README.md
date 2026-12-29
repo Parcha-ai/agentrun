@@ -545,7 +545,9 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
   own code; no message carries a key. A full live check (create, then the kind's conformance) is the QA board's.
   `TestConnection` is the serve side's signature, `(providerId, { keys, signal })`, keys by their serve-side names.
 - A browser computer's connection carries `cdp: { url }`, its CDP target: a secret, never logged and never in a
-  result, a report or an error.
+  result, a report or an error. A provider whose browser needs more adds it there: `headers`, sent with the socket's
+  upgrade and as secret as the URL, and `maxMessageBytes`, the longest message a driver takes from that browser. Neither
+  is set by a provider here, and a target with neither is dialled by its URL alone.
 - A provider passes a setting kind's conformance with `--kind` (see [Conformance](#conformance)).
 
 ### Paired embedded devices

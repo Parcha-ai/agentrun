@@ -1,7 +1,7 @@
 // The conformance suite's shapes: a case is data that names its level, its group and the capabilities it needs.
 import type { MountKind, MountSpec } from "../mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, DaemonMethod, DaemonMethods, ExecRunParams, Group, HelloResult, NetworkFence, WindowManagerFact } from "../protocol.js";
-import type { ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, DaemonMode, GpuSpec } from "../provider.js";
+import type { CdpTarget, ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, DaemonMode, GpuSpec } from "../provider.js";
 import type { ComputerError, ComputerErrorCode, Result } from "../result.js";
 import type { KindCapabilities } from "../kinds.js";
 import type { ComputerSettingKind } from "../setting-kinds.js";
@@ -151,8 +151,8 @@ export interface CaseContext {
 	fixture(): Promise<StartedFixture>;
 	/** fetch, as the run was given it; the global one by default. */
 	fetch(url: string, init?: { signal?: AbortSignal; method?: string }): Promise<{ status: number }>;
-	/** A CDP socket to a browser's CDP URL, through the run's dialer, closed when the case ends. */
-	cdp(url: string): Promise<CdpSocket>;
+	/** A CDP socket to a browser's CDP target, or to a CDP URL alone, through the run's dialer, closed when the case ends. */
+	cdp(target: string | CdpTarget): Promise<CdpSocket>;
 	/** The run's clock: the wall clock by default. A case that waits on a vendor's timer reads time and waits through it. */
 	clock: Clock;
 	exec(argv: string[], extra?: Partial<ExecRunParams>, client?: ComputerClient): Promise<Ran>;
