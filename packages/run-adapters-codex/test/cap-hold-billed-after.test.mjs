@@ -191,19 +191,21 @@ async function afterRest(t, billed, sealed = 0) {
   const said = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The drafts are ready.' }] };
   const short = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Thanks, send the first.' }] };
   const later = { ...earlier, input: [...earlier.input, STEPS[4].item, said, short] };
-  const sentOn = async (body) => {
+  const sentOn = async (body, from = store) => {
     let request;
-    const { models } = await modelPortFor(await store.open('chat:c'), { key: 'chat:c', beforeRequest: (asked) => { request = asked; return { holdUsd: 1 }; } });
+    const { models } = await modelPortFor(await from.open('chat:c'), { key: 'chat:c', beforeRequest: (asked) => { request = asked; return { holdUsd: 1 }; } });
     const { send } = await proxyOn(t, options, [answerOf(5, billed, 0)], undefined, models);
     assert.equal((await send(body)).status, 200);
     return request;
   };
   await sentOn(earlier);
   const request = await sentOn(later);
+  // A new run that carries the same conversation has no answer of its own to go by.
+  const first = await sentOn(later, memorySessionStore());
   const policy = codexPolicy(options);
   const careful = await policy.countInputLocally(policy.apply(later, ROUTE));
-  const verdict = (spentUsd, capUsd, inputTokensMax = request.inputTokensMax) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => TIERED })({ ...request, inputTokensMax, key: 's', label: 's', turn: 6, maxTurns: null, spentUsd, inFlight: [] });
-  return { request, careful, verdict, figure: after(billed, earlier, later) };
+  const verdict = (spentUsd, capUsd, inputTokensMax = request.inputTokensMax, asked = request) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => TIERED })({ ...asked, inputTokensMax, key: 's', label: 's', turn: 6, maxTurns: null, spentUsd, inFlight: [] });
+  return { request, first, careful, verdict, figure: after(billed, earlier, later) };
 }
 
 test('after a rest, a new process holds a short message at the last billed answer of its records and what the message adds: a cap half used lets it go on, one nearly spent still refuses it', { timeout: 120_000 }, async (t) => {
@@ -231,6 +233,43 @@ test("after a rest, a conversation the records put past a price's threshold is h
     assert.ok('holdUsd' in (await verdict(1, 1 + least + 0.001)), `billed ${billed}: its least fits`);
     assert.ok('refuse' in (await verdict(1, 1 + least - 0.001)), `billed ${billed}: and no less does`);
   }
+});
+
+test("a refused step says what it needs by itself, and a cap with twice that free sends a new run's first request", { timeout: 120_000 }, async (t) => {
+  const { request, first, careful, verdict } = await afterRest(t, 200_000, 30);
+  assert.ok(request.inputTokensMax < 272_000 && careful > 272_000, "the two counts are on either side of the price's threshold");
+  assert.equal(first.inputTokensMax, careful, 'a new run is held at its own count');
+  assert.ok(first.outputTokensLeast > request.outputTokensLeast, 'and at an answer whose reasoning it has not seen');
+  const alone = pricingOf(TIERED.price)(careful, first.outputTokensLeast);
+  const spent = 1;
+  for (const [name, asked] of [['held by the records', request], ['held at its own count', first]]) {
+    const refused = await verdict(spent, spent + 0.01, asked.inputTokensMax, asked);
+    assert.ok('refuse' in refused, name);
+    const { needsUsd, freshNeedsUsd } = refused.figures;
+    t.diagnostic(`${name}: needs $${needsUsd.toFixed(4)}, by itself $${freshNeedsUsd.toFixed(4)}`);
+    assert.ok(Math.abs(freshNeedsUsd - alone) < 1e-9, `${name}: $${freshNeedsUsd}, not $${alone}`);
+    assert.equal(freshNeedsUsd === needsUsd, asked === first, `${name}: the two are one figure only at its own count`);
+    const raised = Math.ceil(spent + 2 * freshNeedsUsd);
+    assert.ok('holdUsd' in (await verdict(spent, raised, first.inputTokensMax, first)), `${name}: $${raised} sends a new run's first request`);
+  }
+});
+
+test("a short conversation at high effort, refused after its model reasoned little: a cap raised by exactly twice what the step needs by itself sends a new run's first request", { timeout: 120_000 }, async (t) => {
+  const options = { model: SOL.id, tools: TOOL_NAMES, maxOutputTokens: 128_000 };
+  const high = (k) => ({ ...requestOf(k), reasoning: { effort: 'high' } });
+  const little = `data: ${JSON.stringify({ type: 'response.completed', response: { usage: { input_tokens: await billedOf(1), output_tokens: 20, output_tokens_details: { reasoning_tokens: 10 } } } })}\n\n`;
+  const { asked, send } = await proxyOn(t, options, [little, little]);
+  for (const k of [1, 2]) assert.equal((await send(high(k))).status, 200, `request ${k}`);
+  const fresh = await proxyOn(t, options, [little]);
+  assert.equal((await fresh.send(high(2))).status, 200);
+  const verdict = (request, spentUsd, capUsd) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => SOL })({ ...request, key: 's', label: 's', turn: 2, maxTurns: null, spentUsd, inFlight: [] });
+  const spent = 1;
+  const { needsUsd, freshNeedsUsd } = (await verdict(asked[1], spent, spent + 0.001)).figures;
+  t.diagnostic(`needs $${needsUsd.toFixed(4)}, by itself $${freshNeedsUsd.toFixed(4)}`);
+  // With the answer's room of a run that has seen its model reason, twice the figure is too little here.
+  const seenRoom = pricingOf(SOL.price)(asked[1].alone.inputTokensMax, asked[1].outputTokensLeast);
+  assert.ok('refuse' in (await verdict(fresh.asked[0], spent, spent + 2 * seenRoom)), 'the room of the run that was refused');
+  assert.ok('holdUsd' in (await verdict(fresh.asked[0], spent, spent + 2 * freshNeedsUsd)), 'the room of a new run');
 });
 
 test("an answer cut at the output the cap limited it to is told with the run's cap and the least cap that sends it whole; one cut at the model's own limit is not the cap's", async (t) => {

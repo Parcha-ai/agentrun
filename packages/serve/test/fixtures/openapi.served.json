@@ -69901,6 +69901,11 @@
                                 "minimum": 0,
                                 "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                               },
+                              "fresh_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -74426,6 +74431,11 @@
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                   },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -77201,6 +77211,11 @@
                     "type": "number",
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
+                  },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                   },
                   "least_cap_usd": {
                     "type": "number",
