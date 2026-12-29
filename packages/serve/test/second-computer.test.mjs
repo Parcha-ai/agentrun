@@ -83,20 +83,20 @@ function hosted({ hangs = [true], refusals = 0, noAnswer = false, facts = {} } =
 }
 
 /** One claim's sandbox: `made` answers with the claim once it is up. `intervals` and `holds` are what the run is billed by. */
-async function claim(provider, { retry = RETRY, epoch = 1, signal } = {}) {
+async function claim(provider, { retry = RETRY, epoch = 1, signal, intervals = new Map(), ends = [], runs } = {}) {
   const root = join(scratch(), "work");
   mkdirSync(root);
   const sealed = new Map();
-  const intervals = new Map();
   const holds = { admitted: [], givenBack: [] };
   const store = {
+    ...(runs ? { runs } : {}),
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
     computerIntervals: {
       opened: async (row) => void intervals.set(row.providerId, { ...row, at: Date.now(), endedAt: null }),
       kept: async () => {},
-      ended: async (_provider, id, at) => { const row = intervals.get(id); if (row && row.endedAt === null) row.endedAt = at; },
+      ended: async (_provider, id, at) => { ends.push(id); const row = intervals.get(id); if (row && row.endedAt === null) row.endedAt = at; },
       booked: async () => {},
       forRun: async () => [...intervals.values()],
     },
@@ -116,6 +116,20 @@ async function claim(provider, { retry = RETRY, epoch = 1, signal } = {}) {
   );
   made.catch(() => {});
   return { made, lines, intervals, holds };
+}
+/** The run's row, held by the claim of `epoch` until `moves` hands it to another; `asked`: how often it was read. */
+function row(epoch) {
+  const at = { epoch, runner: "runner-1", asked: 0 };
+  return { at, moves: (to) => (at.epoch = to), runs: { get: async () => { at.asked += 1; return { epoch: at.epoch, runner: at.runner }; }, workspace: async () => null, launch: async () => ({ body: {} }) } };
+}
+/** A run whose first claim worked on a computer, left by a lost runner and now read as starting (one kept and being woken). */
+async function woken(host) {
+  const { fake, provider, order } = host;
+  const intervals = new Map();
+  const lost = await claim(provider, { intervals });
+  await lost.made;
+  Object.assign(fake.machines.get(order[0]), { state: "starting", startingReads: Number.MAX_SAFE_INTEGER });
+  return { intervals, ends: [] };
 }
 const event = (lines, name) => lines.filter((line) => line.includes(`event=${name} `));
 const up = (fake) => fake.live().map((m) => m.id);
@@ -169,7 +183,7 @@ test("the first's delete is refused with 409 three times, then taken: asked unti
   const claimed = await made;
   await until(() => up(fake).length === 1, "the first is deleted");
   assert.equal(deletes.filter((id) => id === order[0]).length, 4);
-  assert.deepEqual(event(lines, "first_computer_left"), []);
+  assert.deepEqual(event(lines, "starting_computer_left"), []);
   await claimed.release();
 });
 
@@ -177,9 +191,9 @@ test("the first's delete is refused for good: one line with its id once the time
   const { fake, provider, order } = hosted({ refusals: Number.MAX_SAFE_INTEGER });
   const { made, lines } = await claim(provider, { retry: { ...RETRY, letGoMs: 120 } });
   const claimed = await made;
-  await until(() => event(lines, "first_computer_left").length > 0, "the line of the one left");
-  assert.match(event(lines, "first_computer_left")[0], new RegExp(`run=run-1 provider=e2b computer=${order[0]} asked_ms=120 code=vendor level=warn$`));
-  assert.equal(event(lines, "first_computer_left").length, 1);
+  await until(() => event(lines, "starting_computer_left").length > 0, "the line of the one left");
+  assert.match(event(lines, "starting_computer_left")[0], new RegExp(`run=run-1 provider=e2b computer=${order[0]} asked_ms=120 code=vendor level=warn$`));
+  assert.equal(event(lines, "starting_computer_left").length, 1);
   assert.deepEqual(up(fake), [order[0], order[1]], "the second is left to its work");
   await claimed.release();
   assert.deepEqual(up(fake), [order[0]]);
@@ -204,7 +218,7 @@ test("the next claim finds the first still refusing its delete: it goes on with 
   const { fake, provider, order, takesDeletes } = hosted({ refusals: Number.MAX_SAFE_INTEGER });
   const lost = await claim(provider, { retry: { ...RETRY, leastMs: 60_000, letGoMs: 1 } });
   await assert.rejects(lost.made);
-  const next = await claim(provider, { epoch: 2 });
+  const next = await claim(provider, { epoch: 2, runs: row(2).runs });
   const claimed = await next.made;
   assert.deepEqual(up(fake), [order[0], order[1]]);
   assert.deepEqual([...next.intervals.keys()], [order[1]], "the first is never billed");
@@ -253,4 +267,75 @@ test("a run stopped while its first hangs gets no second", { timeout: 30_000 }, 
   await assert.rejects(made);
   await until(() => up(fake).length === 0, "the first is deleted");
   assert.equal(order.length, 1);
+});
+
+test("a claim that loses its run while it asks an older starting computer to go asks no more, and leaves it to the next claim", { timeout: 30_000 }, async () => {
+  const host = hosted({ hangs: [false], refusals: Number.MAX_SAFE_INTEGER });
+  const { intervals, ends } = await woken(host);
+  const run = row(2);
+  const { made, lines } = await claim(host.provider, { epoch: 2, intervals, ends, runs: run.runs });
+  await made;
+  const asked = () => host.deletes.filter((id) => id === host.order[0]).length;
+  const before = asked();
+  await until(() => asked() > before + 2, "it is asked again beside the run's work");
+  run.moves(3);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // The next claim holds it now: its delete would go through, and is never sent.
+  host.takesDeletes();
+  const [sent, read] = [asked(), run.at.asked];
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(asked(), sent);
+  assert.equal(run.at.asked, read, "nothing asks for it any more");
+  assert.ok(up(host.fake).includes(host.order[0]));
+  assert.equal(intervals.get(host.order[0]).endedAt, null);
+  assert.deepEqual(event(lines, "starting_computer_left"), []);
+});
+
+test("an older starting computer that had an interval, refused and then gone: its interval ends once, at the delete that answered", { timeout: 30_000 }, async () => {
+  const host = hosted({ hangs: [false], refusals: 2 });
+  const { intervals, ends } = await woken(host);
+  const { made, lines } = await claim(host.provider, { epoch: 2, intervals, ends, runs: row(2).runs });
+  const claimed = await made;
+  await until(() => ends.includes(host.order[0]), "its interval ends");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(host.deletes.filter((id) => id === host.order[0]).length, 3);
+  assert.deepEqual(ends.filter((id) => id === host.order[0]), [host.order[0]]);
+  assert.notEqual(intervals.get(host.order[0]).endedAt, null);
+  assert.deepEqual(up(host.fake), [host.order[1]]);
+  assert.deepEqual(event(lines, "starting_computer_left"), []);
+  await claimed.release();
+});
+
+test("an older starting computer that had an interval, refused for good: its interval stays open and one line names it", { timeout: 30_000 }, async () => {
+  const host = hosted({ hangs: [false], refusals: Number.MAX_SAFE_INTEGER });
+  const { intervals, ends } = await woken(host);
+  const { made, lines } = await claim(host.provider, { epoch: 2, intervals, ends, runs: row(2).runs, retry: { ...RETRY, letGoMs: 200 } });
+  await made;
+  await until(() => event(lines, "starting_computer_left").length > 0, "the line");
+  const [line, ...more] = event(lines, "starting_computer_left");
+  assert.deepEqual(more, []);
+  assert.match(line, new RegExp(host.order[0]));
+  assert.deepEqual(ends.filter((id) => id === host.order[0]), []);
+  assert.equal(intervals.get(host.order[0]).endedAt, null);
+});
+
+test("an agent's own computer still starting under the claim's labels is left alone by the clean-up between two tries", { timeout: 30_000 }, async () => {
+  const host = hosted({ noAnswer: true });
+  let own;
+  const starts = host.fake.host.create.bind(host.fake.host);
+  host.fake.host.create = async (...args) => {
+    const made = await starts(...args);
+    if (own === undefined) {
+      const first = host.fake.machines.get(made.id);
+      own = "m-own";
+      host.fake.machines.set(own, { ...first, id: own, labels: { ...first.labels, "agentrun.computer.name": "computer-aaaaaaaaaaaa", "agentrun.owner": "agent:one" }, state: "starting", startingReads: Number.MAX_SAFE_INTEGER });
+    }
+    return made;
+  };
+  const { made } = await claim(host.provider);
+  const claimed = await made;
+  assert.ok(host.deletes.includes(host.order[0]));
+  assert.ok(!host.deletes.includes(own));
+  assert.ok(up(host.fake).includes(own));
+  await claimed.release();
 });

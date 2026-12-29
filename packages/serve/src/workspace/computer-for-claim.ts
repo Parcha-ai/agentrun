@@ -63,7 +63,7 @@ import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
 import type { ArchilTakeOver, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
-import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, OWNER_LABEL, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -578,7 +578,7 @@ function fencedReleases(provider: ComputerProvider, claim: ClaimIdentity, runs: 
  *  this server (its run removed and made again), whose computer a failed delete left at any epoch, which neither fences
  *  this claim nor is released by it: the computer janitor ends it at its deadline (computer-janitor.ts). A browser's
  *  sessions carry both labels as every computer of the claim does (claimLabels), and are held to them alike. */
-async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }, runs?: Pick<Store["runs"], "get">): Promise<readonly ComputerRef[]> {
+async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone; readonly retry?: LaunchRetry; readonly log?: (line: string) => void }, runs?: Pick<Store["runs"], "get">): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
   // Each release asks the store first, where it is given: never one by a claim the run moved past (fencedReleases).
   const provider = runs ? fencedReleases(given, claim, runs) : given;
@@ -586,11 +586,19 @@ async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity,
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
   const labels = { [RUN_SERVER_LABEL]: claim.server, [RUN_START_LABEL]: String(claim.startedAt) };
-  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, leaveParking: true, leaveStarting: true, ...(signal ? { signal } : {}) });
+  const letting = ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing;
+  const older = await releaseOlder(letting, claim.runId, claim.epoch, { labels, leaveParking: true, leaveStarting: true, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
   for (const ref of older.value.parking ?? []) stderrLog(`run ${claim.runId}'s computer ${ref.name} is still being paused, so this claim goes on without it and leaves it for the janitor`);
-  // One that never ran holds nothing up: its delete is asked again beside this claim's work.
-  for (const ref of older.value.starting ?? []) void letGoUnstarted(given, ref, { runId: claim.runId, entry: ending?.entry ?? provider.id, pauseMs: CLEAR_PAUSE_MS, forMs: LET_GO_MS, log: stderrLog });
+  // One still starting whose delete was refused holds nothing up. It may never have run, or be a kept one being woken with
+  // the run's files in it, which a later claim may take back: so it is asked again beside this claim's work only through
+  // the same releases as the first time, each fenced by the claim. With no run row to ask, it is left as it is.
+  const log = ending?.log ?? stderrLog;
+  const entry = ending?.entry ?? provider.id;
+  for (const ref of older.value.starting ?? []) {
+    if (runs) void letGoStarting(letting, ref, { runId: claim.runId, entry, pauseMs: ending?.retry?.clearPauseMs ?? CLEAR_PAUSE_MS, forMs: ending?.retry?.letGoMs ?? LET_GO_MS, log });
+    else log(computerLeft(claim.runId, entry, ref, 0, "refused"));
+  }
   return older.value.released;
 }
 
@@ -1125,19 +1133,25 @@ const CLEAR_PAUSE_MS = 5_000;
 /** How long a run's first sandbox may take to start, from its create's send, before a second is made (LaunchRetry.secondAfterMs). */
 const SECOND_AFTER_MS = 60_000;
 
-/** How long the delete of a sandbox given up before it started is asked again (letGoUnstarted). */
+/** How long the delete of a sandbox given up before it started is asked again (letGoStarting). */
 const LET_GO_MS = 600_000;
 
-/** Deletes `ref`, a machine given up before it started (ComputerError.unstarted), beside the run's work: asked again until
- *  its provider answers that it is gone, a refusal (a vendor's 409 while the machine changes state) being no such answer.
- *  One still there after `forMs` is one line on `log`, with its id. What this process does not live to see through, the
- *  run's next claim or its end deletes by the run's labels. Never throws. */
-async function letGoUnstarted(provider: ComputerProvider, ref: ComputerRef, { runId, entry, pauseMs, forMs, log }: { readonly runId: string; readonly entry: string; readonly pauseMs: number; readonly forMs: number; readonly log: (line: string) => void }): Promise<void> {
+/** The line of a computer still starting whose delete was refused for as long as it was asked. */
+const computerLeft = (runId: string, entry: string, ref: ComputerRef, askedMs: number, code: string): string =>
+  logLine("starting_computer_left", { run: runId, provider: entry, computer: ref.id, asked_ms: askedMs, code, level: "warn" });
+
+/** Deletes `ref`, a computer still starting, beside the run's work: one this start made and gave up
+ *  (ComputerError.unstarted), or an older claim's (releaseOlderClaims). Asked again until its provider answers that it is
+ *  gone, a refusal (a vendor's 409 while the machine changes state) being no such answer. A release fenced by a claim that
+ *  has lost the run ends the asking: the computer is the later claim's to keep or delete. One still there after `forMs` is
+ *  one line on `log`, with its id. What this process does not live to see through, the run's next claim or its end deletes
+ *  by the run's labels. Never throws. */
+async function letGoStarting(provider: ComputerProvider, ref: ComputerRef, { runId, entry, pauseMs, forMs, log }: { readonly runId: string; readonly entry: string; readonly pauseMs: number; readonly forMs: number; readonly log: (line: string) => void }): Promise<void> {
   const until = Date.now() + forMs;
   for (;;) {
-    const code = await provider.release(ref, "delete").then((gone) => (gone.ok ? "gone" : gone.error.code), () => "vendor");
-    if (code === "gone" || code === "not_found") return;
-    if (Date.now() + pauseMs >= until) return log(logLine("first_computer_left", { run: runId, provider: entry, computer: ref.id, asked_ms: forMs, code, level: "warn" }));
+    const code = await provider.release(ref, "delete").then((gone) => (gone.ok ? "gone" : gone.error.code), (error: unknown) => (error instanceof Fenced ? "fenced" : "vendor"));
+    if (code === "gone" || code === "not_found" || code === "fenced") return;
+    if (Date.now() + pauseMs >= until) return log(computerLeft(runId, entry, ref, forMs, code));
     await new Promise<void>((resolve) => void setTimeout(resolve, pauseMs).unref());
   }
 }
@@ -1207,7 +1221,7 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  cut where the launch's budget (`retry.totalMs`) ends, and none begins with less than `retry.leastMs` of it left. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
  *  A run's first sandbox that has not started `retry.secondAfterMs` after its create was sent, and that its provider says
  *  nothing was put in (ComputerError.unstarted), is given up for good and one second is made at once, a request of its
- *  own, while the first is deleted beside it (letGoUnstarted): the one case where a machine of the claim's may be up
+ *  own, while the first is deleted beside it (letGoStarting): the one case where a machine of the claim's may be up
  *  beside another. No third is made, whatever the second comes to. Only the one that came up is metered.
  *  `request`: the first create's request, the claim's own unless given (pushRequestId). `heal`: a create refused, the
  *  image it answers started from instead, once (ImageHeal), under the launch's whole budget again. `look`: how the
@@ -1241,7 +1255,7 @@ async function providerLaunch(
   // computer.vendor.<step>, under the provider's registry id.
   const mark = stepMarks(claim.runId, log);
   let at = stepNow();
-  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) }, interval.runs)).length > 0;
+  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, retry, log, ...(keptGone ? { keptGone } : {}) }, interval.runs)).length > 0;
   if (!interval.olderGone) mark("computer.release_older", at);
   const vendor = { vendor: entry };
   const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
@@ -1287,6 +1301,8 @@ async function providerLaunch(
         let left = false;
         for (const one of listed.value) {
           if (Object.entries(claimLabels(claim)).some(([key, value]) => one.labels[key] !== value)) continue;
+          // An agent's own computer coming up is no try's of this launch.
+          if (one.state === "starting" && (one.owned === true || one.labels[OWNER_LABEL] !== undefined)) continue;
           const gone = await inTime(provider.release(one.ref, "delete"));
           if (gone === TOO_LATE) return "kept";
           if (!gone.ok && gone.error.code !== "not_found" && gone.error.code !== "gone") left = true;
@@ -1372,7 +1388,7 @@ async function providerLaunch(
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
       givingBack = back;
       lastFailure = error;
-      if (error.unstarted !== undefined) void letGoUnstarted(provider, error.unstarted, { runId: claim.runId, entry, pauseMs: retry.clearPauseMs ?? CLEAR_PAUSE_MS, forMs: retry.letGoMs ?? LET_GO_MS, log });
+      if (error.unstarted !== undefined) void letGoStarting(provider, error.unstarted, { runId: claim.runId, entry, pauseMs: retry.clearPauseMs ?? CLEAR_PAUSE_MS, forMs: retry.letGoMs ?? LET_GO_MS, log });
       // Never a third computer: the second's failure is the start's.
       if (second !== undefined) {
         log(logLine("second_computer", { run: claim.runId, provider: entry, first_waited_ms: second.waitedMs, second_took_ms: Date.now() - second.at, up: "none", code: error.code }));
@@ -2422,6 +2438,8 @@ export async function computerForClaim(
    *  judged by everywhere (computer-kept.ts Kept.until), never this runner's own. */
   const storeClock = (): Promise<number> => store.sealedKeys.clock();
   /** Each computer this claim makes through its provider, from its create to its proven delete. */
+  // How an older claim's computer still starting is asked again to go (releaseOlderClaims).
+  const asking = { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), ...(deps.log ? { log: deps.log } : {}) };
   const written = intervalWrites(store, deps.log, now, fence);
   /** How long each sandbox has been silent (lostAware's silentFor), by provider and id: one with none here is booked up
    *  to now, as any computer is. */
@@ -2777,7 +2795,7 @@ export async function computerForClaim(
     // An older claim's machine (its runner lost, a crash) goes now, as the launch would let it go: never left running for
     // a run that may make none.
     const releaseAt = stepNow();
-    const releasedOlder = !keptUnsure && (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }, runs)).length > 0;
+    const releasedOlder = !keptUnsure && (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...asking }, runs)).length > 0;
     stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
     const replaced = releasedOlder || journalSays ? { kind: "sandbox" as const, ...folderAfter("sandbox", lazy.folder) } : undefined;
     outcome = launchResult({ source: "lazy", previous: outcome, reach, replaced });
@@ -3081,7 +3099,7 @@ export async function computerForClaim(
       // A resumed claim's sandbox started at the claim (resumedWithOne): the older claims' machines go first, before its
       // image, as a lazy start lets them go at the claim, so a start that fails (its image, its provider's refusal) leaves
       // none of them running while the run is handed back to try again. Whether it deleted one, else undefined.
-      const sweptFirst = resumedWithOne && kind === "sandbox" && !pairedRow && !persistent && !keptUnsure ? (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...(keptGone ? { keptGone } : {}) }, runs)).length > 0 : undefined;
+      const sweptFirst = resumedWithOne && kind === "sandbox" && !pairedRow && !persistent && !keptUnsure ? (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...asking, ...(keptGone ? { keptGone } : {}) }, runs)).length > 0 : undefined;
       const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, { gpu, size, image, keys, volumes }))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
       const reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
@@ -3092,7 +3110,7 @@ export async function computerForClaim(
         // released, by id and when, are the browser's sweptOlder. Its sessions carry the claim's labels (specOf), so only
         // this server's run of this start's are swept.
         const serverId = launch.server;
-        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }, runs));
+        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...asking }, runs));
         const sweptAt = new Date().toISOString();
         const sweptOlder = new Map(swept.map((ref) => [ref.id, sweptAt]));
         const savedUsage = await savedBrowserUsage(store, launch, provider);
