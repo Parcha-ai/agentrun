@@ -576,8 +576,10 @@ export function knowsChatGPTLogin(version: string | null, server: string = RUNNE
 
 /** The first release whose runners run a run on an OpenCode Go login its host supplies (`model_access` provider
  *  `opencode`), holding OpenCode's network where that is asked for: a runner before it can't read the launch, and refuses
- *  every such claim. By MESSAGE_CHECK_FLOOR's rule (v0.1.0-beta.1616 when this was written). */
-export const OPENCODE_LOGIN_FLOOR = "0.1.0-beta.1618";
+ *  every such claim. By MESSAGE_CHECK_FLOOR's rule, with more room than two tags (v0.1.0-beta.1618 was the newest when
+ *  this was written, and one comes every few minutes): a floor too high only offers the login later, one too low hands a
+ *  run to a runner that can't read it. */
+export const OPENCODE_LOGIN_FLOOR = "0.1.0-beta.1700";
 
 /** Whether a runner whose row says `version` runs a run on its host's OpenCode Go login (OPENCODE_LOGIN_FLOOR), by
  *  knowsLearn's rule. */
