@@ -94,6 +94,9 @@ export function grokHelpers(rt: string, scripts: { supervisor: string; watchdog:
     { name: "supervisor-clean", parent: "supervisor", program: rm, argv: ["rm", "-f", "--", socket, settings] },
     { name: "supervisor-sweep", parent: "supervisor", program: sleep, argv: ["sleep", "0.02"] },
     { name: "git-top", parent: "agent-host", program: git, argv: ["git", ...SAFE_GIT, "rev-parse", "--show-toplevel"], env: SAFE_GIT_ENV },
+    // Asked once a session, before the first file the agent host writes for itself: a tool list its model asked for that
+    // is over 12,000 bytes. It reads one setting of a work folder that is empty at each start, and runs nothing.
+    { name: "git-origin", parent: "agent-host", program: git, argv: ["git", "-C", "{work}", "remote", "get-url", "origin"] },
   ];
 }
 
