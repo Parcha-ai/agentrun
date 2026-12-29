@@ -75,7 +75,6 @@ import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
-import { taskComputers } from "../task-computers.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
@@ -972,7 +971,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         { sql: AGENT_NAMED_PANES },
         // Nor any firing in a server's hand (schema.ts TRIGGER_HOLDS): one in hand when it went down is due again.
         { sql: TRIGGER_HOLDS },
-        // Nor any task's computer (schema.ts TASK_COMPUTERS).
+        // Nor the two unused tables every store still holds (schema.ts TASK_COMPUTERS).
         ...TASK_COMPUTERS.map((sql) => ({ sql })),
         { sql: COMPUTER_INTERVALS },
         { sql: COMPUTER_INTERVALS_RUN },
@@ -1335,7 +1334,6 @@ class SqliteStore implements Store, LeaseStore {
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly toolAdmissions: Store["toolAdmissions"];
   readonly replays: Store["replays"];
-  readonly taskComputers: Store["taskComputers"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -3655,7 +3653,6 @@ class SqliteStore implements Store, LeaseStore {
 
     this.toolAdmissions = toolAdmissions(db, now);
     this.replays = replayRecords(db, now);
-    this.taskComputers = taskComputers(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));

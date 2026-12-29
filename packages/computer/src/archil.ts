@@ -9,8 +9,8 @@
 // process API, no PTY: stdout and stderr apart, stdin as bytes, the exit code, a kill. Its argv is passed in env, never
 // quoted into the command. The SDK's slice and its sources, named S and T here: ./archil-sdk.ts.
 //
-// The sandboxes that outlive a run (a coding task's) are ./archil-lasting.ts, under a name of their own: nothing here lists,
-// attaches or deletes one.
+// The sandboxes that outlive a run are ./archil-lasting.ts, under a name of their own: nothing here lists, attaches or
+// deletes one.
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
