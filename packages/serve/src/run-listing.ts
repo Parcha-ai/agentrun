@@ -23,9 +23,11 @@
 // longer than LISTING_KEPT_MS (Lister.recent): however often lists are read, one run at work is built no more often.
 // A listing goes out of date with no write of its run too: the server's lasting secrets changed since its build, or a
 // newer server's item carries a field it lacks (builtOfNow). After start(), and after those secrets change, the passes walk
-// the runs for such listings, newest first, archived ones after the others, and build them (renew): only in a pass that
-// tried no behind row, one build at a time, and never while a list is building. The walk's place is kept in memory alone:
-// a later start walks again, and what was renewed costs it only its read.
+// the runs for such listings, newest first, archived ones after the others, and build them (renew): behind rows go first,
+// one build at a time, and never while a list is building. A pass that tried no behind row goes on with the walk; runs at
+// work are behind again and again, so a pass that built some also makes one renewal build after them, once RENEW_EVERY_MS
+// passed since the last (one still working through ended runs makes none: that queue ends). The walk's place is kept in
+// memory alone: a later start walks again, and what was renewed costs it only its read.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -119,6 +121,8 @@ function savedFolders(row: unknown): Map<string, string | null> | undefined {
 export const LISTER_IDLE_MS = 400;
 /** The least time between two builds of one run a runner holds (ms), unless AGENTRUN_LISTING_MIN_MS says. */
 export const LISTING_MIN_MS = 2_000;
+/** The least time since the last renewal build before a pass that built runs at work makes one more (ms). */
+const RENEW_EVERY_MS = LISTING_MIN_MS;
 /** The oldest a working run's last build may be when a list shows it (ms). Four times a long run's build can be more, and a
  *  person reading the list follows its cost: past this, the list builds the run again. */
 export const LISTING_KEPT_MS = 10_000;
@@ -435,30 +439,37 @@ export function createLister(
     return createHash("sha256").update(JSON.stringify([...new Set(deps.serverSecrets())].filter((value) => !passing.has(value)).sort())).digest("hex");
   };
   const turnOfLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+  /** When the last renewal build ended. */
+  let renewedAt = -Infinity;
 
   /** One pass's part of the renewal walk: from where the last one stopped, builds each listing builtOfNow refuses (a behind
    *  row is left to the passes' own order), until its builds or its whole time took passMs, a list is building, or the
-   *  oldest run is passed. Lasting secrets other than the walk's start it again from the newest. The reads it made. */
-  async function renew(deps: ViewDeps): Promise<number> {
+   *  oldest run is passed. Lasting secrets other than the walk's start it again from the newest. `afterBuilds`: the pass
+   *  built behind rows already, so it yields first and makes one build at most. The reads it made. */
+  async function renew(deps: ViewDeps, afterBuilds: boolean): Promise<number> {
     const secrets = lastingOf(deps);
     if (walk?.secrets !== secrets) walk = { secrets, archived: false, done: false, read: 0, built: 0 };
     const began = now();
     let reads = 0;
     let spent = 0;
     let tried = false;
+    const most = afterBuilds ? 1 : Infinity;
+    let builds = 0;
     while (!walk.done && !closing && lists === 0) {
       const { rows, more } = await store.runs.listed({ archived: walk.archived, limit: RENEW_ROWS, ...(walk.after ? { after: walk.after } : {}) });
       reads++;
       for (const { row, listing, listMark, behind } of rows) {
         if (!behind && listing && !builtOfNow(listing, deps.serverSecrets(), deps.passingSecrets?.() ?? [])) {
-          if (tried && spent >= passMs) return reads;
-          if (tried) await turnOfLoop();
+          if (builds === most || (tried && spent >= passMs)) return reads;
+          if (tried || afterBuilds) await turnOfLoop();
           if (closing || lists > 0) return reads;
           tried = true;
+          builds++;
           const start = now();
           try {
             const result = await build(row.id, listMark, deps);
             await result.deferred;
+            renewedAt = now();
             // A held listing whose agent was not enrolled yet is served, not written: it is built once more.
             if (!result.written && result.deferred && walk.again !== row.id) {
               walk.again = row.id;
@@ -466,6 +477,7 @@ export function createLister(
             }
             if (result.listing) walk.built++;
           } catch (error) {
+            renewedAt = now();
             say("run_listing_unbuilt", error);
           }
           spent += now() - start;
@@ -488,8 +500,9 @@ export function createLister(
     return reads;
   }
 
-  /** One pass: what moved outside the runs' writes, then each behind row this pass may build, and, when it tried none, a
-   *  part of the renewal walk. The rows it built, plus the walk's reads. */
+  /** One pass: what moved outside the runs' writes, then each behind row this pass may build, then the renewal walk: a part
+   *  of it when the pass tried no row, one build of it when it built runs at work and the last is RENEW_EVERY_MS old. The
+   *  rows it built, plus the walk's reads. */
   async function once(): Promise<number> {
     const deps = depsOf();
     await startCache(deps);
@@ -505,6 +518,8 @@ export function createLister(
     let spent = 0;
     /** Whether this pass tried a build: each pass tries one, whatever its budget (0 included). */
     let tried = false;
+    /** Whether it tried the build of a run a runner holds. */
+    let atWork = false;
     const working: { id: string; mark: number }[] = [];
     /** Builds row `id` at `mark` unless this pass's budget is spent: false once it is. */
     const buildRow = async (id: string, mark: number, held: boolean): Promise<boolean> => {
@@ -519,6 +534,7 @@ export function createLister(
       if (tried) await new Promise<void>((resolve) => setImmediate(resolve));
       if (closing) return false;
       tried = true;
+      atWork ||= held;
       const start = now();
       let listing: RunListing | undefined;
       let written: boolean;
@@ -551,7 +567,8 @@ export function createLister(
     const lastBuilt = (id: string): number => built.get(id)?.at ?? -Infinity;
     working.sort((a, b) => lastBuilt(a.id) - lastBuilt(b.id));
     for (const { id, mark } of working) if (!(await buildRow(id, mark, true))) break;
-    return renewing && !tried ? count + (await renew(deps)) : count;
+    if (!renewing || (tried && !(atWork && now() - renewedAt >= RENEW_EVERY_MS))) return count;
+    return count + (await renew(deps, tried));
   }
 
   /** A pass after the one under way: one at a time, whoever asks. */

@@ -4,6 +4,8 @@
 // the pass budget, and never while a list is building. Every time here is a fake clock's.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister } = await import("../dist/run-listing.js");
@@ -275,4 +277,72 @@ test("a pass renews within its budget, yields between builds, and a changed secr
   w.lasting.push(TOKEN);
   await timers.fire();
   assert.deepEqual(wrote.splice(0), ["run-4", "run-3"]);
+});
+
+/** Six runs at work, newer than every run of the world, none of their listings built. Its \`again()\` has each one commit,
+ *  which marks its row behind. */
+async function atWork({ store }) {
+  const runs = [];
+  for (let i = 0; i < 6; i++) {
+    const id = `work-${i}`;
+    await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", startedAt: T0 }, { body: { input: { content: "Go on." }, title: id, place: { mode: "runner" } } });
+    const journal = store.journal(await store.claim(id, "runner-a", { leaseMs: 3_600_000 }));
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    runs.push(journal);
+  }
+  return {
+    async again() {
+      for (const journal of runs) await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "pi.user", model: [{ role: "user", content: [{ type: "text", text: "And then?" }], timestamp: 0 }] } }], BACKGROUND_CONTEXT);
+    },
+  };
+}
+
+/** A started lister whose passes are fired by hand, each build taking 30 ms, and what it wrote. */
+function byHand(t, w, options) {
+  const timers = handTimers(t);
+  const wrote = [];
+  const lister = createLister(over(w.store, { putListing: async (id, ...rest) => {
+    w.clock.now += 30;
+    wrote.push(id);
+    return w.store.runs.putListing(id, ...rest);
+  } }), () => w.deps, { now: () => w.clock.now, ...options });
+  t.after(() => lister.stop());
+  lister.start();
+  return { lister, timers, wrote };
+}
+
+test("six runs at work, each due again in every pass and each build over the pass budget: the renewal still reaches the oldest run", async (t) => {
+  const w = await world(t);
+  const work = await atWork(w);
+  w.lasting.push(LATER);
+  const { timers, wrote } = byHand(t, w, { passMs: 1 });
+  for (let pass = 0; pass < 8; pass++) {
+    await work.again();
+    w.clock.now += 2_000;
+    await timers.fire();
+  }
+  assert.deepEqual(wrote.filter((id) => id.startsWith("run-")), ["run-2", "run-1", "run-0"]);
+  assert.deepEqual(await w.current(), w.ids);
+});
+
+test("a pass that built runs at work makes one renewal build after them, 2 s after the last at the soonest, and none while a list is building", async (t) => {
+  const w = await world(t);
+  const work = await atWork(w);
+  w.lasting.push(LATER);
+  const { lister, timers, wrote } = byHand(t, w, { passMs: 1_000, minMs: 0 });
+  /** One pass after `ms`, every run at work due: how many of them it built, and the renewals after them. */
+  const pass = async (ms) => {
+    await work.again();
+    w.clock.now += ms;
+    await timers.fire();
+    const built = wrote.splice(0);
+    const atWorkFirst = built.findIndex((id) => !id.startsWith("work-"));
+    return atWorkFirst === -1 ? [built.length] : [atWorkFirst, ...built.slice(atWorkFirst)];
+  };
+  assert.deepEqual(await pass(0), [6, "run-2"], "one renewal, though two more are due and the budget has room");
+  assert.deepEqual(await pass(500), [6], "less than 2 s since the last renewal build");
+  const end = lister.listBuilding();
+  assert.deepEqual(await pass(2_000), [6], "a list is building");
+  end();
+  assert.deepEqual(await pass(500), [6, "run-1"]);
 });
