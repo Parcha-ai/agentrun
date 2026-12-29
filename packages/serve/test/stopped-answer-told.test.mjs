@@ -1,0 +1,306 @@
+// An answer a person stops while it is written (runner/loop/stopped-answer.ts). Claude Code, Codex and pi all leave the
+// cut answer out of their next request, so the run tells the model once, beside the person's next message, what it had
+// written: "shorter" and "go on" then mean something. Real sessions, the model a stand-in on loopback; no key, no network.
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { WebSocket } from "ws";
+import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { raw } from "./store-target.mjs";
+import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { runFolder } from "../dist/workspace/index.js";
+
+const KEY = `not-a-secret-${"gateway"}`;
+const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check, what, ms = 60_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(50)) if (await check()) return;
+  assert.fail(`timed out: ${what}`);
+};
+
+const FIRST = "The keeper climbed the stairs at dusk.";
+const SECOND = "He found the lamp already burning.";
+const LONG = `OPENING-OF-IT ${"filler ".repeat(1_425)}`.slice(0, 9_986) + " CLOSING-OF-IT";
+
+/** What the stand-in model says to the person's newest words: an answer it never ends, nothing at all for as long as the
+ *  request lasts, a command, or a short answer. */
+const answerTo = (words) =>
+  /tell the story/.test(words) ? { open: `${FIRST} ${SECOND}` }
+  : /tell a long one/.test(words) ? { open: LONG }
+  : /think first/.test(words) ? { hang: true }
+  : /run the command/.test(words) ? { command: "sleep 30" }
+  : { say: "Answered." };
+
+const textOf = (item) => (typeof item?.content === "string" ? item.content : (item?.content ?? []).map((part) => part.text ?? "").join("\n"));
+const itemsOf = (body) => body?.messages ?? body?.input ?? [];
+/** The person's newest words in a request: the last text of its last user message that is no note. */
+const newest = (body) => {
+  const user = itemsOf(body).findLast((item) => item.role === "user");
+  const parts = typeof user?.content === "string" ? [user.content] : (user?.content ?? []).map((part) => part.text ?? "");
+  return parts.findLast((part) => !part.startsWith("<system-reminder>")) ?? "";
+};
+
+/** The model, a gateway: Messages (Claude Code) and Responses (Codex, and pi). */
+async function gatewayFor(t) {
+  const commandIn = (body) => (itemsOf(body).at(-1)?.type === "function_call_output" ? undefined : answerTo(newest(body)).command);
+  const gateway = await startFauxGateway({
+    call: ({ body }) => (commandIn(body) ? { name: "bash", input: { command: commandIn(body) } } : undefined),
+    hang: ({ body }) => answerTo(newest(body)).hang === true,
+    begin: ({ body }) => answerTo(newest(body)).open !== undefined,
+    text: ({ body }) => answerTo(newest(body)).open ?? "Answered.",
+  });
+  t.after(() => gateway.close());
+  return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
+}
+
+async function loseClaim(data, id) {
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+}
+
+/** A client on the attach route of the run, once the run's front is handed over. */
+async function dial(t, { url, token, store }, id, cli) {
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === cli), "the session's front handed over", 120_000);
+  for (const end = Date.now() + 60_000; ; await pause(200)) {
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/${cli}`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    if (await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))))) {
+      return { got, send: (frame) => ws.send(JSON.stringify(frame)), answer: async (find, what) => (await until(() => got.some(find), what), got.find(find)) };
+    }
+    if (Date.now() > end) assert.fail("the route never took the client");
+  }
+}
+
+/** Each session a terminal joins: its server's environment and its agent, and its terminal's two frames. */
+const SUBJECTS = {
+  "Claude Code": {
+    cli: "claude",
+    skip: !existsSync("/usr/bin/setpriv") && "no setpriv here",
+    env: ({ url }) => ({ ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: url, AGENT_MODEL: "anthropic/claude-sonnet-5-6" }),
+    agent: { harness: "claude-agent", model: "anthropic/claude-sonnet-5-6" },
+    join: async (client) => {
+      await client.answer((frame) => Array.isArray(frame.history), "its history first");
+      return {
+        say: async (words) => {
+          const ack = randomUUID();
+          client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: words } }, ack });
+          return (await client.answer((frame) => frame.ack === ack, `${words} acknowledged`)).error;
+        },
+        stop: async () => {
+          const request_id = randomUUID();
+          client.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+          await client.answer((frame) => frame.message?.response?.request_id === request_id, "the stop answered");
+        },
+      };
+    },
+  },
+  Codex: {
+    cli: "codex",
+    env: async ({ url }, t) => {
+      const standIn = join(await scratch(t), "codex-stand-in.mjs");
+      await copyStandIn(standIn);
+      return {
+        AGENTRUN_CODEX_STANDIN: "1",
+        AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } }),
+        AGENT_MODEL_BASE_URL: url, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5",
+      };
+    },
+    agent: { harness: "codex" },
+    // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
+    served: async ({ data }) => {
+      const db = await raw(join(data, "store.sqlite"));
+      const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
+      await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
+      await db.close();
+    },
+    join: async (client) => {
+      let next = 0;
+      const ask = async (method, params) => {
+        const id = ++next;
+        client.send({ id, method, params });
+        return client.answer((frame) => frame.id === id && frame.method === undefined, `${method} answered`);
+      };
+      await ask("initialize", { clientInfo: { name: "codex-tui" } });
+      const threadId = (await ask("thread/resume", { threadId: "any" })).result.thread.id;
+      return {
+        say: async (words) => (await ask("turn/start", { threadId, clientUserMessageId: randomUUID(), input: [{ type: "text", text: words }] })).error,
+        stop: async () => void (await ask("turn/interrupt", { threadId, turnId: client.got.findLast((frame) => frame.method === "turn/started")?.params.turn.id })),
+      };
+    },
+  },
+  pi: {
+    cli: "pi",
+    skip: !existsSync("/usr/bin/setpriv") && "no setpriv here",
+    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
+    // Its server is a faux one, for the docker stand-in alone: its runner asks the gateway, as the CLIs' does.
+    server: () => {
+      let data;
+      return { server: { fauxDocker: true, runner: false }, runner: { computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, at: (made) => void (data = made.data) };
+    },
+    agent: { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] },
+    join: async (client) => {
+      await client.answer((frame) => Array.isArray(frame.history), "its history first");
+      const sent = async (event, what) => {
+        const ack = randomUUID();
+        client.send({ event, ack });
+        return (await client.answer((frame) => frame.ack === ack, what)).error;
+      };
+      return { say: (words) => sent({ type: "prompt", message: words }, `${words} acknowledged`), stop: () => sent({ type: "abort" }, "the stop answered") };
+    },
+  },
+};
+
+const NOTE = "stopped your answer";
+const count = (text, words) => text.split(words).length - 1;
+
+/** A run of `subject` started blank with its terminal joined. */
+async function talking(t, subject, more = {}) {
+  const model = await gatewayFor(t);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
+  const own = subject.server?.();
+  const server = await serve(t, { ...(own ? own.server : { faux: undefined }), ...more });
+  own?.at(server);
+  // The runner that takes the run over from the first: that one dies where it stands, nothing released.
+  let takeOver = () => server.crashRunner();
+  if (own) {
+    const start = () => startInProcessRunner(server.data, { faux: undefined, ...own.runner, ...more, mcpOwn: server.own, serverFacts: server.serverFacts, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation } });
+    const runners = [await start()];
+    t.after(() => Promise.all(runners.map((close) => close())));
+    takeOver = async () => {
+      runners.at(-1).kill();
+      runners.push(await start());
+    };
+  }
+  await subject.served?.(server);
+  const { api } = server;
+  assert.equal((await api("POST", "/agents", agent("one", subject.agent))).status, 201);
+  const run = await api("POST", "/agents/one/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const client = await dial(t, server, id, subject.cli);
+  const terminal = await subject.join(client);
+  const rows = async () => (await api("GET", `/runs/${id}/timeline?limit=500`)).body.rows;
+  /** The requests the model was asked whose newest words hold `words`. */
+  const askedWith = async (words) => (await model.bodies()).filter((body) => itemsOf(body).at(-1)?.type !== "function_call_output" && newest(body).includes(words));
+  const state = async () => (await api("GET", `/runs/${id}`)).body;
+  const talk = {
+    ...terminal, id, server, rows, askedWith, takeOver,
+    requests: async () => (await model.bodies()).length,
+    idle: (what) => until(async () => (await state()).state === "idle", `the run between turns after ${what}`, 90_000),
+    /** `words` sent from the terminal, or through the API where the terminal is gone, and answered. */
+    async turn(words, { api: overApi = false } = {}) {
+      const before = (await rows()).filter((row) => row.kind === "final_answer" && row.text === "Answered.").length;
+      if (overApi) assert.equal((await api("POST", `/runs/${id}/messages`, { content: words })).status, 202);
+      else assert.equal(await talk.say(words), undefined);
+      await until(async () => (await rows()).filter((row) => row.kind === "final_answer" && row.text === "Answered.").length > before, `${words} answered`, 120_000);
+      if (!overApi) await talk.idle(words);
+      const [request] = await askedWith(words);
+      assert.ok(request, `the model was asked ${words}`);
+      return request;
+    },
+    /** `words` sent, its answer left to stream, and stopped: by the terminal's Esc, or by the run's stop. */
+    async stopped(words, { run: stopRun = false } = {}) {
+      assert.equal(await talk.say(words), undefined);
+      await until(async () => (await askedWith(words)).length > 0, `the model asked ${words}`, 120_000);
+      // The words are on their way to the session: what a client is sent of them differs by harness.
+      await pause(2_000);
+      if (stopRun) {
+        assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+        await until(async () => (await state()).pending?.kind === "stopped", "the run stopped", 90_000);
+      } else {
+        await talk.stop();
+        await talk.idle(`the stop of ${words}`);
+      }
+    },
+  };
+  await talk.turn("say hello");
+  return talk;
+}
+
+/** Where `body` holds `words`: the places of its items that do, counted from the person's newest words `own`. */
+const placeOf = (body, words) => itemsOf(body).flatMap((item, at) => (textOf(item).includes(words) ? [at] : []));
+const wordsAt = (body, words) => placeOf(body, words).at(-1);
+
+/** `next`'s request holds the stopped answer once, beside the person's words; `after`'s holds it at the same place. */
+function toldOnce(next, after, own) {
+  for (const [where, body] of [["the next request", next], ["the request after", after]]) {
+    const whole = JSON.stringify(body);
+    assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
+  }
+  const [note] = placeOf(next, NOTE);
+  assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");
+  assert.ok(wordsAt(next, own) - note >= 0 && wordsAt(next, own) - note <= 1, `beside the person's words: the note at ${note}, the words at ${wordsAt(next, own)}`);
+  assert.deepEqual(placeOf(after, NOTE), [note], "at the same place, never said again");
+}
+
+for (const [name, subject] of Object.entries(SUBJECTS)) {
+  for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+    test(`${name}, ${where}: the next message after a stopped answer tells the model, once, what it had written`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+      const talk = await talking(t, subject, more);
+      await talk.stopped("tell the story");
+      assert.ok((await talk.rows()).some((row) => row.kind === "user_message" && row.text === "tell the story"), "no turn is opened for the note");
+      const asked = await talk.requests();
+      const next = await talk.turn("shorter, please");
+      assert.equal(await talk.requests(), asked + 1, "one request, the person's own");
+      toldOnce(next, await talk.turn("thank you"), "shorter, please");
+      assert.ok(!(await talk.rows()).some((row) => row.kind !== "final_answer" && row.kind !== "text_block" && row.text?.includes(SECOND)), "the Timeline gets no row of the note");
+    });
+  }
+
+  for (const [how, run] of [["the terminal's Esc", false], ["the run's stop", true]]) {
+    test(`${name}: a runner that took the run over after ${how} tells the model the same`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+      const talk = await talking(t, subject);
+      await talk.stopped("tell the story", { run });
+      await talk.takeOver();
+      // The dead runner's claim runs out at once, not after its lease.
+      if (!run) await loseClaim(talk.server.data, talk.id);
+      const next = await talk.turn("go on from there", { api: true });
+      toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there");
+    });
+  }
+
+  test(`${name}: a long stopped answer is told by its beginning and its end, saying how much is missing`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    await talk.stopped("tell a long one");
+    const next = await talk.turn("shorter, please");
+    const note = textOf(itemsOf(next)[placeOf(next, NOTE)[0]]);
+    assert.ok(note, `the request holds the note: ${JSON.stringify(next).slice(-2_000)}`);
+    assert.equal(LONG.length, 10_000);
+    assert.ok(note.includes(LONG.slice(0, 1_000)) && !note.includes(LONG.slice(0, 1_001)), "its first 1,000 characters");
+    assert.ok(note.includes(LONG.slice(-3_000)) && !note.includes(LONG.slice(-3_001)), "its last 3,000");
+    assert.match(note, /6,000 characters left out/);
+  });
+
+  test(`${name}: a turn stopped before it wrote anything, and one that ended by itself, bring no note`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    assert.equal(count(JSON.stringify(await talk.turn("after one that ended")), NOTE), 0);
+    await talk.stopped("think first");
+    assert.equal(count(JSON.stringify(await talk.turn("after nothing was written")), NOTE), 0);
+  });
+
+  // A stop right after a message takes that message back (unbegun-messages.ts): the model was never asked, so the answer
+  // stopped before it is still the last one.
+  test(`${name}: a stop right after a message keeps the note of the answer stopped before it`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    await talk.stopped("tell the story");
+    const said = talk.say("never mind that");
+    await talk.stop();
+    await said;
+    await talk.idle("the message taken back");
+    const next = JSON.stringify(await talk.turn("shorter, please"));
+    assert.deepEqual([count(next, FIRST), count(next, NOTE)], [1, 1], next.slice(-3_000));
+  });
+}
+
+test("pi: a stop while a command runs brings no note", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const talk = await talking(t, SUBJECTS.pi);
+  await talk.stopped("run the command");
+  assert.equal(count(JSON.stringify(await talk.turn("and now?")), NOTE), 0);
+});
