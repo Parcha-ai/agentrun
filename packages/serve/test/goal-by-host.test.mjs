@@ -10,6 +10,7 @@ import { inputOf } from "../dist/runner/goal-reader.js";
 import { goalRowId } from "../dist/store/goal-row.js";
 import { GOAL, server } from "./goes-on-support.mjs";
 import { messages } from "./run-wake-tool-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { scratch } from "./support.mjs";
 
 const MIN = 60_000, HOUR = 60 * MIN;
@@ -47,6 +48,7 @@ const until = async (check, what) => { for (let i = 0; !(await check()); i++) { 
 /** A run at work in its first turn, held there until `go` exists. */
 async function working(t, given) {
   const go = join(await scratch(t), "go");
+  await serverStoreOnTarget();
   const made = await server(t, given);
   const run = await made.start("keeper", { more: `\nWait for ${go}` });
   await until(() => existsSync(`${go}.waits`), "the turn is at work");
@@ -96,6 +98,7 @@ for (const when of ["as the run stands stopped by its host", "with the host's ow
 }
 
 test("a run started in its host's words has no goal until a person writes; the word needs words beside it, and a member may not say it", { timeout: 150_000 }, async (t) => {
+  await serverStoreOnTarget();
   const { api, start, answers, asked } = await server(t, { answer: "done", reason: "x" });
   await start("keeper");
   await until(() => asked().length === 1, "a person's run is read");
