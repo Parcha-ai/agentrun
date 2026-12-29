@@ -74,7 +74,7 @@ async function setup(t, timing = STEADY) {
   /** The job's ends kept for the run's look-back (KINDS.jobEnd), oldest first. */
   const jobEndsOf = () => read("SELECT json_extract(record, '$.data') AS data FROM pi_entries WHERE run_id = ? AND json_extract(record, '$.kind') = 'agentrun.end-of-run.job'", "run-1").map((row) => JSON.parse(row.data));
   /** The run's command rows: kind, taken or not, and why refused. */
-  const commandsOf = () => read("SELECT kind, taken_at IS NOT NULL AS taken, refused FROM commands WHERE run_id = ? ORDER BY id", "run-1");
+  const commandsOf = () => read("SELECT kind, taken_at IS NOT NULL AS taken, refused FROM commands WHERE run_id = ? AND kind <> 'closing' ORDER BY id", "run-1");
   const openRootInput = () => read(`SELECT request_id, status FROM pi_submissions
     WHERE run_id = ? AND conversation_id = ? AND status IN ('queued', 'placed') AND json_extract(record, '$.type') = 'input'
     ORDER BY id DESC LIMIT 1`, "run-1", Number(ROOT_CONVERSATION_ID))[0];

@@ -394,6 +394,9 @@ export interface LoopDeps {
    *  command poll away), and resolves once each call returned: a turn that ends asks it before the run may end, so a
    *  message sent while the turn worked is answered, never refused by the run's end. Absent: nothing to hand on. */
   deliverNow?: () => Promise<void>;
+  /** Closes the run to messages its end would refuse (Store.closeToMessages), once its last turn is over. False: one waits, which the
+   *  loop takes first (deliverNow). Never rejects. Absent: nothing to close. */
+  closeToMessages?: () => Promise<boolean>;
   /** Writes command row `commandId` refused in `reason`'s words, under this claim, as the runner writes a refusal its loop
    *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
    *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */

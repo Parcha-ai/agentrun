@@ -87,7 +87,7 @@ import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
-import { claimRunToken } from "../onepassword/lease.js";
+import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostLogin, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
@@ -1450,7 +1450,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // claim, with what the process walks again by stat (harness-look.ts).
   const harnessLook = async (): Promise<HarnessLook> => {
     const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
-    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
+    const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
+    const look = await runnerHarnessLook(entry, claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
+    return entry?.bakes && (await hostsWorkspaces(store)) ? { ...look, apiOnly: true } : look;
   };
   // The same look, begun as the run's process starts (lookAhead) and handed to its first ask alone.
   let ahead: Promise<HarnessLook> | undefined;
@@ -3001,6 +3003,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.stopFirst?.();
               case "deliverNow":
                 return loopDeps.deliverNow?.();
+              case "closeToMessages":
+                return loopDeps.closeToMessages?.() ?? true;
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "take":

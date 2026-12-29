@@ -145,6 +145,14 @@ class Refused extends Error {
   }
 }
 
+// Codex's TUI compares the exact words in active_turn_steer_race. It starts a new turn when none is
+// active, or retries the steer once against the running turn. The hub submits nothing in either case.
+class StaleSteer extends Refused {
+  constructor(...[expected, running]: [] | [string, string]) {
+    super(INVALID_REQUEST, running === undefined ? 'no active turn to steer' : `expected active turn id \`${expected}\` but found \`${running}\``);
+  }
+}
+
 /** A turn's text from a client's input items: text items alone (a file, an image or a mention names the client's machine). */
 function textOf(input: unknown): string {
   if (!Array.isArray(input) || input.length === 0) throw new Refused(INVALID_PARAMS, "agentrun: a turn's input is a list of text items");
@@ -379,7 +387,14 @@ export class CodexAttachHub implements AttachPoint {
             settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
           },
           (error: unknown) => {
-            if (open) this.deliver(client, { id, error: errorOf(error) });
+            if (open) {
+              const reply = errorOf(error);
+              if (method === 'turn/start' || (method === 'turn/steer' && !(error instanceof StaleSteer))) {
+                const threadId = child ?? this.live?.threadId ?? (message.params as { threadId?: unknown } | null)?.threadId;
+                this.deliver(client, { method: 'warning', params: { threadId, message: reply.message } });
+              }
+              if (open) this.deliver(client, { id, error: reply });
+            }
             settled(false);
           }
         );
@@ -451,10 +466,9 @@ export class CodexAttachHub implements AttachPoint {
         const given = params.clientUserMessageId;
         const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
         if (method === 'turn/steer') {
-          // A correction for a turn that already ended (sent late, or another turn runs now) is refused, as app-server
-          // refuses one whose expected turn is not the running one: it never starts work of its own.
           const expected = params.expectedTurnId;
-          if (this.turnId === undefined || (typeof expected === 'string' && expected !== this.turnId)) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
+          if (this.turnId === undefined) throw new StaleSteer();
+          if (typeof expected === 'string' && expected !== this.turnId) throw new StaleSteer(expected, this.turnId);
           // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
           await door.submit(text, id);
           took();
@@ -555,5 +569,6 @@ function errorOf(error: unknown): { code: number; message: string; data?: unknow
   if (error instanceof Refused) return { code: error.code, message: error.message };
   if (error instanceof RpcError) return { code: error.code, message: error.said, ...(error.data === undefined ? {} : { data: error.data }) };
   const envelope = (error as { envelope?: unknown } | null)?.envelope;
-  return { code: -32000, message: `agentrun: ${String((error as Error)?.message ?? error).slice(0, 300)}`, ...(typeof envelope === "object" && envelope !== null ? { data: envelope } : {}) };
+  const said = String((error as Error)?.message ?? error).slice(0, 300);
+  return { code: -32000, message: said.startsWith("agentrun: ") ? said : `agentrun: ${said}`, ...(typeof envelope === "object" && envelope !== null ? { data: envelope } : {}) };
 }

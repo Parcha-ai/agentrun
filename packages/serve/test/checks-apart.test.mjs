@@ -79,6 +79,16 @@ test("one check at a time, and runs take turns: a run with many big files does n
   assert.ok(now >= 5 * 150, `one after another, not together: ${now} ms`);
 });
 
+test("eight big files saved at once take longer than one check may: each has its own time from its start, and all land", { timeout: 60_000 }, async () => {
+  apartWith.file = FAKE;
+  heldCutTime.ms = () => 1_500;
+  const store = heldFolderStore({ put: async () => ({ ok: true, value: undefined }) }, heldRedactorOf([CANARY], [HELD]));
+  const began = Date.now();
+  const got = await Promise.all(Array.from({ length: 8 }, (_, i) => store.put(`big-${i}.txt`, Buffer.from(telling({ ms: 300 })))));
+  assert.ok(Date.now() - began > 1_500 * 1.5, "together longer than one check's limit");
+  assert.deepEqual(got.map((one) => one.ok), Array(8).fill(true), JSON.stringify(got));
+});
+
 test("a check waits for room in the container and runs once there is", { timeout: 60_000 }, async () => {
   apartWith.file = FAKE;
   pct = 85;
@@ -94,8 +104,7 @@ test("a check waits for room in the container and runs once there is", { timeout
 });
 
 test("with no room before its deadline a check is refused in words, and nothing is written", { timeout: 60_000 }, async () => {
-  apartWith.file = FAKE;
-  heldCutTime.ms = () => 500;
+  Object.assign(apartWith, { file: FAKE, waitMs: 500 });
   pct = 92;
   const a = run();
   await assert.rejects(a.write("big.txt", telling({})), unserved);
@@ -254,7 +263,7 @@ test("a run that grows past the runner's end for memory while a check is going, 
   assert.equal(a.has("big.txt"), false);
 });
 
-test("a sync's big file whose check started at once and ran out of its time or of memory is refused until it changes; one that waited for its turn or for room is sent again", { timeout: 60_000 }, async () => {
+test("a sync's big file whose check ran out of its own time, or started at once and ran out of memory, is refused until it changes; one that waited for its turn or for room is sent again", { timeout: 60_000 }, async () => {
   apartWith.file = FAKE;
   const synced = () => heldFolderStore({ put: async () => ({ ok: true, value: undefined }) }, heldRedactorOf([CANARY], [HELD]));
   const put = (ask) => synced().put("big.txt", Buffer.from(telling(ask)));
@@ -264,12 +273,17 @@ test("a sync's big file whose check started at once and ran out of its time or o
     assert.ok(got.error.message.includes(late ? HELD_LATE_WORDS : HELD_UNSERVED_WORDS), got.error.message);
   };
   heldCutTime.ms = () => 600;
+  apartWith.waitMs = 300;
   const [first, second] = [put({ do: "hang" }), put({ do: "hang" })];
-  refused(await first, true);
   refused(await second, false);
+  refused(await first, true);
   pct = 92;
   refused(await put({}), false);
   pct = 10;
+  apartWith.waitMs = REAL.waitMs;
+  const [quick, waited] = [put({ ms: 200 }), put({ do: "hang" })];
+  assert.equal((await quick).ok, true);
+  refused(await waited, true);
   heldCutTime.ms = heldCutMs;
   const short = put({ do: "hang" });
   await wait(300);
@@ -306,8 +320,9 @@ test("a check that never got its turn is told by its wait alone, not as a file o
   const { checkApart } = await import("../dist/workspace/checks-apart.js");
   const { SyncTally, syncTally } = await import("../dist/workspace/sync-tally.js");
   pct = 100;
+  apartWith.waitMs = 150;
   const tally = new SyncTally();
-  await assert.rejects(syncTally.run(tally, () => checkApart({}, {}, APART_BYTES + 1, 150, (why) => new Error(why))), /did not finish/);
+  await assert.rejects(syncTally.run(tally, () => checkApart({}, {}, APART_BYTES + 1, 60_000, (why) => new Error(why))), /its turn did not come within 150 ms/);
   const { checks, check_bytes, check_ms, check_wait_ms } = tally.fields();
   assert.deepEqual([checks, check_bytes, check_ms], [0, 0, 0]);
   assert.ok(check_wait_ms >= 140, `${check_wait_ms} ms`);

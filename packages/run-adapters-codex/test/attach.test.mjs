@@ -377,7 +377,7 @@ test("a client's stop naming a turn that already ended stops nothing; one naming
   await s.session.turnEnd();
   const busy = await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] });
   const late = await tui.ask('turn/interrupt', { threadId: 'x', turnId: one.result.turn.id });
-  assert.match(late.error?.message ?? '', /not running/, JSON.stringify(late));
+  assert.deepEqual(late.error, { code: -32600, message: NOT_RUNNING });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'the running turn was not stopped');
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
@@ -575,12 +575,17 @@ test("a correction naming a turn that is not running is refused and starts nothi
   await tick();
   hub.notify({ method: 'turn/started', params: { turn: { id: 'live' } } });
   attached.receive({ id: 2, method: 'turn/steer', params: { expectedTurnId: 'gone', input: [{ type: 'text', text: 'stale' }] } });
+  await tick();
+  assert.deepEqual(got, [
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
+    { id: 2, error: { code: -32600, message: 'expected active turn id `gone` but found `live`' } },
+  ]);
+  assert.deepEqual(submitted, []);
   attached.receive({ id: 3, method: 'turn/steer', params: { expectedTurnId: 'live', input: [{ type: 'text', text: 'on time' }] } });
   await tick();
-  assert.equal(got.find((m) => m.id === 1)?.error?.message, NOT_RUNNING);
-  assert.equal(got.find((m) => m.id === 2)?.error?.message, NOT_RUNNING);
   assert.deepEqual(got.find((m) => m.id === 3)?.result, { turnId: 'live' });
   assert.deepEqual(submitted, ['on time']);
+  assert.deepEqual(got.filter((m) => m.method === 'warning'), []);
   attached.close();
 });
 
@@ -817,19 +822,31 @@ test("a stopped turn's unstarted call is settled the same way whether the next t
 
 test("a turn the hub or the door refuses subscribes no one: a client whose stale steer or refused start failed hears no other client's turn", async () => {
   const h = bareHub();
+  h.attached.receive({ id: 0, method: 'thread/resume', params: {} });
+  h.release();
+  await h.tick();
+  assert.ok(h.got[0].result.thread);
   const viewer = { got: [] };
-  const refusing = { submit: async () => { throw new Error('a viewer: no turns'); }, interrupt: async () => {} };
+  const envelope = { code: 'input_invalid' };
+  const refusing = { submit: async () => { throw Object.assign(new Error('a viewer: no turns'), { envelope }); }, interrupt: async () => {} };
   viewer.attached = h.hub.join({ send: (m) => viewer.got.push(m) }, refusing);
   // No turn running: a steer is refused before the door. Then a start the door refuses.
   viewer.attached.receive({ id: 1, method: 'turn/steer', params: { input: [{ type: 'text', text: 'late' }], expectedTurnId: 'gone' } });
   viewer.attached.receive({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text: 'mine' }] } });
   await h.tick();
-  assert.deepEqual(viewer.got.map((m) => m.error?.message ?? 'answered'), [NOT_RUNNING, 'agentrun: a viewer: no turns']);
+  const message = 'agentrun: a viewer: no turns';
+  assert.deepEqual(viewer.got, [
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
+    { method: 'warning', params: { threadId: 'run-thread', message } },
+    { id: 2, error: { code: -32000, message, data: envelope } },
+  ]);
+  assert.deepEqual(h.got.slice(1), [], 'the subscribed client heard a private refusal');
   // Another client's turn: the session's notifications go to it alone.
   h.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'theirs' }] } });
   await h.tick();
   assert.ok(h.got.some((m) => m.method === 'turn/completed'), 'the other client hears its turn');
-  assert.deepEqual(viewer.got.filter((m) => m.method), [], 'a client whose turn was refused was subscribed');
+  assert.ok(!h.got.some((m) => m.method === 'warning'));
+  assert.deepEqual(viewer.got.slice(3), [], 'a client whose turn was refused was subscribed');
   viewer.attached.close();
   h.attached.close();
 });
@@ -867,13 +884,17 @@ test("a steer the door refuses while a turn runs subscribes no one: its client h
   const running = h.begin();
   viewer.attached.receive({ id: 1, method: 'turn/steer', params: { ...said('steer'), expectedTurnId: running } });
   await h.pause(20);
-  assert.equal(viewer.got.find((m) => m.id === 1)?.error?.message, 'agentrun: a viewer: no turns');
+  const message = 'agentrun: a viewer: no turns';
+  assert.deepEqual(viewer.got, [
+    { method: 'warning', params: { threadId: 'run-thread', message } },
+    { id: 1, error: { code: -32000, message } },
+  ]);
   h.item(running);
   h.end(running);
   other.attached.receive({ id: 1, method: 'turn/start', params: said('theirs') });
   await h.pause(50);
   assert.ok(h.heard(other).includes('turn/completed'), 'the other client hears its turn');
-  assert.deepEqual(h.heard(viewer), [], 'a client whose steer was refused was subscribed');
+  assert.deepEqual(viewer.got.slice(2), [], 'a client whose steer was refused was subscribed');
 });
 
 test("a steer the door takes subscribes its client for the rest of the running turn", async () => {

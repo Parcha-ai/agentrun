@@ -131,7 +131,7 @@ function says(words) {
  * it (GET /sessions/{id}), then is gone (404); `unlockEcho`, a wrong unlock code is answered with the code it was given,
  * twice, on the reply's first line; `onServer(service, stage)`, called with each request to the local adb server
  * before it is handled ("before") and before its answer goes back ("after"): a promise it answers holds the request at
- * that stage until it settles, so a test can order a disconnect against a connect.
+ * that stage until it settles, so a test can order a disconnect against a connect; `me`, what GET /me answers.
  *
  * The phone's phoned: `startPhoned({ jar, log, transport })` starts it when exec: names a jar the phone holds, and
  * answers the provider's end of its stdio, or { stream, pid, exited, kill } for a real process (default the stand-in
@@ -142,7 +142,7 @@ function says(words) {
  * (give it as the provider's phoned option). `pm install -r` installs a file the phone holds (phone.installed, by its
  * sha256), or answers pm's Failure line with `installFails`.
  */
-export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = false, loseRecovery = false, cancelPost, stall, onList, postAnswer, others = [], code, abi = "x86_64", release = "15", phonedVersion = PHONED_VERSION, startPhoned, phonedExits = () => "eof", pushFails = false, pushCorrupts = false, installFails = false, endLag = 0, unlockEcho = false, onServer, clock = fakeClock() } = {}) {
+export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = false, loseRecovery = false, cancelPost, stall, onList, postAnswer, others = [], code, abi = "x86_64", release = "15", phonedVersion = PHONED_VERSION, startPhoned, phonedExits = () => "eof", pushFails = false, pushCorrupts = false, installFails = false, endLag = 0, unlockEcho = false, onServer, me = { id: "acct_1", available: [] }, clock = fakeClock() } = {}) {
 	const requests = [];
 	const adbCalls = [];
 	const sessions = new Map(others.map((s) => [s.id, { ...s }]));
@@ -164,7 +164,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		}
 		if (headers.authorization !== `Bearer ${KEY}`) return json(401, { error: "invalid API key" });
 		const path = u.pathname;
-		if (method === "GET" && path === "/me") return json(200, { id: "acct_1", available: [] });
+		if (method === "GET" && path === "/me") return json(200, me);
 		if (method === "POST" && path === "/sessions") {
 			const key = headers["idempotency-key"];
 			if (!/^[A-Za-z0-9_-]{16,128}$/.test(key ?? "")) return json(400, { error: "bad Idempotency-Key" });

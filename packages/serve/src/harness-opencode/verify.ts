@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { env } from "node:process";
 import { type BinaryProbe, checkedOnce, checkedOnceAsync } from "@parcha/agentrun-kernel/host";
-import { findOpenCode, openCodePackages } from "./binary.js";
+import { findOpenCode, type FoundOpenCode, openCodePackages } from "./binary.js";
 import { OPENCODE_BINARY_SHA256, OPENCODE_VERSION, OpenCodeNotInstalled, OpenCodePinMismatch } from "./versions.js";
 
 export interface OpenCodePins {
@@ -32,7 +32,7 @@ export const openCodePins = (): OpenCodePins => ({ version: OPENCODE_VERSION, sh
  * The path is made absolute first, from this process's working directory: a session starts the binary from its own
  * directory, where a relative `OPENCODE_BIN` names nothing.
  */
-export function verifyOpenCodeBinary(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): { path: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
+export function verifyOpenCodeBinary(found: FoundOpenCode | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): { path: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
   const at = located(found, pins, how);
   // Hashed a chunk at a time, and checked once per binary in this process while it stays the same file, unchanged (the
   // kernel's checkedOnce): a host that checks it for each model it resolves, and a run's process that makes its adapter,
@@ -41,7 +41,7 @@ export function verifyOpenCodeBinary(found: { path: string; pkg?: string; packag
 }
 
 /** verifyOpenCodeBinary without holding the event loop (the kernel's checkedOnceAsync), its pass kept for it too. */
-export async function verifyOpenCodeBinaryAsync(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): Promise<{ path: string } | OpenCodePinMismatch | OpenCodeNotInstalled> {
+export async function verifyOpenCodeBinaryAsync(found: FoundOpenCode | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): Promise<{ path: string } | OpenCodePinMismatch | OpenCodeNotInstalled> {
   const at = located(found, pins, how);
   return at instanceof Error ? at : checkedOnceAsync(at.path, at.key, () => checkBinary(at.path, pins.version, at.expected, how), passed);
 }
@@ -50,7 +50,7 @@ const passed = (result: { path: string } | Error): boolean => !(result instanceo
 
 /** The absolute path of `found`, there and of the pinned version, with the sha256 values it may have and the check's
  *  key, its pins and whether it starts the binary: a pass of one kind is not the other's; or why not. */
-function located(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins, { start = true }: OpenCodeCheck): { path: string; expected: string[]; key: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
+function located(found: FoundOpenCode | undefined, pins: OpenCodePins, { start = true }: OpenCodeCheck): { path: string; expected: string[]; key: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
   if (!found) return new OpenCodeNotInstalled("no OpenCode binary found for this platform, and OPENCODE_BIN is not set");
   const path = resolve(found.path);
   if (!existsSync(path)) return new OpenCodeNotInstalled(`no file at ${path}`);
@@ -92,7 +92,7 @@ function* checkBinary(path: string, version: string, expected: readonly string[]
 }
 
 /** This machine's OpenCode checked against the pins: its path, or the typed error thrown. */
-export function verifyOpenCode(found = findOpenCode(), pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): { path: string } {
+export function verifyOpenCode(found: FoundOpenCode | undefined = findOpenCode(), pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): { path: string } {
   const result = verifyOpenCodeBinary(found, pins, how);
   if (result instanceof Error) throw result;
   return result;
@@ -100,7 +100,7 @@ export function verifyOpenCode(found = findOpenCode(), pins: OpenCodePins = open
 
 /** verifyOpenCode without holding the event loop: what a host awaits before it makes the adapter, whose own check then
  *  answers from what this kept. */
-export async function verifyOpenCodeAsync(found = findOpenCode(), pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): Promise<{ path: string }> {
+export async function verifyOpenCodeAsync(found: FoundOpenCode | undefined = findOpenCode(), pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): Promise<{ path: string }> {
   const result = await verifyOpenCodeBinaryAsync(found, pins, how);
   if (result instanceof Error) throw result;
   return result;

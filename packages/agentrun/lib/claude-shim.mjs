@@ -615,7 +615,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         return undefined;
       }
       if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
-      if (!sendFrame({ event: payload })) push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: "agentrun: not connected to the run" } });
+      if (!sendFrame({ event: payload })) {
+        const waits = away?.words ?? (paused ? `the run is ${PAUSED_WORDS}` : undefined);
+        push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: ${waits ? `this works once the run goes on: ${waits}` : "not connected to the run"}` } });
+      }
       return undefined;
     }
     if (payload.type === "control_response") return void sendFrame({ event: payload });
