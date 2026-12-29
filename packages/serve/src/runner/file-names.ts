@@ -48,12 +48,9 @@ export function namesOf(output: string): readonly Name[] {
   // (`S`) is not there either.
   const gone = new Set(records.filter((record) => record.startsWith("R ")).map((record) => record.slice(2)));
   const paths = new Set<string>();
-  // A few very deep files name thousands of long folders: the names together are bounded as the output is.
+  // A few very deep files name thousands of long folders: the folders' names together are bounded as the output is, which
+  // bounds the files' own. So a folder too many costs no file its place.
   let chars = 0;
-  const add = (path: string): void => {
-    if (paths.size >= FILE_NAMES_MAX || paths.has(path) || (chars += path.length) > FILE_NAMES_BYTES) return;
-    paths.add(path);
-  };
   for (const record of records) {
     if (paths.size >= FILE_NAMES_MAX) break;
     const walked = record.startsWith("./");
@@ -62,12 +59,14 @@ export function namesOf(output: string): readonly Name[] {
     // `.agentrun/` is the runner's own scratch in the run's folder.
     if (!path || UNSENDABLE.test(path) || path.startsWith(".agentrun/")) continue;
     // Its folders, from the nearest up: one that is there already has its own there too.
-    for (let slash = path.lastIndexOf("/", path.length - 2); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+    for (let slash = path.lastIndexOf("/", path.length - 2); slash > 0 && paths.size < FILE_NAMES_MAX; slash = path.lastIndexOf("/", slash - 1)) {
+      if (chars + slash + 1 > FILE_NAMES_BYTES) continue;
       const folder = path.slice(0, slash + 1);
       if (paths.has(folder)) break;
-      add(folder);
+      paths.add(folder);
+      chars += folder.length;
     }
-    add(path);
+    if (paths.size < FILE_NAMES_MAX) paths.add(path);
   }
   return [...paths]
     .map((path) => ({ path, lower: path.toLowerCase(), last: path.lastIndexOf("/", path.length - 2) + 1 }))

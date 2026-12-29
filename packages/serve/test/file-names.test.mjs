@@ -96,9 +96,12 @@ test("a list keeps at most FILE_NAMES_MAX names and FILE_NAMES_BYTES of the comm
   assert.deepEqual(await paths(ask, "-5999."), []);
 });
 
-test("a few very deep files don't make the list longer than FILE_NAMES_BYTES of names; a name shorter than the query is no answer", () => {
-  const deep = namesOf(Array.from({ length: 26 }, (_, i) => `./${i}/${"a/".repeat(2000)}f\0`).join(""));
-  assert.ok(deep.reduce((sum, one) => sum + one.path.length, 0) <= FILE_NAMES_BYTES, `${deep.length} names`);
+test("the folders of a few very deep files take no more than FILE_NAMES_BYTES, and no file loses its place to them; a name shorter than the query is no answer", () => {
+  const deep = namesOf(`${Array.from({ length: 26 }, (_, i) => `./${i}/${"a/".repeat(2000)}f\0`).join("")}./README.md\0`);
+  const folders = deep.filter((one) => one.path.endsWith("/"));
+  assert.ok(folders.reduce((sum, one) => sum + one.path.length, 0) <= FILE_NAMES_BYTES, `${folders.length} folders`);
+  assert.equal(deep.length - folders.length, 27, "every file");
+  assert.deepEqual(search(deep, "readme", (text) => text), [{ path: "README.md" }]);
   const names = namesOf("./src/deep/one.ts\0./src/deep/two.ts\0./top.ts\0");
   assert.deepEqual(names.map((one) => one.path), ["src/", "top.ts", "src/deep/", "src/deep/one.ts", "src/deep/two.ts"]);
   assert.deepEqual(search(names, "src/deep/one.tsx", (text) => text), []);
