@@ -11,7 +11,7 @@
 // its own, as the SDK's are, with the fields it was read with.
 //
 // What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
-// running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
+// running sandbox; pause keeps every process and closes the attached connections, and a handle that ran a command before it runs none after it; stop ends every process and keeps the
 // files; a missing sandbox is ArchilApiError 404; create refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
 //
 // The exec command: run() takes the provider's one command alone (argvOf), its argv and the exit mark's nonce in env.
@@ -195,8 +195,16 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		for (const bridge of m?.bridges ?? []) bridge.exit(255);
 		if (m) m.bridges = [];
 	};
+	/** A pause's or a stop's: every connection open to the sandbox ends, and no handle that had one opens it again. What ran
+	 *  over one runs on, and no exit of it is read. */
+	const endSession = (rec) => {
+		rec.sessions = (rec.sessions ?? 0) + 1;
+		for (const lose of rec.connections ?? []) lose();
+		rec.connections = new Set();
+	};
 	const endProcesses = (rec) => {
 		const m = fake.machines.get(rec.machine);
+		endSession(rec);
 		closeConnections(m);
 		if (m) {
 			m.init = undefined;
@@ -240,6 +248,24 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const exit = deferred();
 		let killed = false;
 		let attached = true;
+		/** Its connection, which a pause or a stop of the sandbox ends (endSession) while it runs on. */
+		let connected = true;
+		const lost = deferred();
+		const lose = () => {
+			connected = false;
+			lost.resolve();
+		};
+		(rec.connections ??= new Set()).add(lose);
+		let exited = false;
+		void exit.promise.then(() => {
+			exited = true;
+			connected = false;
+			rec.connections.delete(lose);
+		});
+		const gone = lost.promise.then(() => {
+			throw new Error("Process connection closed before exit");
+		});
+		gone.catch(() => {});
 		const markOf = (code, stream) => ({ stream, offset: 0, data: new Uint8Array(Buffer.from(`\0${mark} ${code}\n`, "latin1")) });
 		const settled = inner.code.then((code) => {
 			if (killed || code === undefined) {
@@ -263,7 +289,10 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const output = {
 			async *[Symbol.asyncIterator]() {
 				let held;
-				for await (const chunk of inner.output) {
+				const inside = inner.output[Symbol.asyncIterator]();
+				for (;;) {
+					const { done, value: chunk } = await Promise.race([inside.next(), gone]);
+					if (done) break;
 					if (killed) return;
 					if (marks === "glued" && chunk.stream === "stdout") {
 						if (held) yield held;
@@ -272,7 +301,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					}
 					yield chunk;
 				}
-				const code = await settled;
+				const code = await Promise.race([settled, gone]);
 				if (killed || code === undefined) {
 					if (held) yield held;
 					return;
@@ -294,7 +323,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					yield piece;
 				}
 				// The shell's grace: the stream stays open until it exits, or the host detaches.
-				await Promise.race([exit.promise, detach.promise]);
+				await Promise.race([exit.promise, detach.promise, gone]);
 			},
 		};
 		return {
@@ -302,7 +331,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			output,
 			sendInput: (data) => inner.sendInput(typeof data === "string" ? Buffer.from(data) : data),
 			closeStdin: () => inner.closeStdin(),
+			get connected() {
+				return connected;
+			},
 			kill: async () => {
+				if (!exited && attached && !connected) {
+					// The SDK opens a connection of its own for the kill then, and Archil wakes a paused sandbox for one (live, 12-29).
+					calls.push(["connect", rec.id]);
+					if (rec.status === "paused") rec.status = "running";
+				}
 				killed = true;
 				calls.push(["kill", rec.id, id]);
 				await inner.kill();
@@ -311,10 +348,11 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			disconnect: async () => {
 				calls.push(["disconnect", rec.id, id]);
 				attached = false;
+				connected = false;
 				detach.resolve();
 			},
 			wait: async () => {
-				const code = await exit.promise;
+				const code = await Promise.race([exit.promise, gone]);
 				return killed || code === undefined ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
 			},
 		};
@@ -371,6 +409,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 
 	/** A Sandbox as the SDK gives one: its fields as last read, its calls reading the record live. */
 	function sandboxOf(rec) {
+		/** The session its one connection for commands was opened in, by its first command: a pause or a stop ends it for good. */
+		let session;
 		const sandbox = {
 			id: rec.id,
 			name: rec.name,
@@ -390,6 +430,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				calls.push(["run", rec.id, command, structuredClone({ ...options })]);
 				const now = record(rec.id);
 				if (now.status !== "running") throw new ArchilApiError(409, "sandbox_not_running", `Sandbox ${rec.id} is ${now.status}, not running`);
+				session ??= now.sessions ?? 0;
+				if (session !== (now.sessions ?? 0)) throw new Error("the connection of this sandbox handle was closed");
 				if (options.terminal) throw new Error("the fake runs no PTY: the provider asks for none");
 				const { argv, mark } = argvOf(command, options.env);
 				return processOf(now, argv, mark);
@@ -419,13 +461,13 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (options.wait === false) {
 					if (!["running", "pausing", "paused", "stopped"].includes(now.status)) throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}`);
 					if (now.status !== "running") return sandboxOf(now);
-					closeConnections(fake.machines.get(now.machine));
+					endSession(now);
 					now.status = held.moves ? "pausing" : "paused";
 					return sandboxOf(now);
 				}
 				if (now.status === "pending") throw new ArchilApiError(409, "sandbox_pending", "a pending sandbox cannot pause");
 				// Attached connections close; the processes stay for a reattach.
-				closeConnections(fake.machines.get(now.machine));
+				endSession(now);
 				if (now.status === "pausing") await now.paused.promise;
 				else if (held.pauses) {
 					now.status = "pausing";
