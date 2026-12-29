@@ -131,13 +131,14 @@ function tracked(adapter) {
 export function piAdapterSpec(setup, options = {}) {
   // `received` (a case's diagnostic) is taken and left unsaid: the scripted origin reports no priority.
   strictOptions("piAdapterSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun", "received"]);
-  // `native`: pi-native tools beside the session's (PiAdapterOptions.tools, as the subagent tool is).
-  strictOptions("piAdapterSpec", options, ["fetch", "requests", "price", "system", "native"]);
+  // `native`: pi-native tools beside the session's (PiAdapterOptions.tools, as the subagent tool is). `extensions`: pi-native
+  // extensions (PiAdapterOptions.extensions, as ask_person's is).
+  strictOptions("piAdapterSpec", options, ["fetch", "requests", "price", "system", "native", "extensions"]);
   const { script, tools, hooks, agentId, endOfRun } = setup;
   return (_claim, run) => ({
     ...(agentId ? { agentId } : {}),
     ...(endOfRun ? { endOfRun } : {}),
-    adapter: tracked(piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: options.fetch ?? scriptedOrigin(script, options.requests), price: options.price ?? (() => 0), ...(options.native ? { tools: options.native } : {}) })),
+    adapter: tracked(piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: options.fetch ?? scriptedOrigin(script, options.requests), price: options.price ?? (() => 0), ...(options.native ? { tools: options.native } : {}), ...(options.extensions ? { extensions: options.extensions } : {}) })),
     session: { key: "root", label: "root", system: options.system ?? ["Follow the script."], tools: hostTools(tools), context: "fresh" },
     input: "Follow the script.",
     // The run's one cap, uncapped: every paid request still books through it (the adapter loop's only booking path).
