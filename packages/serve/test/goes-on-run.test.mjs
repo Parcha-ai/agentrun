@@ -6,8 +6,15 @@ import { test } from "node:test";
 import { agent, follow, scratch } from "./support.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { goalTold } from "../dist/goal-told.js";
-import { GOAL, runEntries, server } from "./goes-on-support.mjs";
+import { GOAL, runEntries, server as serverOf } from "./goes-on-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { firings } from "./trigger-support.mjs";
+
+/** The server of goes-on-support.mjs, on the store this run of the file is for. */
+const server = async (...given) => {
+  await serverStoreOnTarget();
+  return serverOf(...given);
+};
 
 for (const harness of [undefined, "claude-agent", "codex"]) {
   test(`${harness ?? "pi"}: a turn that ends with no wake set is read once, by a call that holds the goal and the turn alone, and the close sets the server's wake`, async (t) => {

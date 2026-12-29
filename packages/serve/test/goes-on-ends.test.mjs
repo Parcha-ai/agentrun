@@ -9,7 +9,14 @@ import { goalRowId } from "../dist/store/goal-row.js";
 import { Fenced } from "../dist/store/index.js";
 import { until } from "./live-support.mjs";
 import { follow, scratch } from "./support.mjs";
-import { server } from "./goes-on-support.mjs";
+import { server as serverOf } from "./goes-on-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
+
+/** The server of goes-on-support.mjs, on the store this run of the file is for. */
+const server = async (...given) => {
+  await serverStoreOnTarget();
+  return serverOf(...given);
+};
 
 for (const [id, what, words, goes] of [
   ["dropped", "a dropped connection sets the wake", "Connection error.", true],
