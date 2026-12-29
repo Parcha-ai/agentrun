@@ -186,7 +186,7 @@ test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on 
   assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the TUI's socket");
   for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/pi", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
   assert.equal(seen.cancels, 0, "a leave cancels nothing");
-  assert.ok(run.err().includes(`agentrun pi: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun pi --run run-7 --base-url ${base}\n`), run.err());
+  assert.ok(run.err().includes(`agentrun pi: run run-7 keeps its conversation, so you can continue with agentrun pi --run run-7 --base-url ${base}\n`), run.err());
 });
 
 test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the server's own model; an agent with no sandbox is refused before any run", { timeout: 60_000 }, async (t) => {
@@ -838,7 +838,7 @@ test("left on a question or on an ended run: stderr says which", { timeout: 60_0
     run.term.type("\x04");
     assert.equal(await within(run.code), 0, run.err());
     assert.match(run.err(), said);
-    assert.doesNotMatch(run.err(), /holds a short while/);
+    assert.doesNotMatch(run.err(), /holds a short while|keeps its conversation/);
   }
 });
 
@@ -1189,4 +1189,48 @@ test("stopped while its run is made: a lost connection or 500 prints the list li
     if (expected) assert.match(job.err, expected, `${label}: ${job.err}`);
     else assert.equal(job.err, "", `${label}: silent on SIGHUP`);
   }
+});
+
+for (const cap of [2.5, null]) test(`starting a run announces it before creation and shows only the returned cap (${cap})`, async (t) => {
+  let release;
+  const stand = await standIn(t, {
+    hosted: true,
+    onCreate: (_entry, { json }) => void (release = () => json(202, { run_id: "run-7", status: "queued", cost: { cap_usd: cap } })),
+  });
+  const run = pi(t, ["--base-url", stand.base]);
+  await until(() => release, "the start request");
+  const before = run.err();
+  release();
+  await drawn(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  const line = run.err().split("\n").find((text) => text.startsWith("agentrun pi: run "));
+  assert.equal(line, cap ? "agentrun pi: run run-7, spend cap $2.50 (use --max-cost-usd to set a different cap)" : "agentrun pi: run run-7");
+  assert.match(before, /^agentrun pi: creating a run\n/m);
+});
+
+test("continuing a completed run shows its startup phase in the footer until attached", async (t) => {
+  let ready = false;
+  const stand = await standIn(t, {
+    answers: (n) => n === 1 || ready ? undefined : 404,
+    status: "completed",
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      run.phase = "computer_starting";
+      return json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await until(async () => (await run.term.screen()).replace(/\s+/g, " ").includes(ENDED_NOTICE), "the ended notice");
+  run.term.type("continue");
+  run.term.type("\r");
+  await until(() => stand.seen.messages.length && stand.seen.upgrades.length >= 4, "the session wait");
+  const screen = await run.term.screen();
+  ready = true;
+  await drawn(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(screen, /starting the computer, \d+ s/);
+  assert.doesNotMatch(screen, /reconnecting/i);
+  assert.equal(stand.seen.messages.length, 1);
 });

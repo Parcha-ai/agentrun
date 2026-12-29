@@ -663,3 +663,34 @@ test("--continue opens the run last open in this folder, on this server; with no
   chmodSync(shut, 0o500);
   assert.equal((await opened({ ...env, XDG_CACHE_HOME: shut }, one.base, [])).code, 0);
 });
+
+for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a terminal ticks in place" : "a pipe prints each state once"}`, { timeout: 15_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 100_000 });
+  const states = [
+    { status: "queued" },
+    { status: "running", phase: "computer_starting" },
+    { status: "running", phase: "warming cache" },
+    { status: "running", phase: "warming cache" },
+    { status: "running" },
+  ];
+  const { base, seen } = await counted(t, {
+    answer: (n, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(states[n - 1])),
+    up: (reads) => {
+      if (reads.length) t.mock.timers.tick(10_000);
+      return reads.length === states.length;
+    },
+  });
+  const { env } = scratch("pane-progress");
+  const writes = [];
+  const io = { stdout: { write: () => true }, stderr: { isTTY, write: (text) => writes.push(text) } };
+  assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
+  assert.equal(seen.reads.length, states.length);
+  if (!isTTY) return assert.deepEqual(writes, ["waiting for a free runner", "starting the computer", "warming cache", "starting"].map((words) => `agentrun pi: ${words}\n`));
+  for (const words of ["waiting for a free runner, 6 s", "starting the computer, 12 s", "warming cache, 23 s", "starting, 41 s"]) {
+    assert.ok(writes.includes(`\r\x1b[2Kagentrun pi: ${words}`), writes.join(""));
+  }
+  assert.equal(writes.at(-1), "\r\x1b[2K");
+  const count = writes.length;
+  t.mock.timers.tick(2_000);
+  assert.equal(writes.length, count);
+});
