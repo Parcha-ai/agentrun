@@ -594,8 +594,9 @@ read -rs ANTHROPIC_API_KEY && [ -n "$ANTHROPIC_API_KEY" ] && export ANTHROPIC_AP
 curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL='https://your-gateway.example' sh -s -- --no-service
 ```
 
-The first line waits for the key or the placeholder, typed or pasted, then Enter. The gateway must take Anthropic
-Messages at `/v1/messages`.
+The first line waits for the key or the placeholder, typed or pasted, then Enter. Enter alone installs nothing, and a
+service uninstalled before it stays gone: they run the same command again and give the key. The gateway must take
+Anthropic Messages at `/v1/messages`.
 
 ## 7. Create the first agent and run it
 
