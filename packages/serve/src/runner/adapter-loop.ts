@@ -3177,7 +3177,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           if (!journalOf || !rootOf || gate?.sealed) return;
           for (const result of calls) {
-            const observed = !result.ok && computerObservation(result.code);
+            const observed = !result.ok && computerObservation(result.code, result.method);
             if (observed) sandbox(observed);
           }
           const at = stepNow();
