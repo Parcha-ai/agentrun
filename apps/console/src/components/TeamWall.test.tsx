@@ -165,6 +165,14 @@ describe("the page of a run that leads a team", () => {
     await press(button("Stop team", dialog)!);
     expect(stop.mock.calls.map(([id]) => id)).toEqual(["lead"]);
   });
+  it("offers to stop a team whose workers are all done while its lead sleeps, and not once the lead is done too", async () => {
+    await page(t.lead, [t.done]);
+    await until(() => button("Stop team"));
+    await act(async () => root!.unmount()); document.body.replaceChildren();
+    await page({ ...t.lead, wake: undefined } as Run, [t.done]);
+    await until(() => tab("Team 1"));
+    expect(button("Stop team")).toBeUndefined();
+  });
   it("shows a worker the way back to its lead only where the lead's run may be read", async () => {
     const back = () => [...document.querySelectorAll("a")].find((a) => a.textContent?.startsWith("Team:"));
     await page(t.lead, [t.working], {}, "run-cart-totals");

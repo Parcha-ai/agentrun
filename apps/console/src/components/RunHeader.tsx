@@ -28,7 +28,7 @@ import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 export type RunActions = { onStop?: () => void; onCancel?: () => void; onArchive?: () => void; onRaiseCap?: (usd: number) => Promise<RaiseAnswer>; onRemoveWake?: (triggerId: string) => void; busy?: "stop" | "cancel" | "archive" | "wake" | null };
 
 /** A run that leads a team, as its header says it: what it said last (`said`, where the page shows the team), and whether a
- *  stop would still end anything of it (`open`). */
+ *  stop would still end anything of it (`open`): a worker, or the wake of a lead that sleeps and could start more. */
 export type LeadsTeam = { said?: string | null; open: boolean };
 /** The run that started this one, as the way back to it, and this one's name in its team. */
 export type LedBy = { run_id: string; title: string; name: string };

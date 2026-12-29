@@ -278,7 +278,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
         graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} refusal={refusal} readWell={readWell} onMoved={() => { void completeReadback("read-and-notify"); }} /> : undefined}
         ledBy={by && lead ? { run_id: lead.run_id, title: runTitle(lead), name: by.name } : undefined}
         team={team.workers.length + team.starts.length ? {
-          workers: team.workers.length + team.starts.length, open: team.workers.some(isOpen), said: lastWords(rows, run), opened: worker !== null,
+          workers: team.workers.length + team.starts.length, open: !!wakeOf(run) || team.workers.some(isOpen), said: lastWords(rows, run), opened: worker !== null,
           view: <TeamWall v2={v2} lead={costed} team={team} caps={caps} agentName={agentName} open={worker} onOpen={setWorker} onChanged={() => { void completeReadback("restart-after-read"); }} />,
         } : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
