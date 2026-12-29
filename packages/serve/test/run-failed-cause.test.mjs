@@ -168,6 +168,22 @@ test("a run whose Claude Code turn ended because the connection to its model bro
   }
 });
 
+test("a run whose Codex turn ended because its model's service refused every try or broke off its answer says so, never harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  // The pinned Codex's words (run-adapters-codex's model-not-answering.test.mjs has it say them).
+  for (const [id, words, reason] of [
+    ["codex-busy", "We\u2019re currently experiencing high demand, which may cause temporary errors.", "model_not_answering"],
+    ["codex-cut", "stream disconnected before completion: stream closed before response.completed", "model_not_answering"],
+    ["codex-capacity", "Selected model is at capacity. Please try a different model.", "model_not_answering"],
+    ["codex-limited", "exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider's rate limits.", "model_error"],
+  ]) {
+    const { line, error } = await failed(server, lines, id, "hi", { harness: "codex", instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, reason, `${id}: ${JSON.stringify(line)}`);
+    assert.equal(error.details?.reason, reason, JSON.stringify(error));
+  }
+});
+
 // A Claude Code run whose CLI refused its input itself, before any request (its own "Prompt is too long"): its adapter
 // keeps the CLI's error out of what the model said, so the run shows no model message, booked nothing and spent $0,
 // known: never unknown, as a model message with no request booked reads. What a person sees still says why, once: the
