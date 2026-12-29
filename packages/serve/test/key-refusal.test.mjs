@@ -645,3 +645,15 @@ test("the model proxy's own words for a provider's refusal of the model carry it
   assert.equal(providerStatus(`codex: the turn broke: ${modelRefusedWords("m", 404)}`), undefined);
   assert.equal(providerStatus("claude-agent: the model provider does not serve m (HTTP 200): name a model it serves"), undefined);
 });
+
+// The pinned Codex's words when every try was refused (0.180.0): its status is read as any other, and its own advice,
+// which is no word of the provider's, is never shown as the reason for a refused key.
+test("Codex's words for a retry limit reached name its status, with or without its adapter's name; a 401 is the key's words", async () => {
+  const { providerStatus, keyRefusal, runKeyOf } = await import("../dist/key-refusal.js");
+  const said = (status) => `exceeded retry limit, last status: ${status}. Try again later. If this keeps happening, check your provider's rate limits.`;
+  for (const prefix of ["", "codex: "]) {
+    assert.equal(providerStatus(`${prefix}${said("429 Too Many Requests")}`), 429, prefix);
+    assert.equal(keyRefusal(`${prefix}${said("401 Unauthorized")}`, runKeyOf({ OPENAI_API_KEY: "o" }, "codex")), "OpenAI refused OPENAI_API_KEY (401): set it where AgentRun starts, or save it in Settings → Model keys.", prefix);
+  }
+  assert.equal(providerStatus("the tool said: exceeded retry limit, last status: 429"), undefined);
+});
