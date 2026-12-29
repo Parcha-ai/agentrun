@@ -150,6 +150,30 @@ test('helpersAmong: the watchdog read as env, its pipe read after env exec\'d th
   }
 });
 
+test('helpersAmong: the watchdog whose file was read as env and whose arguments were read after env exec\'d the shell is read again; read so twice, or with any other argument, it is a stray', () => {
+  const torn = { ...WATCH, exe: '/usr/bin/env', file: fileAt(REAL['/usr/bin/env']) };
+  const seen = swap(WATCH.pid, () => torn);
+  const now = (p) => (pid) => (pid === WATCH.pid ? p && walked([p])[0] : undefined);
+  const judged = (below, p) => strayIn(below, { reads: readsOf(below, { again: now(p) }) })?.pid;
+  assert.equal(judged(seen, WATCH), undefined, 'the shell, once read again');
+  assert.deepEqual(among(seen, RESOLVED, readsOf(seen, { again: now(WATCH) })).get(WATCH.pid), ['watchdog']);
+  assert.equal(judged(seen, torn), WATCH.pid, 'read again as it was');
+  assert.equal(judged(seen, undefined), WATCH.pid, 'not to be read again');
+  assert.equal(judged(seen, { ...WATCH, argv: [...WATCH.argv, 'more'] }), WATCH.pid, 'another shell once read again');
+  // Not two helpers' halves: never read again, whatever it is by then.
+  const asked = [];
+  for (const [other, what] of [
+    [{ ...torn, argv: [...WATCH.argv, 'more'] }, 'one argument more'],
+    [{ ...torn, argv: ['/bin/sh', '-c', 'true'] }, 'another script'],
+    [{ ...torn, exe: '/usr/bin/dash-of-its-own' }, 'the file of no helper'],
+    [{ ...torn, parent: DAEMON.pid }, 'another parent'],
+  ]) {
+    const below = swap(WATCH.pid, () => other).filter((p) => p.pid !== 4105);
+    assert.equal(strayIn(below, { reads: readsOf(below, { again: (pid) => { if (pid === WATCH.pid) asked.push(what); return walked([WATCH])[0]; } }) })?.pid, WATCH.pid, what);
+  }
+  assert.deepEqual(asked, []);
+});
+
 test('helpersAmong: a process that two entries both match is each of them, and a child either names is a helper', () => {
   // Two entries for the watchdog shell, the first not the one the pipe names as its parent.
   const at = RESOLVED.findIndex((h) => h.name === 'watchdog');
