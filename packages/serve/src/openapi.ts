@@ -6266,6 +6266,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     on_model_key_spent: { enum: ["wait"], description: "On the run read alone, the start's answer included: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.", "x-agentrun-serve": "keyspent/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     idle_paused: IDLE_PAUSED,
+    takes_wakes: { type: "boolean", enum: [true], description: "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits.", "x-agentrun-serve": "runwake/1" },
     wake: RUN_WAKE,
     goes_on: RUN_GOES_ON,
     wake_missed: RUN_WAKE_MISSED,

@@ -1148,6 +1148,9 @@ export interface MessageFiring {
   /** The message opens only a run that completed (state 'ended'), never one a person stopped: that is RunFinal, nothing
    *  written (Runs.reopen). */
   readonly completedOnly?: true;
+  /** The message, a wake's, goes to a run paused idle alone, one that its wakes may open (opensEnd): any other is skipped
+   *  in WAKE_BEHIND_TURN, with nothing written (Triggers.message). */
+  readonly atPause?: true;
   /** The host's delivery brings the run a model key with it. */
   readonly keyed?: true;
   /** The message tells of these firings too (a run's other wakes, run-wakes.ts), of this trigger or another: each still
@@ -1458,7 +1461,7 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
-  /** Whether the wake `id` may open run `runId` at its failed or broken-off end (goal-row.ts opensAt): the opening write asks again. */
+  /** Whether the wake `id` may open run `runId` at its failed or broken-off end, or as it is paused idle (goal-row.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */

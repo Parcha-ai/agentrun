@@ -12,7 +12,7 @@ export const personText = (message) => textOf(message).replace(/\s*<system-remin
 export const personOf = (context) => context.messages.filter((m) => m.role === "user" && !isReminder(m));
 
 /** Resolves after `ms`, or as an aborted reply as soon as the turn is stopped. */
-const slow = (faux, ms, text) =>
+export const slow = (faux, ms, text) =>
   new Promise((resolve) => {
     const timer = setTimeout(() => resolve(faux.message(text)), ms);
     faux.signal?.addEventListener("abort", () => (clearTimeout(timer), resolve(faux.message("", { stopReason: "aborted" }))), { once: true });

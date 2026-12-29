@@ -155,7 +155,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, wokenInVain } from "../going-on.js";
+import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, pauseTakesWakes, wokenInVain } from "../going-on.js";
 import { goalTarget } from "../run-wakes.js";
 import { goalRowId } from "../store/goal-row.js";
 import type { GoalWake, ServerWake } from "../store/store.js";
@@ -2063,6 +2063,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The turn under way, and the one a client stopped (Esc). */
   let turnNow: unknown;
   let pressedIn: unknown;
+  /** The turn that completed last, where this claim ran it from its start. */
+  let endedWell: unknown;
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
   /** A client's own stop of the turn under way: its end sets no wake (goOn), however late it comes. Known here at once,
    *  whatever the store does, and on the record for a claim after a lost runner, before any later message, since the
@@ -4566,6 +4568,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             turn = session!.turnEnd();
             continue;
           }
+          if (outcome.status === "completed" && turn !== firstTurn) endedWell = turn;
           // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
           const atQuestion = end === "cut" || askCut.armed;
           // A turn that ended with no cut (its CLI asked nothing more after its question): nothing armed past it.
@@ -5476,9 +5479,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Parked for a message left for the next claim, its clients are not told it paused: they would wait for a person.
     if (!leftForNextTurn) specNow?.attached?.pausing?.();
     const summary = IDLE_PAUSED_WORDS;
+    // The run's own wakes may open the pause after a turn that completed and that no client stopped, a stop that came late
+    // too. One with no turn since the pause before is as that one was.
+    const entries = await entriesOf(theGate.journal, conversation.id, context);
+    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && everWoke(entries)) || pauseTakesWakes(entries));
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
-    await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+    await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now(), ...(takesWakes ? { takesWakes } : {}) } }), context);
     await parked;
     return parkClaim(on, theGate, "idle");
   }
@@ -5881,7 +5888,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     data = withNotLanded(data, missed);
     // The host's own stop, no person's: the run's goal stays (going-on.ts).
     if (late?.kind === "command" && late.byHost && stoppedByPerson(data)) data = { ...data, byHost: true };
-    if (data.brokeOff && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined };
     if (data.state === "stopped") {
       const list = held ?? (await notAnswered());
       if (list.length) data = { ...data, unanswered: list };
@@ -5932,6 +5938,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
+    if (data.brokeOff && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined };
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(endWake && late?.kind !== "command" && !pressedNow() ? { wake: endWake } : {}), ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);

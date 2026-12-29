@@ -431,6 +431,7 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.takes_wakes",
         "Run.wake",
         "Run.goes_on",
         "Run.wake_missed",
@@ -73547,6 +73548,14 @@
             ],
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
+          },
+          "takes_wakes": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits.",
+            "x-agentrun-serve": "runwake/1"
           },
           "wake": {
             "type": "object",

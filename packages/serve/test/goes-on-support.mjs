@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { everWoke } from "../dist/going-on.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { goalTarget, wakeTarget } from "../dist/run-wakes.js";
 import { goalRowId } from "../dist/store/goal-row.js";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
+import { until } from "./trigger-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 
@@ -116,4 +118,42 @@ export async function wakesStanding({ store }, agentId, run) {
     const said = (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.goingOn);
     assert.deepEqual(said.map(({ data }) => data.answer), ["esc"], "the Esc alone, no reader's answer");
   } };
+}
+
+/** That run `run` set a wake on itself with its tool, which works only where a run is a process of its own. */
+export const hasWoken = async ({ store }, run) => assert.equal(everWoke(await runEntries(store, run)), true, "the run set its wake");
+
+/** A wake that run `run` set on itself, due now: what became of its newest firing, [status, reason]. */
+export async function dueWake({ store }, agentId, run, id = `due-${run}`) {
+  const nextAt = Date.now() + 300;
+  await store.triggers.create({ id, agentId, name: id, enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt, catchupWindowS: 3600 });
+  return async () => { const [fired] = await store.triggers.firings(id); return [fired?.status ?? "due", fired?.status === "sent" ? null : fired?.reason ?? null]; };
+}
+
+/** The run's wake at a run paused idle under its open terminal. `asked` counts the model's requests, `paused` waits for the
+ *  next pause. One that may open it (`opens`) is one turn, and the run's own read says so before and after. Another leaves
+ *  the run as it is and waits: it comes once, after the turn of the person's next message. */
+export async function wakeAtPause({ api, store }, { run, agentId, asked, paused, opens }) {
+  const says = async () => (await api("GET", `/runs/${run}`)).body.takes_wakes;
+  const again = async (from) => { await until(async () => (await store.runs.get(run)).epoch > from, 90_000, "claimed again"); await paused(); };
+  await hasWoken({ store }, run);
+  assert.equal(await says(), opens ? true : undefined);
+  const listed = (await api("GET", "/runs")).body.runs.find((one) => one.run_id === run);
+  assert.deepEqual([listed.idle_paused, "takes_wakes" in listed], [true, false], "a list leaves it out");
+  let before = asked(), { epoch } = await store.runs.get(run);
+  const became = await dueWake({ store }, agentId, run);
+  if (!opens) {
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    assert.deepEqual([(await became())[0], asked(), (await store.runs.get(run)).epoch], ["due", before, epoch], "it waits, the run as it was");
+    assert.equal((await api("POST", `/runs/${run}/messages`, { content: "And now?", expect_mode: "steer" })).status, 202);
+    await until(() => asked() === before + 1, 60_000, "the person's turn");
+    before += 1;
+  }
+  await until(async () => (await became())[0] !== "due", 90_000, "what became of the wake");
+  assert.deepEqual(await became(), ["sent", null]);
+  await until(() => asked() > before, 60_000, "the wake's turn");
+  await again(epoch);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  await paused();
+  assert.deepEqual([asked(), await says()], [before + 1, true], "one turn, and the pause after it takes the next");
 }

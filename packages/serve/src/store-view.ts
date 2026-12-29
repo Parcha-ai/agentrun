@@ -8,6 +8,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
+import { pauseTakesWakes } from "./going-on.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -864,7 +865,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
-    ...(idlePaused(stored) ? { idlePaused: true } : {}),
+    ...(idlePaused(stored) ? { idlePaused: true, ...(pauseTakesWakes(records.entries) ? { takesWakes: true } : {}) } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
@@ -1510,7 +1511,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
-    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true } : {}),
+    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true, ...(run.view.takesWakes ? { takes_wakes: true } : {}) } : {}),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
     // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.

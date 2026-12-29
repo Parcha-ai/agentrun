@@ -17,8 +17,9 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw } from "./store-target.mjs";
-import { goingOn, wakesStanding } from "./goes-on-support.mjs";
+import { raw, releasedRunners } from "./store-target.mjs";
+import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
@@ -1159,4 +1160,24 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
   assert.equal(client.got.slice(settledIdx + 1).some((f) => f.live), false, "no live piece after agent_settled");
   const allLive = client.got.filter((f) => f.live?.text).map((f) => f.live.text).join("");
   assert.equal(allLive.includes("HELD_TAIL_NEVER_SENT"), false, "held tail never flushed as live piece on abort");
+});
+
+for (const stopped of [false, true]) test(`a pi run paused idle after ${stopped ? "an Esc: its own wake waits for the person's next turn, and comes once after it" : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const file = join(mkdtempSync(join(tmpdir(), "pi-wakes-")), "requests");
+  t.after(() => rmSync(join(file, ".."), { recursive: true, force: true }));
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file }, ["AGENTRUN_RUN_GOES_ON"]);
+  const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  await releasedRunners(served);
+  const id = await blankRun(served.api, served.store, "goer");
+  const tui = await attachPi(t, served.url, served.token, id);
+  tui.send({ event: { type: "prompt", message: `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}` }, ack: "a1" });
+  await until(() => answered(tui, "Asleep."), "the turn that sets it", 120_000);
+  if (stopped) {
+    tui.send({ event: { type: "prompt", message: "Slowly, please." }, ack: "a2" });
+    await until(() => transcript(tui).includes("user: Slowly, please."), "the slow turn", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    tui.send({ event: { type: "abort" }, ack: "a3" });
+  }
+  await paused(served.api, id);
+  await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped });
 });

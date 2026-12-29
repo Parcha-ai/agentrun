@@ -9,6 +9,9 @@ import { Gate, writesEntry } from "../dist/runner/loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { GOAL_WAKE_AHEAD_MS, wakeTarget } from "../dist/run-wakes.js";
 import { goalRowId } from "../dist/store/goal-row.js";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { WAKE_BEHIND_TURN } from "../dist/run-wakes.js";
+import { HOST_PHASE } from "../dist/timeline/index.js";
 import { RunFinal } from "../dist/store/store.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
@@ -289,4 +292,52 @@ test("a person's stop of a run at rest is kept where its turn broke off by itsel
   const plain = await turnOver(t);
   await plain.end(BROKE_OFF, { carries: null });
   assert.equal(await plain.store.runs.stopKeyWait(RUN, {}, 0), false);
+});
+
+/** A run paused idle, its pause saying `takesWakes`. `sends`: whether the wake `id`, due now, is written as its next turn:
+ *  as the read says, and as the write does. */
+async function pausedIdle(t, takesWakes) {
+  const { store, claim } = await turnOver(t);
+  const pause = async (by, mark) => {
+    const gate = new Gate(store.journal(by));
+    const id = await gate.journal.mintId();
+    await gate.journal.commit([[{ type: "entry", value: { id, conversationId: 1, kind: HOST_PHASE, data: { summary: IDLE_PAUSED_WORDS, at: T0, ...(mark === undefined ? {} : { takesWakes: mark }) } } }]], () => {}, BACKGROUND_CONTEXT);
+    await store.runs.update(by, { state: "parked", summary: IDLE_PAUSED_WORDS });
+    await store.release(by);
+  };
+  await pause(claim, takesWakes);
+  const sends = async (id = "own", target = wakeTarget(RUN, { by: "run", reason: "Look again." })) => {
+    const { agentId } = await store.runs.get(RUN);
+    await store.triggers.create({ id, agentId, name: id, enabled: true, source: { kind: "schedule", at: new Date(T0 + 5_000).toISOString() }, target, nextAt: T0 + 5_000, catchupWindowS: 3_600 });
+    await store.triggers.record(id, [{ key: `k-${id}`, by: "schedule", nominalAt: T0 + 5_000, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
+    const read = await store.triggers.opensEnd(id, RUN);
+    const before = (await store.commands(RUN, 0)).length;
+    const wrote = await store.triggers.message({ triggerId: id, key: `k-${id}`, atPause: true }, RUN, { kind: "steer", body: { text: "Go on.", answers: false } }, { max: 5, reason: "full" });
+    assert.deepEqual([read, (await store.commands(RUN, 0)).length - before], wrote.sent ? [true, 1] : [false, 0], JSON.stringify(wrote));
+    if (!wrote.sent) assert.deepEqual([wrote, (await store.triggers.firings(id))[0].status], [{ skipped: WAKE_BEHIND_TURN }, "due"], "the firing waits");
+    return wrote.sent === true;
+  };
+  return { store, pause, sends };
+}
+
+test("a run paused idle that its own wakes may open takes one as its next turn, and the next waits behind that one", async (t) => {
+  const { store, pause, sends } = await pausedIdle(t, true);
+  assert.equal(await sends("plain", { kind: "message_run", run_id: RUN, input: { content: "Hello." } }), false, "no wake of its own");
+  assert.equal(await sends(), true);
+  assert.deepEqual(await store.runs.claimable(), [RUN]);
+  assert.equal(await sends("second"), false);
+  const claim = await store.claim(RUN, "runner-b", LEASE);
+  assert.equal(await sends("third"), false, "a turn under way");
+  await pause(claim, undefined);
+  assert.equal(await sends("fourth"), false, "the newest pause decides");
+});
+
+for (const mark of [undefined, false, "yes"]) test(`a run paused idle whose pause says ${JSON.stringify(mark) ?? "nothing"} of its wakes takes none`, async (t) => {
+  assert.equal(await (await pausedIdle(t, mark)).sends(), false);
+});
+
+for (const kind of ["stop", "cancel", "steer"]) test(`a run paused idle with a ${kind} waiting takes no wake of its own`, async (t) => {
+  const { store, sends } = await pausedIdle(t, true);
+  await store.command(RUN, { kind, body: kind === "steer" ? { text: "And now?" } : {} });
+  assert.equal(await sends(), false);
 });
