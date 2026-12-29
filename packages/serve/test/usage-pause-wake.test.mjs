@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { recordKept } from "./fixtures/record-kept.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
@@ -23,9 +24,6 @@ const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context"
 after(closeOpenSessions);
 
 const LEASE_MS = 10_000;
-/** What a program's record holds by the time its runner goes mid request, beyond the request itself: the messages its own
- *  log has (`logged`), and whether its loop places the second one on the record (`places`). */
-const KEPT = { pi: {}, "claude-agent": { logged: [WORDS, SECOND], places: true }, codex: { logged: [WORDS], places: true }, opencode: { logged: [WORDS] } };
 
 /** The journal whose first commit `cuts` names is never written: the runner is lost there (`lose`). */
 const lostAt = (journal, cuts, lose) => {
@@ -105,13 +103,12 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
   /** The woken turn's request is on the record with no booking yet, its message taken, and the second message with the runner. */
   const underWay = async () => {
     const { entries } = await journalRecords(server.readJournal(RUN), ctx);
-    const done = new Set(entries.filter((one) => one.kind === "kernel.end").map((one) => one.data.stepId));
-    const { logged = [], places } = KEPT[harness];
-    const has = (words) => entries.some((one) => one.kind === "kernel.start" && done.has(one.data.stepId) && JSON.stringify(one.data.input?.streams ?? {}).includes(words));
+    const kept = recordKept(entries);
     return entries.findLastIndex((one) => one.kind === "runner.request") > entries.findLastIndex((one) => one.kind === "runner.turn")
       && (await server.commands(RUN, 0)).some((row) => row.body?.message_id === "m-1" && row.takenAt !== null)
-      && logged.filter((words) => second || words !== SECOND).every(has)
-      && (!second || (secondHad && (!places || done.has("place:m-2#0"))));
+      // A program's own log has the woken message too; pi's conversation had it as its row was taken.
+      && (harness === "pi" || kept.logged(WORDS))
+      && (!second || (secondHad && kept.steered(harness, "m-2", SECOND)));
   };
   startOne(0);
   llm.go();
