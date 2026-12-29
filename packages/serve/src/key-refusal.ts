@@ -5,7 +5,7 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
+import { beginsHeld, endsInScheme, foldsHeld, heldNeedles, MIN_SECRET, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
@@ -100,8 +100,13 @@ export function redactedRead(text: string, secrets: readonly string[], shown = S
   // (a value of 8 or 9 characters grows into it). So output[0, shown - S) comes from raw text before `shown`, where every
   // key that starts ends inside the window and was found whole; past that, a copy the window cut could come into view.
   const shift = window - out.length + 2 * out.split("[redacted]").length - 2;
-  const keep = shown - shift;
-  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: uncut(head, out) };
+  // The window's end is counted as the matcher reads it, whitespace as nothing (tailStart): a costly count, so it is made
+  // only where the preview, already cut, still holds something to count for, and holds there only from that end on.
+  const preview = out.slice(0, Math.max(0, shown - shift));
+  const sure = beginsHeld(preview, secrets, MIN_SECRET) ? Math.min(shown, tailStart(head, window - shown, foldsHeld(secrets))) : shown;
+  const begun = sure < shown && beginsHeld(preview.slice(Math.max(0, sure - shift)), secrets, MIN_SECRET);
+  const keep = (begun ? sure : shown) - shift;
+  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: !begun && uncut(head, out) };
 }
 
 /** The most of a run's answer one redaction pass reads: learning's redactSecrets restarts after each overlapping match,
