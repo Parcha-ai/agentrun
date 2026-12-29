@@ -12,7 +12,7 @@ npx @parcha/agentrun native connect --project /absolute/project --runtime claude
 npx @parcha/agentrun native connect --project /absolute/project --runtime codex --profile review   # ~/.codex/review.config.toml
 ```
 
-Use `--agent NAME` for a discovered Claude named agent. Use `--data DIR` for another local instance, or `--url http://127.0.0.1:PORT`. Discovery runs metadata commands only. Local connection needs the local server credential; it needs no model API key. The coding agent must be installed on the machine and on the `PATH`, and signed in before it can run. `connect` also turns on [setup sync](source-sync.md), which copies the project's instructions, skills, supported settings, files and bounded Git history to the server; add `--no-sync` to leave that out. A browser cannot scan another machine; use its explicit outbound connector below.
+Use `--agent NAME` for a discovered Claude named agent. Use `--data DIR` for another local instance, or `--url http://127.0.0.1:PORT`. Discovery runs metadata commands only. Local connection needs the local server credential; it needs no model API key. The coding agent must be installed on the machine and on the `PATH`, and signed in before it can run. `connect` also turns on [setup sync](source-sync.md), which copies the project's instructions, skills, supported settings, files and bounded Git history to the server; add `--no-sync` to leave that out. Setup sync runs on Linux only, so elsewhere, such as on macOS, `connect` is refused without `--no-sync`. A browser cannot scan another machine; use its explicit outbound connector below.
 
 ## Connect another machine
 

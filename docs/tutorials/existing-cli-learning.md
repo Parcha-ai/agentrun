@@ -36,7 +36,8 @@ Neither the project hook file nor the install receipt contains the credential.
 
 `connect` also turns on [setup sync](../source-sync.md): it copies the project's instructions, skills,
 supported settings, files and bounded Git history to your server, and keeps copying changes. Add
-`--no-sync` to connect the hooks alone.
+`--no-sync` to connect the hooks alone. Setup sync runs on Linux only, so elsewhere, such as on macOS, `connect` is
+refused without `--no-sync`.
 
 Installation merges hooks with your existing configuration. It does not replace your other hooks,
 instructions, skills, MCP servers, model choices, permissions or sign-in.

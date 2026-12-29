@@ -49,7 +49,7 @@ never enters the box.
 1. Open **Settings → GitHub** and press **Connect GitHub** to create the App. GitHub asks you to confirm it and to pick the repositories it may use.
 2. Open **Settings → MCP servers**, add a server, and choose **GitHub App**. The address fills in as GitHub's hosted
    MCP server.
-3. Press **Preview**, then **Save**. The server stores no token.
+3. Enter a name, press **Preview**, then **Save**. The server stores no token.
 
 At each run's start, AgentRun makes a GitHub token that lasts an hour and covers only the run's repository: the one a
 GitHub trigger came from, or the first `https://github.com/<owner>/<repo>` in the run's input. A run that names no
@@ -72,8 +72,8 @@ on this machine.
 3. Start AgentRun with `AGENTRUN_MCP_ALLOW_LOOPBACK=1`. Without it, a `127.0.0.1` or `localhost` address is refused.
    Where AgentRun runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1` saves it there and
    restarts it.
-4. Add the server in **Settings → MCP servers** with its `http://127.0.0.1:<port>/...` address and **Bearer token**, then press
-   **Preview** and **Save**.
+4. Add the server in **Settings → MCP servers**: enter a name and its `http://127.0.0.1:<port>/...` address, choose
+   **Bearer token** and enter the token from step 2, then press **Preview** and **Save**.
 
 The CLI's own credential then stays with your server, on this machine, and never enters the box.
 
@@ -93,8 +93,10 @@ Saving a server gives no agent its tools, and neither do the permission settings
    `tools`.
 
 The save keeps each tool as the server listed it then. If the server changes a tool, save the agent again to pick up
-the change. MCP tools run on agents on pi, claude-agent and codex, and in a workflow's `call` and `agent` nodes. No one
-can approve a workflow's call, so set each tool it uses to `allow`.
+the change. MCP tools run on agents on pi, claude-agent and codex, and in a workflow's `call` and `agent` nodes. For a
+workflow, ticking under **Tools** isn't the way: choose the tool in the workflow's node, then allow it in the workflow's
+editor under **App tools**. No one can approve a workflow's call, so a run is refused until its tools are allowed. A
+read-only tool needs no allow where the server's **Allow reads** is on.
 
 ## Let an unattended agent use the tools
 

@@ -43,7 +43,8 @@ serious. Cost is what OpenRouter billed.
 ## Run your own
 
 Start AgentRun with `npx @parcha/agentrun`, or deploy your own server to Render from the button at the top of the
-[README](../../README.md). Connect GitHub and add its MCP server with
+[README](../../README.md). Give the server a model: an Anthropic or OpenRouter key runs the template's own, and the
+template offers other choices, one on a ChatGPT sign-in. Connect GitHub and add its MCP server with
 [the built-in GitHub App](../connect-tools.md#2-github-through-the-built-in-github-app). Then, in the console, open
 **Templates**, press **Configure** on **Code review**, fill in `owner` and `repo` and tick the GitHub tools. **Run**
 hands the setup to your coding agent. To apply it yourself, press the arrow beside **Run**, choose **API playground**,

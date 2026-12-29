@@ -3,7 +3,8 @@
 New source connections keep setup sync on by default. Sync copies the selected project's instructions, authored
 skills and their assets, supported settings, tool requirements, project files and bounded Git history. It does not
 copy native sign-in credentials or import past conversations. The connection command describes the scope before
-export; `--no-sync` connects without exporting setup.
+export; `--no-sync` connects without exporting setup. On the server's own machine, sync runs on Linux only: elsewhere, such as on
+macOS, `native connect` and `learning connect` are refused without `--no-sync`.
 
 Git transfer covers the checked-out commit and its ancestry, its branch name and the working files. Other branch
 and tag references, remotes and Git configuration are not migrated.

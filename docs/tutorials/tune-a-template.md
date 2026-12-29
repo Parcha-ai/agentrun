@@ -7,7 +7,9 @@ today's `code-review` is one reviewer.
 ## 1. Apply it
 
 First connect GitHub and add its MCP server with [the built-in GitHub App](../connect-tools.md#2-github-through-the-built-in-github-app):
-the template's tools and its trigger use them. Then, in the console, open **Templates** and press **Configure** on
+the template's tools and its trigger use them. You also need a model, or applying creates nothing: an Anthropic or
+OpenRouter key runs the template's own, and the template offers other choices, one on a ChatGPT sign-in. Then, in
+the console, open **Templates** and press **Configure** on
 **Code review**. Fill in `owner` and `repo` and tick the GitHub tools. **Run** hands the setup to your coding agent. To
 apply it yourself, press the arrow beside **Run**, choose **API playground**, and press **Apply** there.
 
