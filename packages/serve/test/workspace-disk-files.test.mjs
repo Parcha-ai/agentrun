@@ -251,11 +251,13 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
 });
 
 test("where runs' files are checked, a run's folder is read, listed, written and deleted by no path of the disk's", { timeout: 120_000 }, async (t) => {
+  const home = "agents/a/home";
+  const kept = `${home}/runs/kept.md`;
   const paths = async (more) => {
     const env = await setup(t, more);
     const made = await env.api("POST", "/workspace/disk");
     const disk = env.disks.get(made.body.workspace_disk.disk_id);
-    for (const key of ["agents/a/runs/r1/work/out.md", "agents/a/home/runs/kept.md", "desk/runs/plan.md"]) await disk.putObject(key, Buffer.from("x\n"));
+    for (const key of ["agents/a/runs/r1/work/out.md", kept, "desk/runs/plan.md"]) await disk.putObject(key, Buffer.from("x\n"));
     const status = async (method, path, body) => (await env.raw(method, `/workspace/disk/files${path}`, body)).status;
     const listed = async (query = "") => (await env.api("GET", `/workspace/disk/files${query}`)).body.files?.map((file) => file.path).filter((path) => path.includes("runs/"));
     return { disk, status, listed };
@@ -266,7 +268,7 @@ test("where runs' files are checked, a run's folder is read, listed, written and
   const shut = await paths({ AGENTRUN_FOLDER_SEARCH: "1" });
   for (const [method, body] of [["GET"], ["HEAD"], ["PUT", "y"], ["DELETE"]]) assert.equal(await shut.status(method, "/agents/a/runs/r1/work/out.md", body), 403, method);
   assert.equal(Buffer.from(shut.disk.files.get("agents/a/runs/r1/work/out.md")).toString(), "x\n");
-  assert.deepEqual(await shut.listed(), ["desk/runs/plan.md", "agents/a/home/runs/kept.md"]);
+  assert.deepEqual(await shut.listed(), ["desk/runs/plan.md", kept]);
   for (const under of ["agents/a/runs", "agents/a/runs/r1", "agents/a/runs/r1/work"]) assert.equal(await shut.status("GET", `?under=${under}`), 403, under);
-  assert.equal(await shut.status("GET", "/agents/a/home/runs/kept.md"), 200);
+  assert.equal(await shut.status("GET", `/${kept}`), 200);
 });

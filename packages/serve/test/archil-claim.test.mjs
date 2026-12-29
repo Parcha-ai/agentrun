@@ -429,14 +429,15 @@ test("with folder search on, what goes into a run's computer is on its row befor
   // What enters while the first write is under way, or after an inherit that failed, is written or refused.
   const slow = await made();
   const create = disk.createObject.bind(disk);
-  let mounting;
+  let mounting, under;
   await new Promise((resolve) => {
     disk.createObject = (...a) => (disk.createObject = create, new Promise((go) => resolve(mounting = { go })).then(() => create(...a)));
-    slow.token().then(() => mounting.over = true);
+    under = slow.token().then(() => mounting.over = true);
   });
   await slow.enters(["fake-value-between"]);
   assert.ok((await held()).includes("fake-value-between") && !mounting.over);
   mounting.go();
+  await under;
   const left = await made();
   const failing = await made();
   away = true;
