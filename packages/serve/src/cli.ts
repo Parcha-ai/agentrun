@@ -26,6 +26,7 @@ import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
 import { MESSAGE_CHECK_ENV, messageCheckFrom } from "./message-check.js";
+import { PHONE_CALLS_ENV } from "./phone-calls.js";
 import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
 import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
@@ -778,6 +779,14 @@ if (process.argv[2] === "eval-template") {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
   }
+  // The phone calls (phone-calls.ts): AGENTRUN_PHONE_CALLS=1 makes this server the one that holds a phone provider's key and
+  // calls its vendor for its runners; unset, empty or 0, off; any other value stops here.
+  const phoneValue = process.env[PHONE_CALLS_ENV]?.trim() ?? "";
+  if (!["", "0", "1"].includes(phoneValue)) {
+    console.error(`agentrun-serve: ${PHONE_CALLS_ENV} is 1 (this server makes a phone provider's calls for its runners) or unset; ${JSON.stringify(phoneValue)} is neither`);
+    process.exit(2);
+  }
+  const phoneCalls = phoneValue === "1";
   // The email hook, read as the launch hook is: half set or malformed stops here, in words that never hold the secret.
   let emailHook: LaunchHook | undefined;
   try {
@@ -867,7 +876,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine, logFd: 1,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(phoneCalls ? { phoneCalls } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),

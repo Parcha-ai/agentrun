@@ -39,6 +39,7 @@ import type { EmbeddedGrants } from "./embedded-grant.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
 import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
+import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -176,7 +177,7 @@ export interface ComputerDepsOptions {
   readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
-  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
+  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
    *  socket is there. Absent: a runner of its own process, which reaches a paired computer through its relay
    *  (`pairedRelay`), or refuses one in words where it keeps none. */
@@ -500,14 +501,27 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   };
   const load = options.load ?? (providerFor as unknown as ProviderLoad);
   // The claim and Settings → Computers' test alike.
-  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
+  // Where the server makes a provider's calls (its descriptor's `calls`, phone-calls.ts), by its row read at each use: the
+  // provider is given a fetch that asks the server, and a placeholder for its key, whatever key this runner holds.
+  const calling = kinds.PROVIDERS.filter((one) => one.calls !== undefined);
+  const serverMakes = async (): Promise<boolean> => {
+    const row = calling.length === 0 || !store.settings ? "off" : await readPhoneCalls(store.settings);
+    if (row === "unreadable") throw refused("whether this server makes a phone's calls could not be read, so no phone was started or ended");
+    return row === "on";
+  };
+  const through = async (id: string, claim?: { readonly runId: string; readonly epoch: number }): Promise<typeof fetch | undefined> => {
+    if (!(await serverMakes())) return undefined;
+    if (!sealKey) throw refused("this runner has no seal key to open the server's answers to a phone's calls with");
+    return phoneFetchOf({ settings: store.settings!, sealKey, provider: id, calls: calling.find((one) => one.id === id)!.calls!, ...(claim ? { claim } : {}) });
+  };
+  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, through, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
     embeddedGrant: options.embeddedGrant,
     kinds,
     providers,
     spec: computerSpecOf(env),
     check: { readBackOf },
-    keyOf: keyReader(store, sealKey, env),
+    keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
@@ -532,3 +546,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   const factories = { ...computerProviderFactories(providers, (id) => storeLedger(store.computerLedger, id)), ...faux?.factories };
   return { computerForClaim: claimComputer, computerDeps, factories };
 }
+
+/** `keyOf` where the server makes a provider's calls: that provider's key reads as the placeholder (no secret), whatever this runner holds. */
+const callingKeyOf = (keyOf: (name: string) => Promise<string | undefined>, names: ReadonlySet<string>, serverMakes: () => Promise<boolean>) => async (name: string): Promise<string | undefined> =>
+  names.has(name) && (await serverMakes()) ? PHONE_KEY_PLACEHOLDER : keyOf(name);
