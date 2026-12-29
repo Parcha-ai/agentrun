@@ -1303,24 +1303,16 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
   return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
 }
 
-// Prefer the server's explanation (including the number ahead) to a generic phase.
-// A running job alone says nothing about which part of its session is starting.
-const phases = new Map([
-  ["queued", "waiting for a free runner"],
-  ["computer_starting", "starting the computer"],
-  ["runner_claimed", "starting"],
-  ["starting", "starting"],
-]);
-
+// Use only the run read. A queued run may already name the computer it needs.
 export function waitWords(run) {
   const message = typeof run?.waiting?.message === "string" && spoken(run.waiting.message);
   if (message) return message;
-  if (run?.waiting?.for === "runner") return phases.get("queued");
-  const phase = typeof run?.phase === "string" && spoken(run.phase);
-  return phase ? phases.get(phase) ?? phase : phases.get(run?.status) ?? "starting";
+  if (run?.status === "queued") return "waiting for a free runner";
+  if (run?.computer?.state === "starting") return "starting the computer";
+  return "starting";
 }
 
-/** The clock only draws. A change of phase keeps the start time, a pause for input resets it. */
+/** The clock only draws. A change of state keeps the start time, a pause for input resets it. */
 export function waitProgress(draw, clear = () => {}) {
   let since;
   let timer;
@@ -1328,7 +1320,7 @@ export function waitProgress(draw, clear = () => {}) {
   const tick = (options) => draw(words, `, ${Math.floor((Date.now() - since) / 1000)} s`, options);
   return {
     show(run, options) {
-      const next = waitWords(run);
+      const next = waitWords(run).replace(/\.$/, "");
       if (words === next && !options) return;
       words = next;
       if (!timer) {
@@ -1347,7 +1339,7 @@ export function waitProgress(draw, clear = () => {}) {
 }
 
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
- *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
+ *  it), saying what the run waits for as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
  *  (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
@@ -1358,7 +1350,7 @@ export function waitProgress(draw, clear = () => {}) {
  *  command's recordPace, told of a 429 here so its later reads keep to it too. `joined`: a run this command did not start;
  *  one that ended goes on with the person's next message, asked for here on a terminal, below its last answer. `env`: the
  *  run is kept as the last one open in this folder (--continue). */
-export async function paneUp({ cli, target, io, env, joined = false, sent, runId, path, name, label, flags = "", say = (phase, max) => io.stderr.write(`agentrun ${name}: ${spoken(phase, max)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
+export async function paneUp({ cli, target, io, env, joined = false, sent, runId, path, name, label, flags = "", say = (words, max) => io.stderr.write(`agentrun ${name}: ${spoken(words, max)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
   const base = new URL(target.base);
   let until = Date.now() + READY_MS;
   // What the run waits for a person to do, in words, by its last read: READY_MS does not run meanwhile.
@@ -1367,15 +1359,17 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   const erase = "\r\x1b[2K";
   const progress = io.stderr.isTTY ? waitProgress(
     (words, elapsed) => {
-      // Reserve the clock even for a long phase. UTF-8 byte length bounds the columns of printable text.
-      let room = (io.stderr.columns || 80) - elapsed.length;
+      // Leave the last column free to avoid wrapping. UTF-8 byte length bounds printable columns.
+      const width = io.stderr.columns ? io.stderr.columns - 1 : Infinity;
+      let room = width - elapsed.length;
       let line = "";
       for (const char of `agentrun ${name}: ${words}`) {
         room -= Buffer.byteLength(char);
         if (room < 0) break;
         line += char;
       }
-      io.stderr.write(`${erase}${line}${elapsed}`);
+      // Clipping can leave the first sentence's period immediately before the clock.
+      io.stderr.write(`${erase}${line.trimEnd().replace(/\.$/, "")}${elapsed.slice(0, width)}`);
     },
     () => io.stderr.write(erase),
   ) : undefined;
@@ -1486,7 +1480,8 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
         const words = asked || waitWords(run);
         if (words !== said) say((said = words), asked ? Infinity : undefined);
       }
-      const now = JSON.stringify([run.status, run.phase, run.waiting?.message]);
+      // Computer progress changes the display only, never the read cadence.
+      const now = JSON.stringify([run.status, run.waiting?.message]);
       nextAt = readAt + (read.refused || (last !== undefined && now !== last) ? READ_MS : SAME_READ_MS);
       if (!read.refused) last = now;
       await sleep(PROBE_MS);

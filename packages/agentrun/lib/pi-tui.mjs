@@ -127,7 +127,10 @@ export const footerLine = (parts, width) => {
 class Footer {
   parts = [];
   render(width) {
-    return [` ${DIM(footerLine(this.parts, width - 2))}`];
+    const elapsed = T.truncateToWidth(this.elapsed ?? "", width - 2, "");
+    const room = width - 2 - T.visibleWidth(elapsed);
+    const line = room > 0 ? footerLine(this.parts, room) : "";
+    return [` ${DIM(line + (elapsed ? YELLOW(elapsed) : ""))}`];
   }
   invalidate() {}
 }
@@ -411,7 +414,8 @@ export class PiScreen {
   }
 
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
-  setLink(link, { blocked = false, sent = false } = {}) {
+  setLink(link, { blocked = false, sent = false, elapsed = "" } = {}) {
+    this.footer.elapsed = inertPlain(elapsed);
     this.blocked = blocked;
     // Taken: drawn here, as a turn over before the terminal is back sends no history, and its answer is drawn even when
     // it reads as the last one did.
@@ -424,7 +428,7 @@ export class PiScreen {
   drawFooter() {
     const link = this.link === "attached" ? "" : YELLOW(this.link);
     const background = this.background ? `${this.background} background command${this.background === 1 ? "" : "s"}` : "";
-    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "" }, { text: background, drop: 2 }, { text: link }];
+    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "", drop: this.footer.elapsed ? 3 : undefined }, { text: background, drop: 2 }, { text: link }];
     this.ui.requestRender();
   }
 

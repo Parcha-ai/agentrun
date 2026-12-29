@@ -26,7 +26,7 @@ async function redeployed(t, gateway) {
       reads += 1;
       if (reads === 1) return res.writeHead(gateway, { "content-type": "text/html" }).end("<html><body>Bad Gateway</body></html>");
       up = true;
-      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "ready" }));
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running" }));
     }
     res.writeHead(404).end();
   });
@@ -105,7 +105,7 @@ test("a refusal past 16 KiB is cut at the bound, never waited out, and says the 
   assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
 });
 
-/** A phase, a refusal and a failure reason as a hostile server would say them: an OSC that retitles the terminal, a bell, a
+/** A wait message, a refusal and a failure reason as a hostile server would say them: an OSC that retitles the terminal, a bell, a
  *  screen clear, a right-to-left override, a line break, a right-to-left mark and more than a line's worth of words. */
 const HOSTILE = `boot\u001b]0;PWNED\u0007\u001b[2J‮evil\nnext line‏ ${"x".repeat(1000)}`;
 /** Every character a terminal would act on, or that reorders or hides a line, but the line break ending each line. */
@@ -136,14 +136,14 @@ const waitAs = (name) => ({
 });
 
 for (const name of ["codex", "claude", "pi"]) {
-  test(`agentrun ${name}'s wait for its session says the server's words on one line, cut of every control and invisible mark, at most 300 characters: the run's phase, a refused read, a failed run's reason`, { timeout: 30_000 }, async (t) => {
+  test(`agentrun ${name}'s wait for its session says the server's words on one line, cut of every control and invisible mark, at most 300 characters: the run's wait message, a refused read, a failed run's reason`, { timeout: 30_000 }, async (t) => {
     const { env } = scratch(`pane-up-hostile-${name}`);
     const said = [];
     const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
     const wait = (base) => runLocal(waitAs(name), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
     const cases = [
-      // The phase the default `say` prints while the session comes up.
-      [0, 200, { run_id: "run-9", status: "running", phase: HOSTILE }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
+      // The wait message the default `say` prints while the session comes up.
+      [0, 200, { run_id: "run-9", status: "running", waiting: { message: HOSTILE } }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
       [1, 409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } }, "GET /runs/run-9: conflictboot ]0;PWNED [2J evil next line x"],
       [1, 200, { run_id: "run-9", status: "failed", error: { message: HOSTILE } }, `Run run-9 has ended (failed): it has no ${name} session to attach to: boot ]0;PWNED [2J evil next line x`],
     ];
@@ -271,7 +271,7 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   let reads = 0;
   const server = createServer((req, res) => {
     reads += 1;
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "starting", waiting: { message: "waiting for a free runner" } }));
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", waiting: { message: "waiting for a free runner" } }));
   });
   server.on("upgrade", (_req, socket) => socket.end(reads > 1 ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -298,7 +298,7 @@ async function counted(t, { answer, up }) {
   t.after(() => (server.closeAllConnections(), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
-const starting = (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "starting" }));
+const starting = (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", computer: { kind: "sandbox", state: "starting" } }));
 const limited = (res, headers) => res.writeHead(429, { "content-type": "application/json", ...headers }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
 const waited = async (name, base, patient = false) => {
   const said = [];
@@ -667,10 +667,10 @@ test("--continue opens the run last open in this folder, on this server; with no
 for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a terminal ticks in place" : "a pipe prints each state once"}`, { timeout: 15_000 }, async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 100_000 });
   const states = [
-    { status: "queued" },
-    { status: "running", phase: "computer_starting" },
-    { status: "running", phase: "warming cache" },
-    { status: "running", phase: "warming cache" },
+    { status: "queued", computer: { kind: "sandbox", state: "starting" } },
+    { status: "running", computer: { kind: "sandbox", state: "starting" } },
+    { status: "queued", waiting: { for: "runner", ahead: 2, message: "Waiting for a free runner. Runs ahead of it: 2." } },
+    { status: "running", computer: { kind: "sandbox", state: "unknown" } },
     { status: "running" },
   ];
   const { base, seen } = await counted(t, {
@@ -685,8 +685,8 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   const io = { stdout: { write: () => true }, stderr: { isTTY, write: (text) => writes.push(text) } };
   assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
   assert.equal(seen.reads.length, states.length);
-  if (!isTTY) return assert.deepEqual(writes, ["waiting for a free runner", "starting the computer", "warming cache", "starting"].map((words) => `agentrun pi: ${words}\n`));
-  for (const words of ["waiting for a free runner, 6 s", "starting the computer, 12 s", "warming cache, 23 s", "starting, 41 s"]) {
+  if (!isTTY) return assert.deepEqual(writes, ["waiting for a free runner", "starting the computer", "Waiting for a free runner. Runs ahead of it: 2.", "starting"].map((words) => `agentrun pi: ${words}\n`));
+  for (const words of ["waiting for a free runner, 6 s", "starting the computer, 12 s", "Waiting for a free runner. Runs ahead of it: 2, 23 s", "starting, 34 s", "starting, 41 s"]) {
     assert.ok(writes.includes(`\r\x1b[2Kagentrun pi: ${words}`), writes.join(""));
   }
   assert.equal(writes.at(-1), "\r\x1b[2K");
@@ -695,13 +695,17 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   assert.equal(writes.length, count);
 });
 
-test("a long server wait stays on one terminal row with room for elapsed time", async (t) => {
-  const base = await saying(t, 200, { status: "queued", waiting: { message: "Waiting for a free runner. Runs ahead of it: 123." } });
+for (const columns of [44, 45, 50, undefined]) test(`a long wait keeps the clock on one row at ${columns ?? "unknown"} columns`, async (t) => {
+  const message = "Waiting for a free runner. Runs ahead of it: 123. The next available runner will take this run.";
+  const base = await saying(t, 200, { status: "queued", waiting: { message } });
   const { env } = scratch("pane-narrow");
   const writes = [];
-  const io = { stdout: { write: () => true }, stderr: { isTTY: true, columns: 44, write: (text) => writes.push(text) } };
+  const io = { stdout: { write: () => true }, stderr: { isTTY: true, columns, write: (text) => writes.push(text) } };
   assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
   const line = writes.find((text) => text.includes("Waiting for a free runner"));
   assert.match(line, /^\r\x1b\[2Kagentrun pi: Waiting for a free runner.*, \d+ s$/);
-  assert.ok(line.slice("\r\x1b[2K".length).length <= 44, line);
+  const text = line.slice("\r\x1b[2K".length);
+  assert.doesNotMatch(text, /\., \d+ s$/);
+  if (columns) assert.ok(text.length <= columns - 1, line);
+  else assert.ok(text.startsWith(`agentrun pi: ${message.slice(0, -1)}, `), line);
 });

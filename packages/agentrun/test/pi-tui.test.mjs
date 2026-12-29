@@ -166,6 +166,16 @@ test("the footer stays one line at any width: the folder goes first, the model a
   assert.ok(narrow.startsWith("claude-sonnet"), narrow);
 });
 
+test("a long wait in the Pi footer keeps the elapsed seconds on one row", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.setLink("Waiting for a free runner. Runs ahead of it: 2", { elapsed: ", 4 s" });
+  const rows = screen.footer.render(50);
+  assert.equal(rows.length, 1);
+  assert.ok(T.visibleWidth(rows[0]) <= 49);
+  assert.match(rows[0], /Waiting for a free runner/);
+  assert.match(rows[0], /, 4 s/);
+});
+
 test("a leave reads and drops the key events still on their way before it stops the screen, as pi's own quit does: Ctrl+D's release never reaches the shell", async () => {
   const done = [];
   let drained;

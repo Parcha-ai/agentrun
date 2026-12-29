@@ -1215,14 +1215,14 @@ for (const cap of [2.5, null]) test(`starting a run announces it before creation
   assert.match(before, /^agentrun pi: creating a run\n/m);
 });
 
-test("continuing a completed run shows its startup phase in the footer until attached", async (t) => {
+test("continuing a completed run shows its computer starting in the footer until attached", async (t) => {
   let ready = false;
   const stand = await standIn(t, {
     answers: (n) => n === 1 || ready ? undefined : 404,
     status: "completed",
     onMessage: (_entry, { json, run }) => {
       run.status = "running";
-      run.phase = "computer_starting";
+      run.computer = { kind: "sandbox", state: "starting" };
       return json(202, { message_id: "m-1", status: "queued" });
     },
   });
