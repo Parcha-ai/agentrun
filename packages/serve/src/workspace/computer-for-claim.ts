@@ -112,6 +112,8 @@ import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
 import type { RunEgress } from "../run-egress.js";
+import type { ComputerAsk } from "../learning-judge.js";
+import type { ExistingBounds } from "./existing-for-claim.js";
 
 /** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
  *  a run id is a caller's, one run's within one server's store alone), and when the run's row was made (its started_at,
@@ -348,6 +350,12 @@ export interface ComputerForClaimDeps {
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
   readonly turnedOff?: string;
+  /** Asks the server's host for a machine it made that a run needs and that does not run (existing-for-claim.ts). Absent:
+   *  there is no host to ask. */
+  readonly askComputer?: ComputerAsk;
+  /** How long such a machine is waited for, and how often its answers are said. Default: existing-computer.ts's and
+   *  existing-for-claim.ts's. */
+  readonly existingBounds?: ExistingBounds;
   /** The clock a kept computer's time is read by (computer-kept.ts), and its computers' intervals are written on
    *  (computer-intervals.ts). Default Date.now. */
   readonly now?: () => number;
@@ -625,7 +633,7 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
  *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
  *  the run's gate reads them. `shell`: where
  *  the run's shell would be with it. An embedded device requires a readable grant before acquisition. */
-async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
+export async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
   const unavailable = setting.kind === "embedded" ? setting.kind : undefined;
   if (setting.kind === "none" || !store.settings || !launch.revisionId) return unavailable;
   const revision = await store.agents.revision(launch.revisionId);

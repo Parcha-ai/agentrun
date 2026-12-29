@@ -10,11 +10,12 @@
 // claim that lost the machine and does not know it is refused there.
 import { setTimeout as pause } from "node:timers/promises";
 import type { ComputerError, Result } from "@parcha/agentrun-computer";
+import { GIVEN, HELD_WORDS } from "../existing-computer-words.js";
 import type { ComputerAnswer, ComputerNeededState } from "../learning-judge.js";
 import { isStopCandidate } from "../store/run-life.js";
 import { isFinalRunState } from "../store/run-states.js";
 import type { Claim, Store } from "../store/store.js";
-import { ownWords } from "./provider-error-words.js";
+import { asOwnWords, ownWords } from "./provider-error-words.js";
 
 /** The settings key of the row of machine `id` at `provider`. */
 export const existingComputerKey = (provider: string, id: string): string => `existing_computer:${provider}:${id}`;
@@ -55,8 +56,6 @@ async function goesOn({ runs }: Holding, id: string): Promise<boolean> {
   return run != null && (!isFinalRunState(run.state) || (run.purgedAt === null && isStopCandidate(run)));
 }
 
-/** What a run is told whose machine another run has. It names neither: they may be in different workspaces. */
-const HELD = "the machine this run was given is in use by another run, and it serves one at a time: continue this run once that one has ended or is cancelled";
 const unavailable = (words: string): Error => Object.assign(ownWords(words), { code: "computer_unavailable" });
 
 /**
@@ -70,13 +69,13 @@ export async function holdExisting(store: Holding, { provider, id }: { readonly 
   for (let tries = 0; tries < 3; tries++) {
     const seen = await store.settings.get(key);
     const held = readRow(seen);
-    if (held && held.run !== claim.runId && (await goesOn(store, held.run))) throw unavailable(HELD);
+    if (held && held.run !== claim.runId && (await goesOn(store, held.run))) throw unavailable(HELD_WORDS);
     // The time, so a machine this server has no row of most likely gets a higher number than another server gave it.
     const mine: ExistingRow = { v: 1, run: claim.runId, epoch: claim.epoch, holder: Math.max(now(), (held?.holder ?? 0) + 1), in_use: false };
     const took = seen === undefined ? sameTake(readRow(await store.settings.putIfAbsent(key, mine, undefined, claim)), mine) : await store.settings.replaceIf(key, seen, mine, claim);
     if (took) return holdOf(store, key, mine, claim);
   }
-  throw unavailable("the machine this run was given changed hands three times while the run claimed it: continue this run");
+  throw unavailable(`${GIVEN}changed hands three times while the run claimed it: continue this run`);
 }
 
 /** Whether a row is `mine`, or what the same take of the machine wrote since. */
@@ -131,9 +130,9 @@ function stateOf({ code, standing, goneReason }: ComputerError): ComputerNeededS
  *  machine's. Every other one is for good: a network that is not closed, no such folder, a later holder. */
 const PASSING: ReadonlySet<ComputerError["code"]> = new Set(["gone", "timeout", "unreachable", "vendor", "not_ready"]);
 
-/** The end of a wait, in words that name no machine. */
-const late = (code: ComputerError["code"], message: string): { ok: false; error: ComputerError } => ({ ok: false, error: { code, message } });
-const reads = (state: ComputerNeededState): string => `the machine this run was given ${state === "gone" ? "is gone" : state === "failed" ? "has failed" : `is ${state}`}`;
+/** The end of a wait, in this server's own words (provider-error-words.ts asOwnWords), which name no machine. */
+const late = (code: ComputerError["code"], message: string): { ok: false; error: ComputerError } => ({ ok: false, error: asOwnWords({ code, message }) });
+const reads = (state: ComputerNeededState): string => `${GIVEN}${state === "gone" ? "is gone" : state === "failed" ? "has failed" : `is ${state}`}`;
 
 /**
  * `open`'s machine: at once where it runs, else once the host says it is ready. It is not opened before that, since a
@@ -171,7 +170,7 @@ export async function openWhenReady<T>(
       while (!opened.ok && (state = stateOf(opened.error)) === undefined) {
         signal?.throwIfAborted();
         // One cut at the end says nothing of its own: the failure before it does.
-        if (end.signal.aborted && (opened.error.code === "aborted" || opened.error.code === "timeout")) return failed ?? late("timeout", `the machine this run was given could not be opened ${inTime}`);
+        if (end.signal.aborted && (opened.error.code === "aborted" || opened.error.code === "timeout")) return failed ?? late("timeout", `${GIVEN}could not be opened ${inTime}`);
         failed = opened;
         if (!PASSING.has(opened.error.code) || !(await again())) return opened;
         opened = await open(within);
@@ -185,7 +184,7 @@ export async function openWhenReady<T>(
         if (over()) return notReady;
         const said = await ask(needed, within);
         signal?.throwIfAborted();
-        if (said === "gone") return late("gone", "the machine this run was given is gone, this server's host says");
+        if (said === "gone") return late("gone", `${GIVEN}is gone, this server's host says`);
         if (said === "no_host") return late("unsupported", `${reads(needed)}, and this server has no host that takes requests for one`);
         if (over()) return notReady;
         if (said === "ready") break;
