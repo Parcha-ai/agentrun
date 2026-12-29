@@ -3,7 +3,7 @@
 // and refuse, in words the model reads, one that could write, run code or read outside the run's folder. The allow and
 // refuse tables are ported from the replay lane's read-only guard (its readonly-guard.ts and test_guard.mjs), with the
 // changes the port makes: the check is lexical (the gate never reads the folder, so the guard's symlink and
-// directory-operand cases are the computer's), a line with a cd joins its commands by && only, `git -C <dir>` inside the
+// directory-operand cases are the computer's), a line with a cd and a `;` holds from every folder it could be in, `git -C <dir>` inside the
 // folder is allowed, a pipe may end in sed -n, and the guard's tool-call budget stays a template's setting, not the
 // policy's. The gate holds the policy after a deny and a pin and before an allow or an ask, under approvals "never" too.
 import assert from "node:assert/strict";
@@ -174,9 +174,7 @@ const REFUSED = [
   "cat *.ts",
   "cat '*.ts'",
   "ls packages/*",
-  "find . -path './packages/*'",
   "find . -name 'a/*'",
-  "git diff -- 'packages/*.ts'",
   "cat README.md\u0000/etc/hostname",
   "ls \u0000x",
   "cat \u0001README.md",
@@ -412,10 +410,9 @@ test("git -C: allowed to a directory inside the folder, its later paths read fro
   refuses("git -C 'pack*' log", /a glob is not allowed/);
 });
 
-test("a line with a cd joins its commands by && only: a cd that fails would leave the commands after a ; where the policy never looked", () => {
-  refuses("cd packages ; sed -n 1,5p ../README.md", /joins its commands with && only/);
-  refuses("cd a && ls ; cat ../x", /joins its commands with && only/);
+test("a line of cds joined by && only reads each later command from where the last cd went: a cd that fails stops it", () => {
   allows("cd packages && cd serve && ls");
+  allows("cd a && cd b && cd c && cd d && cd e && cat ../../../../../README.md");
   // An option-shaped word is cd's option, not a directory: cd -- or cd -P alone goes to $HOME, outside the folder.
   for (const command of ["cd -- && cat profile.txt", "cd -P && cat profile.txt", "cd -L && ls", "cd -P packages && ls", "cd -e"]) refuses(command, /cd .* is not allowed|cd needs exactly one directory/);
   allows("cd packages;");
@@ -423,6 +420,113 @@ test("a line with a cd joins its commands by && only: a cd that fails would leav
 
 test("the never-open list holds inside the folder: .env, keys, .ssh and credentials are refused", () => {
   for (const command of ["cat .env.production", "head deploy/server.pem", "cat id_rsa", "ls .ssh", "cat a/.ssh/config", "cat .npmrc", "cat .netrc", "cat .git-credentials", "cat credentials.json", "cat tls/site.key"]) refuses(command, /never-open list/);
+});
+
+// The reads past the first table, each beside a twin that is refused: [allowed, refused, what the refusal says].
+const PAIRS = [
+  // Two cds with ; : the shell may stand in the start folder, a, b or a/b, and a command must hold from all four.
+  ["cd a; cd b; cat x", "cd a; cd b; cat ../x", /\.\.\/x is outside the run's folder \(read from the run's folder:/],
+  ["cd a; cd b; cat x", "cd a; cd b; cat ../../x", /outside the run's folder/],
+  // A cd is checked from every folder too: from the start, this one leaves.
+  ["cd a; cd b; ls", "cd a; cd ..; ls", /cd \.\. is outside the run's folder/],
+  // && drops no folder from a line that also has a ; .
+  ["cd a && ls; cat x", "cd a && ls; cat ../x", /after a cd and a ;/],
+  ["cd a; ls && cat x", "cd a; ls && cat ../x", /outside the run's folder/],
+  // A cd that fails: the path is fine from the folder it named only.
+  ["cd no-such; cat README.md", "cd no-such; cat ../README.md", /outside the run's folder/],
+  ["cd a; git -C b log -1", "cd a; git -C .. log -1", /git -C \.\. is outside the run's folder/],
+  ["cd a; cd b; cd c; ls", "cd a; cd b; cd c; cd d; ls", /too many folders the line could be in .*at most 8/],
+  // git: a quoted path pattern after --.
+  ["git diff -- '*'", "git diff -- ':(top)*'", /:\(top\)\* is not allowed/],
+  ["git diff -- 'packages/*'", "git diff -- ':/*'", /is not allowed/],
+  ["git diff -- 'packages/*.ts'", "git diff -- '../*'", /the glob \.\.\/\* is not allowed/],
+  ["git log -p -- 'packages/*/src'", "git log -p -- 'packages/*/../..'", /is not allowed/],
+  ["git grep -n x -- '*.ts'", "git grep -n x '*.ts' -- packages", /the glob \*\.ts is not allowed/],
+  ["git ls-files -- '*.ts'", "git ls-files '*.ts'", /is not allowed/],
+  ["git show HEAD -- '*.md'", "git show HEAD -- '*.pem'", /never-open list/],
+  ["git status --short -- '*.env'", "git status --short -- '.env*'", /never-open list/],
+  ["git diff -- 'a?[0-9]'", "git diff -- '\\.\\./*'", /is not allowed/],
+  ["git rev-list HEAD -- '*.ts'", "git rev-parse HEAD -- '*.ts'", /is not allowed/],
+  ["git diff-tree HEAD -- '*.ts'", "git ls-tree HEAD -- '*.ts'", /is not allowed/],
+  ["git shortlog HEAD -- '*.ts'", "git cat-file -p HEAD -- '*.ts'", /is not allowed/],
+  ["git diff -- '*-x'", "git diff -- '-*'", /-\* after -- is not allowed/],
+  // find: the word after -path.
+  ["find . -path './packages/*'", "find . -path ./packages/*", /the glob \.\/packages\/\* is not allowed/],
+  ["find . -not -path '*/node_modules/*' -name '*.ts'", "find . ! -path '*/node_modules/*'", /"!" is not allowed/],
+  ["find packages -path '*/test/*'", "find packages -path '*/../*'", /is not allowed/],
+  ["find . -path '*/test/*'", "find . -ipath '*/test/*'", /is not allowed/],
+  ["find . -path '*.md'", "find . -path '*.pem'", /never-open list/],
+  ["find . -path '*.md'", "find . -path '*/.env*'", /never-open list/],
+  // sed -n: several ranges.
+  ["sed -n '1,4p;9p;20,$p' README.md", "sed -n '1,4p;w f' README.md", /sed's script must be one N,Mp range/],
+  ["sed -n '1p;4p' README.md", "sed -n '1,4p;e' README.md", /sed's script must be/],
+  ["sed -n '1,4p;8,9p' README.md", "sed -n '1,4p;' README.md", /sed's script must be/],
+  ["sed -n -e '1,4p;9p' README.md", "sed -n -e '1,4p;r x' README.md", /sed's script must be/],
+  ["sed -n '1,4p;9p' README.md", "sed -n '1,4p; 9p' README.md", /sed's script must be/],
+  ["sed -n '1,4p;9p' README.md", "sed -n '1,4p;;9p' README.md", /sed's script must be/],
+  ["sed -n '1,4p;9,$p' README.md", "sed -n '1,4p;$p' README.md", /sed's script must be/],
+  ["sed -n '9,+2p' README.md", "sed -n '1,4p;9,+2p' README.md", /sed's script must be/],
+  ["sed -n '$p' README.md", "sed -n '1,4p;s/a/b/e' README.md", /sed's script must be/],
+  ["git log | sed -n '1p;3p'", "git log | sed -n '1p;3p;w f'", /sed's script must be/],
+];
+
+test("cd with ;, quoted path patterns and several sed ranges: each read passes and its twin is refused", () => {
+  for (const [allowed, refused, pattern] of PAIRS) {
+    allows(allowed);
+    refuses(refused, pattern);
+  }
+});
+
+test("the same pairs as Codex sends them (an argv) and with a workdir, at the gate", async () => {
+  const codex = gateWith({ harness: "codex" });
+  for (const [allowed, refused, pattern] of PAIRS) {
+    for (const extra of [{}, { workdir: "/workspace/packages" }]) {
+      assert.equal(await codex.decide("shell", { command: ["bash", "-lc", allowed], ...extra }), "allow", allowed);
+      assert.match((await codex.decide("shell", { command: ["bash", "-lc", refused], ...extra })).deny, pattern, refused);
+    }
+    assert.equal(readOnlyReason("bash", { command: allowed, cwd: "packages" }, FOLDER), undefined, allowed);
+    assert.match(readOnlyReason("bash", { command: refused, cwd: "packages" }, FOLDER), pattern, refused);
+  }
+  // An argv with no shell is a list of words: no word of it is expanded, and each is held to the same rule.
+  for (const command of [["git", "diff", "--", "*.ts"], ["find", ".", "-path", "./packages/*"], ["sed", "-n", "1,4p;9p", "README.md"]]) {
+    assert.equal(await codex.decide("shell", { command }), "allow", command.join(" "));
+    assert.equal(await codex.decide("shell", { command, workdir: "/workspace/packages" }), "allow", command.join(" "));
+  }
+  for (const command of [["git", "diff", "*.ts"], ["git", "diff", "--", ":(top)*"], ["git", "diff", "--", "../*"], ["find", ".", "-path", "../*"], ["sed", "-n", "1,4p;e", "README.md"], ["cd", "a;", "ls"]]) {
+    assert.ok((await codex.decide("shell", { command })).deny, command.join(" "));
+    assert.ok((await codex.decide("shell", { command, workdir: "/workspace/packages" })).deny, command.join(" "));
+  }
+  // The workdir is a start of its own: a cd that leaves the folder from it is refused though it holds from the folder.
+  assert.equal(await codex.decide("shell", { command: ["bash", "-lc", "cd a; ls"], workdir: "/workspace/packages" }), "allow");
+  assert.match((await codex.decide("shell", { command: ["bash", "-lc", "cd a; cat ../x"], workdir: "/workspace/packages" })).deny, /outside the run's folder/);
+});
+
+test("an option's value may be `--`: no word after the first one begins with -", () => {
+  for (const command of [
+    "git grep -e -- -iOecho",
+    "git grep -e x -- -iOecho",
+    "git diff -- -O",
+    "git -C -- log --oneline",
+    "sort --random-source -- -o out f",
+    "sort -t -- -o out f",
+    "sort -k -- -o out f",
+    "sort -S -- -o out f",
+    "diff -L -- --to-file=other f",
+    "diff -I -- --to-file=other f",
+    "diff -x -- --to-file=other f",
+    "diff --label -- --to-file=other f",
+    "rg --type-clear -- --pre=echo . f",
+    "rg --type-clear -- --files",
+    "grep --include -- -R x .",
+    "grep --incl -- -R x .",
+    "grep -n -- x -R .",
+    "find . -name -- -files0-from list",
+    "tail -n -- -f x",
+    "git log -qL1,1:.env -p",
+    "git log -qL1,1:../x",
+    "git -C -- log -- '*.ts'",
+  ]) assert.notEqual(readOnlyReason("bash", { command }, FOLDER), undefined, command);
+  for (const command of ["git log -qL1,5:a.txt", "grep -e -foo f", "git log -- a.txt"]) allows(command);
 });
 
 /** A run's gate whose revision sets bash's policy (`policy`, read-only by default; null: none), over the server's `settings`. */
