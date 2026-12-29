@@ -165,6 +165,10 @@ export async function keptForRaise(settings: Pick<KeptSettings, "get">, run: Run
   return parkedAtCap(settings, runId, kept);
 }
 
+/** One conversation of the run (a sub-agent by its id; none: the main one) that worked on a computer lost since and
+ *  replaced, and was not told: serve's `words` for that loss, which its next call is answered. */
+export type Untold = { readonly conversation?: string; readonly words: string };
+
 /** A computer kept at a park: its provider (by id), its kind, its ref, the claim epoch its labels carry (a later claim
  *  reads its mount back under that epoch), and the time it is kept until (ms). `until` is on the store's clock (the
  *  deadlines': the database's on Postgres, Store.sealedKeys.clock), stamped from it at the park, and every reader judges
@@ -208,6 +212,9 @@ export type Kept = {
    *  back only for that run, never for a run made again under its id once that one was deleted. Absent (a row from
    *  before runs' computers carried it): no claim takes it back; it ends at its time. */
   readonly started?: number;
+  /** Who is still to be told that the computer before this one was lost: the claim that takes it back tells each. An
+   *  earlier build takes nothing of a row that has it, as with `from`: its claim starts a new computer and says so. */
+  readonly untold?: readonly Untold[];
   /** The epoch of the claim taking it back (takeKept): that claim is reaching it, or could not write what came of that.
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
@@ -273,7 +280,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, from, started, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, from, started, untold, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -287,12 +294,15 @@ export function keptOf(value: unknown): Kept | undefined {
   if (holder !== undefined && (typeof holder !== "object" || holder === null || typeof holder.runner !== "string" || typeof holder.incarnation !== "string" || runner !== undefined)) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
+  if (untold !== undefined && !(Array.isArray(untold) && untold.every((one) => typeof one?.words === "string" && (one.conversation === undefined || typeof one.conversation === "string")))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}) };
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
 }
+
+const untoldOf = (untold: readonly Untold[]): readonly Untold[] => untold.map(({ conversation, words }) => ({ ...(conversation === undefined ? {} : { conversation }), words }));
 
 /** The row as written: its fields in one order, so a compare-and-set reads the same text. Marked ending or ended, it
  *  is no claim's take any more. */
@@ -306,6 +316,7 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.methods === undefined ? {} : { methods: kept.methods }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
   ...(kept.from === undefined ? {} : { from: { runner: kept.from.runner, incarnation: kept.from.incarnation } }),
+  ...(kept.untold === undefined ? {} : { untold: untoldOf(kept.untold) }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
 });
@@ -501,7 +512,8 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
 
 /** Ends a kept computer at its time: its row marked ending, only while it still reads `kept`, or `kept` marked taking by
  *  a claim (one that is reaching it, or could not write what came of that: its time is over all the same, and the claim
- *  never uses it once the mark is gone, keptTaken), then `end` (its delete), then the row marked ended. A claim that took
+ *  never uses it once the mark is gone, keptTaken), whatever a later build wrote on it that this one can't read, then
+ *  `end` (its delete), then the row marked ended. A claim that took
  *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
@@ -517,7 +529,7 @@ export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">,
     if (untouched) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
-    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
+    if (JSON.stringify(was) !== JSON.stringify(ending) && !(sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
   }
   await end();
   return settings.replaceIf(key, ending, rowOf(kept, "ended"));

@@ -2800,6 +2800,27 @@ test("a keeper's end at its time finishes its row marked ending by another claim
   assert.equal((await readKept(over.settings, "run-1")).id, "c2", "that row stands");
 });
 
+// A runner of a later build may have kept it, with more on the row than this build reads.
+test("a kept computer whose row holds a field this build does not know is still ended at its time, by its keeper's end and by the janitor's pass", async () => {
+  const key = keptKeyOf("run-1");
+  const kept = { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A };
+  const atItsTime = {
+    keeper: (store, ended) => endKept(store.settings, "run-1", kept, async () => void ended.push("c1")),
+    janitor: async (store, ended) => {
+      const providerOf = async () => ({ release: async (ref) => (ended.push(ref.id), { ok: true, value: undefined }) });
+      return (await sweepKept({ settings: store.settings, runs: { get: async () => ({ state: "awaiting_input" }) }, now: kept.until, providerOf })).ended.length === 1;
+    },
+  };
+  for (const [who, end] of Object.entries(atItsTime)) {
+    const store = memoryStore();
+    await store.settings.put(key, { ...kept, fromALaterBuild: [1] });
+    const ended = [];
+    assert.equal(await end(store, ended), true, who);
+    assert.deepEqual(ended, ["c1"], `${who}: its machine deleted`);
+    assert.equal(JSON.stringify(await store.settings.get(key)), JSON.stringify({ ...kept, ended: true }), `${who}: its row reads ended`);
+  }
+});
+
 // A keep row written ahead of the park's timeline line (keepRow), for a park that never followed (the line's commit
 // refused: a lost claim), goes at the claim's release with its machine, only while it reads as written.
 test("a keep row written for a park that never followed is taken off at the claim's release, with its machine; a row changed since is left", async () => {
