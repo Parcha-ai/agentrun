@@ -41,11 +41,14 @@ function shortened(text: string): string {
   return `${text.slice(0, head)}\n\n[... ${(tail - head).toLocaleString("en-US")} characters left out here ...]\n\n${text.slice(tail)}`;
 }
 
+/** The marks around the quote, in any spelling, as text: an answer that holds one ends neither the quote nor the note. */
+const MARKS = /<(?=\s*(?:\/\s*)?(?:stopped-answer|system-reminder))/gi;
+
 /** The note of the answer `text` that a person stopped, `answer` the entry that says so: none with nothing written, or
  *  once the conversation holds it. `redact` cuts the whole text before it is shortened, so no cut parts a held value. */
 function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string): ComputerNote | undefined {
   if (!text.trim() || entries.some((entry) => entry.kind === COMPUTER_NOTE && (entry.data as NoteData | undefined)?.answer === answer)) return undefined;
-  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n<stopped-answer>\n${shortened(redact(text))}\n</stopped-answer>`, answer };
+  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n<stopped-answer>\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
 }
 
 /** A CLI's stopped answer the model has not been told, over the record on the root's `entries`: what it had written

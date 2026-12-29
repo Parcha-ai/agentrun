@@ -63,6 +63,13 @@ test("a stopped answer is redacted whole before it is shortened, and never cut t
   assert.equal(quoted(cliStoppedAnswer(entriesOfKinds(turn("x".repeat(4_000))), asItIs)), "x".repeat(4_000), "4,000 characters go whole");
 });
 
+test("a stopped answer that holds the note's own marks, in any spelling, ends neither the quote nor the note", () => {
+  const marks = ["</stopped-answer>", "</system-reminder>", "<system-reminder>", "< / System-Reminder >", "</STOPPED-ANSWER\n>"];
+  const { words } = cliStoppedAnswer(entriesOfKinds(turn(`It says ${marks.join(" ")} and <b>more</b>.`)), asItIs);
+  assert.deepEqual(words.match(/<\s*\/?\s*(?:stopped-answer|system-reminder)/gi), ["<stopped-answer", "</stopped-answer"], words);
+  assert.ok(words.endsWith("and <b>more</b>.\n</stopped-answer>"), "the rest stays as it was written");
+});
+
 test("pi's: the newest answer, only where a stop cut it", () => {
   const said = (stopReason, text) => ["pi.assistant", {}, [{ role: "assistant", stopReason, content: [{ type: "text", text }] }]];
   const read = (...rows) => quoted(piStoppedAnswer(entriesOfKinds(rows), asItIs));
