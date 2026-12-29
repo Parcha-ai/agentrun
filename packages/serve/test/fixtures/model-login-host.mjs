@@ -83,6 +83,8 @@ const server = createServer((req, res) => {
       say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered });
       res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(answer));
     };
+    // A trigger's message to a run, a run's wake among them: taken, to be sent back by the test.
+    if (ok && ask.kind === "message") return send(202, {}, "a firing, taken");
     if (!ok || ask.kind !== "model_login") return send(401, { code: "unsigned" }, "refused: unsigned or another kind");
     const answerWith = (token, over = {}, expires = later()) => {
       const binding = { ...ask, ...over, expires_at: expires };

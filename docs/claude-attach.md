@@ -25,7 +25,8 @@ stand-in session with the CLI's own recorded output:
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
   (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
-  reaches the agent. Esc is an `interrupt`.
+  reaches the agent. Esc is an `interrupt`: it stops the turn running, or, with none running yet, the oldest message sent
+  whose turn has not begun.
 
 ## Step 1: the attach point (this package)
 
@@ -127,12 +128,15 @@ as a first one is, and it does not open a run that has ended.
 ## An open terminal and a run with no session
 
 A run that waits for a person, was stopped or has ended has no session, so a dial finds none (404). `agentrun claude`
-then reads the run once for why, says it in the TUI and stays open. At a question, and after a run that completed or was
-stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the message's own id as its
-Idempotency-Key, and the terminal dials until the run's session is up. An answer names its question
-(`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has gone on
-meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
-that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+then reads the run once for why, says it in the TUI and stays open. After an end it draws what was said in the run since
+the last message the terminal has, read from the run's timeline: the messages sent from elsewhere and the answers, in
+order, the last answer whole and one before it up to 2,000 characters. When none of the terminal's messages is there, or
+the timeline can't be read, it draws the last answer alone. A later end is drawn the same way. At a question, and after
+a run that completed or was stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the
+message's own id as its Idempotency-Key, and the terminal dials until the run's session is up. An answer names its
+question (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has
+gone on meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run that
+failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
 bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,

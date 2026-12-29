@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
-import { createTurnMessages, deferUntilRunEnd, deliveryRace } from "../dist/runner/loop/turn-messages.js";
+import { createTurnMessages as turnMessages, deferUntilRunEnd, deliveryRace } from "../dist/runner/loop/turn-messages.js";
+
+/** A claim in which no message was stopped (createTurnMessages' stopIfStopped). */
+const createTurnMessages = (live) => turnMessages(Object.assign(live, { stopIfStopped: () => undefined }));
 
 const first = { commandId: 7, text: "check the totals", requestId: "agentrun:command:7" };
 const second = { commandId: 8, text: "and the dates", requestId: "agentrun:command:8" };

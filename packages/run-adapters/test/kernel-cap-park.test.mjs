@@ -34,6 +34,26 @@ test("a park's pending names no bound: a refused step's need is its worst case, 
   assert.deepEqual([pending.needs_usd, pending.least_cap_usd], [0.2, 0.31]);
 });
 
+test("a park's pending says what the step needs by itself, its input uncached: never under its need, and only when that is known", async () => {
+  const pendingOf = async (extra) => {
+    const refusal = await capOn(0.05, { spentUsd: 0.04 }).cap.admit(modelRequest(SONNET, 10_000, 4_096, extra)).catch((error) => error);
+    return parkOf(refusal, 0.05).pending;
+  };
+  const known = await pendingOf({ alone: { inputTokensMax: 30_000 } });
+  // 10,000 and 30,000 tokens at the cache-write rate, beside the same 1,024-token answer.
+  assert.deepEqual([known.needs_usd, known.fresh_needs_usd], [0.05286, 0.12786]);
+  const lower = await pendingOf({ alone: { inputTokensMax: 5_000 } });
+  assert.equal(lower.fresh_needs_usd, lower.needs_usd, "a count under its bound says its need");
+  const answer = await pendingOf({ outputTokensLeast: 1_024, alone: { inputTokensMax: 10_000, outputTokensLeast: 4_096 } });
+  assert.deepEqual([answer.needs_usd, answer.fresh_needs_usd], [0.05286, 0.09894], "and the answer's least by itself");
+  const cached = await pendingOf({ alone: { inputTokensMax: 10_000 }, cachedInputTokens: 9_000 });
+  assert.ok(cached.needs_usd < 0.05286 && cached.fresh_needs_usd === 0.05286, JSON.stringify(cached));
+  assert.equal("fresh_needs_usd" in (await pendingOf({})), false);
+  // It sizes nothing: the least cap and the raise offered are the same with it as without.
+  const { fresh_needs_usd: _fresh, ...rest } = known;
+  assert.deepEqual(rest, await pendingOf({}));
+});
+
 test("a park emits the refusal as a pause event, not an error", async () => {
   const park = parkOf(await refusedFor(0.05), 0.05);
   assert.equal(park.event.kind, "pause");

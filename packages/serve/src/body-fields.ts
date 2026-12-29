@@ -8,13 +8,13 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token"] as const;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
-export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access", "goal"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "answers", "file_ids", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access", "revision", "effort"] as const;
+export const MESSAGE_FIELDS = ["content", "answers", "file_ids", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access", "revision", "effort", "goal"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;

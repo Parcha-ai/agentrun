@@ -1453,7 +1453,8 @@ for (const [name, count, nobody] of [
       assert.equal(run.sends.length, 2);
       const { text } = run.sends[1];
       assert.equal(text.match(/its computer was lost\./g)?.length, count);
-      assert.match(text, /^Background process 1 ended: its computer was lost\.\nCommand: bash suite1\.sh\. It ran 1 min \d+ s\./);
+      assert.match(text, /^Background process 1 ended: its computer was lost\.\nCommand: bash suite1\.sh\. It was started 1 min \d+ s ago and stopped with that computer, maybe earlier than now\./);
+      assert.doesNotMatch(text, /It ran/);
       if (count === 2) assert.match(text, /Background process 2 ended: its computer was lost\./);
       assert.match(text, /output outside the run's folder is gone/);
       assert.equal(box.reads ?? 0, 0);

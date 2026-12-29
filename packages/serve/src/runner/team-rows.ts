@@ -1,0 +1,490 @@
+// What the team tool does (team.ts), written by the lead's or the worker's runner. The run is the claim's own, never an
+// argument. Which half it has is read from its label started_by. It starts and messages by trigger rows alone, so each
+// goes the way a trigger's start or message goes, the launch hook included. It touches the runs it started and no other.
+import { createHash } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type ToolExecutionResult, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { fileUnderCut } from "../file-under-cut.js";
+import { cutFileText } from "../run-file-cut.js";
+import { type RunCut, runCutValues } from "../run-cut.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
+import { typeOf } from "../file-types.js";
+import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
+import { forModel, forModelBlocks } from "../result.js";
+import { hooked } from "../learning-judge.js";
+import { needsOwnKey, offReason, WAKE_SETTLE_MS } from "../run-wakes.js";
+import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
+import { momentOverStore } from "../store-view.js";
+import { KINDS } from "./journal-kinds.js";
+import { type EntryLike, originOf } from "../timeline/index.js";
+import { piShaped, runEntries } from "../store-reads/journal.js";
+import { readRun } from "../store-reads/runs.js";
+import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
+import { isFinalRunState } from "../store/run-states.js";
+import { LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
+import { runRevision } from "../default-tools.js";
+import { teamListOf } from "../team-list.js";
+import { moreThan } from "../team-rights.js";
+import { loadToolSettings } from "../tool-plane.js";
+import { permissionOf, type PermissionSettings } from "../tool-gate.js";
+import { endWorker, teamRows } from "../team-stop.js";
+import { workerOf } from "../team-proof.js";
+import { isObject, type Json } from "../validate.js";
+import { readLaunchBody } from "../run-launch.js";
+import { ApiError } from "../errors.js";
+import { storeTurns } from "../store-turn.js";
+import { serverRunWorkspace } from "../workspace/server-run-workspace.js";
+import { RECORDINGS } from "../workspace/paths.js";
+import { automatic } from "../workspace/automatic.js";
+import { foldedName } from "../workspace/folded.js";
+import { storeSecrets } from "./store-secrets.js";
+import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
+import { ensureTeamWake, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
+
+const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
+const NOT_YOURS = "that is not one of your workers.";
+const NOT_STARTABLE = "that is not an agent you may start: list shows those you may.";
+const NO_LIST = "your agent lists no agent you may start (its definition's tool_settings.team.agents), so you start none.";
+const UNREAD = "not started: your own rights can't be read just now.";
+/** Said of a file the run's cut withholds (file-under-cut.ts). It promises nothing: a later end of the worker
+ *  counts no file written or changed since an earlier one (run-census.ts censusAfter). */
+const FILE_WITHHELD = "that file can't be shown or saved: this server can't tell what has to be cut from it. Reading it again won't change that.";
+/** The most of a worker's extra rights a refusal names. */
+const MORE_SHOWN = 10;
+const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };
+
+export type TeamDeps = {
+  readonly store: Store;
+  readonly env: NodeJS.ProcessEnv;
+  readonly data: string;
+  readonly sealKey: Buffer | undefined;
+  /** This server's result check on what a worker wrote, as on any tool's answer: the text to give, or why none. */
+  readonly moderate?: (text: string, args: Record<string, unknown>) => Promise<{ text: string; withheld?: true }>;
+};
+/** The claim's own run; `maxCostUsd`: its spend cap, none when it has none. */
+export type TeamRun = { readonly runId: string; readonly agentId: string; readonly labels?: Readonly<Record<string, string>>; readonly maxCostUsd?: number };
+
+const refuse = (words: string): ToolExecutionResult => forModel(`${TEAM_TOOL}: ${words}`, { isError: true });
+const json = (value: unknown): ToolExecutionResult => forModel(JSON.stringify(value));
+const hash = (...parts: readonly string[]): string => createHash("sha256").update(parts.join("\n")).digest("hex");
+const iso = (ms: number) => new Date(ms).toISOString();
+const usd = (amount: number) => `$${Number(amount.toFixed(4))}`;
+
+type Said = { words: string; question?: string; letters: string[] };
+
+/** What a run wrote, from its journal: its last words, the last question it asked, and its messages to its lead. */
+const saidBy = async (store: Store, runId: string): Promise<Said> => saidIn(await runEntries(store, runId, BACKGROUND_CONTEXT));
+
+/** What `record` holds of it, a CLI harness's read as pi's (piShaped). The turn after a run's end is no words of the run. */
+export function saidIn(record: readonly EntryLike[]): Said {
+  const results = new Map<string, boolean>();
+  const letters = new Map<string, string>();
+  let words = "";
+  let asked: string | undefined;
+  type Part = { type?: string; text?: string; id?: string; name?: string; arguments?: Record<string, unknown> };
+  const entries = piShaped(record.filter((entry) => entry.kind !== KINDS.endOfRunTurn)) as unknown as { conversationId?: unknown; model?: { role?: string; content?: unknown; toolCallId?: string; isError?: boolean }[] }[];
+  for (const entry of entries) {
+    if (entry.conversationId !== undefined && entry.conversationId !== ROOT_CONVERSATION_ID) continue;
+    for (const message of entry.model ?? []) {
+      if ((message.role === "toolResult" || message.role === "tool") && message.toolCallId) results.set(message.toolCallId, message.isError !== true);
+      if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+      const parts = message.content as Part[];
+      const text = parts.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n").trim();
+      if (text) words = text;
+      for (const { type, id, name, arguments: args } of parts) {
+        if (type !== "toolCall" || !id || !name || !args) continue;
+        const tool = name.split("__").at(-1);
+        if (tool === "ask_person" && typeof args.question === "string") asked = args.question;
+        if (tool === TEAM_TOOL && args.action === "message" && args.to === "lead" && typeof args.content === "string") letters.set(id, args.content);
+      }
+    }
+  }
+  return { words, ...(asked === undefined ? {} : { question: asked }), letters: [...letters].flatMap(([id, text]) => (results.get(id) ? [text] : [])) };
+}
+
+/** Run `runId`'s cut: its own secrets and this server's, as every read of that run is cut of. */
+async function heldOf(deps: TeamDeps, runId: string): Promise<RunCut> {
+  const secrets = await storeSecrets(deps.store, deps.sealKey, deps.data);
+  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+}
+
+/** What cuts words and names of run `runId`; a file's text is cut by fileUnderCut. */
+async function cutOf(deps: TeamDeps, runId: string): Promise<(text: string) => string> {
+  const held = await heldOf(deps, runId);
+  if (held === "unreadable") return () => "[withheld: this server can't read what has to be cut from it]";
+  return (text) => cutFileText(text, held.values);
+}
+
+/** Why the messages `rows` that came to nothing did, each once: one that is tried again has not. */
+async function notDelivered(store: Store, rows: readonly TriggerRow[]): Promise<string[]> {
+  const why = new Set<string>();
+  for (const row of rows) for (const { status, error, reason } of await store.triggers.firings(row.id)) if (row.disabled === null && (status === "failed" || status === "skipped" || status === "missed") && reason !== WAKE_UNDELIVERED) why.add(error?.message ?? reason ?? status);
+  return [...why];
+}
+
+const spent = async (store: Store, runId: string): Promise<number | undefined> => (await readRun(store, runId, BACKGROUND_CONTEXT))?.costUsd;
+
+/** Whether the newest firing of start row `row` says no run came of it. */
+async function refusedStart(store: Store, row: TriggerRow): Promise<boolean> {
+  if (yetToFire(row)) return false;
+  const newest = (await store.triggers.firings(row.id)).sort((a, b) => b.nominalAt - a.nominalAt)[0];
+  return newest !== undefined && (newest.status === "failed" || newest.status === "skipped" || newest.status === "missed");
+}
+
+/** The starts that count: one a name, and each try of a name that was refused. */
+async function startsUsed(store: Store, workers: ReadonlyMap<string, Worker>): Promise<number> {
+  let used = 0;
+  for (const { row } of workers.values()) used += row ? Math.max(1, (await store.triggers.firings(row.id)).length + (yetToFire(row) ? 1 : 0)) : 1;
+  return used;
+}
+
+/** What the lead's own cap `most` leaves for a worker to spend, and the books that say why. */
+async function leftOf(store: Store, lead: string, most: number, workers: ReadonlyMap<string, Worker>, now: number): Promise<{ left: number; books: string }> {
+  const own = (await spent(store, lead)) ?? 0;
+  let open = 0;
+  let ended = 0;
+  for (const worker of workers.values()) {
+    const limit = (worker.row?.target as { max_cost_usd?: number } | undefined)?.max_cost_usd ?? 0;
+    if ((await standing(store, worker, now)).open) open += limit;
+    else if (worker.run) ended += (await spent(store, worker.run.id)) ?? limit;
+  }
+  const left = Math.max(0, most - own - open - ended);
+  return { left, books: `your cap is ${usd(most)}, you have spent ${usd(own)}, open workers may spend ${usd(open)} and ended ones spent ${usd(ended)}: ${usd(left)} is left` };
+}
+
+/** Why a start that asks `cap` doesn't fit in what the lead's cap leaves, or undefined when it does. */
+async function overCap(store: Store, lead: string, most: number, cap: number | undefined, workers: ReadonlyMap<string, Worker>, now: number): Promise<string | undefined> {
+  const { left, books } = await leftOf(store, lead, most, workers, now);
+  if (cap === undefined) return `not started: give max_cost_usd, since you have a cap: ${books}.`;
+  return cap > left + 1e-9 ? `not started: ${books}, and this start asks ${usd(cap)}.` : undefined;
+}
+
+async function openCount(store: Store, workers: ReadonlyMap<string, Worker>, now: number): Promise<number> {
+  let open = 0;
+  for (const worker of workers.values()) if ((await standing(store, worker, now)).open) open++;
+  return open;
+}
+
+/** The spend cap run `runId` holds now, where it has one. */
+const capOf = async (store: Store, runId: string): Promise<number | undefined> => readLaunchBody((await store.runs.launch(runId))?.body)?.maxCostUsd;
+
+/** Why a message may not reach `worker`, or undefined. One that isn't open is opened by it, under its whole old cap: that
+ *  is held to the most open at once and to what the lead's cap leaves, as a start is. `lead`: the sender's, where it is a
+ *  worker, which is told none of the lead's books. */
+async function mayNotOpen(store: Store, sender: TeamRun, lead: string | undefined, worker: Worker, workers: ReadonlyMap<string, Worker>, now: number): Promise<string | undefined> {
+  if (!worker.run || (await standing(store, worker, now)).open) return undefined;
+  const not = `not sent: ${worker.name} has ended, and a message opens it again`;
+  if ((await openCount(store, workers, now)) >= TEAM_OPEN_MAX) return `${not}: ${TEAM_OPEN_MAX} workers are open, the most at once.`;
+  const leadId = lead ?? sender.runId;
+  const most = lead === undefined ? sender.maxCostUsd : await capOf(store, leadId);
+  if (most === undefined) return undefined;
+  const { left, books } = await leftOf(store, leadId, most, workers, now);
+  const cap = await capOf(store, worker.run.id);
+  const rest = cap === undefined ? undefined : Math.max(0, cap - ((await spent(store, worker.run.id)) ?? 0));
+  if (rest !== undefined && rest <= left + 1e-9) return undefined;
+  if (lead !== undefined) return `${not}: the lead's cap does not leave room for it.`;
+  return `${not}, to spend ${rest === undefined ? "without a cap" : `up to ${usd(rest)} more`}: ${books}.`;
+}
+
+/** Whether a person asked run `runId` to stop: not yet taken by its turn, or asked since `since`. */
+const stopping = async (store: Store, runId: string, since: number): Promise<boolean> => (await store.commands(runId, 0)).some((row) => (row.kind === "stop" || row.kind === "cancel") && row.refused === null && (row.takenAt === null || row.createdAt >= since));
+
+/** A row due now, made once by its id. */
+async function dueNow(store: Store, id: string, agentId: string, name: string, target: Json, now: number): Promise<void> {
+  const at = Math.ceil(now / 1000) * 1000;
+  try {
+    await store.triggers.create({ id, agentId, name: `${name} ${id.slice(4, 16)}`, enabled: true, source: { kind: "schedule", at: iso(at) }, target: target as never, nextAt: at, catchupWindowS: 3600 });
+  } catch (error) {
+    if (!(error instanceof StoreConstraint && (await store.triggers.get(id)))) throw error;
+  }
+}
+
+/** The revision run `runId` is on with its start's own settings, and the agents it lists: the list is never the call's, a
+ *  label's or the environment's. Undefined when it can't be read. */
+async function leadOf(store: Store, runId: string) {
+  const claimed = await store.runs.get(runId);
+  const revision = claimed && (await store.agents.revision(claimed.revisionId));
+  const launch = readLaunchBody((await store.runs.launch(runId))?.body);
+  if (!revision || !launch) return undefined;
+  const mine = runRevision(revision, launch);
+  const body = mine.body as { tools?: string[]; toolSettings?: unknown };
+  return { mine, launch, startable: body.tools?.includes(TEAM_TOOL) ? teamListOf(body.toolSettings) : [] };
+}
+
+/** Agent `agentId`, where it is there for a lead of `workspace` to start. */
+async function startableAgent(store: Store, agentId: string, workspace: string | null | undefined): Promise<AgentRow | undefined> {
+  const agent = await store.agents.get(agentId);
+  return agent && !agent.archivedAt && (await store.agents.workspace(agentId)) === workspace ? agent : undefined;
+}
+
+/** The MCP servers of `revision` whose calls carry this server's GitHub App: one the store no longer holds counts too. */
+async function githubServersOf(store: Store, { body, mcpPin }: { readonly body: unknown; readonly mcpPin?: unknown }): Promise<string[]> {
+  const named = ((body as { tools?: string[] }).tools ?? []).flatMap((tool) => /^mcp:([^/]+)\//.exec(tool)?.[1] ?? []);
+  const found: string[] = [];
+  for (const server of new Set([...named, ...Object.keys(mcpPin ?? {})])) if (((await store.mcp.server(server))?.auth ?? "github_app") === "github_app") found.push(server);
+  return found;
+}
+
+async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>, now: number): Promise<ToolExecutionResult> {
+  const { store } = deps;
+  const { agent_id: agentId, name, content, max_cost_usd: cap } = args;
+  if (typeof name !== "string" || !NAME.test(name) || /^(your )?lead$/i.test(name.trim())) return refuse('name is yours for the worker: 1 to 64 letters, digits, spaces and . _ -, and not "lead" or "your lead".');
+  if (typeof content !== "string" || !content.trim()) return refuse("content is the task, in words.");
+  if (cap != null && !(typeof cap === "number" && Number.isFinite(cap) && cap > 0)) return refuse("max_cost_usd is a number above 0.");
+  const workers = await workersOf(store, run.runId);
+  const known = workers.get(name);
+  // A start refused before it had a run frees its name. A person's removal and a stop don't.
+  const freed = known !== undefined && !known.run && known.row?.disabled === null && (await refusedStart(store, known.row));
+  if (known && !freed) return json({ run_id: known.run?.id ?? "starting", name, note: `already started: ${name} is a worker of yours, and this call started nothing.` });
+  const own = await leadOf(store, run.runId);
+  if (!own) return refuse(UNREAD);
+  const { mine, launch, startable } = own;
+  if (!startable.length) return refuse(NO_LIST);
+  // A replay or an audit of a lead compares answers: it starts nothing. And a worker would not carry the limits a start
+  // put on this run alone.
+  if (launch.replay || launch.audit) return refuse("a run that replays or audits another starts no workers.");
+  if (launch.toolQuotas?.length || launch.browserSends) return refuse("your run holds limits a worker would not, so it starts none.");
+  // Only its person's next message opens such a run again (store.runs.reopen), so no worker's news would reach it.
+  if (launch.features?.turn_budget_v1) return refuse("your run has a budget for each turn, so nothing can wake it when a worker ends: it starts none.");
+  // A run that is denied the wake tool never wakes, by the server's wake neither.
+  const { settings } = await loadToolSettings(store);
+  if (permissionOf("wake", settings, (mine.body as { toolSettings?: PermissionSettings }).toolSettings) === "deny") return refuse("your run may not wake again, so it would not hear when a worker ends: it starts none.");
+  // Nor does one with a model key of its own, where no host can bring that key with the wake.
+  if (needsOwnKey((await store.runs.launch(run.runId))?.body, await store.commands(run.runId, 0)) && !(await hooked(store.settings))) return refuse("your run has a model key of its own, and nothing here brings it again when a worker ends: it starts none.");
+  // The list's agents alone, and in the lead's own workspace: in the same words whether the agent is there or not.
+  if (typeof agentId !== "string" || agentId === run.agentId || !startable.includes(agentId)) return refuse(NOT_STARTABLE);
+  const agent = await startableAgent(store, agentId, await store.runs.workspace(run.runId));
+  const theirs = agent?.currentRevision ? await store.agents.revision(agent.currentRevision) : undefined;
+  if (!theirs) return refuse(NOT_STARTABLE);
+  const more = moreThan({
+    lead: { kind: mine.kind, body: mine.body, mcpPin: mine.mcpPin, monidPin: mine.monidPin, leftOut: launch.toolsLeftOut?.map((one) => one.tool) ?? [], launch },
+    worker: { kind: theirs.kind, body: theirs.body, mcpPin: theirs.mcpPin, monidPin: theirs.monidPin, signIns: (await store.signIns.list(agentId)).map((one) => one.provider), githubServers: await githubServersOf(store, theirs) },
+    settings,
+  });
+  if (more.length) return refuse(`not started: that agent has more rights than yours: ${more.slice(0, MORE_SHOWN).join("; ")}.`);
+  if ((await startsUsed(store, workers)) >= TEAM_STARTS_MAX) return refuse(`you have started ${TEAM_STARTS_MAX} workers, the most one run may.`);
+  if ((await openCount(store, workers, now)) >= TEAM_OPEN_MAX) return refuse(`${TEAM_OPEN_MAX} workers are open, the most at once: stop one, or wait until one ends.`);
+  // The number a worker of a capped lead is held to: the call's, else its agent's own.
+  const limit = (cap as number | null | undefined) ?? (run.maxCostUsd !== undefined ? (theirs.body as { maxCostUsd?: number }).maxCostUsd : undefined);
+  if (run.maxCostUsd !== undefined) {
+    const over = await overCap(store, run.runId, run.maxCostUsd, limit, workers, now);
+    if (over) return refuse(over);
+  }
+  if (await stopping(store, run.runId, now)) return refuse("you are being stopped: nothing starts.");
+  const woken = await ensureTeamWake(store, run);
+  const target = { kind: "start_run", agent_id: agentId, input: { content }, ...(limit != null ? { max_cost_usd: limit } : {}), team: { lead: run.runId, name, revision_id: theirs.id, ...(launch.raises === "never" ? { raises: "never" } : {}) } };
+  try {
+    if (freed) {
+      const at = Math.ceil(now / 1000) * 1000;
+      await store.triggers.update(known.row!.id, { agentId, enabled: true, source: { kind: "schedule", at: iso(at) }, target: target as never, nextAt: at });
+    } else await dueNow(store, startRowId(run.runId, name), agentId, "worker", target, now);
+  } catch (error) {
+    if (error instanceof AgentArchived || error instanceof AgentDeleting) return refuse(NOT_STARTABLE);
+    throw error;
+  }
+  // A stop that came while the row was written has not seen it.
+  if (await stopping(store, run.runId, now)) {
+    await endWorker(store, run.runId, name, now, deps.sealKey);
+    return refuse("you are being stopped: nothing starts.");
+  }
+  return json({ run_id: "starting", name, ...(woken ? {} : { note: "a person turned your wake off: no news of your workers will wake you, so look with list." }) });
+}
+
+async function list(deps: TeamDeps, run: TeamRun, lead: string | undefined, args: Record<string, unknown>, now: number): Promise<ToolExecutionResult> {
+  const { store } = deps;
+  const workers = [...(await workersOf(store, lead ?? run.runId)).values()];
+  if (lead !== undefined) {
+    // A worker's half: who is there and how each stands, no words and no cost.
+    const of = await store.runs.get(lead);
+    const others = workers.filter((worker) => worker.run?.id !== run.runId);
+    return json({ team: [{ name: "lead", state: of && isFinalRunState(of.state) ? "ended or asleep" : "working" }, ...(await Promise.all(others.map(async (worker) => ({ name: worker.name, state: (await standing(store, worker, now)).state.replace(/: did not start:.*/s, ": did not start") }))))] });
+  }
+  const rows = await Promise.all(workers.map(async (worker): Promise<ListedWorker> => {
+    const { name, row, run: of, incoming } = worker;
+    const { state } = await standing(store, worker, now);
+    const agent = of?.agentId ?? row?.agentId;
+    const lost = await notDelivered(store, incoming ?? []);
+    if (!of) return { name, agent, state };
+    const cut = await cutOf(deps, of.id);
+    return { name, agent, state, run: { id: of.id, costUsd: (await spent(store, of.id)) ?? null, lost, words: cut((await saidBy(store, of.id)).words) } };
+  }));
+  // Who it may start: it has their ids from nowhere else.
+  const workspace = await store.runs.workspace(run.runId);
+  const agents = await Promise.all(((await leadOf(store, run.runId))?.startable ?? []).map((id) => startableAgent(store, id, workspace)));
+  return checked(deps, listAnswer(rows, agents.flatMap((one) => one ?? [])), args);
+}
+
+async function checked(deps: TeamDeps, text: string, args: Record<string, unknown>): Promise<ToolExecutionResult> {
+  const said = deps.moderate ? await deps.moderate(text, args) : { text };
+  return forModel(said.text, said.withheld ? { isError: true } : {});
+}
+
+/** Why a file is not saved at `to`, or undefined when it may be. */
+function savePathWrong(to: string): string | undefined {
+  if (automatic(to) || to.split("/").some((part) => foldedName(part) === "agent.md")) return "a harness may read that name as instructions";
+  try {
+    checkPlainSegments(to);
+    checkedPath(to, "not a place for a worker's file");
+    checkPathLength(to);
+    checkWriteDepth(to);
+  } catch (error) {
+    return (error as Error).message;
+  }
+  return undefined;
+}
+
+async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown>): Promise<ToolExecutionResult> {
+  const { store, data, sealKey, env } = deps;
+  const run = worker.run;
+  if (!run) return refuse("it has not started yet.");
+  const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env });
+  const { path, from = 0, save } = args;
+  if (save != null && (typeof save !== "boolean" || path == null)) return refuse("save is true, with path: the file is copied into your own folder.");
+  if (path == null) {
+    const cut = await cutOf(deps, run.id);
+    const { words, question: asked, letters } = await saidBy(store, run.id);
+    // The question it waits on now, never one its person has answered.
+    const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
+    const files = workspace ? (await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })).files.map((file) => cut(file.path)).sort() : [];
+    return checked(deps, readAnswer({ name: worker.name, runId: run.id, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
+  }
+  if (typeof path !== "string" || typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) return refuse("path is one of its files, and from a place in it, 0 or more.");
+  let rel: string;
+  try {
+    rel = checkedPath(path, "the worker's own, not a file it wrote");
+  } catch {
+    return refuse("path is one of its files, as read lists them.");
+  }
+  // The server chooses the place a saved file takes, by the worker's name and the file's own path.
+  const to = `${TEAM_DIR}/${worker.name}/${rel}`;
+  const wrong = save ? savePathWrong(to) : undefined;
+  if (wrong !== undefined) return refuse(`not saved: ${wrong}.`);
+  const entry = workspace && (await fileEntry(workspace, rel));
+  if (!workspace || !entry) return refuse("it has no such file.");
+  if (entry.unreadable || !cutsAsText(typeOf(rel)) || entry.size > RUN_FILE_CUT_MAX) return refuse(`only a text file of at most ${RUN_FILE_CUT_MAX} bytes can be read here.`);
+  const bytes = entry.size === 0 ? new Uint8Array(0) : await workspace.read(rel, { offset: 0, length: entry.size });
+  const shown = await fileUnderCut(store, run.id, { rel, bytes }, sealKey, () => heldOf(deps, run.id), cutFileText);
+  if ("notText" in shown) return refuse("that file is not text.");
+  if ("withheld" in shown) return refuse(FILE_WITHHELD);
+  const { text } = shown;
+  if (save) {
+    // The whole of it passes the check before any of it lies in the lead's folder, where no read of it is checked again.
+    for (let at = 0; at < text.length; at += FILE_PART) {
+      const part = text.slice(at, at + FILE_PART);
+      const said = deps.moderate ? await deps.moderate(part, args) : { text: part };
+      if (said.withheld || said.text !== part) return refuse("not saved: this server's result check did not pass the whole file.");
+    }
+    // The run's process writes it, as it writes any file of its folder (team-tool.ts). The text goes in a block of its
+    // own: what is cut from it on the way there must not break the words around it.
+    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
+  }
+  return checked(deps, filePartAnswer({ name: worker.name, path: rel, from, text }), args);
+}
+
+/** How many messages the team `lead` leads has sent: each is a row, one to the lead too (noteLetter). */
+const sentIn = async (store: Store, lead: string): Promise<number> => (await teamRows(store, lead)).filter((row) => (row.target as { kind: string }).kind === "message_run").length;
+
+/** The message of call `callId` of worker `me` (run `runId`) to its lead, kept as a row that never fires and holds no
+ *  words: the lead reads those in the worker's own record. What counts it is written in the turn that read the count.
+ *  False where the lead's agent takes no row any more: it is archived, or being deleted. */
+async function noteLetter(store: Store, me: { readonly lead: string; readonly name: string }, runId: string, callId: string, now: number): Promise<boolean> {
+  const id = `trg_${hash("team message", me.lead, runId, LEAD, callId).slice(0, 24)}`;
+  const of = await store.runs.get(me.lead);
+  if (!of) return false;
+  try {
+    await store.triggers.create({ id, agentId: of.agentId, name: `message ${id.slice(4, 16)}`, enabled: false, source: { kind: "schedule", at: iso(now) }, target: { kind: "message_run", run_id: me.lead, input: { content: "" }, team: { lead: me.lead, name: LEAD, from: me.name } } as never, nextAt: null, catchupWindowS: 3600 });
+  } catch (error) {
+    if (error instanceof AgentArchived || error instanceof AgentDeleting) return false;
+    if (!(error instanceof StoreConstraint && (await store.triggers.get(id)))) throw error;
+  }
+  return true;
+}
+
+/** The line a lead's wake is told of a message from run `runId`: it reads the words itself. */
+async function tellLead(store: Store, lead: string, runId: string, callId: string, now: number): Promise<boolean> {
+  const wake = await teamWake(store, lead);
+  if (!wake) return false;
+  const key = `fir_${hash("wrote", wake.id, runId, callId).slice(0, 32)}`;
+  const made = await store.triggers.record(wake.id, [{ key, by: "run", nominalAt: Math.floor(now / 1000) * 1000, status: "due", payload: `Run ${runId} wrote to you.` }]);
+  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + WAKE_SETTLE_MS });
+  return true;
+}
+
+/** Whether run `runId` was stopped and its person has not written to it since. */
+async function stoppedSince(store: Store, runId: string): Promise<boolean> {
+  let stopped = false;
+  for (const row of await store.commands(runId, 0)) {
+    if (row.refused !== null) continue;
+    if (row.kind === "stop" || row.kind === "cancel") stopped = true;
+    else if (row.kind === "steer" && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined) stopped = false;
+  }
+  return stopped;
+}
+
+/** `content` to run `to` of the team `lead` leads, from `from` (LEAD or a worker's name): delivered as a trigger's
+ *  message, at its next step or as it wakes. The row keeps the words as written; whoever delivers them marks them as
+ *  another agent's (triggers.ts inputOf, or the launch hook's host). */
+async function send(deps: TeamDeps, lead: string, sender: string, to: Worker, from: string, content: string, callId: string, now: number): Promise<ToolExecutionResult> {
+  const run = to.run;
+  if (!run) return refuse("it has not started yet: send it once list shows it working.");
+  const id = `trg_${hash("team message", lead, sender, to.name, callId).slice(0, 24)}`;
+  const of = await deps.store.runs.get(lead);
+  if (of) await ensureTeamWake(deps.store, { runId: lead, agentId: of.agentId });
+  await dueNow(deps.store, id, run.agentId, "message", { kind: "message_run", run_id: run.id, input: { content }, team: { lead, name: to.name, from } }, now);
+  return json({ sent: to.name });
+}
+
+/** A message of `run`, a team's lead or its worker `me`, to one of the same team. */
+async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string; readonly name: string } | undefined, args: Record<string, unknown>, call: string, now: number): Promise<ToolExecutionResult> {
+  const { store } = deps;
+  const { content } = args;
+  const lead = me?.lead ?? run.runId;
+  const to = (me ? args.to : args.name) ?? args.name;
+  if (typeof content !== "string" || !content.trim()) return refuse("content is what you tell it.");
+  const workers = await workersOf(store, lead);
+  if ((await sentIn(store, lead)) >= TEAM_MESSAGES_MAX) return refuse(`this team has sent ${TEAM_MESSAGES_MAX} messages, the most one may.`);
+  if (me && to === LEAD) {
+    if (!(await noteLetter(store, me, run.runId, call, now))) return refuse("your lead takes no message: its agent is archived. Finish your task without it.");
+    return json({ sent: LEAD, lead_is_woken: await tellLead(store, lead, run.runId, call, now) });
+  }
+  const worker = typeof to === "string" ? workers.get(to) : undefined;
+  if (!worker || worker.run?.id === run.runId) return refuse(NOT_YOURS);
+  if (offReason(worker.row?.disabled) === TEAM_STOPPED) return refuse("that worker was stopped: start another one for what is left.");
+  if (worker.run && (await stoppedSince(store, worker.run.id))) return refuse(`${worker.name} was stopped: only its person opens it again.`);
+  const shut = await mayNotOpen(store, run, me?.lead, worker, workers, now);
+  if (shut) return refuse(shut);
+  return send(deps, lead, run.runId, worker, me ? me.name : LEAD, content, call, now);
+}
+
+/** `work` with no other start or message of the team run `lead` leads written meanwhile, by the lead or by a worker on
+ *  another runner: how many are open and what the cap leaves is read, then the row written. A stop never waits for it. */
+async function inTurn(store: Store, lead: string, work: () => Promise<ToolExecutionResult>): Promise<ToolExecutionResult> {
+  try {
+    return await storeTurns(store, { keyOf: (name) => `team.turn.${name}`, what: "the team of" })(lead, work);
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "unavailable") return refuse("another start or message of this team is being written: send this again in a moment.");
+    throw error;
+  }
+}
+
+/** One call of the team tool by `run`, answered in the model's words; `now` in ms. */
+export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>, callId: string | undefined, now: number): Promise<ToolExecutionResult> {
+  const { store } = deps;
+  if (!isObject(args)) return refuse("give an action.");
+  const { action } = args;
+  if (typeof action !== "string" || !Object.hasOwn(FIELDS, action)) return refuse('action is "start", "list", "read", "message" or "stop".');
+  const odd = Object.keys(args).find((field) => args[field] !== undefined && args[field] !== null && !FIELDS[action]!.includes(field));
+  if (odd !== undefined) return refuse(`${JSON.stringify(odd.slice(0, 40))} does not go with ${action}.`);
+  // Which half: a worker never starts, reads or stops.
+  const me = await workerOf(store, run.runId, run.labels);
+  const lead = me?.lead;
+  if (me && action !== "list" && action !== "message") return refuse("another run started you: you may only list and message.");
+  if (action === "list") return list(deps, run, lead, args, now);
+  if (action === "start") return inTurn(store, run.runId, () => start(deps, run, args, now));
+  if (action === "message") return inTurn(store, lead ?? run.runId, () => message(deps, run, me, args, callId ?? String(now), now));
+  const worker = typeof args.name === "string" ? (await workersOf(store, run.runId)).get(args.name) : undefined;
+  if (!worker) return refuse(NOT_YOURS);
+  if (action === "read") return read(deps, worker, args);
+  await endWorker(store, run.runId, worker.name, now, deps.sealKey);
+  return json({ stopped: worker.name });
+}

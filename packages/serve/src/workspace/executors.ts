@@ -135,7 +135,8 @@ function callModels(model: unknown): ReturnType<typeof createModels> {
 export const answerText = (answer: PiAnswer): string =>
   [answer.text, answer.error, ...(answer.diagnostics ?? []).map((note) => note.message)].filter((part) => part).join("\n\n");
 
-/** pi's `tool` as an executor on file environment `env`, its context `context` (each call's signal added). */
+/** pi's `tool` as an executor on file environment `env`, its context `context` (each call's signal added). The tool's own
+ *  repair of a call's arguments runs first, as pi's tool task runs it; one that throws is the call's failure. */
 export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: Context): PiExecutor {
   return async (args, call) => {
     const out = bounded(tool.outputLimits);
@@ -166,7 +167,7 @@ export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: C
     const signal = call.signal ?? new AbortController().signal;
     let result: { output?: unknown; details?: { patch?: unknown }; isError?: boolean; diagnostics?: readonly { severity: "info" | "warn" | "error"; code?: string; message: string }[] };
     try {
-      result = (await tool.execute(args as never, guarded, withAbortSignal(signal, context))) as typeof result;
+      result = (await tool.execute((tool.prepareArguments ? tool.prepareArguments(args) : args) as never, guarded, withAbortSignal(signal, context))) as typeof result;
     } catch (error) {
       if (signal.aborted) throw error;
       return { text: out.text(), isError: true, error: (error as Error)?.message ?? String(error), diagnostics: notes };

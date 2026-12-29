@@ -168,6 +168,10 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
+  /** What the server made of a turn that ended with no wake set, for a run it keeps going (going-on.ts GoingOnData):
+   *  written on the root before the run closes, so a later claim asks no reader again. Neither a call nor a message, and
+   *  never on the Timeline. */
+  goingOn: "agentrun.going_on",
   /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
    *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
    *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
@@ -294,7 +298,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -604,6 +608,8 @@ export interface EndData {
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
+  /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
+  readonly byHost?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;

@@ -1,12 +1,16 @@
 """A broken source JSONL reader closes its subprocess and admits no later command."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from agentrun_connector.remote import Bridge
+from agentrun_connector.remote import Bridge, main
 
 
 SOURCE = r'''
@@ -191,6 +195,15 @@ class BridgeReaderBoundary(unittest.TestCase):
 
     def test_explicit_close_reaps_child_when_a_writer_cannot_flush(self):
         self.assert_blocked_writer_is_released(False)
+
+    def test_a_missing_bridge_program_is_named(self):
+        for flags, said in (([], 'agentrun-serve is not on the PATH'), (['--bridge', str(self.script)], 'node is not on the PATH')):
+            output = io.StringIO()
+            with self.subTest(flags=flags), patch.dict(os.environ, {'PATH': str(self.root)}), redirect_stdout(output):
+                self.assertEqual(main(['discover', '--project', str(self.root), '--runtime', 'codex', *flags]), 1)
+            answer = json.loads(output.getvalue())
+            self.assertEqual(answer['error'], 'remote_connector_failed')
+            self.assertIn(said, answer['message'])
 
 
 if __name__ == '__main__':

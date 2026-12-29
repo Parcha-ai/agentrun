@@ -49,10 +49,18 @@ LAYOUTS = {
     "numbered, a tab": lambda lines: "\n".join(f"{at + 7:6}\t{line}" for at, line in enumerate(lines)),
     "a search": lambda lines: "\n".join(f"conf/site.pem:{at + 8}:{line}" for at, line in enumerate(lines)),
     "a diff": lambda lines: "\n".join(f"-{line}" for line in lines),
+    "a diff's added lines": lambda lines: "\n".join(f"+{line}" for line in lines),
+    "a quote": lambda lines: "\n".join(f"> {line}" for line in lines),
+    "indented": lambda lines: "\n".join(f"    {line}" for line in lines),
     "string literals": lambda lines: "\n".join(f'  "{line}\\n" +' for line in lines),
+    "string literals, numbered": lambda lines: "\n".join(f'{at + 97:6}\u2192{"  " if at else "const pem = "}"{line}\\n" +' for at, line in enumerate(lines)),
     "numbered, in json": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}, ensure_ascii=False),
     "numbered, in json of ascii alone": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}),
+    "numbered with no blanks before, in json": lambda lines: json.dumps({"content": "\n".join(f"{at + 7}\t{line}" for at, line in enumerate(lines))}),
     "a search, in json": lambda lines: json.dumps({"content": "\n".join(f"conf/site.pem-{at + 8}-{line}" for at, line in enumerate(lines))}),
+    "a log": lambda lines: "\n".join(f"web-1  | {line}" for line in lines),
+    "a log, with the time": lambda lines: "\n".join(f"2026-01-01T00:00:{at:02}.5Z {line}" for at, line in enumerate(lines)),
+    "a log, in json": lambda lines: json.dumps({"log": "\n".join(f"web-1  | {line}" for line in lines)}),
 }
 
 
@@ -206,6 +214,17 @@ class CleanRedactsShippedShapesTest(TestCase):
             for start in range(0, len(body) - len(end) - 1, 5):
                 self.assert_no_line(clean(body[start:], ()), lines, (name, start))
 
+    def test_a_private_keys_line_that_ends_in_a_plus_is_redacted_to_its_last_character(self):
+        end = "-----END " + "PRIVATE " + "KEY-----"
+        for row, at in (("a middle line", 1), ("the last line", 3)):
+            for tail in ("/+", "a+", "++"):
+                lines = [four * 16 for four in ("Q2Fz", "b3Nh", "bGFt", "cGVu")]
+                lines[at] = lines[at][:-2] + tail
+                text = "earlier output\n" + "\n".join([*lines, end]) + "\nthe rest stays.\n"
+                self.assertEqual(clean(text, ()), f"earlier output\n[redacted]\n{end}\nthe rest stays.\n", (row, tail))
+                for layout, write in LAYOUTS.items():
+                    self.assert_no_line(clean(write([*lines, end]), ()), lines, (row, tail, layout))
+
     def assert_no_line(self, cleaned, lines, row):
         flat = cleaned.replace("\\/", "/")
         for line in lines:
@@ -237,6 +256,14 @@ class CleanRedactsShippedShapesTest(TestCase):
             for first in range(len(lines)):
                 cleaned = clean("\n".join(["Loading internationalization", *lines[first:], end]), ())
                 self.assertTrue(cleaned.startswith("Loading internationalization\n"), (name, first, cleaned))
+
+    def test_a_logs_next_message_after_a_private_keys_lines_is_left_as_it_is(self):
+        for name, lines in KEYS.items():
+            for message in ("INFO: retry 2 finished", "INFO: 2 Done", "web-1  | READY", "2026-01-01T00:00:09.5Z misconfiguration"):
+                for write in (LAYOUTS["a log"], LAYOUTS["a log, with the time"]):
+                    cleaned = clean(write(lines) + f"\n{message}\nthe rest stays.\n", ())
+                    self.assert_no_line(cleaned, lines, (name, message))
+                    self.assertTrue(cleaned.endswith(f"[redacted]\n{message}\nthe rest stays.\n"), cleaned)
 
     def test_long_texts_of_key_lines_and_escaped_names_are_cleaned_in_linear_time(self):
         end = "-----END " + "PRIVATE " + "KEY-----\n"

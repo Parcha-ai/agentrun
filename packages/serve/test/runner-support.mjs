@@ -251,8 +251,9 @@ export function observed(store, record) {
       called("release", claim.runId);
       // A slow store's release (a loaded Postgres): asked here, it reaches the store once record.holdRelease settles.
       if (record.holdRelease) await record.holdRelease;
-      await store.release(claim, options);
+      const refused = await store.release(claim, options);
       record.ops.push(`release ${claim.runId}`);
+      return refused;
     },
     journal(claim) {
       const journal = store.journal(claim);

@@ -5552,6 +5552,80 @@ Off by default. Set it on every server and runner once all of them run this vers
 be checked a 403, `reason: unchecked`. Search in a run's files (grep) is refused, and a run's files are read through the
 run alone, no longer by their path on the workspace's disk.
 
+#### Runs that go on until their goal is reached: `AGENTRUN_RUN_GOES_ON`
+
+Off by default, and only with `AGENTRUN_RUN_WAKES=1`. A run may end its turn, set no wake, and still not be done. With
+`AGENTRUN_RUN_GOES_ON=wakes` the server looks at every such end of a run that ever set a wake on itself; with `granted`, of
+every run whose agent has the tool `wake`.
+
+One model request that did not do the work reads the person's messages and what the run did in its last turn. It has no
+tools and sees nothing else of the session. It says whether that turn came nearer to the goal, and one of three:
+
+- the goal is reached: the run ends;
+- something is left: the server sets a wake on the run, which begins with the person's messages and says why;
+- only the person can go on: the run waits for their message.
+
+The first wake comes at once, the next after 5 and after 30 minutes while no turn comes nearer. After three such wakes
+in a row, or 30 wakes in all, the server sets no more: the run's `review` (kind `goal_open`) says that it waits for the
+person. Both counts start anew when a person writes, or when a wake that the run set itself has come. A turn that failed
+because the model's service did not answer, that gave no answer or that broke off by itself is not read; the wake comes
+all the same, and the turn counts as no nearer. A turn that ends at the spend cap, or that a person ends at a terminal
+(Esc), gets no wake and takes away one that still stands; the goal stays. A person's stop ends the goal: only what they
+write afterwards counts. A run nobody wrote in, one that a webhook began for example, is left as it is.
+
+What the server's host does by its own decision is not the person's: a stop with `?by_host=true`, a message or a start with
+`goal: {"by_host": true}`. Such words are no part of the goal, and such a stop leaves it as it was; neither starts
+the counts of the server's wakes anew. Without the word a stop or a message is a person's.
+
+The request is paid as the run's own requests are, under its cap. `AGENTRUN_GOAL_READERS` names the models that may
+read, by comma: a run on one of them is read by its own model, any other by the first
+(`anthropic/claude-opus-5-6,openai/gpt-6.3-astra`). A run on a person's own key is never read by another model, and one
+on their sign-in by none: its ends count as unread, and the wake comes. A key a run brings counts as the person's own
+unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
+server says so in the run's `review` and sets no more wakes.
+
+#### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
+
+Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
+other agents (its workers), reads what they did, messages and stops them, through the tool `team`.
+
+**Who leads.** An agent whose definition grants `team` and lists the agents its runs may start:
+
+```json
+{ "tools": ["team", "wake"], "tool_settings": { "team": { "agents": ["researcher", "writer"] } } }
+```
+
+The list is 1 to 20 agent ids of the same workspace, never the agent itself, and only its own definition sets it: a run's
+`tool_settings` and the server's can't. The list read is that of the revision the run is on. A grant with no list saves
+with a warning, and the tool starts nobody.
+
+**A worker never has more than its lead.** A start is refused, naming what is too much, when the worker's revision
+grants anything the lead's run lacks: a tool (one it would get by default too), an MCP server or a tool not as the lead's
+revision saved it, another computer than the lead's (none at all is fine) or one it keeps between runs, a model of another
+provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
+a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
+back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
+don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+that is denied the tool `wake`: no wake would tell it of their end.
+
+A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
+alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
+is its revision's `repo`, never one the lead's words name: it must be the lead's own (the start's, its agent's, or the
+one its event or first message names), and a worker with a `checkout` or a GitHub App server needs a `repo`. A worker
+names a model, and the tier models, wherever the lead does. A lead started with `raises: "never"` has workers started so.
+
+The worker runs the version of its agent that was compared, and stays on it: an edit reaches the next worker, a
+message's `revision` is refused for a worker's run, and a launch hook is told that version's `revision_id`.
+
+**How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
+ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
+a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
+
+At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
+each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
+person's stop of the lead ends its workers.
+
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
 Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
@@ -6891,6 +6965,14 @@ token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_fi
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
 
+A team (`AGENTRUN_RUN_TEAMS=1`) goes to the host too, with `team`, which the server writes from its own row and no request
+can set. A lead's start of a worker carries `team: { "lead": <the lead's run>, "name": <the worker's> }`, and a message to
+a worker the same with `from`, `"lead"` or the name of the worker that wrote it. Its `input` is the writer's words as they
+are: the host marks them as another agent's before it delivers them. The host decides on each start and message. Its final
+no ends that one, and the lead is told that something didn't start or arrive and reads the answer's `code` and `message` in
+its list of the team. `{"code": "run_asks"}` on a message means that its run waits on its person: the same firing is handed
+again after a minute, then after as long as it has waited, a quarter of an hour at most. Once a person stopped the lead, a start or message the host still holds is refused with 422 `not_due`.
+
 A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
 its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
 `firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
@@ -6917,7 +6999,14 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over.
+`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+as it was: the same firing goes in once the setting is on, while its time lasts.
+
+A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
+repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
+those written before a person's stop, left out when there are none. Each text stands word for word in `input.content`, in
+that order, `before_stop` first, with nothing but the server's fixed sentences before and between them. What comes after the
+last is the server's note and is to be read as words from outside. A message too long to repeat is in neither.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -8407,11 +8496,13 @@ left out: 2 sessions still being written: they come in next time
      answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
      only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
      under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
-     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
-     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
+     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A run
+     told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
+     step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
+     whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
      trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
      CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
-     that finds the continue's turn ended on the record never asks again. A host that bills a run on what it delivered maps this end to no
+     that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A
@@ -9360,7 +9451,9 @@ last answered request unchanged, apart from the messages it adds, is bounded by 
 whole input at (its answer's input, cache read and cache write tokens) plus the bytes of the messages it adds, each
 image among them at what it is billed as, when that is below its byte bound: the earlier request's system prompt, tools
 and messages bill alike in the later one, and what it adds is bounded as the byte bound bounds any body. A request that
-differs in anything else, or adds a document, keeps its other bounds.
+differs in anything else, or adds a document, keeps its other bounds. On codex and claude-agent, a process that takes a
+run up bounds its first request the same way from the run's records, which keep each request's item count and a hash of
+what it sent, never its text.
 
 **The smallest cap that works.** The byte bound reads text as about two to three times the tokens it is billed as, and a
 step is sent only when the run's spend plus that step's least (its whole input bound at the cache-write price, and a
@@ -9529,7 +9622,8 @@ A refusal for room (what is left of the cap cannot buy the next request's least)
 refused request was not sent, so the cap holds, and a higher cap would send it. The run is `input_required` and
 `waiting`, `error` null, with `pending: {kind: "budget", cap_usd, spent_usd, needs_usd, least_cap_usd, suggested_cap_usd, said, at}`:
 its cap, what the cap counted as taken (spent, and held for requests still answering) and the least the refused request
-needs (a cap above their sum sends it), the least cap that sends it, the raise it is offered, the refusal's words above,
+needs (a cap above their sum sends it), what a new run that carries the same input needs for it (`fresh_needs_usd`, never
+below `needs_usd`; absent when it is not known), the least cap that sends it, the raise it is offered, the refusal's words above,
 and when it came. `least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
 cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the

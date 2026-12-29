@@ -3,10 +3,8 @@
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
 import { secretShapes } from "../redact/secrets.js";
-import { facts as openCodeFacts } from "../harness-opencode/facts.js";
-import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
-import { foldedName } from "../workspace/folded.js";
+import { automatic } from "../workspace/automatic.js";
 import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { SnapshotError, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
@@ -64,25 +62,6 @@ function portable(path: string, root = false): void {
 }
 const excluded = (path: string, exclusions: readonly ProjectExclusion[]): boolean => exclusions.some(item => item.recursive ? contains(item.path, path) : item.path === path);
 const credentialPath = (path: string): boolean => path.split("/").some(part => /^(?:\.env(?:\..*)?|auth\.json|credentials(?:\.json)?|\.credentials\.json|\.claude\.json|id_(?:rsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.ssh|\.aws|\.gnupg)$/i.test(part)) || /\.(?:pem|p12|pfx|key)$/i.test(path);
-
-// Only the pinned source may supply files that programs discover on their own. Decide from the final
-// relative name at every depth, independently of how it was written or what existed at launch.
-const nativeConfigNames = Object.values(NATIVE_RUNTIME_FACTS).map(runtime => runtime.binary);
-const automaticConfigDirs = new Set(["git", "fish", "nvim", "zed", openCodeFacts.id, ...nativeConfigNames]);
-const automaticNames = new Set([
-  ".gitconfig", ".gitmodules", ".gitattributes", ".githooks", ".husky",
-  ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bashrc", ".bash_aliases", ".bash_env",
-  ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".cshrc", ".login", ".envrc",
-  ".mcp.json", "mcp.json", ".vscode", ".idea", ".zed", ".devcontainer", ".vimrc", ".exrc", ".nvim.lua",
-  ...nativeConfigNames.map(name => `.${name}`),
-  `.${openCodeFacts.id}`, `${openCodeFacts.id}.json`, `${openCodeFacts.id}.jsonc`, ".agents", ".pi", ".gemini", ".cursor", ".grok", ".muse", "copilot-instructions.md",
-  "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules",
-]);
-function automatic(path: string): boolean {
-  const parts = path.split("/").map(foldedName);
-  return parts.some((part, index) => automaticNames.has(part) || part.endsWith(".code-workspace")
-    || (parts[index - 1] === ".config" && automaticConfigDirs.has(part)));
-}
 
 /** Workspace.stat intentionally carries no modes, and Archil's file API cannot identify links. A bounded trusted
  * metadata command checks the real destination filesystem instead. Failure or truncation is a prerequisite, never

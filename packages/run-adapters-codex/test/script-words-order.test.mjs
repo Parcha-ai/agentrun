@@ -47,7 +47,10 @@ async function turn(answers, env = {}, stopped = false, rows = {}) {
     standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses', ...env } },
     fetch: async () => {
       if (stopped && asked === answers.length) return (setTimeout(() => stop.abort(new Error('stopped')), 200), new Promise(() => {}));
-      return new Response(sse(answers[asked++] ?? []), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      const answer = answers[asked++] ?? [];
+      // The stop comes once the model was asked for its last answer, however long this machine takes to ask.
+      if (rows.stop && asked === answers.length) setTimeout(() => stop.abort(new Error('stopped')), 200);
+      return new Response(sse(answer), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },
     log: (message) => logs.push(message),
   }).open(
@@ -65,10 +68,7 @@ async function turn(answers, env = {}, stopped = false, rows = {}) {
         nestedIn: () => {},
         ended: async (id) => {
           if (rows.reject) throw new Error('end write failed');
-          if (rows.stop) {
-            setTimeout(() => stop.abort(new Error('stopped')), 200);
-            return new Promise(() => {});
-          }
+          if (rows.stop) return new Promise(() => {});
           seen.push(`ended ${id}`);
         },
       },

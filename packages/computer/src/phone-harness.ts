@@ -54,7 +54,8 @@ import { listTested } from "./test-connection.js";
 const fail = failFor("phone-harness");
 
 /** The phone harness's API. */
-export const PHONE_HARNESS_URL = "https://api.phone-harness.com";
+export { PHONE_HARNESS_URL } from "./descriptors/phone-harness.js";
+import { PHONE_HARNESS_URL } from "./descriptors/phone-harness.js";
 /** The longest lifetime by default: a rented phone bills by the minute. */
 export const DEFAULT_MAX_LIFETIME_MS = 30 * 60_000;
 /** How long create waits for a phone to be ready by default: the service's own CLI waits 240 s. */

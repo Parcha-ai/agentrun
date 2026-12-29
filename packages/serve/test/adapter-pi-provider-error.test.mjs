@@ -207,10 +207,27 @@ test("a pi provider refusal with only free text (no status, plain token code, or
   assert.ok(!line.includes(badToken), `non-token error type must be omitted: ${line}`);
 });
 
-test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'", async (t) => {
+test("our own model proxy's answers (type agentrun_proxy) are named by status and code, never by their words", async (t) => {
   const cases = [
     {
+      name: "model_key_spent",
+      said: "status=422 code=model_key_spent",
+      fetch: async () => new Response(
+        JSON.stringify({ error: { type: "agentrun_proxy", code: "model_key_spent", message: "blocked by proxy" } }),
+        { status: 422, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
+      name: "no code",
+      said: "status=400 model=",
+      fetch: async () => new Response(
+        JSON.stringify({ error: { type: "agentrun_proxy", message: "blocked by proxy" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
       name: "content_filter",
+      said: "status=403 code=content_filter",
       fetch: async () => new Response(
         JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "content_filter", message: "blocked by proxy" } }),
         { status: 403, headers: { "content-type": "application/json" } },
@@ -218,6 +235,7 @@ test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'"
     },
     {
       name: "spend_cap_reached",
+      said: "status=402 code=spend_cap_reached",
       fetch: async () => new Response(
         JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "spend_cap_reached", message: "blocked by proxy" } }),
         { status: 402, headers: { "content-type": "application/json" } },
@@ -225,6 +243,7 @@ test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'"
     },
     {
       name: "content_filter (403: {...})",
+      said: "status=403 code=content_filter",
       api: "openai-responses",
       fetch: async () => new Response(
         sse([{ name: "error", data: { type: "error", message: '403: {"type":"error","error":{"type":"agentrun_proxy","code":"content_filter","message":"blocked by proxy"}}' } }]),
@@ -251,7 +270,9 @@ test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'"
     });
     assert.equal(row.state, "failed", JSON.stringify(row));
     const line = lines.find((entry) => entry.includes("turn failed"));
-    assert.ok(line?.endsWith(": no error given"), `proxy answer must keep 'no error given': ${line}`);
+    assert.ok(line?.includes(`turn failed (the run ends failed): ${one.said}`), `the proxy's answer is named: ${line}`);
+    assert.ok(line.includes(`model=${MODEL}`), line);
+    assert.ok(!line.includes("blocked by proxy"), `its words stay out of the line: ${line}`);
   });
 });
 
@@ -384,7 +405,69 @@ test("a pi provider failure with a held secret in request_id redacts it before l
   assert.ok(line.includes("status=400"), `other structured fields remain: ${line}`);
 });
 
-test("a pi turn failure with no provider error at all keeps 'no error given'", async (t) => {
+test("a pi turn that failed with no model error says pi's own reason, where it is a plain word; with none, 'no error given'", async (t) => {
+  for (const [reason, said] of [["restart_limit", "pi ended it with no answer (reason=restart_limit)"], ["Not a plain word", "no error given"], [undefined, "no error given"]]) await t.test(String(reason), (t) => emptyFailure(t, reason, said));
+});
+
+test("a pi request over its model's window, never sent, says so in the log line", async (t) => {
+  const sent = [];
+  const { row, lines } = await loggedPiRun(t, {
+    specOf: (_claim, run) => ({
+      adapter: piAdapter({
+        redact: heldRedactor((text) => text), run, model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" },
+        like: { contextWindow: 16_384 },
+        fetch: async (url) => (sent.push(url), new Response("{}", { status: 500 })),
+        price: () => 0,
+      }),
+      session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+      input: "word ".repeat(16_000),
+      hooks: quiet,
+      gate: () => "allow",
+    }),
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.deepEqual(sent, [], "no request was sent");
+  const line = lines.find((entry) => entry.includes("turn failed"));
+  assert.ok(line?.endsWith(": the request is over its model's window"), line);
+});
+
+test("the pi adapter's turn end carries pi's own reason", async (t) => {
+  const ends = [];
+  const { row } = await loggedPiRun(t, {
+    specOf: (_claim, run) => {
+      const adapter = piAdapter({
+        redact: heldRedactor((text) => text), run, model: MODEL,
+        provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" },
+        fetch: async () => new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "refused" } }), { status: 400, headers: { "content-type": "application/json" } }),
+        price: () => 0,
+      });
+      return {
+        adapter: {
+          ...adapter,
+          open: async (...args) => {
+            const session = await adapter.open(...args);
+            const turnEnd = session.turnEnd.bind(session);
+            session.turnEnd = async () => {
+              const end = await turnEnd();
+              ends.push(end);
+              return end;
+            };
+            return session;
+          },
+        },
+        session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
+        input: "Answer.",
+        hooks: quiet,
+        gate: () => "allow",
+      };
+    },
+  });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.deepEqual(ends.at(-1), { status: "failed", reason: "model_error" });
+});
+
+async function emptyFailure(t, reason, said) {
   const emptyFailureAdapter = {
     id: "pi",
     check: () => [],
@@ -395,7 +478,7 @@ test("a pi turn failure with no provider error at all keeps 'no error given'", a
         async send() {
           turn = (async () => {
             io.onEvent({ type: "turn_end", status: "failed" });
-            return { status: "failed" };
+            return { status: "failed", ...(reason === undefined ? {} : { reason }) };
           })();
         },
         async recover() {},
@@ -416,8 +499,9 @@ test("a pi turn failure with no provider error at all keeps 'no error given'", a
   });
   assert.equal(row.state, "failed", JSON.stringify(row));
   const line = lines.find((entry) => entry.includes("turn failed"));
-  assert.ok(line?.endsWith(": no error given"), `expected 'no error given' when nothing came at all: ${line}`);
-});
+  assert.ok(line?.endsWith(`: ${said}`), line);
+  assert.ok(!(row.summary ?? "").includes("restart_limit"), `the run's end does not read it: ${JSON.stringify(row)}`);
+}
 
 test("a refusal by this product's own check is left unchanged (no new turn-failed reason in log or record)", async (t) => {
   const reason = "blocked by own spend check";

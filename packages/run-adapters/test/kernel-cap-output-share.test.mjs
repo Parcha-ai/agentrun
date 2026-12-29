@@ -202,3 +202,18 @@ test("a share cut far below its ask names the cap that sends the same step with 
   const raised = await judge(cut.capCut.raiseToUsd, { outputShare: ALONE, spentUsd: 0.02 + cut.holdUsd });
   assert.ok(raised.outputTokensMax >= 2 * cut.outputTokensMax - 1 && raised.outputTokensMax < ALONE.most, `${raised.outputTokensMax} vs twice ${cut.outputTokensMax}`);
 });
+
+test("a refused share says what a run that has seen no answer needs for the same step: its least output is that run's, never the little this run has room for", async () => {
+  const share = { inFlight: 1, least: 1_024, most: 65_535 };
+  const alone = { inputTokensMax: INPUT, outputTokensLeast: 17_408 };
+  const spentUsd = 1;
+  for (const [name, outputShare] of [["a turn's request", share], ["a side request", { ...share, most: 1_024 }]]) {
+    const refused = await judge(spentUsd + 0.001, { spentUsd, outputShare, alone });
+    assert.ok("refuse" in refused, name);
+    assert.ok(Math.abs(refused.figures.needsUsd - worst(1_024)) < 1e-9, `${name}: $${refused.figures.needsUsd}`);
+    assert.ok(Math.abs(refused.figures.freshNeedsUsd - worst(alone.outputTokensLeast)) < 1e-9, `${name}: $${refused.figures.freshNeedsUsd}`);
+  }
+  const first = { outputTokensLeast: alone.outputTokensLeast, outputShare: share, alone };
+  assert.ok("holdUsd" in (await judge(worst(alone.outputTokensLeast) + 1e-6, first)), "a new run is sent with that much");
+  assert.ok("refuse" in (await judge(worst(alone.outputTokensLeast) - 1e-3, first)), "and refused with less");
+});

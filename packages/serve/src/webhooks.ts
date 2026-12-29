@@ -172,7 +172,7 @@ const WAITS_KEPT = 20;
 export type Emitted = "queued" | "unsaved" | "off" | "closed";
 /** What a notice says of its run: never its tools' arguments, its output or its input, which a receiver reads through the API.
  *  `agent_name`: its agent's name as the notice is built (server.ts agentNameOf), its id when the agent has no name. */
-export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "model_key_spent" | "budget" | "browser" | "computer"; reason?: string } };
+export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; /** The server's own wake of the run is to come: its goal is open, and this is not its last end (run-wake-view.ts goesOn). */ goes_on?: true; pending?: { kind: "question" | "approval" | "stopped" | "model_key_spent" | "budget" | "browser" | "computer"; reason?: string } };
 /** The webhook as the store keeps it, but its secret: `secret_at`, when the secret was made (the same URL keeps it);
  *  `secret_scope`, the scope its secret is sealed under in trigger_settings, one of its own for each secret made, so the
  *  setting names the one secret that signs for its URL, and the two go live in the setting's one write. */
@@ -563,7 +563,7 @@ export class Webhooks {
     }
     if (ends && !this.due(marker, config)) return "queued";
     const id = this.messageId(`${run.run_id}\n${type}\n${marker}`);
-    const data = { run_id: run.run_id, agent_id: run.agent_id, agent_name: run.agent_name, status: run.status, title: run.title, url: `${this.base}/#/runs/${encodeURIComponent(run.run_id)}`, ...(run.pending ? { pending: run.pending } : {}) };
+    const data = { run_id: run.run_id, agent_id: run.agent_id, agent_name: run.agent_name, status: run.status, title: run.title, url: `${this.base}/#/runs/${encodeURIComponent(run.run_id)}`, ...(run.goes_on ? { goes_on: true } : {}), ...(run.pending ? { pending: run.pending } : {}) };
     // A new wait goes beside the run's earlier waits and replaces its end (one after an end is a continued run's, past that
     // end); an end replaces the run's last end and keeps its waits.
     const told = ends ? { runId: run.run_id, marker: `${ENDED}${marker}`, replacing: ENDED } : { runId: run.run_id, marker: `${WAIT}${marker}`, replacing: ENDED };

@@ -69,7 +69,7 @@ const FAUX_DEPS = {
 };
 
 /** The runner's computer for a claim (claimComputer), its computer marked as one that replaced an earlier claim's. */
-const replacedClaim = async (claim, store, deps) => ({ ...(await claimComputer(claim, store, deps)), replaced: { kind: "desktop", folderKept: false } });
+const replacedClaim = async (claim, store, deps) => ({ ...(await claimComputer(claim, store, deps)), replaced: { kind: "desktop" } });
 
 const bodyOf = async (input, init) => JSON.parse(input instanceof Request ? await input.clone().text() : String(init?.body ?? "{}"));
 

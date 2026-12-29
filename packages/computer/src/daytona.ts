@@ -363,6 +363,7 @@ class DaytonaHost implements MachineHost {
 			// A session command is a session, a command and a log stream: ready runs in the bridge's own, so a built image's
 			// start is one command (ready && stdio), not a process/execute and then the bridge.
 			...(options.connect === "exec" ? { readyInBridge: true as const } : {}),
+			startsInSeconds: true,
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);

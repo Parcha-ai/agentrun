@@ -87,7 +87,7 @@ export async function linkConversation(tx: Tx, triggerId: string, key: string, a
 
 /** A due event, or a host delivery for the same recipient within its admitted window. */
 export const deliverable = `${undelivered} AND (status = 'due' OR retry_at >= ?)`;
-const DELIVERY_CLEARED = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
+export const DELIVERY_CLEARED = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
 
 /** A queue-bound delivery skips under the trigger lock, before any command is written. */
 export function skipDelivery(tx: Tx, { triggerId, key }: MessageFiring, reason: string): Promise<void> {

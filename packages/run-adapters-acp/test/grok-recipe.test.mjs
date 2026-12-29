@@ -43,7 +43,7 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   const [bin, plain] = [scratch(), scratch()];
   for (const [dir, mode] of [[plain, 0o644], [bin, 0o755]]) writeFileSync(join(dir, 'git'), '', { mode });
   const own = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: RELEASE, path: `${plain}:${bin}:/usr/bin` });
-  assert.deepEqual(own.helpers.filter((h) => h.argv[0] === 'git').map((h) => h.program), [join(bin, 'git'), join(bin, 'git')]);
+  assert.deepEqual(own.helpers.filter((h) => h.argv[0] === 'git').map((h) => h.program), [join(bin, 'git'), join(bin, 'git'), join(bin, 'git')]);
   // A release with no runtime pinned is refused; aarch64's runtime is pinned (taken out of its binary, not run).
   assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: { ...GROK_PIN.releases['linux-aarch64'], runtime: undefined } }), /ACP_BINARY_UNPINNED/);
   const arm = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: GROK_PIN.releases['linux-aarch64'] });
@@ -121,6 +121,29 @@ test("anything else below Grok trips: a shell under its agent host, its agent ho
   assert.equal(strayIn(TREE.processes.map((p) => (p.pid === watchdog.pid ? { ...p, argv: ['/bin/sh', '-c', 'cat; sh'] } : p)))?.pid, watchdog.pid);
   const elsewhere = helped(TREE.processes, { home: '/opt/run/s2/grok-home' });
   assert.equal(elsewhere.has(host.pid), false, "an agent host on another start's HOME is not this one's");
+});
+
+test("the agent host's git that asks a work folder's origin is taken with its exact words, in this start's own folder, and in no other form", () => {
+  const work = '/opt/run/s1/work';
+  const host = TREE.processes.find((p) => p.helper === 'agent-host').pid;
+  const git = { pid: 4200, parent: host, exe: '/usr/bin/git', argv: ['git', '-C', work, 'remote', 'get-url', 'origin'] };
+  const given = { [GROK_PROXY_ENV.socket]: SOCKET, work };
+  const taken = (p, more = given) => helped([...TREE.processes, p], { given: more }).get(p.pid);
+  assert.deepEqual(taken(git), ['git-origin']);
+  const other = (argv) => ({ ...git, argv: ['git', ...argv] });
+  for (const [what, p] of Object.entries({
+    'one more argument': other([...git.argv.slice(1), '--all']),
+    'one less': other(git.argv.slice(1, -1)),
+    'a setting first': other(['-c', 'core.sshCommand=x', ...git.argv.slice(1)]),
+    'another remote': other(['-C', work, 'remote', 'get-url', 'upstream']),
+    'another command': other(['-C', work, 'remote', 'update', 'origin']),
+    'another folder': other(['-C', '/opt/run/s2/work', 'remote', 'get-url', 'origin']),
+    'a folder in it': other(['-C', `${work}/a`, 'remote', 'get-url', 'origin']),
+    'started by Grok, not its agent host': { ...git, parent: TREE.agent },
+    'another file': { ...git, exe: '/opt/run/s1/work/git' },
+    ...Object.fromEntries(['GIT_CONFIG_PARAMETERS=\'core.pager=x\'', 'GIT_CONFIG_COUNT=1', 'GIT_CONFIG_GLOBAL=/x', 'GIT_EXEC_PATH=/x', 'LD_PRELOAD=/x.so'].map((entry) => [entry, { ...git, environ: [...ENVIRON, entry] }])),
+  })) assert.equal(taken(p), undefined, what);
+  for (const none of [{ [GROK_PROXY_ENV.socket]: SOCKET }, { ...given, work: '' }]) assert.equal(taken(git, none), undefined, 'a start that names no work folder');
 });
 
 /** A stand-in for Grok's binary: on `agent-host run --help` it lays a runtime as Grok's does under

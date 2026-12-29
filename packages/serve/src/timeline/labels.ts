@@ -12,6 +12,23 @@ export type FoldSpec = {
   path?: boolean;
 };
 
+/** Extra fields a host reads from a successful call's whole, redacted JSON answer. */
+export type ResultFields = {
+  wake?: { why: string; at: string | null; pull_request?: { repository: string; number: number } };
+};
+type ReadFields = (answer: Obj) => ResultFields | undefined;
+const readers = new Map<string, ReadFields>();
+
+export function registerResultFields(tool: string, read: ReadFields): void {
+  readers.set(tool, read);
+}
+
+export function resultFieldsOf(tool: string, text: string): ResultFields | undefined {
+  const read = readers.get(tool);
+  const answer = read && json(text);
+  return answer && read?.(answer);
+}
+
 const labels = new Map<string, LabelFn>();
 const folds = new Map<string, FoldSpec>();
 const names = new Map<string, string>();

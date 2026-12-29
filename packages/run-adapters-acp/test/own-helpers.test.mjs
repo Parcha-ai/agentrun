@@ -17,7 +17,7 @@ import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './hel
 const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout: 60_000 }, options) : nodeTest(name, { timeout: 60_000, ...options }, fn));
 const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
-const { helpersAmong, resolveHelpers } = await import('../dist/host/own-helpers.js');
+const { helpersAmong, resolveHelpers, strayWords } = await import('../dist/host/own-helpers.js');
 const { endBelow, endedSince, endGroups, groupsSeen, keptIn, launchSeen, ownProcesses, readAgain, startOf, strayOf, watchedLook, EXEC_GRACE_MS } = await import('../dist/host/own-processes.js');
 
 // The recorded tree (fixtures/helper-tree.json) and the helper list that names it, as a recipe's module would write one
@@ -148,6 +148,30 @@ test('helpersAmong: the watchdog read as env, its pipe read after env exec\'d th
     assert.equal(strayIn(raced, { reads }), undefined, what);
     assert.deepEqual([4104, 4105].map((pid) => among(raced, RESOLVED, reads).get(pid)), [['watchdog'], ['pipe']], what);
   }
+});
+
+test('helpersAmong: the watchdog whose file was read as env and whose arguments were read after env exec\'d the shell is read again; read so twice, or with any other argument, it is a stray', () => {
+  const torn = { ...WATCH, exe: '/usr/bin/env', file: fileAt(REAL['/usr/bin/env']) };
+  const seen = swap(WATCH.pid, () => torn);
+  const now = (p) => (pid) => (pid === WATCH.pid ? p && walked([p])[0] : undefined);
+  const judged = (below, p) => strayIn(below, { reads: readsOf(below, { again: now(p) }) })?.pid;
+  assert.equal(judged(seen, WATCH), undefined, 'the shell, once read again');
+  assert.deepEqual(among(seen, RESOLVED, readsOf(seen, { again: now(WATCH) })).get(WATCH.pid), ['watchdog']);
+  assert.equal(judged(seen, torn), WATCH.pid, 'read again as it was');
+  assert.equal(judged(seen, undefined), WATCH.pid, 'not to be read again');
+  assert.equal(judged(seen, { ...WATCH, argv: [...WATCH.argv, 'more'] }), WATCH.pid, 'another shell once read again');
+  // Not two helpers' halves: never read again, whatever it is by then.
+  const asked = [];
+  for (const [other, what] of [
+    [{ ...torn, argv: [...WATCH.argv, 'more'] }, 'one argument more'],
+    [{ ...torn, argv: ['/bin/sh', '-c', 'true'] }, 'another script'],
+    [{ ...torn, exe: '/usr/bin/dash-of-its-own' }, 'the file of no helper'],
+    [{ ...torn, parent: DAEMON.pid }, 'another parent'],
+  ]) {
+    const below = swap(WATCH.pid, () => other).filter((p) => p.pid !== 4105);
+    assert.equal(strayIn(below, { reads: readsOf(below, { again: (pid) => { if (pid === WATCH.pid) asked.push(what); return walked([WATCH])[0]; } }) })?.pid, WATCH.pid, what);
+  }
+  assert.deepEqual(asked, []);
 });
 
 test('helpersAmong: a process that two entries both match is each of them, and a child either names is a helper', () => {
@@ -928,6 +952,51 @@ test('(ownTools refused, helpers) the agent\'s helpers run through its turn with
   await until(() => inGroup(supervisor).length === 0, 'the helpers\' group to end with the drive');
 });
 
+// What the log says of the process that ended the run: which part of it was no helper's, and never its words.
+const TOP = 4106;
+const wordsOf = (change, { parents = ['daemon'], again, agent = AGENT_ENV } = {}) => {
+  const [stray] = walked([{ ...byPid(TOP), ...change }]);
+  return strayWords(stray, parents, AGENT, RESOLVED, TREE.home, {}, readsOf([], { again: () => again && walked([{ ...byPid(TOP), ...again }])[0], environ: () => agent ?? undefined }));
+};
+for (const [what, change, miss, more] of [
+  ['another argument', { argv: [...byPid(TOP).argv.slice(0, -1), '--secret-words'] }, { helper: 'git-top', argument: byPid(TOP).argv.length - 1, arguments: byPid(TOP).argv.length }],
+  ['one argument more', { argv: [...byPid(TOP).argv, '--secret-words'] }, { helper: 'git-top', argument: byPid(TOP).argv.length, arguments: byPid(TOP).argv.length + 1 }],
+  ['another file at the path', { file: { dev: 9, ino: 9 } }, { helper: 'git-top', file: 'other' }],
+  ['a file and an environment that could not be read', { file: undefined, environ: undefined }, { helper: 'git-top', file: 'unread', variables: 'unread' }],
+  ['another value of a variable its entry names', { environ: [...AGENT_ENV, 'GIT_CONFIG_PARAMETERS=secret-words'] }, { helper: 'git-top', variables: ['GIT_CONFIG_PARAMETERS'] }],
+  ['variables no entry names', { environ: [...ENVS[TOP], 'LD_SECRET_WORDS=x', 'NODE_OPTIONS=x'] }, { helper: 'git-top', variables: ['another name'] }],
+  ['another parent', {}, { helper: 'git-top', parent: true }, { parents: ['agent'] }],
+]) test(`(ownTools refused, helpers) the log names what was no helper's, not its words: ${what}`, () => {
+  const said = wordsOf(change, more);
+  assert.deepEqual(said, { file: '/usr/bin/git', miss, again: 'gone' });
+  assert.doesNotMatch(JSON.stringify(said), /secret-words/i);
+});
+
+test('(ownTools refused, helpers) of the arguments one helper starts another with, the log names the one that is not that helper\'s', () => {
+  const at = SUPER.argv.length - 1;
+  const [stray] = walked([{ ...SUPER, argv: [...SUPER.argv.slice(0, at), '--secret-words'] }]);
+  assert.deepEqual(strayWords(stray, ['agent'], AGENT, RESOLVED, TREE.home, {}, readsOf([], { again: () => undefined, environ: () => AGENT_ENV })).miss, { helper: 'supervisor', argument: at, arguments: at + 1 });
+});
+
+test("(ownTools refused, helpers) a loader variable the agent itself has is no miss of its git's, and none is named once the agent's cannot be read", () => {
+  const theirs = 'LD_LIBRARY_PATH=/opt/lib';
+  const wrong = { argv: ['git', 'half-read'], environ: [...ENVS[TOP], theirs] };
+  assert.equal(wordsOf(wrong, { agent: [...AGENT_ENV, theirs] }).miss.variables, undefined, 'the agent is there: its own');
+  for (const agent of [[], null]) assert.equal(wordsOf(wrong, { agent }).miss.variables, 'unread', 'the agent has ended: nobody is blamed');
+});
+
+test("(ownTools refused, helpers) one more read is for the log alone: a process read wrong once is no helper, and the log says it fits now", () => {
+  const wrong = { argv: ['git', 'half-read'] };
+  const below = swap(TOP, () => wrong);
+  assert.equal(strayIn(below, { reads: readsOf(TREE.processes) })?.pid, TOP, 'the run ends on what the walk read');
+  assert.equal(wordsOf(wrong, { again: {} }).again, 'fits');
+  assert.deepEqual(wordsOf(wrong, { again: wrong }).again, wordsOf(wrong).miss, 'or what it still misses');
+});
+
+test('(ownTools refused, helpers) the file the log names is cut to 100 plain characters', () => {
+  assert.equal(wordsOf({ exe: `/tmp/\u001b[31m\u00e9${'x'.repeat(200)}` }).file, `/tmp/?[31m?${'x'.repeat(89)}`);
+});
+
 for (const [what, script, ran, named] of [
   ['a child of a helper that no entry names (a program the supervisor starts beside its own)', 'sleep 30 & tail -f /dev/null & wait', undefined, 'tail'],
   ['a listed program with other arguments', 'sleep 31 & wait', undefined, 'sleep'],
@@ -937,12 +1006,15 @@ for (const [what, script, ran, named] of [
     const dir = scratch();
     const helper = supervised(dir, script);
     const recipe = fakeRecipe(dir, { script: [helper.step(ran), { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers: helper.helpers });
-    const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+    const logged = [];
+    const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { log: (message, fields) => logged.push([message, fields]) } });
     t.after(endSupervisor(helper));
     await session.send('go');
     const end = await ended(session);
     assert.equal(end.status, 'failed');
     assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\(${named ? `"${named}"` : '"[a-z]+"'}\\)`), String(end.error));
+    const [words, ...more] = logged.filter(([message]) => message.includes('against the nearest program')).map(([, fields]) => fields);
+    assert.deepEqual([typeof words?.miss?.helper, more], ['string', []], `the log says once what of it was no helper's: ${JSON.stringify(words)}`);
     // A supervisor ended before it wrote its pid left nothing of its group to end.
     await until(() => !existsSync(helper.pidFile) || inGroup(helper.pid()).length === 0, 'the supervisor\'s group to end with the trip');
   });

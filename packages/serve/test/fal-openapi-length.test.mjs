@@ -56,7 +56,7 @@ test("reported units need an unambiguous rate when duration is estimated", async
   const item = { status: "completed", request_id: "job", result: { duration: 5 } };
   const charge = (fields) => q.chargeOf({ structuredContent: { ...item, ...fields } });
   assert.equal(q.holdUsd, 1.4);
-  assert.equal(charge({}), null, "a video's duration alone is not its billable units");
+  assert.equal(charge({}), "unstated", "finished with no price stated: a video's duration alone is not its billable units");
   assert.equal(q.unitUsd, 0.14, "the model defaults to audio on");
   assert.equal(charge({ billable_units: 5 }), 0.7);
   assert.equal(charge({ billable_units: 5, result: { usage: { cost: 0.6 } } }), 0.6);

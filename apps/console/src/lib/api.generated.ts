@@ -57,6 +57,7 @@ export interface components {
           spent_usd?: number;
           held_usd?: number;
           needs_usd?: number;
+          fresh_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -90,6 +91,7 @@ export interface components {
             used_percent?: number;
             resets_at?: string;
           };
+          by_team?: true;
         } | {
           kind: "model_key_spent";
           said: string;
@@ -653,6 +655,10 @@ export interface components {
       wake?: {
         permission?: "allow" | "ask" | "deny";
       };
+      team?: {
+        permission?: "allow" | "ask" | "deny";
+        agents?: string[];
+      };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
         permission?: "allow" | "deny";
@@ -716,6 +722,9 @@ export interface components {
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
+      } | {
+        permission?: "allow" | "ask" | "deny";
+        agents?: string[];
       } | {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
         permission?: "allow" | "deny";
@@ -848,6 +857,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
+    run_goes_on?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -1092,6 +1102,10 @@ export interface components {
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
+    goal?: {
+      host_key?: boolean;
+      by_host?: boolean;
+    };
     follow_up_after?: string;
     resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
@@ -1375,6 +1389,7 @@ export interface components {
         number: number;
       }[];
     };
+    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;
@@ -1500,6 +1515,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -1533,6 +1549,7 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+      by_team?: true;
     } | {
       kind: "model_key_spent";
       said: string;
@@ -1711,6 +1728,10 @@ export interface components {
       connection_id: string;
       generation: number;
     };
+    goal?: {
+      host_key?: boolean;
+      by_host?: boolean;
+    };
     cap_pricing?: "expected";
     ceiling_usd?: number;
     on_model_key_spent?: "wait" | "fail";
@@ -1815,6 +1836,10 @@ export interface components {
       provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
+    };
+    goal?: {
+      host_key?: boolean;
+      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -2002,6 +2027,7 @@ export interface components {
         number: number;
       }[];
     };
+    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;
@@ -2197,6 +2223,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2230,6 +2257,7 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+      by_team?: true;
     } | {
       kind: "model_key_spent";
       said: string;
@@ -2390,9 +2418,17 @@ export interface components {
     source?: "user_shell";
     trigger?: {
       id: string;
-      source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection";
+      source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection" | "run";
       owner: boolean;
       name?: string;
+    };
+    wake?: {
+      why: string;
+      at: string | null;
+      pull_request?: {
+        repository: string;
+        number: number;
+      };
     };
     learned_nodes?: {
       label: string;
@@ -3285,6 +3321,9 @@ export interface operations {
           event: string;
           thread?: string;
         };
+      } | {
+        kind: "run";
+        run: string;
       };
       target: {
         kind: "start_run";
@@ -3349,7 +3388,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -3761,7 +3800,7 @@ export interface operations {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -5768,6 +5807,9 @@ export interface operations {
           event: string;
           thread?: string;
         };
+      } | {
+        kind: "run";
+        run: string;
       };
       target: {
         kind: "start_run";
@@ -5832,7 +5874,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -5872,7 +5914,7 @@ export interface operations {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -7867,7 +7909,7 @@ export interface operations {
     answer: {
       firings: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8020,6 +8062,9 @@ export interface operations {
             event: string;
             thread?: string;
           };
+        } | {
+          kind: "run";
+          run: string;
         };
         target: {
           kind: "start_run";
@@ -8084,7 +8129,7 @@ export interface operations {
         updated_at: string;
         last_firing: {
           key: string;
-          by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+          by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
           nominal_at: string;
           status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
           at: string;
@@ -8492,6 +8537,9 @@ export interface operations {
       wake?: {
         permission?: "allow" | "ask" | "deny";
       };
+      team?: {
+        permission?: "allow" | "ask" | "deny";
+      };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
         permission?: "allow" | "deny";
@@ -8712,7 +8760,7 @@ export interface operations {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -8734,7 +8782,7 @@ export interface operations {
       ok: "duplicate";
     } | {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -8757,7 +8805,7 @@ export interface operations {
     answer: {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8781,7 +8829,7 @@ export interface operations {
     } | {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8807,7 +8855,7 @@ export interface operations {
     answer: {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8831,7 +8879,7 @@ export interface operations {
     } | Record<string, unknown> | {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -9006,7 +9054,7 @@ export interface operations {
     };
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -10697,6 +10745,9 @@ export interface operations {
           event: string;
           thread?: string;
         };
+      } | {
+        kind: "run";
+        run: string;
       };
       target: {
         kind: "start_run";
@@ -10761,7 +10812,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device" | "connection" | "run";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;

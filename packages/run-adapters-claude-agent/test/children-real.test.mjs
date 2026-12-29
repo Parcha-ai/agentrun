@@ -663,3 +663,27 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   assert.deepEqual(w.ran, []);
   await session.close();
 });
+
+test('reopened without sub-agents, the system note reports a background or foreground call once', { skip, timeout: 120_000 }, async (t) => {
+  for (const background of [true, false]) {
+    const w = await world(t, async (who, k) => {
+      if (who !== MAIN) return lookupBy('pay');
+      return k === 0 ? { tools: [spawn('a', { run_in_background: background })] } : { text: 'main rests' };
+    }, { call: (_, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+    const stop = new AbortController();
+    const a = await w.open(stop.signal);
+    await a.send('go');
+    await until(() => w.ran.length === 1);
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const off = await world(t, async () => ({ text: 'done' }), { subagents: false });
+    off.store = w.store;
+    const b = await off.open();
+    await b.recover();
+    await completed(b);
+    assert.match(system(off.bodies[0]), /lookup, call .*?interrupted.*?may have taken effect/);
+    assert.deepEqual([...w.ran, ...off.ran], ['pay']);
+    await b.close();
+  }
+});

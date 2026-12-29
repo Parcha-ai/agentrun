@@ -9,8 +9,9 @@ import { email } from "./trigger-email.js";
 import { device } from "./trigger-device.js";
 import { feed } from "./trigger-feed.js";
 import { connection } from "./wake-connection.js";
+import { run } from "./wake-run.js";
 
-export const TRIGGER_ADAPTERS: readonly TriggerAdapter[] = [schedule, webhook, github, composio, email, feed, device, connection];
+export const TRIGGER_ADAPTERS: readonly TriggerAdapter[] = [schedule, webhook, github, composio, email, feed, device, connection, run];
 
 /** A trigger's answer (an object whose top-level `source` is a trigger source) with that source as a read sends it now
  *  (its adapter's `shown`): for an answer kept before that rule, an Idempotency-Key's record of a trigger create. Only

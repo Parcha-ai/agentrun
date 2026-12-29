@@ -85,12 +85,13 @@ _PATTERNS = _patterns()
 
 # A private key's body with no BEGIN line before it: a command's last lines, a file read from its middle, a key kept as
 # one line. Between two of its lines stand a line break (escaped in a JSON string, at any depth), what a string literal
-# puts around it, and the next line's lead: a path and a number, a line number, a diff's or a quote's sign.
+# puts around it, and the next line's lead: a path and a number, a line number, a diff's or a quote's sign, or a log's own
+# words, which end in a number, a sign or a time with a blank after it. A plain word alone after those is the log's.
 _KEY_CHAR = r"(?:[A-Za-z0-9+]|\\{0,8}/)"
 _KEY_RUN = _KEY_CHAR + r"{%s,16384}={0,2}"
 _KEY_BREAK = r"(?:\r?\n|\r|\\{1,8}r\\{1,8}n|\\{1,8}[nr])"
-_KEY_LEAD = r"(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}"
 _KEY_LINE_END = r"(?=[ \t]*(?:[\r\n\"'`<]|\\{1,8}[nr\"']|\Z))"
+_KEY_LEAD = r"(?:(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}|[^\r\n\\\"'`]{0,99}(?:[^\sA-Za-z\\\"'`]|\dZ)[ \t]{1,8}(?!(?:[A-Z]?[a-z]{1,39}|[A-Z]{1,39})" + _KEY_LINE_END + "))"
 _KEY_NEXT = r"(?:\\{1,8}n)?[\"'`,+ \t]{0,8}" + _KEY_BREAK + _KEY_LEAD
 # The key's own first bytes: an OpenSSH key's name, or the version and the algorithm of an RSA, EC, Ed25519 or X25519 key.
 _KEY_START = re.compile(
@@ -106,8 +107,9 @@ _KEY_START = re.compile(
 # start again at every line of a long base64 text.
 _KEY_BACK_CHAR = r"(?:/\\{0,8}|(?!(?:[nrt]|2912u)\\)[A-Za-z0-9+])"
 _KEY_BACK_BREAK = r"(?:\n\r?|\r|n\\{1,8}r\\{1,8}|[nr]\\{1,8})"
-_KEY_BACK_LEAD = r"(?:[\s\d:>|\u2192+\"'`-]|(?:t|2912u)\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:\\]{1,100})?"
-_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"[\"'`,+ \t]{0,8}(?:n\\{1,8})?"
+_KEY_BACK_LEAD = r"(?:(?:[\s\d:>|\u2192+\"'`-]|(?:t|2912u)\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:\\]{1,100})?|[ \t]{1,8}(?:[^\sA-Za-z\\\"'`]|Z\d)[^\r\n\\\"'`]{0,99})"
+# A "+" that ends a string literal's line stands after a quote or a blank; after base64 it is the line's own.
+_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"(?:[\"'`, \t]|\+(?![A-Za-z0-9+/])){0,8}(?:n\\{1,8})?"
 # As above: a run shorter than 40 is a line where only a lead stands before it on its line, or in its string.
 _KEY_BACK_RUN = (
     "={0,2}(?:" + _KEY_BACK_CHAR + "{40,16384}|" + _KEY_BACK_CHAR + "{%s,39}(?=" + _KEY_BACK_LEAD + "(?:" + _KEY_BACK_BREAK + r"|[\"'`]|\Z)))"
