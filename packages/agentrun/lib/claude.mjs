@@ -152,6 +152,10 @@ const POST_MS = 20_000;
 /** How long the TUI waits to open for a read of the run's effort, when none was made on the way. */
 const EFFORT_READ_MS = 2_000;
 
+/** What moves with each end of run `answer` (GET /runs/{id}): its end time, or for a stopped run, which has none, its last
+ *  change. */
+const movedAt = (answer) => answer.ended_at ?? answer.updated_at;
+
 export const CLAUDE = {
   command: ["claude"],
   pathParams: [],
@@ -239,23 +243,27 @@ export const CLAUDE = {
       const saidRows = new Map();
       let readTo = 0;
       let readFor;
-      const talkOf = async ({ ended_at: end }) => {
+      const talkOf = async (run) => {
+        const end = movedAt(run);
         const signal = AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]);
         while (readFor !== end) {
           const page = (await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${readTo}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer;
           if (!Array.isArray(page?.rows)) return undefined;
-          if (page.reset === true) saidRows.clear();
+          // From the first row again, by another count: another server answers.
+          if (page.reset === true) saidRows.clear(), (readTo = 0);
+          for (const id of page.drop ?? []) saidRows.delete(id);
           for (const row of page.rows) {
             const type = row?.parent_tool_use_id ? undefined : personMessage(row) ? "user" : row?.kind === "final_answer" && row.text?.trim() ? "assistant" : undefined;
             // A row can come again as another kind: an answer its turn went on from is none.
-            if (type) saidRows.set(row.id, { type, text: row.text.trim() });
+            if (type) saidRows.set(row.id, { type, text: row.text.trim(), id: row.id, seq: row.seq });
             else saidRows.delete(row?.id);
           }
           if (page.has_more !== true) readFor = end;
           else if (!(page.next_after > readTo)) return undefined;
           if (page.next_after > readTo) readTo = page.next_after;
         }
-        return [...saidRows.values()];
+        // A page has its rows as they changed: their place in the run is `seq`.
+        return [...saidRows.values()].sort((a, b) => a.seq - b.seq);
       };
       // Why the run has no session, by its read; `{}` while its next one isn't up yet, or no answer came. A run this
       // terminal may not read, or that is gone, has none to wait for.
@@ -265,7 +273,12 @@ export const CLAUDE = {
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
         const status = endOf(run);
-        if (status) return GOES_ON.has(status) ? { ended: status, endedAt: run.ended_at, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk: await talkOf(run) } : { over: true };
+        if (status && !GOES_ON.has(status)) return { over: true };
+        if (status) {
+          const talk = await talkOf(run);
+          // A stop is told from the next one by the last thing said before it.
+          return { ended: status, end: run.ended_at ?? talk?.at(-1)?.id, movedAt: movedAt(run), answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk };
+        }
         if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
@@ -329,7 +342,7 @@ export const CLAUDE = {
       const status = endOf(answer);
       // A paused or ended run a message woke: the shim dials it again, and the TUI shows it, its end too if it was short,
       // and a later end than the one it was told.
-      if (shim.paused && wokenOf(answer) && !(status && shim.ended && answer.ended_at === shim.endedAt)) shim.woken();
+      if (shim.paused && wokenOf(answer) && !(status && shim.ended && movedAt(answer) === shim.movedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
       if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();

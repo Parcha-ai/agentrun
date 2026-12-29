@@ -1562,8 +1562,8 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
 });
 
-/** An end as the run's read has it: when, its last answer, and what its timeline holds, a [type, text] each. */
-const endOf = (n, answer, talk) => ({ ended: "completed", endedAt: `2026-01-01T00:0${n}:00.000Z`, answer, talk: talk?.map(([type, text]) => ({ type, text })) });
+/** An end as the run's read has it: what tells it from the next, its last answer, and what its timeline holds, a [type, text] each. */
+const endOf = (n, answer, talk) => ({ ended: "completed", end: `2026-01-01T00:0${n}:00.000Z`, answer, talk: talk?.map(([type, text]) => ({ type, text })) });
 const drawnAre = async (made, wanted) => {
   for (const late = Date.now() + 3_000; (await made.drawn()).length < wanted.length && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(await made.drawn(), wanted);
@@ -1575,7 +1575,7 @@ test("an ended run that went on and ended again before this terminal read it: ea
   run.leave(1000, "the run ended");
   const over = async (times) => {
     await drawnAre(made, Array(times).fill(["assistant", "Nothing new."]));
-    await until(() => shim.endedAt === run.now.endedAt);
+    for (const late = Date.now() + 3_000; (await notices()).length < times && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual(await notices(), Array(times).fill(ENDED));
   };
   await over(1);
@@ -1624,6 +1624,11 @@ test("messages sent from elsewhere to a run this terminal had lost are drawn wit
   shim.woken();
   const both = [...first, ["user", "one more"], ["assistant", "Fourth."]];
   await drawnAre(made, both);
+  const { dials } = run;
+  shim.woken();
+  await until(() => run.dials > dials);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(await made.drawn(), both, "the same end read again: nothing more");
   // Back: the run's own copies are not drawn a second time, and the next message stands under all of it.
   run.now = {};
   run.back(userSaid("typed-1", "typed here"), modelSaid("a-1", "First."), userSaid("b-1", "from elsewhere"), modelSaid("a-2", "Second."), userSaid("b-2", long), modelSaid("a-3", answer), userSaid("b-3", "Today is Monday 28 December 2026 (UTC).\n\none more"), modelSaid("a-4", "Fourth."), userSaid("b-4", "the next"));
@@ -1641,6 +1646,28 @@ test("a run this terminal had lost took a message and was stopped before it answ
   await drawnAre(made, talk.slice(before.length));
   await until(() => shim.ended);
   assert.deepEqual([await made.drawn(), await notices()], [talk.slice(before.length), [STOPPED]]);
+});
+
+test("an answer this terminal missed is drawn also in the words of an earlier one, and one it had is not drawn again: known is what was drawn after the message it follows", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Done."), { history: [userSaid("u-1", "one"), modelSaid("a-1", "Done."), userSaid("u-2", "two")] });
+  const { run, shim } = made;
+  const all = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload);
+  const drawn = async () => textsOf(await all());
+  const notices = async () => (await all()).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
+  const talk = [["user", "one"], ["assistant", "Done."], ["user", "two"], ["assistant", "Done."], ["user", "from elsewhere"], ["assistant", "Third."]];
+  run.now = endOf(1, "Third.", talk);
+  run.leave();
+  await drawnAre({ drawn }, talk);
+  // Stopped later with nothing more said (a turn no person began): that end is said, and no answer is drawn again.
+  run.now = { ...endOf(2, "Third.", talk), ended: "stopped" };
+  shim.woken();
+  for (const late = Date.now() + 3_000; (await notices()).length < 2 && Date.now() < late; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await drawn(), await notices()], [talk, [ENDED, STOPPED]]);
+  // One more in the same words after an answer that was drawn: new all the same.
+  const more = [...talk, ["assistant", "Third."]];
+  run.now = endOf(3, "Third.", more);
+  shim.woken();
+  await drawnAre({ drawn }, more);
 });
 
 test("messages of an ended run that can't be placed are not drawn: its timeline was not read, or holds none that this terminal knows", async (t) => {

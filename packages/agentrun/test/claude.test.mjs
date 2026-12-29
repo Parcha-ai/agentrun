@@ -669,18 +669,24 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   assert.match(ended, /this run's budget is spent/);
 });
 
-test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped", { timeout: 90_000 }, async (t) => {
+test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-away-elsewhere");
-  const row = (id, text, kind = "user_message", more = {}) => ({ id, kind, text, ...more });
+  // A page is in the order its rows changed in, each with its place (`seq`) in the run.
+  const row = (seq, text, kind = "user_message", { id = `1:${seq}`, ...more } = {}) => ({ id, seq, kind, text, ...more });
   const pages = {
-    0: { reset: true, rows: [row("1:1", HISTORY.history[0].message.content), row("1:2", "an answer", "final_answer")], has_more: true, next_after: 700 },
-    700: { rows: [row("1:3", "from elsewhere"), row("1:3:feedback", "a grade"), row("1:4", "Two fail.", "final_answer"), row("1:5", "a helper's", "final_answer", { parent_tool_use_id: "call-1" }), row("1:6", "and now?"), row("1:7", "All 12 pass.", "final_answer")], has_more: false, next_after: 900 },
-    900: { rows: [row("1:6", "and now?"), row("1:8", "once more"), row("1:9", "All 12 pass.", "final_answer")], has_more: false, next_after: 950 },
+    0: { reset: true, rows: [row(1, HISTORY.history[0].message.content), row(5, "and now?"), row(6, "dropped later")], drop: [], has_more: true, next_after: 700 },
+    700: { rows: [row(2, "an answer", "final_answer"), row(3, "from elsewhere"), row(3, "a grade", undefined, { id: "1:3:feedback" }), row(4, "Two fail.", "final_answer"), row(4, "a helper's", "final_answer", { id: "1:4b", parent_tool_use_id: "call-1" }), row(7, "All 12 pass.", "final_answer")], drop: ["1:6"], has_more: false, next_after: 900 },
+    900: { rows: [row(5, "and now?"), row(8, "once more"), row(9, "All 12 pass.", "final_answer")], drop: [], has_more: false, next_after: 950 },
+    // Another server answers from here: its own count, all of the run again.
+    950: { reset: true, rows: [row(1, HISTORY.history[0].message.content), row(2, "an answer", "final_answer"), row(3, "from elsewhere"), row(4, "Two fail.", "final_answer"), row(5, "and now?"), row(7, "All 12 pass.", "final_answer")], drop: [], has_more: true, next_after: 40 },
+    40: { rows: [row(8, "once more"), row(9, "All 12 pass.", "final_answer"), row(10, "and this")], drop: [], has_more: false, next_after: 60 },
   };
-  const end = (minute) => ({ status: "completed", ended_at: `2026-01-01T00:0${minute}:00.000Z`, result: { final_answer: "All 12 pass." } });
+  const read = (minute) => ({ updated_at: `2026-01-01T00:0${minute}:00.000Z`, result: { final_answer: "All 12 pass." } });
+  const end = (minute) => ({ ...read(minute), status: "completed", ended_at: read(minute).updated_at });
+  const stop = (minute) => ({ ...read(minute), status: "input_required", pending: { kind: "stopped" }, ended_at: null });
   const { base, seen, turn } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: end(1), timeline: (after) => pages[after] });
   const reads = join(dir, "reads.txt");
-  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "80000" }, stdio: "ignore" });
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "140000" }, stdio: "ignore" });
   const closed = once(job, "close");
   t.after(() => job.kill("SIGKILL"));
   // The person's and the agent's messages drawn, oldest first (the stand-in TUI keeps the whole HTTP answer, newest first).
@@ -692,10 +698,19 @@ test("a run that ended, was sent more from elsewhere and ended again, all while 
   await until(() => drawn().at(-1) === "All 12 pass.", 45_000);
   const first = drawn();
   assert.deepEqual(first, ["hello", "an answer", "from elsewhere", "Two fail.", "and now?", "All 12 pass."]);
-  turn(end(2));
+  turn(stop(2));
   await until(() => drawn().length > first.length + 1, 45_000);
-  assert.deepEqual(drawn(), [...first, "once more", "All 12 pass."]);
-  assert.deepEqual(seen.requests.filter((one) => one.includes("/timeline?")).map((one) => /after=(\d+)/.exec(one)[1]), ["0", "700", "900"]);
+  const second = [...first, "once more", "All 12 pass."];
+  assert.deepEqual(drawn(), second);
+  // The same stop read again: nothing dials.
+  const { upgrades, reads: before } = { upgrades: seen.upgrades.length, reads: seen.reads.length };
+  await until(() => seen.reads.length > before, 45_000);
+  await sleep(300);
+  assert.deepEqual([seen.upgrades.length, seen.reads.length], [upgrades, before + 1], "one read, and no dial");
+  turn(stop(3));
+  await until(() => drawn().length > second.length, 45_000);
+  assert.deepEqual(drawn(), [...second, "and this"]);
+  assert.deepEqual(seen.requests.filter((one) => one.includes("/timeline?")).map((one) => /after=(\d+)/.exec(one)[1]), ["0", "700", "900", "950", "40"]);
   job.kill("SIGTERM");
   await closed;
 });
