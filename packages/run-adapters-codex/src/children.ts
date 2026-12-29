@@ -662,6 +662,8 @@ async function* childLogs(journal: NativeJournal, root: string): AsyncGenerator<
 type NoticeDeps = Pick<ChildrenDeps, 'ctx' | 'journal' | 'guard' | 'rpc'>;
 
 /** The same accounting with or without live children. Only a live session can offer to continue their work. */
+const CUT_OUTCOME = 'interrupted and may have taken effect';
+
 export class ChildNotice {
   constructor(
     private readonly deps: NoticeDeps,
@@ -682,14 +684,20 @@ export class ChildNotice {
   private async outcomes(children: ChildLog[]): Promise<string[]> {
     const { ctx, journal } = this.deps;
     const effects = ctx.state().effects;
-    const out: string[] = [];
+    const out = new Map<string, number>();
     for (const { record, lines } of children) {
       const turn = lastTurn(lines)!;
       const { calls } = summarizeRollout(lines.slice(turn.start));
       const report = (id: string, name: string, answered = false) => {
         const effect = effects.get(toolKey(id));
-        const done = !effects.has(parkedKey(id)) && (effect ? effect.status === 'completed' : answered);
-        out.push(`${record.agentPath} — ${name}: ${done ? 'completed' : 'interrupted and may have taken effect'}.`);
+        const outcome = effects.has(parkedKey(id)) ? CUT_OUTCOME
+          : effect?.status === 'completed' ? 'completed'
+          : effect?.status === 'failed' && !effect.error?.interrupted ? 'failed'
+          // A refused call leaves no effect, only its answer.
+          : !effect && answered ? 'answered, but it may have been refused or have failed; its result is not here'
+          : CUT_OUTCOME;
+        const line = `${record.agentPath} — ${name}: ${outcome}`;
+        out.set(line, (out.get(line) ?? 0) + 1);
       };
       const scripts = new Set(calls.filter((c) => c.name === 'exec' && c.type === 'custom_tool_call').map((c) => c.callId));
       const nested = await journal.read<NestedTie & { turn?: string; tool?: string }>(`${NESTED_STREAM}:${record.threadId}`);
@@ -704,7 +712,8 @@ export class ChildNotice {
       // For a script with host calls, report those calls instead of the wrapper's output (which may only be a yield).
       for (const call of calls) if (!covered.has(call.callId)) report(call.callId, call.name, call.answered);
     }
-    return out;
+    // Equal ones share a line, so a long turn makes no long note.
+    return [...out].map(([line, n]) => (n === 1 ? `${line}.` : `${line} (${n} calls).`));
   }
 
   /** The sub-agents' last turns that ended with the session and not by themselves, those interrupted with nothing of that in
