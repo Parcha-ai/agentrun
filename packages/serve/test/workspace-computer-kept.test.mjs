@@ -2037,7 +2037,7 @@ for (const moved of [true, false]) {
   });
 }
 
-test("a sandbox whose folder did not reach the disk at the stop is not handed over: it goes as before", async () => {
+test("a sandbox whose folder did not reach the disk at the stop is handed over as any other: the next runner has the same one and saves its folder whole", async () => {
   const disk = new FakeArchilDisk();
   const one = await dialingServer({ workspace: archilWorkspace(disk, RUN_ROOT) });
   const first = await one.claimOn(3, RUNNER_A);
@@ -2046,9 +2046,12 @@ test("a sandbox whose folder did not reach the disk at the stop is not handed ov
   disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   assert.equal((await first.finalSync.sync()).ok, false);
   disk.putObject = put;
-  assert.equal(await first.park("shutdown"), false);
-  assert.deepEqual([deletes(one.account), one.line.letGo], [["c1"], []]);
-  assert.equal((await readKept(one.store.settings, "run-1"))?.from, undefined);
+  assert.equal(await first.park("shutdown"), true);
+  assert.deepEqual(deletes(one.account), []);
+  const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), next.savedWhole], [["c1"], "c1"]);
+  assert.equal(disk.files.has(`${RUN_ROOT}/late.log`), true);
+  await next.release();
 });
 
 test("a next runner without the switch never drives a handed-over sandbox: it lets it go and makes its own", async () => {
@@ -3462,8 +3465,8 @@ test("the time a computer is kept with its last sync cut, and the save its next 
   assert.deepEqual(await records(), [["c1", T0, T0 + 170_000, 50_000]], "30 s before the stop and 20 s after the save");
 });
 
-test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time, keeps the computer too and says it on the runner's log; one that failed keeps nothing", async (t) => {
-  for (const [how, kept] of [["late", true], ["failed", false]]) {
+test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time or failed, keeps the computer too and says it on the runner's log", async (t) => {
+  for (const how of ["late", "failed"]) {
     const one = await syncedServer();
     const lines = [];
     const a = await one.claim(3, { log: (line) => void lines.push(line) }, { holder: RUNNER_A });
@@ -3484,12 +3487,29 @@ test("a runner's shutdown whose keep makes the folder's last copy itself, still 
     } finally {
       t.mock.timers.reset();
     }
-    assert.equal(parked, kept, how);
+    assert.equal(parked, true, how);
     assert.equal(lines.filter((line) => line.includes("event=final_sync_failed")).length > 0, true, how);
     one.disk.putObject = put;
     const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
-    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], how);
-    if (kept) assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    assert.deepEqual([b.savedWhole, creates(one.account)], ["c1", ["c1"]], how);
+    assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    await b.release();
+  }
+});
+
+test("a runner's shutdown after its last sync failed keeps the computer: the next claim takes the same one back and saves every file; a park for another reason keeps nothing", async () => {
+  for (const [cause, kept] of [["shutdown", true], ["approval", false]]) {
+    const one = await syncedServer();
+    const a = await one.claim(3, {}, { holder: RUNNER_A });
+    one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+    const put = one.disk.putObject;
+    one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+    assert.equal((await a.finalSync.sync()).ok, false, cause);
+    assert.equal(await a.park(cause), kept, cause);
+    one.disk.putObject = put;
+    const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], cause);
+    assert.equal(one.disk.files.has(`${RUN_ROOT}/late.txt`), kept, cause);
     await b.release();
   }
 });
