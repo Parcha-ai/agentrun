@@ -6,7 +6,14 @@ This integration targets **eve 1.0.0**, **Node 24.22.3 or newer**, and an AgentR
 
 ## Install and mount
 
-Unpack the candidate's three package archives and checksum file. From your existing eve project's directory, install them together:
+If you don't have the three candidate archives, [build the checkout and start its server](platform-sdk-runs.md#start-a-matching-server). In a second terminal at the checkout root, pack the built packages into a new directory:
+
+```sh
+mkdir ../agentrun-archives
+npm pack --ignore-scripts --pack-destination ../agentrun-archives ./packages/client ./packages/dsl ./packages/eve
+```
+
+From your existing eve project's directory, install the three archives together. Replace `/path/to/candidate` with the absolute path to the directory containing them:
 
 ```sh
 npm install /path/to/candidate/parcha-agentrun-client-*.tgz \
@@ -14,7 +21,7 @@ npm install /path/to/candidate/parcha-agentrun-client-*.tgz \
   /path/to/candidate/parcha-agentrun-eve-*.tgz
 ```
 
-This installs normal npm package contents with no workspace links. Keep the project's existing eve, model provider and tools. After the reviewed packages are published, the registry equivalent is `npm install @parcha/agentrun-eve`; the unpublished candidate requires the archives above.
+This installs normal npm package contents with no workspace links. Keep the project's existing eve, model provider and tools. The extension is not on npm.
 
 The [runnable source example](../../examples/eve-learning/README.md) uses local packages for repository development. Consumers use the built archives instead.
 
@@ -62,7 +69,7 @@ The answer can finish before compilation. Wait for the recorded learning result 
 
 A deterministic key ties admission to the eve session and turn, so repeating admission after a lost response resolves to the same AgentRun receipt. Committed turn evidence is uploaded with stable sequence numbers. Retrying evidence delivery does not rerun the model or original tools. The next turn makes a bounded retry of pending delivery from the same session. A refused earlier upload is logged for that receipt and does not fail the new native turn. If the bounded backlog is full, the native turn continues without new learning admission until entries resolve or expire. Keep eve's durable state and stream retention intact; these retries do not rerun the original model or tools.
 
-Missing, unsupported or oversized evidence is not treated as a complete training trace. Failed and cancelled turns remain observable without silently committing new learning. Usage that the native runtime does not report stays unknown. Evidence writes expire one hour after admission; an expired task is not replayed to recover telemetry.
+Missing, unsupported or oversized evidence is not treated as a complete training trace. Failed and cancelled turns remain observable without silently committing new learning. Usage that the native runtime does not report stays unknown. The extension stops retrying one hour after it begins registering the turn. Each new events batch extends the server's own deadline to one hour from that batch, up to 24 hours from registration. An expired task is never replayed to recover telemetry.
 
 The base extension supplies owner-authored corrections. It does not install local skill files, import old eve history or replace eve memory providers. Executable workflows require the explicit callback bindings below; adding the base extension does not implicitly grant those capabilities.
 
@@ -109,9 +116,9 @@ export default agentrun({
 
 An `execute(args, ctx)` callback receives an abort signal, AgentRun run id, workflow name and idempotency key. Continue enforcing the application's authorization inside the callback or policy. Names, input/output schemas and read-only declarations must describe the actual original tool. `nativeName` explicitly maps eve's recorded tool name to the canonical workflow name; the extension does not infer permissions or tools from the model provider.
 
-Workflow learning (`learning: true`, or an object such as `learning: { compile_after: 5 }`) enables normal compilation of repeated successful patterns. The default threshold is 20 completed native runs; prior completed Off runs also count. A smaller threshold changes when compilation is attempted, not the structural or dry-run checks. Passing drafts commit directly but are withheld from ordinary execution. Each fresh native turn reserved for the check supplies an independent answer and its recorded tool evidence for an in-process shadow check. The check decides once, on `compile_after` such turns, as a server check decides on that many inputs: the server promotes the draft only when enough of them answer independently and agree with the native answer (`alone_min`, `agree_min`). It compares exact answers, or the owner's configured `agree_on` JSON fields; it does not invoke a semantic grader. A mismatch, incomplete evidence or a skipped call leaves it unavailable. Compilation is not promotion. Initial mount settings apply only to new ids. Change an existing agent through the version-checked Agents API or console.
+Workflow learning (`learning: true`, or an object such as `learning: { compile_after: 5 }`) enables normal compilation of repeated successful patterns. The default threshold is 20 completed native runs; prior completed Off runs also count. A smaller threshold changes when compilation is attempted, not the structural or dry-run checks. Passing drafts commit directly but are withheld from ordinary execution. Each fresh native turn reserved for the check supplies an independent answer and its recorded tool evidence for an in-process shadow check. The check decides once, on `compile_after` such turns, as a server check decides on that many inputs: the server promotes the draft only when enough of them answer independently and agree with the native answer (`alone_min`, `agree_min`). It compares exact answers, or the owner's configured `agree_on` JSON fields; it does not invoke a semantic grader. One mismatch need not hold the draft. Incomplete evidence or a skipped write gives the turn back without counting it. Compilation is not promotion. Initial mount settings apply only to new ids. Change an existing agent through the version-checked Agents API or console.
 
-An Eve check compares only the answer fields `agree_on` names: `learning: { compile_after: 5, agree_on: ["mcc"] }` promotes a draft whose answer has the same `mcc` as the native answer. Each entry is a dotted path into the answer's JSON object, such as `verdict.decision` (1 to 16 distinct paths, each at most 128 characters and 8 segments). Connected checks use no grader, so without `agree_on` the whole answer must match exactly, and two runs of a real model rarely write the same answer word for word.
+With `learning: { compile_after: 5, agree_on: ["mcc"] }`, the check compares only the `mcc` field across five independent turns. Each entry is a dotted path into the answer's JSON object, such as `verdict.decision` (1 to 16 distinct paths, each at most 128 characters and 8 segments). Connected checks use no grader, so without `agree_on` the whole answer must match exactly, and two runs of a real model rarely write the same answer word for word.
 
 On a later native turn, the extension pins the promoted workflow revision and advertises its name and input schema. Eve can call `agentrun__learned_workflow` with `{ name, input }`. Within that native tool execution the extension calls the shared workflow executor directly in process. Eve does not open a localhost MCP server for this call. The interpreter runs only explicitly bound original callbacks with fresh arguments. AgentRun stores compiled workflows and receives execution records; tools and their credentials stay with eve. There is no separate public MCP service to deploy.
 

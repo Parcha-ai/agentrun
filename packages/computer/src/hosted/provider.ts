@@ -42,6 +42,7 @@ import {
 	archilRelease,
 	archilSync,
 	claimEpoch,
+	endPrograms,
 	MOUNT_LABEL,
 	mountDrift,
 	type ProviderNote,
@@ -360,6 +361,11 @@ const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
 const SPEC_USER = /^(\d+)(?::(\d+))?$/;
 const MAX_ID = 4_294_967_294;
+/** The most a delete of a parked computer waits for it to run again and let its folder go: under the 60 s its callers
+ *  give the whole delete. */
+const LET_GO_PARKED_MS = 30_000;
+/** The provider whose own disks an Archil mount is of: the one that may pause a computer with such a mount. */
+const ARCHIL_VENDOR = "archil";
 const DEFAULTS: HostedTimeouts = {
 	requestMs: 30_000,
 	createMs: 120_000,
@@ -3241,9 +3247,10 @@ export class HostedProvider implements ComputerProvider {
 	 * has is ok. The vendor answers a delete before the machine is gone, so release then waits (#settle) until get
 	 * answers none (twice running), within goneMs and the caller's signal, the one step the signal ends. A running
 	 * Archil computer lets go of the run's folder first (archilRelease: the final sync through computerd, then checkin as
-	 * root); the delete runs whatever that answers. A folder not let go cleanly loses nothing (every call that changed it
-	 * synced, and the next claim revokes the hold), so it is said through onNote, and the release succeeds once the
-	 * machine is gone. Where the host parks by pause, stop parks a run's computer and detach keeps an agent's own.
+	 * root), and a parked one runs again for it (#letGoParked); the delete runs whatever that answers. A folder not let go
+	 * cleanly loses nothing (every call that changed it synced, and the next claim revokes the hold), so it is said through
+	 * onNote, and the release succeeds once the machine is gone. Where the host parks by pause, stop parks a run's
+	 * computer and detach keeps an agent's own.
 	 */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
@@ -3320,6 +3327,9 @@ export class HostedProvider implements ComputerProvider {
 		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
+		// Only Archil pauses a computer with a folder of an Archil disk mounted.
+		const folder = recordedFolder(machine.labels);
+		if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
 		if (paused.ok) return ok(undefined);
 		// A pause can outlast the request, and goes on at the vendor: what the machine reads says whether it took.
@@ -3371,8 +3381,8 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * The one delete: machine's folder let go first (where it is a running Archil computer, as read; none for undefined),
-	 * then the host's delete, then the wait until get answers none for it. The callers word what failed.
+	 * The one delete: machine's folder let go first (where it is a running or parked Archil computer, as read; none for
+	 * undefined), then the host's delete, then the wait until get answers none for it. The callers word what failed.
 	 */
 	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<{ letGo: Result<void>; gone: Result<void> }> {
 		const letGo = await this.#letGoOf(ref, machine, signal);
@@ -3382,12 +3392,47 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #letGo where machine, as read, is a running Archil computer: a stopped one holds no folder, and a synced folder's
-	 * final delta is its runner's, before it releases.
+	 * #letGo where machine, as read, is a running Archil computer, or a parked one, run again first (#letGoParked): its
+	 * mount still holds the folder. One stopped otherwise holds none, and a synced folder's final delta is its runner's,
+	 * before it releases.
 	 */
 	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
-		return folder !== undefined && folder.mount?.kind !== "sync" && machine?.state === "running" ? this.#letGo(ref, signal) : Promise.resolve(ok(undefined));
+		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
+		if (machine.state === "running") return this.#letGo(ref, signal);
+		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
+	}
+
+	/**
+	 * A parked Archil computer's folder let go: a pause keeps the mount and its hold, and a delete alone would leave the
+	 * hold behind. It runs again only for this, and nothing of a run is sent to it. The run's programs are
+	 * ended first (endPrograms); where they can't be, nothing is let go and the delete ends them. No connection is opened:
+	 * every step runs as root. LET_GO_PARKED_MS bounds all of it together, whatever any step is waiting for, so the delete
+	 * after it never waits longer.
+	 */
+	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+		const bound = new AbortController();
+		const until = signal ? AbortSignal.any([signal, bound.signal]) : bound.signal;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<Result<void>>((done) => {
+			timer = setTimeout(() => {
+				done(this.#fail("timeout", `its folder was not let go within ${seconds(LET_GO_PARKED_MS)} of being run again for it`));
+				bound.abort();
+			}, LET_GO_PARKED_MS);
+		});
+		const letGo = async (): Promise<Result<void>> => {
+			const resumed = await this.#resumed(machine, until);
+			if (!resumed.ok) return resumed;
+			const bounds = { timeoutMs: this.#timeouts.mountMs, signal: until };
+			const root = rootOf(this.host, ref.id, ref.name);
+			const ended = await endPrograms(root, bounds);
+			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...bounds }) : ended;
+		};
+		try {
+			return await Promise.race([letGo(), late]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */

@@ -43,7 +43,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { LIGHT_JOURNAL, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf, UNSTATED_RULE } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -116,7 +116,8 @@ export type RunUsageLine = {
    *  (released at its let-go, or by a release by a session's tag beside its own); `cut_unpriced`, on `tools`, the paid
    *  calls of an ended run with no figure (unpricedPaidCalls). Absent on every other line. */
   absorbed?: Absorbed;
-  /** On a `cut_unpriced` line: what the run's cap held for its calls, the sum of their holds. On a `tokens` line whose cost
+  /** On a `cut_unpriced` line: what the run's cap counts for its calls, summed: a call's hold, or 0 for one that finished
+   *  and stated no price. On a `tokens` line whose cost
    *  is unknown (`runusage/13`): what the cap counts for the requests its `unpriced` counts (heldForUnpriced). Null when
    *  one was held at none (a run with no cap, or a CLI's requests that went past its proxy). Shown beside the line, never its cost: a hold is no charge. */
   held_usd?: number | null;
@@ -575,9 +576,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Match bookedSpend: the first booking decides the payer. Only an open request
   // takes it from its admission. A model name or a zero price proves neither.
   const planByTurn = new Map<string, boolean>();
+  // Paid steps that finished with no price stated: the cap counts each at $0, so nothing is held for it.
+  const unstated = new Set<string>();
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.turn) continue;
-    const booking = e.data as { servedHost?: unknown; billing?: unknown } | undefined;
+    const booking = e.data as { servedHost?: unknown; billing?: unknown; rule?: unknown } | undefined;
+    if (booking?.rule === UNSTATED_RULE) unstated.add(turnOf(e));
     if (!planByTurn.has(turnOf(e))) planByTurn.set(turnOf(e), booking?.billing === "plan");
     const host = booking?.servedHost;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
@@ -604,7 +608,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: at(e), pendingReport: true });
     } else if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: { ...at(e), billable: false }, absorbed: "cut_unpriced" });
-      heldOf.set(turnOf(e), (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
+      heldOf.set(turnOf(e), unstated.has(turnOf(e)) ? 0 : (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
     } else if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e), ...(d.on_model_key === true ? { onModelKey: true as const } : {}) });
     else if (named(d.model)?.startsWith("decision:")) {
       const receipt = receipts.get(String(d.model).slice("decision:".length));
@@ -1731,7 +1735,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     if (ids?.length === count && ids.every(Boolean)) {
       for (const id of ids) {
         const amount = charges.get(id);
-        if (!amount || overlap[id]) return;
+        if (amount === undefined || overlap[id] !== undefined) return;
         overlap[id] = amount;
         reserved += amount;
       }
@@ -1746,7 +1750,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     } else return;
     projected[index] = { ...line, providerMicros: known };
   }
-  return reserved > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
+  return Object.keys(overlap).length > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
 }
 
 // Match the entire decision epoch including retries. A missing reply still has no price.

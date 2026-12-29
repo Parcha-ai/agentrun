@@ -563,6 +563,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let timedOut = false;
       let aborted = false;
       let truncated = false;
+      let lost = 0;
       const kill = (): void => {
         killSent.abort();
         void unread("process.signal", { id, signal: "KILL" }).catch(() => undefined);
@@ -605,8 +606,12 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const take = (stream: "stdout" | "stderr", page: ProcessReadResult): void => {
         // A page asked at the deadline may start before what was read since.
         const all = Buffer.from(page.data, "base64");
-        const data = all.subarray(Math.min(all.length, Math.max(0, read[stream] - (page.nextOffset - all.length))));
-        if (page.dropped > 0) truncated = true;
+        const from = page.nextOffset - all.length;
+        const data = all.subarray(Math.min(all.length, Math.max(0, read[stream] - from)));
+        if (page.dropped > 0) {
+          truncated = true;
+          lost += Math.max(0, from - read[stream]);
+        }
         if (data.length > 0) {
           if (options.onOutput) {
             try { options.onOutput({ stream, data }); } catch { /* the caller's callback; its error is not the call's */ }
@@ -677,6 +682,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"),
         // computerd names a signal without SIG ("TERM"); the port says it as Node does ("SIGTERM").
         code: timedOut || exit === undefined ? null : exit.exitCode, signal: exit === undefined || exit.signal === null ? killed : `SIG${exit.signal.replace(/^SIG/, "")}`, timedOut, truncated,
+        ...(lost === 0 ? {} : { lost }),
         ...(note === undefined ? {} : { note }),
       };
     },

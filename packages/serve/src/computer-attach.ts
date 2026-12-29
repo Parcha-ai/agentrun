@@ -1078,9 +1078,12 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           machineHome.set(computer.id, ws);
           ws.once("close", () => void (machineHome.get(computer.id) === ws && machineHome.delete(computer.id)));
         }
+        /** What this socket closed with, once it did. */
+        let closedWith: number | undefined;
         if (routed !== undefined) {
           home.set(computer.id, ws);
           ws.once("close", (code) => {
+            closedWith = code;
             if (home.get(computer.id) !== ws) return;
             home.delete(computer.id);
             if (code === ATTACH_CLOSE.stopped) personStopped(row!);
@@ -1109,7 +1112,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           // runner beside this server stays, and the run a dropped route still names, the note alone gone.
           // Read again: the note of a Stop before this dial may have landed since.
           const noted = routed === undefined ? undefined : await seeRoute(settings!, computer.id).catch(() => undefined);
-          if (noted !== undefined && noted.route.refused !== null && home.get(computer.id) === ws) await replaceRoute(settings!, computer.id, noted.seen, clearedRoute(noted.route, now())).catch(() => undefined);
+          // A box that quit before this read was let in all the same, so its note goes too: not where a Stop closed it, whose
+          // note this may be, nor where a newer socket took its place, which reads the note itself, nor on a route that names a
+          // runner, whose note says rightly that the box is not here.
+          const quit = closedWith !== undefined && closedWith !== ATTACH_CLOSE.stopped && !home.has(computer.id) && !relayedPaired.has(computer.id) && (await elsewhere(computer.id).catch(() => "hub")) === undefined;
+          if (noted !== undefined && noted.route.refused !== null && ((quit && noted.route.runner === null) || home.get(computer.id) === ws)) await replaceRoute(settings!, computer.id, noted.seen, clearedRoute(noted.route, now())).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
           // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
           if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&

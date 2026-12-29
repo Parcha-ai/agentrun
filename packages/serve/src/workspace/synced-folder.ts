@@ -27,7 +27,7 @@
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
-import { SyncTally, syncTally } from "./sync-tally.js";
+import { fetchTallied, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -307,7 +307,7 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
     figures.largest = Math.max(figures.largest, size);
   }
   const timed = timedPush(store, client, figures);
-  const folder = new FolderSync(timed.client, store);
+  const folder = new FolderSync(fetchTallied(timed.client), store);
   const options = signal ? { signal } : {};
   const queue = stored.entries.filter(large).sort(byPath);
   if (queue.length > 0) {
@@ -342,7 +342,7 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
     held.push([entry.path, entry.type]);
     if (held.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
-  const folder = new FolderSync(client, store);
+  const folder = new FolderSync(fetchTallied(client), store);
   folder.adopt(held);
   const pulled = await folder.sync(signal ? { signal } : {});
   if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
@@ -504,8 +504,9 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, and the
- *  tries of its store calls that broke off and the time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, the
+ *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
+ *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
 export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();

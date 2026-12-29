@@ -881,7 +881,7 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
  *  stop cut short is booked only once its proxy sees the provider's side end, which can be after its node ended, and the
  *  run's end waits for it (bookingsSettled), as the pi adapter's loop does. */
 function deferredHooks() {
-  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; cutRequest?(text: string): string } | undefined;
+  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; lastAnswered?(m: string, of: unknown): unknown; cutRequest?(text: string): string; spentUsd?(): number | null } | undefined;
   let loop: WorkflowHostHooks | undefined;
   let unbooked = 0;
   const bookedAll: (() => void)[] = [];
@@ -904,6 +904,8 @@ function deferredHooks() {
       note: (model: never, request?: never) => (port ?? missing()).note?.(model, request),
       noteReturned: (note: never) => (port ?? missing()).noteReturned?.(note),
       outputMost: (model: never, of: never) => (port ?? missing()).outputMost?.(model, of),
+      lastAnswered: (model: never, of: never) => (port ?? missing()).lastAnswered?.(model, of) as never,
+      spentUsd: (): number | null => (port ?? missing()).spentUsd?.() ?? null,
       // A booking with no cut throws, and the proxy refuses the request unsent: a model node's body never leaves uncut.
       cutRequest: (text: string): string => {
         const cut = (port ?? missing()).cutRequest;

@@ -268,6 +268,22 @@ test("attached: exec streams, gives onOutput every byte of a long output (its en
   assert.deepEqual([termed.code, termed.signal, termed.timedOut], [null, "SIGTERM", false], "computerd's TERM, said as Node says it");
 });
 
+test("attached: output the computer dropped before it was read is counted", async () => {
+  const { computer, workspace } = await attached();
+  computer.overrides["process.start"] = () => ({ id: "p1", pid: 7 });
+  computer.overrides["process.wait"] = () => ({ exitCode: 0, signal: null });
+  computer.overrides["process.read"] = ({ stream, offset }) => {
+    if (stream === "stderr") return { data: "", nextOffset: offset, dropped: 0, exited: true, size: 0 };
+    if (offset === 0) return { data: Buffer.from("head").toString("base64"), nextOffset: 4, dropped: 0, exited: false, size: 4 };
+    return { data: Buffer.from("tail").toString("base64"), nextOffset: 108, dropped: 100, exited: true, size: 108 };
+  };
+  const run = () => workspace.exec(["true"], { env: {}, timeoutMs: 5_000 });
+  const cut = await run();
+  assert.deepEqual([cut.stdout.toString(), cut.truncated, cut.lost], ["headtail", true, 100]);
+  computer.overrides["process.read"] = ({ offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: true, size: 0 });
+  assert.equal("lost" in await run(), false, "nothing lost, nothing said");
+});
+
 test("attached: a program that ended before its deadline keeps its exit code when the answer comes after it; one the deadline ended is timed out", async (t) => {
   for (const [what, script, times, expected] of [
     ["ended with 0", "exit 0", undefined, [0, false]],

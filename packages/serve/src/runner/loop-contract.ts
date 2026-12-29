@@ -10,6 +10,7 @@ import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 import type { FailureCause } from "./failure-cause.js";
+import type { ServerWake } from "../store/store.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
@@ -149,13 +150,14 @@ export type LoopEnd =
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
    *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
-   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true };
+   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). `forMessage`: parked for a
+   *  message, so one left untaken is tried again after a pause (store release `forMessage`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true; readonly forMessage?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
-   *  row, whose end says so, in main's words). */
-  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true }
+   *  row, whose end says so, in main's words; `byHost`: the run's host stopped it, no person, which its end keeps). */
+  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true; readonly byHost?: true }
   /** The runner could not renew before the claim ran out (or was fenced): the loop must write nothing more. */
   | { readonly kind: "claim-lost" }
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */
@@ -395,8 +397,8 @@ export interface LoopDeps {
    *  message sent while the turn worked is answered, never refused by the run's end. Absent: nothing to hand on. */
   deliverNow?: () => Promise<void>;
   /** Closes the run to messages its end would refuse (Store.closeToMessages), once its last turn is over. False: one waits, which the
-   *  loop takes first (deliverNow). Never rejects. Absent: nothing to close. */
-  closeToMessages?: () => Promise<boolean>;
+   *  loop takes first (deliverNow). `wake`: the wake the server sets on the run in the same write, or takes away. Never rejects. Absent: nothing to close. */
+  closeToMessages?: (wake?: ServerWake) => Promise<boolean>;
   /** Writes command row `commandId` refused in `reason`'s words, under this claim, as the runner writes a refusal its loop
    *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
    *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */

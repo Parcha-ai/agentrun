@@ -240,15 +240,9 @@ export async function tokenRatesShape(table, readPage) {
   const changes = [];
   for (const entry of table.endpoints.filter((one) => one.tokenRates)) {
     const text = await readPage(entry.endpoint);
-    // The whole price: $1.764 is not found in $1.7649, so a rate fal raises by a digit reads as changed.
-    const stated = (rate) => {
-      const price = `$${rate}`;
-      for (let at = text.indexOf(price); at !== -1; at = text.indexOf(price, at + 1)) {
-        if (!/[0-9]/.test(text.charAt(at + price.length))) return true;
-      }
-      return false;
-    };
-    const missing = Object.entries(entry.tokenRates).filter(([, rate]) => !stated(rate)).map(([name, rate]) => `${name} $${rate}`);
+    // Each dollar amount as a number: $37.50 is 37.5, while $1.7649 is not 1.764 and $3.50 is not 3.
+    const amounts = new Set([...text.matchAll(/\$([0-9][0-9,]*(?:\.[0-9]+)?)/g)].map(([, said]) => Number(said.replaceAll(',', ''))));
+    const missing = Object.entries(entry.tokenRates).filter(([, rate]) => !amounts.has(Number(rate))).map(([name, rate]) => `${name} $${rate}`);
     if (missing.length) changes.push({ endpoint: entry.endpoint, missing });
   }
   return changes;

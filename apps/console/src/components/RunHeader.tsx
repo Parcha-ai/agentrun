@@ -127,7 +127,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
               </ConfirmDialog>
             </div>
           )}
-          {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)} You can still write to it.</p>}
+          {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)}{!archived && " You can still write to it."}</p>}
         </div>
         {(view.canStop || view.canCancel || actions.onArchive || raisable) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">

@@ -1,6 +1,6 @@
 # An inbox assistant on your laptop, in three minutes
 
-It runs on your own computer and on your ChatGPT plan, with no API key. It reads each new email, files it under
+It runs on your own computer and on your ChatGPT plan, with no API key. It reads each new email, sorts it as
 **Needs reply**, **FYI** or **Ignored**, and drafts your reply to what needs you in your Drafts folder. It never
 sends: you press send in your mail app.
 
@@ -39,7 +39,7 @@ make each app password, the ports, and why Outlook isn't offered: [Your mail acc
 2. Paste `github:Parcha-ai/agentrun-templates/templates/inbox-assistant@main` and press **Read it**.
    You see the whole package, its instructions included, before anything is stored.
 3. Tick **I trust Parcha-ai** and press **Install**.
-4. Press **Configure** and enter your name and your email address.
+4. On the screen that opens, enter your name and your email address.
 5. Press **Apply**. With no mailbox saved, Apply stays off and the page links you to **Settings → Email** (step 3).
    (**Set it up with an agent** hands the setup to a coding agent such as Claude Code or Codex instead.)
 
@@ -50,9 +50,9 @@ The assistant runs on Codex. It starts from the moment you apply: mail already i
 Have someone email you, or send one from another address you own. The assistant leaves mail from your own address
 alone, so an email you send yourself is skipped.
 
-Within a minute or two, a run starts for it. The run files the email under **Needs reply**, **FYI** or **Ignored**:
-a label in Gmail, a folder elsewhere. When the email needs you, it stays in your inbox and a reply waits in your
-Drafts. The run shows its tokens and **Using ChatGPT plan**: no dollars, no key.
+Within a minute or two, a run starts for it and sorts the email. In Gmail it gets a label, **Needs reply**, **FYI**
+or **Ignored**, and an ignored email also leaves your inbox. With a provider that uses folders, only ignored mail moves,
+to an **Ignored** folder; the rest stays in your inbox. When the email needs you, a reply waits in your Drafts. The run shows its tokens and **Using ChatGPT plan**: no dollars, no key.
 
 ## What it may do
 

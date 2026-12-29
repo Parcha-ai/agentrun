@@ -80,6 +80,9 @@ export interface RunWorkspace {
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
   readonly rootMade?: true;
+  /** Mode 1: the run's folder was on this machine already, as an earlier claim here left it. Absent when this open made it
+   *  (a run's first claim, or a run taken over from a runner on another machine) and in Mode 2. */
+  readonly folderFound?: true;
   /** What the run's end does to its Workspace: Mode 2 sweeps the exec spill folder. Once; later calls do nothing. */
   end(): Promise<void>;
 }
@@ -123,8 +126,8 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // it is already there (a resumed claim).
     const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
     await refuseLinkedFolders(options.data, folder);
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    return { workspace: localWorkspace(folder), end: async () => {} };
+    const made = await mkdir(folder, { recursive: true, mode: 0o700 });
+    return { workspace: localWorkspace(folder), ...(made === undefined ? { folderFound: true as const } : {}), end: async () => {} };
   }
   const claim = options.archil;
   if (claim === undefined) throw new TypeError("a Mode 2 run's Workspace is opened with its claim's Archil claim (archilClaim)");

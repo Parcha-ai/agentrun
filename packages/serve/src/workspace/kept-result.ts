@@ -38,11 +38,11 @@ export function provesReplacement(result: KeptResult): boolean {
 }
 
 /** Keep the order of the fields in the notification and claim result. */
-export function replacementOf(result: KeptResult, kind: MadeKind, folderKept: boolean): Replaced {
+export function replacementOf(result: KeptResult, kind: MadeKind, folder: Replaced["folder"]): Replaced {
   const { reason, refused } = result;
   return {
     kind,
-    folderKept,
+    ...(folder ? { folder } : {}),
     ...(reason === "lost" ? { lost: true as const }
       : reason === "elsewhere" ? { elsewhere: true as const }
       : reason === "lapsed" ? { lapsed: true as const } : {}),

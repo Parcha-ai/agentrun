@@ -3,6 +3,7 @@
 // release-publish-step.test.mjs; the pypi and box jobs' own steps in python-release.test.mjs and box-recipe.test.mjs.
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -49,6 +50,31 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
   assert.equal(gated.env.GH_TOKEN, '${{ github.token }}', 'it reads the release pull request\'s "Gated cut:" line');
   assert.equal(checkout.with['fetch-depth'], 0, 'with the history under the tag, to name the commits the gate never saw');
   assert.equal(checkout.with['persist-credentials'], false);
+});
+
+// Git waits for a silent server without end. The two settings are git's own, and reach every git in every job of both workflows.
+test('a fetch that brings nothing ends by itself, in the release and in the cut before it', async () => {
+  const cut = parse(readFileSync(new URL('../.github/workflows/release-cut.yml', import.meta.url), 'utf8'));
+  for (const [name, { env }] of Object.entries({ release: workflow, 'release-cut': cut })) {
+    assert.deepEqual(env, { GIT_HTTP_LOW_SPEED_LIMIT: '1000', GIT_HTTP_LOW_SPEED_TIME: '60' }, name);
+  }
+  // Answers the request, promises a body and never sends it.
+  const server = createServer((request, response) => { response.writeHead(200, { 'content-length': '5000' }); response.flushHeaders(); });
+  await new Promise(listening => server.listen(0, 'localhost', listening));
+  const directory = await mkdtemp(join(tmpdir(), 'stalled-fetch-'));
+  try {
+    await exec('git', ['init', '-q', directory]);
+    await assert.rejects(
+      exec('git', ['-C', directory, 'fetch', `http://localhost:${server.address().port}/repository`], {
+        env: { ...process.env, ...workflow.env, GIT_HTTP_LOW_SPEED_TIME: '1', GIT_TERMINAL_PROMPT: '0' }, timeout: 30_000,
+      }),
+      /Operation too slow/,
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 // Every job a job waits for, and every job those wait for.

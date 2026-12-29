@@ -33,6 +33,9 @@ from .source_sync import SourcePublisher, SnapshotExportError, SNAPSHOT_BYTES, C
 
 MAX_BYTES = 4_000_000
 CANCEL_WRITE_SECONDS = .25
+BRIDGE_NEEDS_NODE = 'node is not on the PATH, and --bridge runs with it. Install Node 24.22.3 or later.'
+BRIDGE_NOT_INSTALLED = ('agentrun-serve is not on the PATH, and it supplies the source bridge. Install @parcha/agentrun-serve on this machine, '
+                        'or pass --bridge with the path of packages/serve/dist/native/remote-worker-bridge.js in a built checkout.')
 BRIDGE_STOPPED = 'The source bridge stopped; an uncertain native operation is not replayed.'
 
 
@@ -96,8 +99,11 @@ class Bridge:
             raise ValueError('Invalid source bridge bound.')
         self.max_bytes = max_bytes
         command = ['node', str(Path(path).expanduser().resolve())] if path else ['agentrun-serve', 'remote-bridge']
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        try:
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        except FileNotFoundError as error:
+            raise ValueError(BRIDGE_NEEDS_NODE if path else BRIDGE_NOT_INSTALLED) from error
         self.pending, self.lock, self.write_lock = {}, threading.Lock(), threading.Lock()
         self.stopped, self.close_lock = threading.Event(), threading.Lock()
         self.on_event = on_event or (lambda message: None)

@@ -73,7 +73,7 @@ const replacedClaim = (acts, inner = claimComputer) => async (claim, store, deps
   const client = made.computer.computer.client;
   const call = client.call.bind(client);
   client.call = (method, params, options) => (method === "input.actions" ? acts.push(params) : undefined, call(method, params, options));
-  return { ...made, replaced: { kind: "desktop", folderKept: false } };
+  return { ...made, replaced: { kind: "desktop" } };
 };
 
 async function storeWith(t, body, launch) {

@@ -5502,7 +5502,8 @@ can wake itself too.
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
 turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that time
-as `at`.
+as `at`. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned off, and stay off
+when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -5543,6 +5544,80 @@ For whoever runs the server:
   ahead at most, and the run is told when it comes. An older server turns such a wake off.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
+
+#### Runs that go on until their goal is reached: `AGENTRUN_RUN_GOES_ON`
+
+Off by default, and only with `AGENTRUN_RUN_WAKES=1`. A run may end its turn, set no wake, and still not be done. With
+`AGENTRUN_RUN_GOES_ON=wakes` the server looks at every such end of a run that ever set a wake on itself; with `granted`, of
+every run whose agent has the tool `wake`.
+
+One model request that did not do the work reads the person's messages and what the run did in its last turn. It has no
+tools and sees nothing else of the session. It says whether that turn came nearer to the goal, and one of three:
+
+- the goal is reached: the run ends;
+- something is left: the server sets a wake on the run, which begins with the person's messages and says why;
+- only the person can go on: the run waits for their message.
+
+The first wake comes at once, the next after 5 and after 30 minutes while no turn comes nearer. After three such wakes
+in a row, or 30 wakes in all, the server sets no more: the run's `review` (kind `goal_open`) says that it waits for the
+person. Both counts start anew when a person writes, or when a wake that the run set itself has come. A turn that failed
+because the model's service did not answer, that gave no answer or that broke off by itself is not read; the wake comes
+all the same, and the turn counts as no nearer. A turn that ends at the spend cap, or that a person ends at a terminal
+(Esc), gets no wake and takes away one that still stands; the goal stays. A person's stop ends the goal: only what they
+write afterwards counts. A run nobody wrote in, one that a webhook began for example, is left as it is.
+
+What the server's host does by its own decision is not the person's: a stop with `?by_host=true`, a message or a start with
+`goal: {"by_host": true}`. Such words are no part of the goal, and such a stop leaves it as it was; neither starts
+the counts of the server's wakes anew. Without the word a stop or a message is a person's.
+
+The request is paid as the run's own requests are, under its cap. `AGENTRUN_GOAL_READERS` names the models that may
+read, by comma: a run on one of them is read by its own model, any other by the first
+(`anthropic/claude-opus-5-6,openai/gpt-6.3-astra`). A run on a person's own key is never read by another model, and one
+on their sign-in by none: its ends count as unread, and the wake comes. A key a run brings counts as the person's own
+unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
+server says so in the run's `review` and sets no more wakes.
+
+#### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
+
+Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
+other agents (its workers), reads what they did, messages and stops them, through the tool `team`.
+
+**Who leads.** An agent whose definition grants `team` and lists the agents its runs may start:
+
+```json
+{ "tools": ["team", "wake"], "tool_settings": { "team": { "agents": ["researcher", "writer"] } } }
+```
+
+The list is 1 to 20 agent ids of the same workspace, never the agent itself, and only its own definition sets it: a run's
+`tool_settings` and the server's can't. The list read is that of the revision the run is on. A grant with no list saves
+with a warning, and the tool starts nobody.
+
+**A worker never has more than its lead.** A start is refused, naming what is too much, when the worker's revision
+grants anything the lead's run lacks: a tool (one it would get by default too), an MCP server or a tool not as the lead's
+revision saved it, another computer than the lead's (none at all is fine) or one it keeps between runs, a model of another
+provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
+a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
+back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
+don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+that is denied the tool `wake`: no wake would tell it of their end.
+
+A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
+alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
+is its revision's `repo`, never one the lead's words name: it must be the lead's own (the start's, its agent's, or the
+one its event or first message names), and a worker with a `checkout` or a GitHub App server needs a `repo`. A worker
+names a model, and the tier models, wherever the lead does. A lead started with `raises: "never"` has workers started so.
+
+The worker runs the version of its agent that was compared, and stays on it: an edit reaches the next worker, a
+message's `revision` is refused for a worker's run, and a launch hook is told that version's `revision_id`.
+
+**How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
+ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
+a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
+
+At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
+each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
+person's stop of the lead ends its workers.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
@@ -6014,7 +6089,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run or one awaiting final usage is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run that was handed it is running, and for the vendor's settle window after such a run ends or parks. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
-| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run listed is built again, and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
+| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run's listing is built again (by the server in the background, newest first, or by the first list that meets it), and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
 | `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
@@ -6912,6 +6987,14 @@ token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_fi
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
 
+A team (`AGENTRUN_RUN_TEAMS=1`) goes to the host too, with `team`, which the server writes from its own row and no request
+can set. A lead's start of a worker carries `team: { "lead": <the lead's run>, "name": <the worker's> }`, and a message to
+a worker the same with `from`, `"lead"` or the name of the worker that wrote it. Its `input` is the writer's words as they
+are: the host marks them as another agent's before it delivers them. The host decides on each start and message. Its final
+no ends that one, and the lead is told that something didn't start or arrive and reads the answer's `code` and `message` in
+its list of the team. `{"code": "run_asks"}` on a message means that its run waits on its person: the same firing is handed
+again after a minute, then after as long as it has waited, a quarter of an hour at most. Once a person stopped the lead, a start or message the host still holds is refused with 422 `not_due`.
+
 A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
 its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
 `firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
@@ -6939,6 +7022,12 @@ trigger's message, and they mean nothing in the answer to any other trigger's fi
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over.
+
+A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
+repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
+those written before a person's stop, left out when there are none. Each text stands word for word in `input.content`, in
+that order, `before_stop` first, with nothing but the server's fixed sentences before and between them. What comes after the
+last is the server's note and is to be read as words from outside. A message too long to repeat is in neither.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -9381,7 +9470,9 @@ last answered request unchanged, apart from the messages it adds, is bounded by 
 whole input at (its answer's input, cache read and cache write tokens) plus the bytes of the messages it adds, each
 image among them at what it is billed as, when that is below its byte bound: the earlier request's system prompt, tools
 and messages bill alike in the later one, and what it adds is bounded as the byte bound bounds any body. A request that
-differs in anything else, or adds a document, keeps its other bounds.
+differs in anything else, or adds a document, keeps its other bounds. On codex and claude-agent, a process that takes a
+run up bounds its first request the same way from the run's records, which keep each request's item count and a hash of
+what it sent, never its text.
 
 **The smallest cap that works.** The byte bound reads text as about two to three times the tokens it is billed as, and a
 step is sent only when the run's spend plus that step's least (its whole input bound at the cache-write price, and a

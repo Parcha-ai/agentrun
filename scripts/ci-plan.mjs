@@ -296,8 +296,8 @@ export function testMatrix(shards, consumers = ['packages', 'source']) {
   return ['checks', ...consumers, ...Object.keys(shards).filter((name) => shards[name].pool !== 'lean')];
 }
 
-/** The Postgres job's jobs when it runs every file, and the most it is given. */
-export const PG_SHARDS = 6;
+/** The Postgres job's jobs when it runs every file, and the most it is given: one for each multi-process test (*-pg.test.mjs). */
+export const PG_SHARDS = 7;
 
 /** Every serve test file that opens the store (packages/serve/scripts/test-pg-files.mjs), from the root; none without serve. */
 export async function pgTests(root) {

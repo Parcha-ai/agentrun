@@ -42,7 +42,7 @@ This returns `Needs research: ...` and exits with code `2`. No report is invente
 
 ## Make a change
 
-In `src/workflow.ts`, change `gte: 0.8` to `gte: 0.99`, then run `npm run build && npm start`. The scripted probabilities are `0.95`, so the same workflow now stops. Restore `0.8` before running the unchanged tests.
+In `src/workflow.ts`, change `gte: 0.8` to `gte: 0.99`, then run `npm run build && npm start`. The two policy passages score `0.95` each and the marketing claim scores `0.05`, so the same workflow now stops. Restore `0.8` before running the unchanged tests.
 
 - `src/workflow.ts` defines the contracts, evidence rubric and stop condition.
 - `src/offline.ts` supplies fictional search results and fixed Jev answers. Changing a question or rubric does **not** make these fixtures adapt.
@@ -51,7 +51,7 @@ In `src/workflow.ts`, change `gte: 0.8` to `gte: 0.99`, then run `npm run build 
 
 ## Connect real evidence
 
-Replace `runEffect` with your search implementation, returning `{ sources: [{ id, text }] }`. Replace the injected client with `createJevRunner()` after configuring `TYPESAFE_API_KEY` or your approved transport. Keep search results and their original source identifiers; Jev selects evidence, it does not fetch or authenticate sources.
+Replace `runEffect` with your search implementation, returning `{ sources: [{ id, text }] }`. Set `runJudge` to `createJevRunner()` in place of `createJevRunner({ client, maxAttempts: 1 })` after configuring `TYPESAFE_API_KEY` or your approved transport. Keep search results and their original source identifiers; Jev selects evidence, it does not fetch or authenticate sources.
 
 Evaluate the rubric and threshold against independently labeled passages before relying on real decisions. This workflow returns evidence, not a verified answer. You can pass its output to a writing agent or reuse the workflow inside a larger research map.
 
