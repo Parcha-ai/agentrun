@@ -1962,3 +1962,69 @@ test("words sent again after a lost answer keep their key when the server then s
     assert.deepEqual(run.posts.map((post) => post.key), Array(posts).fill("typed-1"));
   }
 });
+
+test("live result duration_ms reflects elapsed wait from when a message was typed here, never earlier than the previous turn's end", async (t) => {
+  const { hub, post, events } = await shimOf(t, standIn({ history: [], open: false }));
+  await until(() => hub.sockets.length === 1);
+  const type = async (uuid, content) => {
+    const before = hub.got.length;
+    const sending = post({ type: "user", uuid, message: { role: "user", content } });
+    await until(() => hub.got.length > before);
+    hub.send({ ack: hub.got.at(-1).ack });
+    assert.equal((await sending).status, 200);
+  };
+  const results = async () => (await events()).data.map((e) => e.payload).filter((p) => p.type === "result");
+
+  // Single message typed here: answer 1.2 s later with duration_ms 300 -> TUI sees >= 1200, API time and usage untouched.
+  await type("0190a000-0000-7000-8000-000000000001", "first");
+  await sleep(1_200);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 300, duration_api_ms: 250, usage: { output_tokens: 7 }, uuid: "res-1" } });
+  const [first] = (await results()).filter((p) => p.uuid === "res-1");
+  assert.ok(first.duration_ms >= 1_200, `expected >= 1200, got ${first.duration_ms}`);
+  assert.equal(first.duration_api_ms, 250);
+  assert.deepEqual(first.usage, { output_tokens: 7 });
+
+  // Two messages typed one after another: the second waits for the first turn, so its time counts from the first turn's end.
+  await type("0190a000-0000-7000-8000-000000000002", "one");
+  await sleep(150);
+  await type("0190a000-0000-7000-8000-000000000003", "two");
+  await sleep(1_050);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 300, uuid: "res-2" } });
+  await sleep(350);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 100, uuid: "res-3" } });
+  const all = await results();
+  const r2 = all.find((p) => p.uuid === "res-2");
+  const r3 = all.find((p) => p.uuid === "res-3");
+  assert.ok(r2.duration_ms >= 1_200, `first of pair: expected >= 1200, got ${r2.duration_ms}`);
+  assert.ok(r3.duration_ms >= 350 && r3.duration_ms < 950, `second of pair should count from first turn end, got ${r3.duration_ms}`);
+
+  // A result with duration_ms 0 (stopped turn / run at rest) stays 0.
+  await type("0190a000-0000-7000-8000-000000000004", "stop me");
+  await sleep(200);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 0, uuid: "res-0" } });
+  assert.equal((await results()).find((p) => p.uuid === "res-0").duration_ms, 0);
+
+  // A result whose duration_ms is already greater than elapsed time stays as it came.
+  await type("0190a000-0000-7000-8000-000000000005", "already longer");
+  await sleep(100);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 60_000, uuid: "res-long" } });
+  assert.equal((await results()).find((p) => p.uuid === "res-long").duration_ms, 60_000);
+});
+
+test("live result duration_ms for a message from elsewhere uses its timestamp when known, and keeps duration_ms when unknown", async (t) => {
+  const { hub, events } = await shimOf(t, standIn({ history: [], open: false }));
+  await until(() => hub.sockets.length === 1);
+  const results = async () => (await events()).data.map((e) => e.payload).filter((p) => p.type === "result");
+
+  // Message from elsewhere with valid timestamp -> counts from that timestamp.
+  hub.send({ message: { type: "user", uuid: "other-1", timestamp: new Date(Date.now() - 1_200).toISOString(), message: { role: "user", content: "from elsewhere" } } });
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 300, uuid: "res-other-ts" } });
+  const rOtherTs = (await results()).find((p) => p.uuid === "res-other-ts");
+  assert.ok(rOtherTs.duration_ms >= 1_150, `from elsewhere with timestamp: expected >= 1150, got ${rOtherTs.duration_ms}`);
+
+  // Message from elsewhere without timestamp -> duration_ms stays as it came.
+  hub.send({ message: { type: "user", uuid: "other-2", message: { role: "user", content: "no timestamp" } } });
+  await sleep(200);
+  hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms: 50, uuid: "res-other-none" } });
+  assert.equal((await results()).find((p) => p.uuid === "res-other-none").duration_ms, 50);
+});
