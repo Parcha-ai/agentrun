@@ -13,6 +13,7 @@ import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "../dist/index.js";
 import { MAX_CHUNK_BYTES } from "../dist/protocol.js";
+import { tarOf } from "../dist/tar.js";
 import { computerdListening } from "./computerd-listening.mjs";
 import { CASES, fakeSink, folderOf } from "./sync-folder-cases.mjs";
 
@@ -1133,4 +1134,108 @@ test("past the most a sync lists, it fails and writes nothing, never held whole"
 	assert.equal((await sync.sync()).error.code, "limit");
 	assert.deepEqual(sink.calls, []);
 	assert.ok(client.calls.length <= 103, `${client.calls.length} pages asked for`);
+});
+
+/** A computer that holds `files` (path to bytes) and gives their tars in pieces, each call after a turn of the loop.
+ *  `most`: the pulls open at once at the most, `pulled`: the paths pulled, `cutAt`: from this read on every call fails. */
+const pulling = (files) => {
+	const seen = { most: 0, pulled: [], reads: 0, cutAt: Number.POSITIVE_INFINITY };
+	const open = new Map();
+	const dirs = new Set();
+	for (const path of files.keys()) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) dirs.add(path.slice(0, at));
+	const entries = [...[...dirs].map((path) => dir(path)), ...[...files].map(([path, body]) => file(path, body.length))].sort((a, b) => (a.path < b.path ? -1 : 1));
+	const client = {
+		async call(method, params) {
+			await new Promise((resolve) => setImmediate(resolve));
+			if (method === "files.list") return { ok: true, value: { entries, truncated: false } };
+			if (seen.reads >= seen.cutAt) return { ok: false, error: { code: "gone", message: "the line was cut" } };
+			if (method === "tar.pull.begin") {
+				const under = params.path.slice("/workspace/".length);
+				const one = files.get(under);
+				const body = tarOf(one ? [{ name: under.split("/").at(-1), type: "file", mode: 0o644, body: one }] : [...files].filter(([path]) => path.startsWith(`${under}/`)).map(([path, bytes]) => ({ name: path.slice(under.length + 1), type: "file", mode: 0o644, body: bytes })));
+				const id = `pull-${seen.pulled.push(under)}`;
+				open.set(id, { body, at: 0 });
+				seen.most = Math.max(seen.most, open.size);
+				return { ok: true, value: { id } };
+			}
+			if (method === "tar.pull.read") {
+				seen.reads++;
+				seen.onRead?.();
+				const pull = open.get(params.id);
+				const data = pull.body.subarray(pull.at, (pull.at += MAX_CHUNK_BYTES));
+				return { ok: true, value: { data: data.toString("base64"), eof: pull.at >= pull.body.length } };
+			}
+			if (method === "tar.pull.end") return open.delete(params.id), { ok: true, value: {} };
+			if (method === "files.read") {
+				const body = files.get(params.path.slice("/workspace/".length));
+				return { ok: true, value: { data: body.toString("base64"), size: body.length, eof: true } };
+			}
+			return { ok: false, error: { code: "not_found", message: method } };
+		},
+		close() {},
+	};
+	return { client, seen };
+};
+/** A sink that keeps each file's bytes and counts its puts. */
+const keeping = () => {
+	const kept = new Map();
+	const puts = new Map();
+	const done = async () => ({ ok: true, value: undefined });
+	return { kept, puts, put: async (path, body) => (kept.set(path, Buffer.from(body)), puts.set(path, (puts.get(path) ?? 0) + 1), { ok: true, value: undefined }), mkdir: done, remove: done, meta: done };
+};
+/** `packages` directories of a project, each of `each` files of `size` bytes in two directories, and two files beside them. */
+const project = (packages, each, size) => {
+	const files = new Map([["repo/README.md", Buffer.from("read me\n")], ["repo/deps/lock.json", Buffer.alloc(3000, "l")]]);
+	for (let p = 0; p < packages; p++) for (let f = 0; f < each; f++) files.set(`repo/deps/package-${p}/${f % 2 ? "dist" : "src"}/f${f}.js`, Buffer.alloc(size, `${p}:${f};`));
+	return files;
+};
+const sameFiles = (sink, files) => {
+	assert.deepEqual([...sink.kept.keys()].sort(), [...files.keys()].sort());
+	for (const [path, body] of files) assert.ok(sink.kept.get(path).equals(body), path);
+};
+
+test("a large new folder is pulled as several tars at once, cut at its directories: every file lands once, whole", async () => {
+	const files = project(24, 20, 60_000);
+	const { client, seen } = pulling(files);
+	const sink = keeping();
+	const sync = new FolderSync(client, sink);
+	assert.equal((await sync.sync()).ok, true);
+	sameFiles(sink, files);
+	assert.deepEqual([...sink.puts.values()].filter((n) => n !== 1), []);
+	assert.equal(seen.most, 4, "pulls at once");
+	for (const one of seen.pulled) assert.ok(!seen.pulled.some((other) => other.startsWith(`${one}/`)), `${one} is pulled, and so is something under it`);
+});
+
+test("a large new folder with every file in one directory, or in very many small ones, is one tar", async () => {
+	for (const [files, tar] of [[new Map(Array.from({ length: 400 }, (_, i) => [`flat/f${i}.js`, Buffer.alloc(40_000, `${i};`)])), "flat"], [project(900, 2, 9000), "repo/deps"]]) {
+		const { client, seen } = pulling(files);
+		const sink = keeping();
+		assert.equal((await new FolderSync(client, sink).sync()).ok, true);
+		sameFiles(sink, files);
+		assert.deepEqual(seen.pulled, [tar]);
+	}
+});
+
+test("a large new folder whose line is cut again and again, or whose sync is stopped in the middle: what came whole is saved, nothing of a file cut short is, and the next sync brings what is missing alone", async () => {
+	for (const stop of ["cut", "aborted"]) {
+		const files = project(24, 20, 60_000);
+		const { client, seen } = pulling(files);
+		const sink = keeping();
+		const sync = new FolderSync(client, sink);
+		let rounds = 0;
+		for (let done = false; !done; rounds++) {
+			assert.ok(rounds < 12, "it gets on at every sync");
+			const before = sink.kept.size;
+			const aborter = new AbortController();
+			seen.cutAt = stop === "cut" ? seen.reads + 20 : Number.POSITIVE_INFINITY;
+			seen.onRead = stop === "aborted" ? () => ++seen.since === 20 && aborter.abort() : undefined;
+			seen.since = 0;
+			done = (await sync.sync({ signal: aborter.signal })).ok;
+			for (const [path, body] of sink.kept) assert.ok(body.equals(files.get(path)), path);
+			assert.ok(done || sink.kept.size > before, `${stop}: ${sink.kept.size} files after ${before}`);
+		}
+		assert.ok(rounds > 2, `${stop}: ${rounds} syncs`);
+		sameFiles(sink, files);
+		assert.deepEqual([...sink.puts].filter(([, n]) => n !== 1), []);
+	}
 });
