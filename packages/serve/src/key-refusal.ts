@@ -768,6 +768,10 @@ const LOOPBACK = new RegExp(String.raw`https?:\/\/${LOOPBACK_HOST}(?![\w.-])(?::
  *  that ends no sentence names no address of the host's, so it is kept. */
 const LOOPBACK_BARE = new RegExp(String.raw`(?<![\w.\/-])${LOOPBACK_HOST}:\d+(?:\/${PATH})?(?![\w-])(?!\.(?!${STOP}|$))`, "gi"); // key-gate: loopback-rule replaces a bare loopback address with its port, a refused connection to the proxy
 
+/** Claude Code's closing advice on a failed request, naming the address it was given for the model, when that is a
+ *  loopback one: the runner's own proxy, which a reader can do nothing about. */
+const LOOPBACK_ADVICE = new RegExp(String.raw` ?If it persists, check your inference gateway \((?:https?:\/\/)?${LOOPBACK_HOST}(?::\d+)?(?:\/[^\s()]*)?\)\.`, "gi"); // key-gate: loopback-rule drops the advice that names a loopback address
+
 /** `text` with each loopback address in it, with a scheme or bare with its port, its path with it, as "a local address",
  *  and nothing else of it changed: a sentence's full stop, a label before it, its line's end and a JSON string's quotes
  *  stay. What a learning text is served through (learning.ts secretsShown), and what withoutLoopback ends with. */
@@ -775,7 +779,8 @@ export function withoutLoopbackAddresses(text: string): string {
   return text.replace(LOOPBACK, "a local address").replace(LOOPBACK_BARE, "a local address");
 }
 
-/** `text`, a run's error, with no loopback address in it: Codex's `url:` tail goes (tried at the last "url:" only), and
+/** `text`, a run's error, with no loopback address in it: Codex's `url:` tail goes (tried at the last "url:" only), so
+ *  does Claude Code's advice that names one (LOOPBACK_ADVICE), and
  *  any other address alone becomes "a local address" (withoutLoopbackAddresses). */
 export function withoutLoopback(text: string): string {
   let at = -1;
@@ -785,7 +790,7 @@ export function withoutLoopback(text: string): string {
     out = text.slice(0, at).trimEnd();
     if (out.endsWith(",")) out = out.slice(0, -1);
   }
-  return withoutLoopbackAddresses(out);
+  return withoutLoopbackAddresses(out.replace(LOOPBACK_ADVICE, ""));
 }
 
 /** `value` with each string in it, however deep, through `cut`: what a run error's details hold is served and kept as its
