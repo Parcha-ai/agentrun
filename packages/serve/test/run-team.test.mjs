@@ -228,6 +228,24 @@ test("a lead that is denied the wake tool, by its agent or by its start, starts 
   }
 });
 
+test("a lead with a model key of its own starts no worker, unless the server has a host that can bring the key again", { timeout: 240_000 }, async (t) => {
+  const hook = await hookServer(t);
+  const one = await teamed(t);
+  // What a start with a key of its own keeps in the launch (own-key-wakes.test.mjs).
+  const starts = () => {
+    // The store itself but for what `own` names, each method called on the store it is of.
+    const over = (of, own) => new Proxy(of, { get: (it, name) => own[name] ?? (typeof it[name] === "function" ? it[name].bind(it) : it[name]) });
+    const { runs } = one.store();
+    const launch = async (id) => { const row = await runs.launch(id); return { ...row, body: { ...row.body, own_key: true } }; };
+    const store = over(one.store(), { runs: over(runs, { launch }) });
+    return one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { deps: { store } });
+  };
+  assert.match(await starts(), /a model key of its own/);
+  assert.equal((await one.store().triggers.all(one.lead)).length, 0);
+  await one.restart({ launchHook: { url: hook.url, secret: mintSecret() } });
+  assert.equal((await starts()).name, "a");
+});
+
 test("only the setting's agents, only its leads, only own workers, and no label by the API", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const no = async (agentId) => one.call({ action: "start", agent_id: agentId, name: "x", content: "c" });

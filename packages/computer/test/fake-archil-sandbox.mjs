@@ -146,7 +146,8 @@ function deferred() {
  * For lasting sandboxes: fail(name, { taken, status, times, hang, after }) makes the next `times` calls of that name throw
  * as the SDK does for a lost answer (no status, or the one given), after Archil took the call (taken) or before; with hang
  * the call answers only once the function fail() gives is called; `after` calls go through first. seed(fields) puts a
- * sandbox on the account as it is, settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
+ * sandbox on the account as it is (services: what `archil services create` left in it, which its forks have too;
+ * servicesSaid: { exitCode, stdout, stderr }, what Archil's tool answers of them instead), settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
  * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
  * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
  * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start.
@@ -200,6 +201,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		if (m) {
 			m.init = undefined;
 			m.processes = [];
+			m.boot = randomUUID();
 		}
 		for (const child of rec.children) killGroup(child);
 		rec.children.clear();
@@ -222,7 +224,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const id = randomUUID();
 		const network = fields.network ?? { egress: { default: "deny" } };
 		const m = fake.add({ labels: fields.labels ?? {}, image: "seeded", network: network.egress?.default === "deny" ? "none" : "open" });
-		const rec = { id, name: `seeded-${id.slice(0, 8)}`, labels: {}, status: "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: m.id, network, maxTtlSeconds: 86_400, idleTtlSeconds: 0, onTimeout: "pause", mounts: [], endpoints: [], ports: [], tokens: new Map(), ...fields };
+		const rec = { id, name: `seeded-${id.slice(0, 8)}`, labels: {}, status: "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: m.id, network, maxTtlSeconds: 86_400, idleTtlSeconds: 0, onTimeout: "pause", mounts: [], endpoints: [], ports: [], tokens: new Map(), services: [], ...fields };
 		records.set(id, rec);
 		return rec;
 	}
@@ -324,6 +326,14 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		if (kind !== undefined) {
 			const proc = await fake.host.exec(rec.machine, argv, { timeoutMs: 2_000 });
 			return shell(rec, { output: merged(proc.stdout, proc.stderr), code: proc.wait(), sendInput: (data) => proc.write(data), closeStdin: () => proc.end(), kill: () => proc.kill() }, mark, kind);
+		}
+		if (argv.join(" ") === "/opt/archil/archil-sandbox services list") {
+			// Archil's own tool: a JSON array of the sandbox's services, or what the record has it write and exit with.
+			const { exitCode = 0, stdout = `${JSON.stringify(rec.services ?? [])}\n`, stderr = "" } = rec.servicesSaid ?? {};
+			const [out, err] = [new PassThrough(), new PassThrough()];
+			out.end(stdout);
+			err.end(stderr);
+			return shell(rec, { output: merged(out, err), code: Promise.resolve(exitCode), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
 		}
 		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
 			// One file of the sandbox's own, read from its machine, never this host's.
@@ -450,8 +460,13 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const source = record(rec.id);
 				const memory = source.status === "running";
 				if ([...records.values()].some((other) => other.name === name && other.status !== "deleted")) throw new ArchilApiError(409, "sandbox_name_conflict", `Sandbox name ${name} is already in use`);
-				const { network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts } = structuredClone({ ...source, children: undefined, tokens: undefined, paused: undefined });
-				const made = seed({ name, labels: { ...(labels ?? source.labels) }, status: held.moves ? "pending" : "running", network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, forkedFrom: memory ? "memory" : "disk" });
+				const { network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, services, servicesSaid } = structuredClone({ ...source, children: undefined, tokens: undefined, paused: undefined });
+				const made = seed({ name, labels: { ...(labels ?? source.labels) }, status: held.moves ? "pending" : "running", network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, services, servicesSaid, forkedFrom: memory ? "memory" : "disk" });
+				// Its disk is the source's: its files, the daemon installed there, and what the source's machine reads of itself.
+				const [from, to] = [fake.machines.get(source.machine), fake.machines.get(made.machine)];
+				if (from.daemon !== undefined) to.daemon = { ...from.daemon };
+				to.files = new Map(from.files);
+				to.box = structuredClone(from.box);
 				return sandboxOf(made);
 			},
 			async getNetwork() {

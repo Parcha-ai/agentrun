@@ -20,6 +20,7 @@ import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
+import { runToExit } from "./hosted/process.js";
 import { dateOf, isWhole } from "./hosted/values.js";
 import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
@@ -180,6 +181,18 @@ class ExitMarkCut {
 	flush(): void {
 		if (this.code === undefined && this.#held.length > 0) this.#emit(this.#held);
 		this.#held = Buffer.alloc(0);
+	}
+}
+
+/** Archil's own tool in every sandbox, asked for the sandbox's services: a JSON array. */
+const SERVICES = ["/opt/archil/archil-sandbox", "services", "list"];
+/** A JSON array's items; undefined for any other text. */
+function listOf(text: string): unknown[] | undefined {
+	try {
+		const value: unknown = JSON.parse(text);
+		return Array.isArray(value) ? value : undefined;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -361,6 +374,20 @@ export class ArchilHost implements MachineHost {
 				err.end();
 			},
 		};
+	}
+
+	/**
+	 * What `archil services create` left in the sandbox, which Archil starts at every boot, before any outbound rule can be
+	 * read. Its API lists none of them, so its tool in the sandbox is asked, by its own path: PATH's could be another's.
+	 */
+	async services(id: string, ctx: HostCall): Promise<string[]> {
+		const what = "reading the sandbox's Archil services";
+		const ran = await runToExit(this, id, SERVICES, { ms: ctx.timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}), what });
+		if (!ran.ok) throw new HostError(ran.error.code, ran.error.message);
+		const { exitCode, stdout, stderr } = ran.value;
+		const found = exitCode === 0 ? listOf(stdout) : undefined;
+		if (found === undefined) throw new HostError("vendor", `${what} gave no list (exit ${exitCode}): ${`${stdout} ${stderr}`.trim().slice(0, 300)}`);
+		return found.map((one) => String((one as { name?: unknown } | null)?.name ?? JSON.stringify(one)).slice(0, 100));
 	}
 
 	/** Pauses a sandbox: its memory and processes are kept, its connections close. */

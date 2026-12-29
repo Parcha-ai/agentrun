@@ -253,9 +253,9 @@ export function keepLastRun(env, name, target, runId) {
 
 /** The run a terminal command opens (`values.run`), and what is done with it before its session: `--continue` names the
  *  run last open in this folder, --task is sent as its next message (sendNext; a blank one is none, and taken out of
- *  `values`), and the cap it keeps is said. Returns that line (sayCapKept) and `sent` (sendNext); neither
- *  for a new run. */
-export async function joinRun({ cli, target, io, env, name, values, cap }) {
+ *  `values`), and any start-only flag given beside it (cap via sayCapKept, others via `kept` and sayFlagsKept) is said.
+ *  Returns those lines joined (`capLine`, to print again once the TUI is gone) and `sent` (sendNext); neither for a new run. */
+export async function joinRun({ cli, target, io, env, name, values, cap, kept }) {
   const say = `agentrun ${name}`;
   if (values.continue) {
     if (values.run !== undefined || values.agent !== undefined) throw cli.fail(REFUSED, `${say} takes --continue (the run last open in this folder), --run RUN_ID or --agent AGENT_ID, one of them.`);
@@ -271,7 +271,8 @@ export async function joinRun({ cli, target, io, env, name, values, cap }) {
   if (values.run === undefined) return {};
   if (!values.task?.trim()) delete values.task;
   const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, name, what: "--task", runId: values.run, flags: targetFlags(values), content: values.task });
-  return { sent, capLine: await sayCapKept({ cli, target, io, say, runId: values.run, cap }) };
+  const lines = [await sayCapKept({ cli, target, io, say, runId: values.run, cap }), ...sayFlagsKept({ io, say, kept })].filter(Boolean);
+  return { sent, capLine: lines.length ? lines.join("\n") : undefined };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
@@ -798,15 +799,15 @@ const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${
  *  path it resolved to (cli.mjs targetOf resolves it so). Never a token, which no flag carries. As cli.mjs's targetFlags. */
 export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(name === "data" ? resolve(values[name]) : values[name])}`] : [])).join("");
 
-/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags), with the
- *  --effort it was given (never one it read elsewhere, as Codex's own config): by the pane's name when it was given one
- *  (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the default), so the command reaches
- *  the same pane from any folder, and the --max-cost-usd given, so a pane started again by it once this one ended has
- *  the same cap and effort), else by its run (whose cap is its own). */
+/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags): by the
+ *  pane's name when it was given one (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the
+ *  default), so the command reaches the same pane from any folder, and the --max-cost-usd and --effort given, never one
+ *  read elsewhere as Codex's own config, so a pane started again by it once this one ended has the same cap and effort),
+ *  else by its run (whose cap and effort are its own, so neither flag is repeated). */
 export const againCommand = (say, values, runId, agent = values.agent) => {
-  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
-  if (values.pane === undefined) return `${say} --run ${runId}${effort}${targetFlags(values)}`;
+  if (values.pane === undefined) return `${say} --run ${runId}${targetFlags(values)}`;
   const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
+  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
   return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
 };
 
@@ -1045,6 +1046,24 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   const line = capKeptLine(say, runId, cap, kept);
   if (line) io.stderr.write(`${line}\n`);
   return line;
+}
+
+/** The line printed on stderr when a start-only flag (`flag`, `value`) is given beside --run or --continue: the run keeps
+ *  the `what` it was started with. */
+export const flagKeptLine = (say, flag, value, what) =>
+  `${say}: ${flag} ${value} is not applied: a run keeps the ${what} it was started with.`;
+
+/** Says flagKeptLine for each start-only flag in `kept` (`[flag, value, what]`) that was given on the command line, and
+ *  returns those lines to print again once the TUI is gone. */
+export function sayFlagsKept({ io, say, kept = [] }) {
+  const lines = [];
+  for (const [flag, value, what] of kept) {
+    if (value === undefined) continue;
+    const line = flagKeptLine(say, flag, value, what);
+    io.stderr.write(`${line}\n`);
+    lines.push(line);
+  }
+  return lines;
 }
 
 /** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
@@ -1405,7 +1424,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           nextAt = readAt + READ_MS;
           continue;
         }
-        if (ended) return kept(), ended(over);
+        if (ended) return GOES_ON.has(over) && kept(), ended(over);
         const back = `agentrun ${name} --run ${runId}${flags}`;
         if (joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY) {
           const answer = typeof run.result?.final_answer === "string" ? terminalSafe(run.result.final_answer).trim() : "";

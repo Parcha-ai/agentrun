@@ -2332,6 +2332,43 @@ test("agentrun codex: --max-cost-usd on a run already started (--run) is said no
   assert.match(uncapped.err, /agentrun codex: --max-cost-usd 5 is not applied: run run-7 was started with no cap and keeps none\.\n/);
 });
 
+test("agentrun codex: --effort beside --run or --continue is said not applied (before and after the TUI), an invalid level is refused, and Codex config's effort is silent", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-effort-kept");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const { codex, env } = codexIn(dir, base0);
+  const server = await projectServer(t, { cap: 2 });
+  const line = "agentrun codex: --effort high is not applied: a run keeps the effort it was started with.";
+
+  // --effort high beside --run: said before the TUI and repeated after it exits.
+  const withRun = await cli(env, ["codex", "--run", "run-7", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
+  assert.equal(withRun.code, 0, withRun.err);
+  assert.ok(withRun.err.startsWith(`${line}\n`), withRun.err);
+  assert.match(withRun.err, /\nagentrun codex: --effort high is not applied: a run keeps the effort it was started with\.\nagentrun codex: run run-7 holds a short while/);
+
+  // --effort high beside --continue: same line before and after.
+  const withContinue = await cli(env, ["codex", "--continue", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
+  assert.equal(withContinue.code, 0, withContinue.err);
+  assert.ok(withContinue.err.startsWith(`${line}\n`), withContinue.err);
+  assert.match(withContinue.err, /\nagentrun codex: --effort high is not applied: a run keeps the effort it was started with\.\nagentrun codex: run run-7 holds a short while/);
+
+  // Invalid level beside --run or --continue is refused before any request.
+  const quiet = await projectServer(t, { cap: 2 });
+  for (const args of [["--run", "run-7", "--effort", "silly"], ["--continue", "--effort", "silly"]]) {
+    const bad = await cli(env, ["codex", ...args, "--base-url", quiet.base, "--codex", codex], { cwd });
+    assert.equal(bad.code, 2, `${args.join(" ")}: ${bad.err}`);
+    assert.ok(bad.err.includes("--effort silly: low, medium or high."), bad.err);
+  }
+  assert.deepEqual(quiet.seen.requests, [], "refused before any request");
+
+  // No --effort flag typed, even with an effort in the person's Codex config: no line.
+  const home = join(dir, "codex-home");
+  mkdirSync(home);
+  writeFileSync(join(home, "config.toml"), 'model_reasoning_effort = "low"\n');
+  const fromConfig = await cli({ ...env, CODEX_HOME: home }, ["codex", "--run", "run-7", "--base-url", server.base, "--codex", codex], { cwd });
+  assert.equal(fromConfig.code, 0, fromConfig.err);
+  assert.doesNotMatch(fromConfig.err, /--effort/);
+});
+
 test("agentrun codex: an agent's id is the server's (widget.prod, from --agent or the checkout); .widget, widget/x, 129 letters and a dotted run id are refused before any request", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-dotted");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
@@ -2352,7 +2389,7 @@ test("agentrun codex: an agent's id is the server's (widget.prod, from --agent o
   assert.deepEqual(quiet.seen.requests, [], "refused before any request");
 });
 
-test("agentrun codex: the --effort given is in the exit line, and run again it attaches the same run; none given (Codex's own config's effort included), none in the line", { timeout: 60_000 }, async (t) => {
+test("agentrun codex: --effort is not in the exit line (a run keeps its own effort), and run again it attaches the same run without warning", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-effort");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
   const agents = [{ agent_id: "widget", definition: { id: "widget", harness: "codex", computer: { kind: "sandbox" }, repo: "acme/widget" } }];
@@ -2360,10 +2397,12 @@ test("agentrun codex: the --effort given is in the exit line, and run again it a
   const server = await projectServer(t, { agents });
   const out = await cli(env, ["codex", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
-  const said = `codex --run run-7 --effort high --base-url ${server.base}`;
+  const said = `codex --run run-7 --base-url ${server.base}`;
   assert.ok(out.err.includes(`To go on with it, now or later: agentrun ${said}\n`), out.err);
+  assert.doesNotMatch(out.err, /--effort/);
   const again = await cli(env, [...said.split(" "), "--codex", codex], { cwd: dir });
   assert.equal(again.code, 0, again.err);
+  assert.doesNotMatch(again.err, /--effort/);
   assert.deepEqual(server.seen.runs.map((run) => run.body.effort), ["high"], "attached again: no run started");
 
   // No --effort: none in the line, even with an effort in the person's Codex config (the start sends that one).
