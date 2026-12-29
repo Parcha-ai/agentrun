@@ -13,7 +13,8 @@
 // the computer is the shared machine-host adapter's (./hosted/provider.ts).
 import { randomBytes } from "node:crypto";
 import { boxImageRef } from "./box-image.js";
-import { GROUNDBOX, GROUNDBOX_OWN_IMAGE } from "./descriptors/groundbox.js";
+import { mountsOf } from "./descriptor.js";
+import { GROUNDBOX, GROUNDBOX_ARCHIL_MOUNT, GROUNDBOX_OWN_IMAGE } from "./descriptors/groundbox.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type FramedEvent, framedExec } from "./hosted/framed-exec.js";
@@ -42,6 +43,8 @@ export type GroundboxSocketFactory = (url: string, init: { headers: Record<strin
 export interface GroundboxProviderOptions extends HostedOptions {
 	/** The Groundbox API key (gbx_...). The caller passes it; this provider never reads it from the environment. */
 	apiKey: string;
+	/** Set to "1" to allow an Archil mount alongside the synced folder. */
+	archilMount?: string;
 	/** The REST API, ending in /v1; default https://api.groundbox.dev/v1. */
 	apiUrl?: string;
 	/** Every sandbox's disk, in whole GB, 1 to 100; default Groundbox's own (20). A spec names no disk. */
@@ -353,7 +356,7 @@ class Unopened extends Error {
 	override name = "Unopened";
 }
 class GroundboxHost implements MachineHost {
-	readonly descriptor = GROUNDBOX;
+	readonly descriptor: MachineHost["descriptor"];
 	readonly facts: HostFacts = {
 		daemon: "child",
 		isolation: "microvm",
@@ -376,7 +379,8 @@ class GroundboxHost implements MachineHost {
 	readonly #jitter: ((ms: number) => number) | undefined;
 	readonly #api: Rest;
 
-	constructor(options: { apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds>; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; jitter?: (ms: number) => number }) {
+	constructor(options: { descriptor: MachineHost["descriptor"]; apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds>; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; jitter?: (ms: number) => number }) {
+		this.descriptor = options.descriptor;
 		this.#apiKey = options.apiKey;
 		this.#apiUrl = options.apiUrl;
 		this.#fetch = options.fetch;
@@ -871,14 +875,16 @@ export class GroundboxProvider extends HostedProvider {
 	}
 
 	constructor(options: GroundboxProviderOptions) {
-		const { apiKey, apiUrl = DEFAULT_API_URL, diskGb, fetch, webSocket, streamBounds, pause: wait, jitter, maxLifetimeMs = DEFAULT_LIFETIME_MS, ...rest } = options ?? ({} as GroundboxProviderOptions);
+		const { apiKey, archilMount, apiUrl = DEFAULT_API_URL, diskGb, fetch, webSocket, streamBounds, pause: wait, jitter, maxLifetimeMs = DEFAULT_LIFETIME_MS, ...rest } = options ?? ({} as GroundboxProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the Groundbox API key, is required: the provider reads no environment, so the caller passes it");
+		if (archilMount !== undefined && archilMount !== "1") throw new Error(`archilMount (${GROUNDBOX_ARCHIL_MOUNT}) must be "1" or unset`);
 		// The key rides every call and the stream's upgrade (wss).
 		const base = httpsBase(apiUrl, "the Groundbox API URL");
 		if (diskGb !== undefined && !(isWhole(diskGb) && diskGb >= 1 && diskGb <= MAX_DISK_GB)) throw new Error(`diskGb is a whole number of GB, 1 to ${MAX_DISK_GB}, not ${String(diskGb)}`);
 		if (Number(rest.daemonUser?.split(":")[0]) === IMAGE_UID) throw new Error(`the daemon user ${rest.daemonUser} is the uid of the sandbox's own user, whose processes init refuses to run beside; choose another, such as 2510:2510`);
 		super(
 			new GroundboxHost({
+				descriptor: { ...GROUNDBOX, ...mountsOf(GROUNDBOX, (name) => name === GROUNDBOX_ARCHIL_MOUNT && archilMount === "1") },
 				apiKey,
 				apiUrl: base,
 				...(fetch ? { fetch } : {}),

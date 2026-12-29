@@ -15,6 +15,7 @@ export const GROUNDBOX_ENV = {
 	key: "COMPUTER_GROUNDBOX_API_KEY",
 	/** apiUrl: the REST API, ending in /v1; default https://api.groundbox.dev/v1. */
 	apiUrl: "COMPUTER_GROUNDBOX_API_URL",
+	archilMount: "COMPUTER_GROUNDBOX_ARCHIL_MOUNT",
 	/** The image every computer of the run starts from: a public image, a template, or "default" (Groundbox's own); default the box image (boxImageRef). */
 	image: "COMPUTER_GROUNDBOX_IMAGE",
 	/** daemonPath: the daemon binary; default this package's dist/computerd-linux-amd64. */
@@ -28,16 +29,16 @@ export const GROUNDBOX_ENV = {
 export const ENV = GROUNDBOX_ENV;
 
 /** What this module reads from the environment: the key, and each other option whose name is set. */
-export type GroundboxSettings = Pick<GroundboxProviderOptions, "apiKey" | "apiUrl" | "daemonPath" | "daemonUser" | "kind">;
+export type GroundboxSettings = Pick<GroundboxProviderOptions, "apiKey" | "archilMount" | "apiUrl" | "daemonPath" | "daemonUser" | "kind">;
 
 /** The provider's options this module reads from env, each only when its name is set; throws in words without the key, never echoing it. */
 export function settingsFromEnv(env: Env = process.env): GroundboxSettings {
 	const apiKey = requiredSecret(env, GROUNDBOX_ENV.key, "a Groundbox API key");
-	return { apiKey, ...setOptions(env, { apiUrl: GROUNDBOX_ENV.apiUrl, daemonPath: GROUNDBOX_ENV.daemon, daemonUser: GROUNDBOX_ENV.user }), ...kindFrom(env, GROUNDBOX_ENV.kind) };
+	return { apiKey, ...setOptions(env, { apiUrl: GROUNDBOX_ENV.apiUrl, archilMount: GROUNDBOX_ENV.archilMount, daemonPath: GROUNDBOX_ENV.daemon, daemonUser: GROUNDBOX_ENV.user }), ...kindFrom(env, GROUNDBOX_ENV.kind) };
 }
 
 export const conformanceNotes: string[] = [
-	"groundbox: every computer is a Groundbox sandbox (a Firecracker microVM, amd64) whose own timer is set to the adapter's backstop; the daemon is a child of a resumable command of the WebSocket command stream, installed as root (the box image) or through passwordless sudo (Groundbox's own image), its output read by position across sockets and its stdin written to a fifo one answered call at a time; lifetime is the janitor's, by the deadline label, capped at 30 minutes for the run. Network none, open and a list are init's. The run's folder is a synced folder; no Archil mount. Kind desktop (COMPUTER_GROUNDBOX_KIND=desktop) starts from the box image too, with Xvfb on :0 and xfwm4 started through the daemon as the tool user.",
+	"groundbox: every computer is a Groundbox sandbox (a Firecracker microVM, amd64) whose own timer is set to the adapter's backstop; the daemon is a child of a resumable command of the WebSocket command stream, installed as root (the box image) or through passwordless sudo (Groundbox's own image), its output read by position across sockets and its stdin written to a fifo one answered call at a time; lifetime is the janitor's, by the deadline label, capped at 30 minutes for the run. Network none, open and a list are init's. The run's folder is synced by default. COMPUTER_GROUNDBOX_ARCHIL_MOUNT=1 allows an Archil mount. Kind desktop (COMPUTER_GROUNDBOX_KIND=desktop) starts from the box image too, with Xvfb on :0 and xfwm4 started through the daemon as the tool user.",
 ];
 
 export interface GroundboxModuleOptions extends HostedModuleOptions, Pick<GroundboxProviderOptions, "fetch" | "webSocket" | "daemonPath" | "timeouts" | "onNote"> {}
