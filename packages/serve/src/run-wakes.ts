@@ -60,6 +60,15 @@ export function goalWakeOf(set: unknown, runId: string, may: boolean): GoalWake 
   if (!wake?.goal || typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) return undefined;
   return { target: goalTarget(runId, wake.reason.slice(0, WAKE_REASON_MAX), wake.asks === true), nextAt: Math.min(at, Date.now() + GOAL_WAKE_AHEAD_MS) };
 }
+/** Whether a turn of the run needs a model key brought with it, or it would run on the server's: the run had a key of its own,
+ *  from its start (`launch`, its body as stored) or a message's, which each end erases. Not on its host's model login, which no
+ *  key pays for, nor for a run started before its launch said so. */
+export function needsOwnKey(launch: unknown, commands: readonly { readonly body?: unknown }[]): boolean {
+  const of = launch as { model_access?: unknown; own_key?: unknown } | null | undefined;
+  if (!of || of.model_access !== undefined) return false;
+  return of.own_key === true || commands.some(({ body }) => (body as { goal?: { host_key?: unknown } } | null | undefined)?.goal?.host_key !== undefined);
+}
+
 /** The target of the wake the server sets on run `runId`. */
 export const goalTarget = (runId: string, reason: string, asks: boolean) => wakeTarget(runId, { by: "run", goal: true, reason, ...(asks ? { asks: true as const } : {}) });
 

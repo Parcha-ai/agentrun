@@ -35,7 +35,7 @@ import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
-import { goalWakeOf, serverWakeOf } from "../run-wakes.js";
+import { goalWakeOf, needsOwnKey, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { guardResult } from "../result-guard.js";
 import { TEAM_TOOL } from "../team.js";
@@ -321,6 +321,13 @@ const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
 let holding: readonly string[] | undefined;
 const holdStops = (): readonly string[] =>
   (holding ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: { PATH: "/usr/bin:/bin" } }).status === 0 ? HOLD_STOPS : []);
+
+/** Whether the server has a launch hook, whose host may bring a wake's model key. A row that can't be read counts as one: its
+ *  wake is set, and the reopen refuses it where no key comes. */
+const hooked = async (settings: Pick<Store["settings"], "get">): Promise<boolean> => {
+  const row = await readLearningJudge(settings);
+  return row === "unreadable" || row?.relay === true;
+};
 
 /** Slot `slot`'s lock under `dir`, taken for as long as the process it returns lives: an exclusive flock (util-linux's
  *  flock) its holder keeps until its stdin closes, which the runner's end closes too, so a runner that dies holds no
@@ -1864,7 +1871,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
-    goalAside: async () => (await import("./wake-rows.js")).goalAside(store, claim.runId, launch.goal?.byHost === true),
+    goalAside: async () => ({
+      ...(await (await import("./wake-rows.js")).goalAside(store, claim.runId, launch.goal?.byHost === true)),
+      ...(needsOwnKey((await store.runs.launch(claim.runId)).body, await store.commands(claim.runId, 0)) && !(await hooked(deps.store.settings)) ? { needsKey: true as const } : {}),
+    }),
     hostKey: async () => hostKeyNow(launch.goal, await store.commands(claim.runId, 0)),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
