@@ -148,8 +148,12 @@ export const hasStart = (triggers: readonly Trigger[], lead: string, name: strin
   triggers.some(({ target }) => { const { team } = target as { team?: { lead?: unknown; name?: unknown } }; return team?.lead === lead && team.name === name; });
 export const taskOf = (run: Run, tasks: ReadonlyMap<string, string>): string => tasks.get(workerName(run)) ?? runTitle(run);
 
-/** An agent's Markdown as the words alone, for a place that shows text: marks go, a link keeps its words. */
-export const plainWords = (text: string): string => text
+/** The most of a text a tile cleans: more than it can show. The cut comes first, as the patterns below slow down with the
+ *  square of what they are given. */
+const MOST_SIGNS = 2_000;
+const cut = (text: string) => (text.length > MOST_SIGNS ? `${text.slice(0, MOST_SIGNS)}…` : text);
+/** An agent's Markdown as the words alone, for a place that shows a few lines: marks go, a link keeps its words. */
+export const plainWords = (text: string): string => cut(text.trim())
   .replace(/^\s*```.*$\n?/gm, "")
   .replace(/^#{1,6}\s+/gm, "")
   .replace(/^(\s*)[-*]\s+/gm, "$1• ")

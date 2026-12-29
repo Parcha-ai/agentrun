@@ -62,6 +62,13 @@ describe("a run's team", () => {
     expect(plainWords("## Done\n- **Changed:** `split` gives *all* cents, see [the notes](https://example.com/x).\n```sh\nrun it\n```")).toBe("Done\n• Changed: split gives all cents, see the notes.\nrun it");
     expect(plainWords("snake_case_name and 2 * 3 * 4")).toBe("snake_case_name and 2 * 3 * 4");
   });
+  it("cleans no more of an answer than a tile can show, so odd text of any length costs nothing", () => {
+    for (const odd of ["[".repeat(200_000), `x${"\n".repeat(200_000)}y`, "\n".repeat(200_000), "*a ".repeat(70_000), "|".repeat(200_000), "`".repeat(200_000)]) {
+      const from = performance.now();
+      expect(plainWords(odd).length).toBeLessThanOrEqual(2_001);
+      expect(performance.now() - from).toBeLessThan(100);
+    }
+  });
   it("shows what a worker did and said, and none of the machinery around it", () => {
     const rows = [madeRow("phase", "Starting a sandbox"), madeRow("tool_use", "Read a.ts"), madeRow("text_block", "Found it", { text: "Found it" }), madeRow("usage", "Cost so far: $0.10")];
     expect(stepsOf(rows).map(({ row }) => row.summary)).toEqual(["Read a.ts", "Found it"]);
