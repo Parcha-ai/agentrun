@@ -1,5 +1,5 @@
 // Fly.io (deploy/fly/fly.toml and launch.sh) and a DigitalOcean Droplet's user data (deploy/digitalocean/user-data.sh),
-// with neither account: fly.toml runs the image the release pins the way the image runs itself, on one Machine that is
+// with neither account: fly.toml runs the newest release's image the way the image runs itself, on one Machine that is
 // never stopped, its data on a volume at /data; launch.sh, against a stand-in `fly`, makes the token and the seal key
 // once, hands them to Fly on stdin alone and shows them nowhere; and the user data is the README's --vps line.
 import assert from "node:assert/strict";
@@ -21,11 +21,13 @@ const fly = parseToml(await read("deploy/fly/fly.toml"));
 const LAUNCH = fileURLToPath(new URL("deploy/fly/launch.sh", ROOT));
 const FLY_TOML = fileURLToPath(new URL("deploy/fly/fly.toml", ROOT));
 
-test("fly.toml pins this release's image, the same as render.yaml and the Coolify template", async () => {
+// main's own version stays behind the releases (a release moves it on its tag alone), so a file read from main that named
+// it would start an old release.
+test("fly.toml runs the newest release's image, the same as the Coolify template; render.yaml pins its own", async () => {
   const { version } = JSON.parse(await read("packages/serve/package.json"));
-  const image = `ghcr.io/parcha-ai/agentrun-server:v${version}`;
+  const image = "ghcr.io/parcha-ai/agentrun-server:beta";
   assert.equal(fly.build.image, image);
-  assert.equal(/^ {6}url: (\S+)$/m.exec(await read("render.yaml"))?.[1], image);
+  assert.equal(/^ {6}url: (\S+)$/m.exec(await read("render.yaml"))?.[1], `ghcr.io/parcha-ai/agentrun-server:v${version}`);
   assert.equal(parseYaml(await read("deploy/coolify/agentrun.yaml")).services.agentrun.image, image);
   assert.deepEqual(Object.keys(fly.build), ["image"], "the published image, no build");
 });
