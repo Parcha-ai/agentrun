@@ -717,11 +717,15 @@ async function attachClaude(t, url, token, runId, more = {}) {
 const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
 
+// Short enough that rows not checking the 30 s default do not sit on it, long enough for a close and reconnect under load.
+const SHORT_ATTACH_GRACE_MS = 3_000;
+const shortGraceStandIn = JSON.stringify({ command: process.execPath, attachGraceMs: SHORT_ATTACH_GRACE_MS });
+
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
   test(`${where}: a message sent as the connection closes is sent once more after it is back`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
     t.after(() => fake.close());
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
@@ -757,7 +761,8 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     // Long enough that its redaction, live and in the history, is made in the worker (INLINE_CUT_CHARS).
     const fake = await fakeAnthropic({ reply: () => ({ text: `Claude answered. ${"At length. ".repeat(2_000)}` }) });
     t.after(() => fake.close());
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    // Keep the real 30 s default grace in the runner; shorten it in a run's own process.
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, ...(more.childRuns ? { AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn } : {}) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
@@ -800,7 +805,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
       reply: (request) => request.text.includes("mid-turn") ? { text: "Claude read the steer." } : Object.keys(request.results).length === 0 ? { hold: held, then: { tool: { name: "no_such_tool", input: {} } } } : { text: "Claude answered." },
     });
     t.after(() => (release(), fake.close()));
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });

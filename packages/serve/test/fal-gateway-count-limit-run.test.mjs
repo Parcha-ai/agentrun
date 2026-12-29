@@ -27,8 +27,8 @@ const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }),
 const MODEL_AT_ZERO = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 0, output: 0 }, outputCeiling: 8_192 };
 const UNLIMITED = { [FAL_COST_HEADER]: "0" };
 const LIMITED = { ...UNLIMITED, [FAL_COUNT_LIMIT_HEADER]: FAL_COUNT_AT_HOLD };
-// A figure no other part of a run's reads could hold.
-const BILL = 12.345678;
+// A figure no other part of a run's reads could hold (no second or minute reaches 87).
+const BILL = 87.654321;
 const MADE = "https://v3b.fal.media/files/b/made/result.mp4";
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 let bases = 0;
@@ -117,7 +117,7 @@ test("a limited job whose result costs more than the cap: the run goes on, answe
   const fals = JSON.stringify(JSON.stringify({ usage: { cost: BILL } }).slice(1, -1)).slice(1, -1);
   const written = (read) => JSON.stringify(read, (_, v) => (typeof v === "bigint" ? String(v) : v)).replaceAll(fals, "").replaceAll(JSON.stringify({ cost: BILL }), "");
   for (const [what, read] of [["usage", run.usage], ["timeline", run.rows], ["view", run.view], ["trace", run.trace], ["the call's answer", run.answers], ["the run's row", run.row]]) {
-    assert.ok(!written(read).includes("12.34"), `${what} gives no other figure`);
+    assert.ok(!written(read).includes("87.65"), `${what} gives no other figure`);
   }
   near(run.view.cost.usd, 3, "the view's cost");
 });

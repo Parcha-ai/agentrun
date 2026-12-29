@@ -118,7 +118,7 @@ export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs"
  *  slept, as its goal's row keeps it (Triggers.stoppedAsleep), or by a stop its end took no more, one behind the host's own
  *  among them; ms, 0 for never. `host`: the requests its host's own messages came under. `input`: whether its first input is the
  *  host's own too. */
-export type GoalAside = { readonly stopped: number; readonly host: readonly string[]; readonly input: boolean };
+export type GoalAside = { readonly stopped: number; readonly host: readonly string[]; readonly input: boolean; /** No wake can open the run: it needs a model key brought, and its server has no host that brings one. */ readonly needsKey?: true };
 export async function goalAside(store: Pick<Store, "commands"> & { readonly triggers: Pick<Store["triggers"], "get"> }, runId: string, input: boolean): Promise<GoalAside> {
   const commands = await store.commands(runId, 0);
   const late = commands.flatMap(({ kind, refused, createdAt, body }) => (kind === "stop" && refused !== null && !saidByHost(body) ? [createdAt] : []));

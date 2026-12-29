@@ -11,7 +11,8 @@ import { cutsAsText, fileEntry, FILE_LIST_CAP, listFiles, RUN_FILE_CUT_MAX } fro
 import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
-import { offReason, WAKE_SETTLE_MS } from "../run-wakes.js";
+import { hooked } from "../learning-judge.js";
+import { needsOwnKey, offReason, WAKE_SETTLE_MS } from "../run-wakes.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
@@ -248,6 +249,8 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   // A run that is denied the wake tool never wakes, by the server's wake neither.
   const { settings } = await loadToolSettings(store);
   if (permissionOf("wake", settings, (mine.body as { toolSettings?: PermissionSettings }).toolSettings) === "deny") return refuse("your run may not wake again, so it would not hear when a worker ends: it starts none.");
+  // Nor does one with a model key of its own, where no host can bring that key with the wake.
+  if (needsOwnKey((await store.runs.launch(run.runId))?.body, await store.commands(run.runId, 0)) && !(await hooked(store.settings))) return refuse("your run has a model key of its own, and nothing here brings it again when a worker ends: it starts none.");
   // The list's agents alone, and in the lead's own workspace: in the same words whether the agent is there or not.
   if (typeof agentId !== "string" || agentId === run.agentId || !startable.includes(agentId)) return refuse(NOT_STARTABLE);
   const agent = await startableAgent(store, agentId, await store.runs.workspace(run.runId));

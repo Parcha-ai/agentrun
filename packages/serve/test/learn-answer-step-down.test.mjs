@@ -105,6 +105,9 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
       seededBefore: async () => [],
     },
     runOfOrigin: async () => undefined,
+    // No team, and no message that gave a run anything (given-place.ts).
+    triggers: { all: async () => [] },
+    commands: async () => [],
     command: async (runId, command) => ({ id: `c-${runId}`, runId, ...command }),
   };
   const shown = async () => secretsShown([]);

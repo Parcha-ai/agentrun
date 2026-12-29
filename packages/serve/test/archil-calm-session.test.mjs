@@ -123,6 +123,10 @@ async function gateway(t, calm = () => false, bye = () => false) {
         objects.set(key, body);
         return answer(200, { etag: '"one"' });
       }
+      if (method === "DELETE") {
+        objects.delete(key);
+        return answer(204);
+      }
       answer(405);
     });
   });
@@ -283,6 +287,70 @@ test("a sync whose puts were reset and landed on a later try says how many tries
   for (const field of ["broke", "broke_why", "broke_at", "checks"]) assert.ok(!(field in said.run_b), JSON.stringify(said.run_b));
   for (const line of lines) assert.ok(!/secret|runs\/|dsk-|loopback/.test(line), `a sync line carries a path, a disk or a key: ${line}`);
 });
+
+test("a sync that is cut ends the write it has out and sends none after it, and another run's write out on the same session lands", async (t) => {
+  let gw;
+  const out = new Map();
+  gw = await gateway(t, (call) => call.key.endsWith("again.txt"), (stream) => {
+    const { key } = gw.calls.at(-1);
+    if (!/(?:mine|theirs)\.txt$/.test(key)) return false;
+    out.set(key.split("/").at(-1), stream);
+    return true;
+  });
+  if (gw === undefined) return t.skip("no openssl");
+  const store = archilWorkspace(gw.disk, "runs/r1/work").syncStore();
+  const syncing = (paths, cut) => syncOf({ ...(cut ? { cut } : {}), folder: { async sync() {
+    const put = await Promise.all(paths.map((path) => store.put(path, Buffer.from(path))));
+    const failed = put.find((one) => !one.ok);
+    return failed ?? { ok: true, value: { put: put.length, mkdir: 0, removed: 0, meta: false } };
+  } } })();
+  const cut = new AbortController();
+  const [mine, theirs] = [syncing(["mine.txt"], cut), syncing(["theirs.txt"])];
+  const began = Date.now();
+  while (out.size < 2 && Date.now() - began < 10_000) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(out.size, 2, "both writes are out");
+  assert.equal(gw.sessionCount(), 1, "on one session");
+  const closed = new Promise((resolve) => out.get("mine.txt").once("close", resolve));
+  cut.abort(new Error("handed over"));
+  assert.equal((await mine).ok, false);
+  await closed;
+  const calls = gw.calls.length;
+  assert.equal((await syncing(["again.txt"], cut)).ok, false);
+  assert.equal(gw.calls.length, calls, "nothing is sent after the cut, no try of the one that was out either");
+  out.get("theirs.txt").respond({ ":status": 200, etag: '"one"' });
+  out.get("theirs.txt").end();
+  assert.equal((await theirs).ok, true);
+  assert.equal(gw.sessionCount(), 1);
+});
+
+for (const handedOver of [true, false]) {
+  test(handedOver ? "writes a runner still has out when the next one saves the folder whole: cut at its hand-over, they change nothing the next one saved" : "the same writes with no cut are still tried again (control)", async (t) => {
+    let gw;
+    const held = [];
+    let hold = true;
+    gw = await gateway(t, () => false, (stream) => hold && held.push(stream) > 0);
+    if (gw === undefined) return t.skip("no openssl");
+    const [old, next] = [0, 1].map(() => archilWorkspace(gw.disk, "runs/r1/work").syncStore());
+    const cut = new AbortController();
+    const syncing = syncOf({ cut, folder: { async sync() {
+      const put = await Promise.all(["report.txt", "gone.txt"].map((path) => old.put(path, Buffer.from("older"))));
+      return put.find((one) => !one.ok) ?? { ok: true, value: { put: put.length, mkdir: 0, removed: 0, meta: false } };
+    } } })();
+    const began = Date.now();
+    while (held.length < 2 && Date.now() - began < 10_000) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(held.length, 2, "both writes are out");
+    hold = false;
+    if (handedOver) cut.abort(new Error("handed over"));
+    assert.equal((await next.put("report.txt", Buffer.from("newer"))).ok, true);
+    assert.equal((await next.remove("gone.txt", "file")).ok, true);
+    for (const stream of held) if (!stream.closed) stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    assert.equal((await syncing).ok, !handedOver);
+    // Longer than the client waits before its next try.
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const text = (name) => gw.objects.get(`runs/r1/work/${name}`)?.toString();
+    assert.deepEqual([text("report.txt"), text("gone.txt")], handedOver ? ["newer", undefined] : ["older", "older"]);
+  });
+}
 
 test("a 503 is a broken-off try and an answer too: a reset after it is told as so long since that answer, not since the sync began", (t) => {
   let now = 0;

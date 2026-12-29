@@ -23,6 +23,9 @@ pi.config.mjs
 /support.config.mjs
 /request.json
 
+# Reports of the live Archil checks: what one account measured
+archil-live-*.json
+
 # Session notes stay outside the public source
 precap.md
 

@@ -157,7 +157,8 @@ const START = Date.now();
  *    no table back), and probe "no-gate" for a probe that
  *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "timed out" (the
  *    daemon answers that the probe ran out its timeoutMs), "exit 1", "garbage" (stdout not its report) or "error"
- *    (exec.run answers an error);
+ *    (exec.run answers an error); outside, what the diagnose script reads of the machine's own network: { answered,
+ *    accepted }, of 1.1.1.1:443, 1.1.1.1:80 and 1.1.1.1:53/udp (default neither), or the text it writes instead;
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
  *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
@@ -305,6 +306,8 @@ export function fakeHost({
 			image,
 			state,
 			startingReads,
+			/** Its kernel's boot id: another after each start from its disk. */
+			boot: `boot-${n}`,
 			endsAt: new Date(Date.now() + lifetimeMs),
 			files: new Map(),
 			processes: [],
@@ -339,7 +342,7 @@ export function fakeHost({
 	});
 
 	/** What the daemon in m answers to one request. */
-	function answer(m, { method, params }) {
+	function answer(m, { method, params }, link) {
 		const result = (value) => ({ result: value });
 		const error = (kind, message) => ({ error: { code: -32000, message, data: { kind } } });
 		const displayUp = m.init?.display && m.displayUp;
@@ -350,6 +353,13 @@ export function fakeHost({
 			return result({ ...m.box.hello, groups, kind: displayUp ? "desktop" : "linux", ...(windowManager ? { windowManager } : {}), ...(m.box.helloPatch ?? {}) });
 		}
 		if (method === "ping") return result({});
+		// One holder at a time, as computerd's gate: init keeps the number, and so does the connection that took it (link).
+		if (method === "holder.take" && !m.box.noHolders) {
+			if (params.holder < (m.init.holder ?? 0)) return error("refused", "a later holder has this computer");
+			m.init.holder = link.holder = params.holder;
+			return result({ holder: params.holder });
+		}
+		if (link?.holder < m.init?.holder) return error("refused", "a later holder has this computer");
 		if (method === "files.read" && params.path === "/proc/self/mounts") return result({ data: Buffer.from(mountsOf(m.box)).toString("base64"), size: 0, eof: true });
 		if (method === "mount.sync") {
 			fake.syncs.push(m.id);
@@ -458,6 +468,8 @@ export function fakeHost({
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
 			if (argv[0] === "env") return result({ exitCode: 0, stdout: Buffer.from(`HOME=${m.box.cwd}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
+			// openExisting's look at the folder it is to work in: what the box says of it, by default a folder to work in.
+			if (scriptOfWords(argv)?.kind === "folder") return result({ exitCode: m.box.folderExit ?? 0, stdout: "", stderr: "", timedOut: false, truncated: false });
 			// A command still running: its answer comes once it ends, which a test never lets it.
 			if (argv[0] === "sleep") return undefined;
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
@@ -835,6 +847,30 @@ export function fakeHost({
 			});
 			return proc;
 		}
+		if (kind === "diagnose") {
+			// computerd probe --diagnose as root, in the machine's own network: every target refused, but those box.outside
+			// names under answered or accepted; a string is what it writes in its report's place.
+			queueMicrotask(() => {
+				if (m.files.get(script.args[1])?.toString() === m.boot) return proc.out.push("read closed in this boot\n"), proc.exit(0);
+				if (m.daemon === undefined) return proc.exit(6, `the daemon at ${script.args[0]} is not root's alone: ${script.args[0]} is missing, owner none\n`);
+				const { outside = {} } = m.box;
+				if (typeof outside === "string") return proc.out.push(outside), proc.exit(0);
+				const { answered = [], accepted = [] } = outside;
+				const outcome = (at) => (answered.includes(at) ? "answered" : accepted.includes(at) ? "accepted" : "refused");
+				const results = [["1.1.1.1", 443, "tcp"], ["1.1.1.1", 80, "tcp"], ["1.1.1.1", 53, "udp"]].map(([target, port, proto]) => ({ target, port, proto, outcome: outcome(`${target}:${port}${proto === "udp" ? "/udp" : ""}`), bytes: 0, detail: "" }));
+				const verdict = answered.length > 0 ? "egress" : accepted.length > 0 ? "accepted-only" : "none";
+				proc.out.push(`${JSON.stringify({ uid: 0, gid: 0, kernel: m.box.kernel, verdict, results })}\n`);
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "closed") {
+			queueMicrotask(() => {
+				m.files.set(script.args[0], Buffer.from(m.boot));
+				proc.exit(0);
+			});
+			return proc;
+		}
 		if (kind === "log") {
 			queueMicrotask(() => {
 				proc.out.push(m.initLog ?? "");
@@ -856,7 +892,12 @@ export function fakeHost({
 			});
 			return proc;
 		}
-		if (kind === "stdio") {
+		// running-stdio: the bridge where a computerd runs; where none does, it ends and runs nothing of the disk's.
+		if (kind === "running-stdio" && m.init === undefined) {
+			queueMicrotask(() => proc.exit(7, "no computerd runs\n"));
+			return proc;
+		}
+		if (kind === "stdio" || kind === "running-stdio") {
 			bridgeOn(m, proc);
 			return proc;
 		}
@@ -928,7 +969,7 @@ export function fakeHost({
 				// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
 				// never holds the requests sent after it on the same connection.
 				void Promise.resolve(onStep(request.method, m)).then(() => {
-					const reply = answer(m, request);
+					const reply = answer(m, request, proc);
 					if (reply !== undefined) send(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
 				});
 			}

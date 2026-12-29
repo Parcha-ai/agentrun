@@ -212,7 +212,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(tui.env.TMPDIR.startsWith(join(dir, "tmp", "agentrun-claude-")), "the TUI's own files in the launch folder");
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
   assert.match(out.err, /^agentrun claude: run run-7$/m);
-  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
+  assert.ok(out.err.includes(`agentrun claude: run run-7 keeps its conversation, so you can continue with agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
   assert.doesNotMatch(out.err, /saved in this folder/i, "nothing saved, nothing said of it");
@@ -336,7 +336,7 @@ test("left while its program goes on (Claude Code's own agents screen, whose ses
   assert.equal(out.code, 0, out.err);
   assert.ok(Date.now() - at < 30_000, "not waited out");
   assert.throws(() => process.kill(saw().pid, 0), "the program is gone");
-  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To go on with it, now or later: agentrun claude --run run-7/);
+  assert.match(out.err, /keeps its conversation, so you can continue with agentrun claude --run run-7/);
   assert.doesNotMatch(out.out + out.err, /claude --cloud/, "no way back that cannot reach the run");
 });
 
@@ -350,7 +350,7 @@ test("left on a terminal: its modes are put back, and the CLI's lines start on a
   job.stdout.on("data", (chunk) => (shown += chunk));
   const [code] = await once(job, "close");
   assert.equal(code, 0, shown);
-  assert.match(shown, /\x1b7\x1b\[<u\x1b\[\?1049l[^\n]*\x1b\[>4m\x1b\[\?2031l\x1b\[\?1016l\x1b\[\?7h\x1b\]0;\x07\r*\n\x1b\[Jagentrun claude: run run-7 holds a short while/);
+  assert.match(shown, /\x1b7\x1b\[<u\x1b\[\?1049l[^\n]*\x1b\[>4m\x1b\[\?2031l\x1b\[\?1016l\x1b\[\?7h\x1b\]0;\x07\r*\n\x1b\[Jagentrun claude: run run-7 keeps its conversation/);
   assert.doesNotMatch(shown, /claude --cloud/);
 });
 
@@ -798,7 +798,7 @@ test("left while its run had ended, nothing typed here: its end is said, not tha
   const out = await cli({ ...env, FAKE_STAY_MS: "4000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(out.code, 0, out.err);
   assert.match(out.err, /agentrun claude: run run-7 ended \(completed\)/);
-  assert.doesNotMatch(out.err, /holds a short while/);
+  assert.doesNotMatch(out.err, /holds a short while|keeps its conversation/);
 });
 
 const LEFT_REASON = "the run was stopped before this message was taken, so it did not run: send it again";
@@ -818,12 +818,12 @@ test("left right after a message the run refused, before any watching read: it i
   const goesOn = async () => {
     const { out, base } = await leaves(t, "refused", { first: { status: "running", refused_messages: LEFT_REFUSED } });
     assert.equal(out.err.split("your message").length, 2, out.err);
-    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
+    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 keeps its conversation, so you can continue with agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   };
   const endedMeanwhile = async () => {
     const { out } = await leaves(t, "ended", { first: { status: "input_required", pending: { kind: "stopped" }, refused_messages: LEFT_REFUSED } });
     assert.ok(out.err.includes(`${named}agentrun claude: run run-7 ended (stopped): its Claude Code session with it`), out.err);
-    assert.doesNotMatch(out.err, /holds a short while/);
+    assert.doesNotMatch(out.err, /holds a short while|keeps its conversation/);
   };
   await goesOn();
   await endedMeanwhile();
@@ -833,13 +833,13 @@ test("left having typed nothing, no read of the run after the TUI; a read after 
   const typedNothing = async () => {
     const { out, seen, since } = await leaves(t, "silent", { first: { status: "running", refused_messages: LEFT_REFUSED } }, false);
     assert.deepEqual(seen.reads.filter((at) => at >= since), [], "no read after the TUI");
-    assert.match(out.err, /holds a short while for a client/);
+    assert.match(out.err, /keeps its conversation/);
     assert.doesNotMatch(out.err, /your message/);
   };
   const unanswered = async () => {
     const { out, since, ended } = await leaves(t, "unanswered", { stall: true });
     assert.ok(ended - since < 4_000, `ended ${ended - since} ms after the message`);
-    assert.match(out.err, /^agentrun claude: run run-7 holds a short while for a client, then ends;/m);
+    assert.match(out.err, /^agentrun claude: run run-7 keeps its conversation/m);
     assert.doesNotMatch(out.err, /your message|abort|timed? ?out/i);
   };
   await typedNothing();

@@ -408,7 +408,7 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
       const call = `${method} ${url}`;
       tally?.asked(call);
       try {
-        const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent, ...(tally?.cut ? { signal: tally.cut } : {}) });
         if (transient(response.status)) tally?.broke(call, { status: response.status });
         else tally?.answered(call);
         return response as unknown as Response;

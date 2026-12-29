@@ -9,8 +9,8 @@
 // process API, no PTY: stdout and stderr apart, stdin as bytes, the exit code, a kill. Its argv is passed in env, never
 // quoted into the command. The SDK's slice and its sources, named S and T here: ./archil-sdk.ts.
 //
-// The sandboxes that outlive a run (a coding task's) are ./archil-lasting.ts, under a name of their own: nothing here lists,
-// attaches or deletes one.
+// The sandboxes that outlive a run are ./archil-lasting.ts, under a name of their own: nothing here lists, attaches or
+// deletes one.
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
@@ -20,6 +20,7 @@ import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
+import { runToExit } from "./hosted/process.js";
 import { dateOf, isWhole } from "./hosted/values.js";
 import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
@@ -183,6 +184,18 @@ class ExitMarkCut {
 	}
 }
 
+/** Archil's own tool in every sandbox, asked for the sandbox's services: a JSON array. */
+const SERVICES = ["/opt/archil/archil-sandbox", "services", "list"];
+/** A JSON array's items; undefined for any other text. */
+function listOf(text: string): unknown[] | undefined {
+	try {
+		const value: unknown = JSON.parse(text);
+		return Array.isArray(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 const push = (stream: PassThrough, data: Uint8Array) => void (stream.writableEnded || stream.write(data));
 
 /** Archil's persistent sandboxes as a MachineHost (./host.ts). */
@@ -307,7 +320,8 @@ export class ArchilHost implements MachineHost {
 	 * A process through the sandbox's process API: argv in env (AGENTRUN_ARGV_0..n) with PATH the system's directories,
 	 * no PTY, no output kept by the SDK. Its output goes to stdout and stderr by the stream each chunk names, as it
 	 * comes; write is sendInput, end is closeStdin, kill is the SDK's kill; its exit code is the process's, or -1 when
-	 * it was killed or none was read.
+	 * it was killed or none was read. A kill wakes no sandbox: over a connection that is gone it is sent only to one that
+	 * reads running, and the process of any other is left as it is.
 	 */
 	async exec(id: string, argv: readonly string[], _ctx: HostCall): Promise<MachineProcess> {
 		if (argv.length === 0) throw new HostError("invalid", "exec needs a command: argv is empty");
@@ -356,11 +370,25 @@ export class ArchilHost implements MachineHost {
 			},
 			wait: () => exited,
 			kill: async () => {
-				if (!detached) await proc.kill().catch(() => {});
+				if (!detached && (proc.connected || (await this.#runs(id)))) await proc.kill().catch(() => {});
 				out.end();
 				err.end();
 			},
 		};
+	}
+
+	/**
+	 * What `archil services create` left in the sandbox, which Archil starts at every boot, before any outbound rule can be
+	 * read. Its API lists none of them, so its tool in the sandbox is asked, by its own path: PATH's could be another's.
+	 */
+	async services(id: string, ctx: HostCall): Promise<string[]> {
+		const what = "reading the sandbox's Archil services";
+		const ran = await runToExit(this, id, SERVICES, { ms: ctx.timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}), what });
+		if (!ran.ok) throw new HostError(ran.error.code, ran.error.message);
+		const { exitCode, stdout, stderr } = ran.value;
+		const found = exitCode === 0 ? listOf(stdout) : undefined;
+		if (found === undefined) throw new HostError("vendor", `${what} gave no list (exit ${exitCode}): ${`${stdout} ${stderr}`.trim().slice(0, 300)}`);
+		return found.map((one) => String((one as { name?: unknown } | null)?.name ?? JSON.stringify(one)).slice(0, 100));
 	}
 
 	/** Pauses a sandbox: its memory and processes are kept, its connections close. */
@@ -413,6 +441,11 @@ export class ArchilHost implements MachineHost {
 			this.#sandboxes.delete(id);
 			return undefined;
 		}
+	}
+
+	/** Whether sandbox id reads running, by a read that wakes none; false where it can't be read. */
+	async #runs(id: string): Promise<boolean> {
+		return this.#client.sandboxes.get(id).then(({ status }) => status === "running", () => false);
 	}
 
 	async #sandbox(id: string): Promise<SdkSandbox> {
