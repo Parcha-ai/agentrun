@@ -7,7 +7,7 @@
 // hub shows what the conversation holds and hands a client's turn to the run's door.
 // - On joining, a client is sent the conversation so far, read from the root's entries a page at a time: its user,
 //   assistant and tool result messages, never a system entry (it names the session's tools and instructions) or a row
-//   the host keeps for itself (a phase, a session key, a request's start), the latest HISTORY_MAX bytes of them whole.
+//   the host keeps for itself (a phase, but for the one that marks a stopped message; a session key, a request's start), the latest HISTORY_MAX bytes of them whole.
 // - Then each commit to the conversation, as its watch sees it, goes to every client as pi's events: a run's start and
 //   end, each new message once its entry is committed (no streamed text), each tool call's start and result, and the
 //   messages waiting for the turn. A message the console, the API or a trigger sent looks the same as a client's.
@@ -24,6 +24,7 @@ import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryI
 import type { AttachDoor } from "../codex-run-front.js";
 import { capSaid } from "../cap-terminal.js";
 import { LEGACY_CAP_REFUSAL_PREFIX, legacyCapRefusal, requestOutcomeOf } from "../../timeline/legacy-cap-refusal.js";
+import { HOST_PHASE } from "../../timeline/index.js";
 import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
 import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
@@ -97,8 +98,10 @@ function shown(message: Frame): Frame {
   return Object.fromEntries(Object.entries(plain === undefined ? message : { ...message, errorMessage: plain }).map(([key, value]) => [key, key === "usage" && isObject(value) ? omit(value, COST) : key === "content" && Array.isArray(value) ? value.map((part) => (isObject(part) ? omit(part, SIGNATURES) : part)) : value]));
 }
 
-/** The messages of `entry` a client is shown (SHOWN), cut (shown); none of any other kind. */
+/** The messages of `entry` a client is shown (SHOWN), cut (shown); none of any other kind. The row that tells pi's next
+ *  request of a message stopped before its turn began is shown as pi keeps an answer that was stopped, never its words. */
 function piMessagesOf(entry: EntryRecord): Frame[] {
+  if (entry.kind === HOST_PHASE && entry.model?.length) return [{ role: "assistant", content: [], stopReason: "aborted" }];
   const role = SHOWN.get(entry.kind);
   return role === undefined ? [] : ((entry.model ?? []) as readonly unknown[]).filter((message): message is Frame => isObject(message) && message.role === role).map(shown);
 }

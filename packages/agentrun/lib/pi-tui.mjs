@@ -298,6 +298,8 @@ export class PiScreen {
      *  messages is drawn. */
     this.lost = undefined;
     this.mine = new Map();
+    /** The messages sent here whose turn has not been seen to begin, in order; `drawn` once the run sent one back. */
+    this.unbegun = [];
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
     /** The errors said since the last history was drawn, said again under the next. */
@@ -313,7 +315,8 @@ export class PiScreen {
       this.submit(text, true);
     });
     this.editor.onEscape = () => {
-      if (this.working) this.ask({ type: "abort" });
+      // A message whose turn has not begun is stopped too: the run keeps the stop for it.
+      if (this.working || this.unbegun.shift()) this.ask({ type: "abort" });
     };
     this.editor.onAction("app.clear", () => {
       const now = Date.now();
@@ -349,9 +352,9 @@ export class PiScreen {
   }
 
   /** Sends `command`; the run's refusal said in the chat in its own words. */
-  ask(command) {
+  ask(command, refused) {
     this.send(command).then((answer) => {
-      if (answer?.error) this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
+      if (answer?.error) refused?.(), this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
     });
   }
 
@@ -455,6 +458,7 @@ export class PiScreen {
     this.parkId = id;
     this.working = false;
     this.sending = undefined;
+    this.unbegun = [];
     this.pending.clear();
     if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
@@ -499,7 +503,9 @@ export class PiScreen {
     // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
     if (this.lost?.text === asked.send.message) return void this.again(text);
     this.lost = undefined;
-    this.ask(asked.send);
+    const sent = { text: asked.send.message };
+    this.unbegun.push(sent);
+    this.ask(asked.send, () => (this.unbegun = this.unbegun.filter((one) => one !== sent)));
   }
 
   tool(name, id, args) {
@@ -531,6 +537,7 @@ export class PiScreen {
     this.park = this.parkId = undefined;
     this.blocked = false;
     this.sending = undefined;
+    this.unbegun = [];
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? inertPlain(frame.model) : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
@@ -555,6 +562,18 @@ export class PiScreen {
     const queued = this.queued;
     this.queued = undefined;
     if (queued) this.submit(queued.text, queued.followUp);
+  }
+
+  /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. */
+  placed(message) {
+    if (message.role === "assistant") return this.turned();
+    const own = message.role === "user" && this.unbegun.find((one) => !one.drawn && one.text === userText(message).trim());
+    if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
+  }
+
+  /** The turn of what the run sent back has begun, or is over: an Esc is no longer its message's. */
+  turned() {
+    this.unbegun = this.unbegun.filter((one) => !one.drawn);
   }
 
   addMessage(message) {
@@ -594,9 +613,11 @@ export class PiScreen {
     switch (event.type) {
       case "agent_start":
         this.working = true;
+        this.turned();
         return this.drawStatus();
       case "agent_settled":
         this.working = false;
+        this.turned();
         // A call the stopped turn left with no result is said stopped, as pi says it.
         if (event.aborted === true) for (const tool of this.tools.values()) tool.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
         this.tools.clear();
@@ -612,7 +633,7 @@ export class PiScreen {
       }
       case "message_end":
         // Any user message is drawn here, this terminal's own among them: it was never drawn as it was typed.
-        if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen();
+        if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen(), this.placed(event.message);
         return this.ui.requestRender();
       case "tool_execution_start":
         (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();

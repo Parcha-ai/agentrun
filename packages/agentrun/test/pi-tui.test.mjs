@@ -342,6 +342,83 @@ test("Esc sends abort only while the run works; nothing else of the person's rea
   assert.equal(hub.got.length, 1, "settled: Esc sends nothing");
 });
 
+test("Esc right after a message stops that message: one stop a message, none once its turn is over, was refused, or was drawn anew", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  const back = (text) => hub.live({ type: "message_end", message: { role: "user", content: text } });
+  const types = () => hub.got.map((frame) => frame.event.type);
+  const say = async (text) => {
+    const had = hub.got.length;
+    await term.type(text);
+    await term.type("\r");
+    await until(() => hub.got.length === had + 1, `${text} sent`);
+  };
+
+  await say("one");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the stop, with no turn seen yet");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(types(), ["prompt", "abort"], "one message, one stop");
+  back("one");
+  await until(async () => (await term.screen()).includes("one"), "the stopped message drawn");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 2, "it was stopped already");
+
+  await say("two");
+  back("two");
+  await until(async () => (await term.screen()).includes("two"), "the message drawn, its turn not yet seen");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 4, "the stop between the two");
+
+  hub.acks = false;
+  await say("no");
+  hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: not this one" } });
+  await until(async () => (await term.screen()).includes("agentrun: not this one"), "the refusal");
+  hub.acks = true;
+  await term.type("\x1b");
+  await settle();
+  assert.equal(types().at(-1), "prompt", "a refused message has no turn to stop");
+
+  // Its turn came and went, in one frame each or with no start seen.
+  for (const [text, seen] of [["three", [{ type: "agent_start" }, { type: "agent_settled" }]], ["four", [{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answered four." }] } }]]]) {
+    await say(text);
+    back(text);
+    for (const event of seen) hub.live(event);
+    await settle();
+    const had = hub.got.length;
+    await term.type("\x1b");
+    await settle();
+    assert.equal(hub.got.length, had, `${text}: its turn is over`);
+  }
+
+  // Sent while a turn runs: the first Esc is the turn's, the next the message's once that turn is over.
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "the run working");
+  await say("five");
+  const had = hub.got.length;
+  await term.type("\x1b");
+  await until(() => hub.got.length === had + 1, "the turn's stop");
+  hub.live({ type: "agent_settled", aborted: true });
+  await until(async () => !(await term.screen()).includes("Working."), "the turn's end");
+  await term.type("\x1b");
+  await until(() => hub.got.length === had + 2, "the message's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, had + 2, "nothing is left to stop");
+
+  // The run's own connection anew: its history says what runs.
+  await say("six");
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "the redial");
+  await settle();
+  await term.type("\x1b");
+  await settle();
+  assert.equal(types().at(-1), "prompt", "no stop for a message of the connection before");
+});
+
 test("the commands the run decides are refused here in the hub's words, without asking the run; /help says what is left", async (t) => {
   const hub = await hubOf(t);
   const { term } = await tuiOf(t, hub);
