@@ -390,12 +390,14 @@ test(`${MANY} triggers due in one second, two servers, one killed midway: each f
   t.diagnostic(`${MANY} rows written in ${Date.now() - filling} ms`);
   const b = await server(t, a.file, { clock: clock() });
   began = Date.now();
-  // The one to be killed first, and the other once it has fired: on a busy machine the other could fire them all before it.
+  // The one to be killed first, and the other once it has fired: on a busy machine the other could fire them all before
+  // it. The kill waits for no start of the other, so the rest is left to it.
   await a.engine.start();
   await until(() => a.did.length > 0, LONGEST_MS, "the first server fired one");
-  await b.engine.start();
+  const joined = b.engine.start();
   await until(() => a.did.length + b.did.length >= MANY / 2, LONGEST_MS, "half of them started");
   a.kill();
+  await joined;
   // What it had in hand is free once its hold has run out: that time passes here at once.
   ahead = 121_000;
   // Read now and then only: each read counts every row.
