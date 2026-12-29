@@ -42,6 +42,8 @@ export interface RunFrontOpen {
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
   readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
+  /** Called as a client presses its stop of the turn, before the turn is stopped (AdapterRun.escape). */
+  readonly pressed: () => Promise<void>;
   /** A client's stop of one background command (the door's `stopTask`); absent: it is told to ask the agent. */
   readonly stopTask?: (id: string) => Promise<void>;
 }
@@ -76,6 +78,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
     },
     ...open.options,
+    pressed: open.pressed,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
     redact,
     ahead: (make) => cutAhead(open.layers, make),
