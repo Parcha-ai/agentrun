@@ -4734,7 +4734,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // By itself, but for a stop (above), a client's (goOn) or its cap.
             if (record && !windDownOf(settledEntries, capNow()).woundDown) {
               outage = { cause: "broke_off", words: cliRecord?.cutError() ?? "" };
-              if (turn !== firstTurn && goesOnAfter(outage)) data = leftToWakes(data, settledEntries);
+              if (turn !== firstTurn) data = { ...(goesOnAfter(outage) ? leftToWakes(data, settledEntries) : data), byItself: true };
             }
           } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
             // Its host's model login reached a limit of its plan, or needs its person to sign in again: the turn is over, the
@@ -5881,7 +5881,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     data = withNotLanded(data, missed);
     // The host's own stop, no person's: the run's goal stays (going-on.ts).
     if (late?.kind === "command" && late.byHost && stoppedByPerson(data)) data = { ...data, byHost: true };
-    if (data.brokeOff && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined };
+    if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     if (data.state === "stopped") {
       const list = held ?? (await notAnswered());
       if (list.length) data = { ...data, unanswered: list };

@@ -617,6 +617,9 @@ export interface EndData {
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
    *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
+  /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
+   *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */
+  readonly byItself?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;

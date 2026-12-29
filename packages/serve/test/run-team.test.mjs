@@ -561,7 +561,7 @@ test("a person's message that waits as a stop ends the turn is a turn of its own
   // Each of the two turns waits for its file. The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
   await writeFile(file("w3"), "");
   await one.call({ action: "stop", name: "w4" });
-  for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
+  for (const [id, says] of [["w3", { kind: "stopped", broke_off: true }], ["w4", { kind: "stopped", by_team: true }]]) {
     await stoppedOf(one, run[id]);
     assert.deepEqual(await pendingOf(one, run[id]), says, id);
   }
