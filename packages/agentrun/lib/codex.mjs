@@ -523,8 +523,8 @@ export const CODEX = {
     for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
+    if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
     const effort = values.run === undefined && !values.continue ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
-    if (effort !== undefined && !["low", "medium", "high"].includes(effort)) throw cli.fail(REFUSED, `--effort ${effort}: low, medium or high.`);
     const target = cli.targetOf(values, env);
     // The TUI's Codex, before anything is asked of the server: one that cannot run starts no run.
     let program;
@@ -534,7 +534,7 @@ export const CODEX = {
       if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
       throw error;
     }
-    const { capLine, sent } = await joinRun({ cli, target, io, env, name: "codex", values, cap });
+    const { capLine, sent } = await joinRun({ cli, target, io, env, name: "codex", values, cap, kept: [["--effort", values.effort, "effort"]] });
     let runId = values.run;
     // The agent the start resolved, and the cancel/signal handle for a run this command made (undefined for --run or existing).
     let agent;
