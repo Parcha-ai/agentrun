@@ -734,17 +734,17 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  alone (filed-tool.ts), never through the clip. An error answer is filed the same way and its summary answers an
    *  error, so the model can still react through a shown field. An answer with blocks that are not text is filed as the
    *  whole result's JSON. A write that fails (or a Workspace that cannot open) answers an error in the Workspace's words,
-   *  none of the answer shown. `cut`: `text` is only the first part of a longer answer, the part result moderation read;
-   *  `of` is that answer's length, the file and the summary say it is a part, and `suffix` follows. */
-  const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts, cut?: { of: number; suffix: string }): Promise<McpCallResult> => {
-    const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}${cut ? "-first-part.txt" : ".json"}`;
+   *  none of the answer shown. `of`: `text` is only the first part of an answer of that many characters, the part result
+   *  moderation read, and the file and the summary say it is a part. `suffix` follows the summary. */
+  const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts, of?: number, suffix = ""): Promise<McpCallResult> => {
+    const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}${of === undefined ? ".json" : "-first-part.txt"}`;
     try {
       await workspaceAt(await options.work()).write(path, text);
     } catch (error) {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
-      return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed"), cut?.of) + (cut?.suffix ?? ""), true);
+      return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed"), of) + suffix, true);
     }
-    return said(filedSummary(tool, text, path, setting.show, error, cut?.of) + (cut?.suffix ?? ""), error !== undefined);
+    return said(filedSummary(tool, text, path, setting.show, error, of) + suffix, error !== undefined);
   };
 
   /** The results `result` carries that `server`'s meter keeps (McpMeter.results), each filed at its `<dir>/<name>.json`
@@ -808,8 +808,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
-    // `facts`: what a filed tool's error line says, where the answer is an error and is cut.
-    const replacement = async (text: string, isError: boolean, extra?: string, suffix = "", facts: ErrorFacts = {}): Promise<McpCallResult | undefined> => {
+    // `facts`: what a filed tool's error line says, where the answer is an error and is cut. `json`: `extra` is the whole
+    // result's JSON (blocks that are not text), the form a filed tool's file holds such an answer in.
+    const replacement = async (text: string, isError: boolean, extra?: string, suffix = "", facts: ErrorFacts = {}, json = false): Promise<McpCallResult | undefined> => {
       if (!moderation || moderation.mode === "off") return;
       if (suffix && !text && !extra) return;
       const candidate = extra && text ? text + "\n" + extra : extra || text;
@@ -827,10 +828,16 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         // A workflow step's value is whole or refused.
         if (outcome.whole && !isError) return said(`${mcpToolName(server, tool.name)} ran, and its answer is ${candidate.length} characters, more than the ${checked.sentChars} checked here before a run reads an answer: ask it for less, a smaller page or fewer fields.`, true);
         const part = text.slice(0, checked.sentChars);
-        // A tool set to be filed is filed when its answer is long, too: the part that was read, never past it.
+        // A tool set to be filed is filed when its answer is long, too: the part that was read, never past it. Of a
+        // result with its JSON behind its text, that is the longer of the two parts read.
         const filing = outcome.whole ? undefined : options.filed?.(server, tool.name);
         if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
-        if (filing) return filedOf(filing, tool.name, part, isError ? facts : undefined, { of: candidate.length, suffix });
+        if (filing) {
+          const whole = json && extra ? extra : text;
+          const read = json && extra ? extra.slice(0, Math.max(0, checked.sentChars - (candidate.length - extra.length))) : part;
+          const kept = read.length > part.length ? read : part;
+          return filedOf(filing, tool.name, kept, isError ? facts : undefined, kept.length < whole.length ? whole.length : undefined, suffix);
+        }
         const note = checked.text.slice(checked.sentChars);
         return said(part + note + suffix, isError);
       }
@@ -886,7 +893,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         }, project?.indices, back) : undefined;
         const pending = [...new Set([parts?.primary.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
         const checked = await replacement(parts?.primary.text ?? answer.text, result.isError === true,
-          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "", errorFacts);
+          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "", errorFacts, answer.other > 0);
         if (checked) return checked;
         // Only delivery and filing use the projected bodies. Settlement keeps the upstream answer.
         const primary = parts?.primary.projected;

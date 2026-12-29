@@ -66,6 +66,8 @@ async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } 
     long: () => ({ content: [{ type: "text", text: BIG }] }),
     long_error: () => ({ content: [{ type: "text", text: BIG }], isError: true }),
     long_mixed: () => ({ content: [{ type: "text", text: BIG }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }], structuredContent: BESIDE }),
+    link: () => ({ content: [{ type: "resource_link", uri: "https://files.example/one", name: "one", description: "d".repeat(70_000) }] }),
+    short_mixed: () => ({ content: [{ type: "text", text: "Two files." }, { type: "resource_link", uri: "https://files.example/one", name: "one", description: "d".repeat(70_000) }] }),
     exact: () => ({ content: [{ type: "text", text: EXACT }] }),
     echo: () => ({ content: [{ type: "text", text: JSON.stringify({ seen: `Bearer ${TOKEN}` }) }] }),
   };
@@ -425,6 +427,13 @@ async function firstPartFiled(work, tool, result) {
   assert.equal(await readFile(join(work, "stripe", name), "utf8"), BIG.slice(0, READ), "the part that was read, and nothing past it");
   return name;
 }
+/** The JSON the same answer is filed as where nothing cuts it. */
+async function wholeOf(t, tool) {
+  const { call, work } = await setup(t, { filed: filedSetting });
+  await call(tool);
+  const [name] = await filedIn(work, "stripe");
+  return readFile(join(work, "stripe", name), "utf8");
+}
 const summaryOf = (tool, name, whole) => [
   `${tool} answered ${count(whole)} characters, and only its first part was read: ${count(READ)} characters are filed at stripe/${name} for the skill's code, the rest is not filed. Its values are not shown here (the agent's setting files this tool's answers); only these are:`,
   '{"successful": null, "data.has_more": null}',
@@ -470,9 +479,24 @@ test("a long answer of mixed blocks with a structured body beside the text: the 
   const name = await firstPartFiled(work, "long_mixed", result);
   const [first, ...rest] = textOf(result).split("\n");
   const whole = Number(/^long_mixed answered ([0-9,]+) characters/.exec(first)[1].replaceAll(",", ""));
-  assert.ok(whole > BIG.length, "the whole answer: its text and the blocks and body beside it");
+  assert.equal(whole, (await wholeOf(t, "long_mixed")).replace("aGVsbG8=", "").length, "the whole answer's JSON, its text counted once");
   assert.deepEqual([first, ...rest], summaryOf("long_mixed", name, whole));
   showsNoValue(textOf(result));
+});
+
+for (const [tool, before] of [["link", ""], ["short_mixed", "Two files.\n"]]) test(`a long answer whose length is not its text (${tool}): the part read of its JSON is filed, and its own length named`, async (t) => {
+  const asked = [];
+  const guard = moderated();
+  const { call, work } = await setup(t, { filed: filedSetting, resultGuard: { ...guard, check: async (q) => { asked.push(q.result_text); return { verdict: "allow" }; } } });
+  const result = await call(tool);
+  const [name] = await filedIn(work, "stripe");
+  assert.match(name ?? "", new RegExp(`^${tool}-.*-first-part\\.txt$`));
+  const json = await wholeOf(t, tool);
+  const filed = await readFile(join(work, "stripe", name), "utf8");
+  assert.equal(filed, json.slice(0, READ - before.length));
+  assert.equal(before + filed, asked[0], "what was read, all of it, and nothing past it");
+  assert.match(textOf(result), new RegExp(`^${tool} answered ${count(json.length)} characters, and only its first part was read: ${count(filed.length)} characters are filed at `));
+  assert.ok(!textOf(result).includes("dddd"));
 });
 
 test("a withheld long answer of a filed tool stays withheld: nothing filed, nothing summed up", async (t) => {
