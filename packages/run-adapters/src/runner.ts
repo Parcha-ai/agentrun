@@ -69,6 +69,8 @@ export type BeforeRequest = (request: {
    *  countedInput), never above `inputTokensMax`: for what a host tells the model and keeps back, never for what it admits
    *  or holds. Absent: count `inputTokensMax`. */
   inputTokensCounted?: number;
+  /** Its bounds by itself (ModelRequest.alone): for a refusal's figures alone. */
+  alone?: import("./types.js").RequestAlone;
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (ModelRequest.inputTokensCached):
    *  what a budget that prices "expected" prices at the cache-read rate. Absent: none expected. */
   inputTokensCached?: number;
@@ -135,7 +137,7 @@ export type BeforeRequest = (request: {
  *  `waits`: refused only because steps still in flight hold the room it needs, steps that settle on their own (it fits
  *  beside the run's spend with none of them out): a booking that can wait (runBooking) asks again once they settle, and
  *  any other reads it as the refusal it is. */
-export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
+export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; freshNeedsUsd?: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
   /** Which limit refused the request. Current cap writers always set this; absent only on an older or third-party host. */
   limit?: "usd" | "requests";
   /** The refusal's code, from a host that gives one (a spend cap's: `spend_cap_reached`): carried on the error that ends
@@ -955,7 +957,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
-  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
+  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, alone, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
     let inputTokensMax = measured;
     const stopped = options.stopped?.(host === undefined ? {} : { host }) ?? failed;
     if (stopped) throw stopped;
@@ -966,7 +968,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // A host that makes the request wait for room (runBooking) lets it go at its client's abort or the booking's own stop.
     const halted = () => options.stopped?.(host === undefined ? {} : { host }) ?? failed ?? options.draining?.();
     const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, ...(spentAtMost ? { spentAtMost: true as const } : {}), inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(counted === undefined ? {} : { inputTokensCounted: Math.min(counted, measured!) }), ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
-      ...(conversation === undefined ? {} : { conversation }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
+      ...(conversation === undefined ? {} : { conversation }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(alone === undefined ? {} : { alone }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
     if (verdict && "refuse" in verdict) throw end("refused", verdict.refuse, typeof verdict.code === "string" ? verdict.code : undefined);
     const turn = turns + 1;
     const reservation = verdict?.reservation;

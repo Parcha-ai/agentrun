@@ -138,7 +138,7 @@ const unpriced = (id: string): CapModel => ({ id, api: "unknown", price: null, o
 
 /** What prices a model request: its model and route, its input bound, the output it asks and needs at least, its fee,
  *  and whether it is a side call. */
-export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
+export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "alone" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
 
 /** `request` as the rule prices it: the one place a request's model is chosen for it (a CLI's request names its model as
  *  its provider does, openai/gpt-6.1-sol for gpt-6.1-sol), so its admission, the wrap-up's note and what the run keeps
@@ -153,6 +153,7 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
     id,
     model,
     inputTokens: request.inputTokensMax,
+    ...(request.alone === undefined ? {} : { alone: request.alone }),
     ...(options.rateOf ? { rate: options.rateOf(model.chargedBy, modelMeter(request.model, model.chargedBy)) } : {}),
     ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),

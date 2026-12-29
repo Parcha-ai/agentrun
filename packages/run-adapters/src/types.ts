@@ -254,6 +254,13 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
+/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
+ *  carries the same input is held at. Its input's (its bytes or a count of it), and the least output it may be limited to. */
+export interface RequestAlone {
+  readonly inputTokensMax: number;
+  readonly outputTokensLeast?: number;
+}
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -315,6 +322,9 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** Its bounds by itself (RequestAlone). Only a refusal's figures read them (RefusalFigures.freshNeedsUsd), never what is
+   *  admitted or held. Absent: not known. */
+  alone?: RequestAlone;
   /** Its size as it left (booking.ts InputSize), and the same without the note: kept on its record, a number and its
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;

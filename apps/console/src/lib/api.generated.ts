@@ -57,6 +57,7 @@ export interface components {
           spent_usd?: number;
           held_usd?: number;
           needs_usd?: number;
+          fresh_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -1506,6 +1507,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2212,6 +2214,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
