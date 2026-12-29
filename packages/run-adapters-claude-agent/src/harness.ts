@@ -1378,6 +1378,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (outstanding.size === 0) break;
             }
           } finally {
+            // The clients outlive this drive: one cut before it knew leaves nothing open for them.
+            if (options.attach) options.attach.mayGoOn = false;
             turn.abort();
             await stopSteering();
           }

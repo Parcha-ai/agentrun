@@ -576,6 +576,48 @@ for (const helper of ['works', 'is done, its answer not yet read']) for (const a
   });
 }
 
+for (const cut of ['a stop', 'an error']) {
+  test(`a drive ${cut} cuts before it knows whether the turn goes on leaves nothing open: the next message has one turn of its own`, { skip, timeout: 60_000 }, async (t) => {
+    let finish, release;
+    const work = new Promise((resolve) => (finish = resolve));
+    const held = new Promise((resolve) => (release = resolve));
+    t.after(() => (release(), finish()));
+    let asked = 0;
+    const goesOn = Children.prototype.goesOn;
+    t.mock.method(Children.prototype, 'goesOn', async function () {
+      if ((asked += 1) > 1) return goesOn.call(this);
+      await held;
+      if (cut === 'an error') throw new Error('cut in between');
+      return goesOn.call(this);
+    });
+    const w = await world(t, async (who, k, { body }) => {
+      if (who !== MAIN) return await work, { text: 'child done' };
+      if (k === 0) return { tools: [spawn('a')] };
+      return { text: JSON.stringify(body.messages.at(-1)).includes('and now') ? 'answered' : 'waiting' };
+    });
+    const a = await w.open();
+    a.attach({ send: () => {} }, { submit: async () => {}, interrupt: async () => {} });
+    await a.send('go');
+    await until(() => asked === 1);
+    assert.deepEqual([a.turning, a.ending], [true, false]);
+    const stopped = cut === 'a stop' ? a.interrupt() : undefined;
+    release();
+    await stopped;
+    assert.notEqual((await a.turnEnd().catch((error) => ({ status: String(error) }))).status, 'completed');
+    finish();
+    // A stopped turn stays open for its host to settle; one that failed has ended.
+    await until(() => a.state === (cut === 'a stop' ? 'open_turn' : 'idle'));
+    assert.deepEqual([a.turning, a.ending], [false, cut === 'an error'], 'no turn runs');
+    const ends = () => w.events.filter((e) => e.type === 'turn_end').length;
+    const before = ends();
+    await a.send('and now');
+    await completed(a);
+    assert.equal(ends(), before + 1);
+    assert.equal(w.events.filter((e) => e.type === 'text' && e.delta === 'answered').length, 1);
+    await a.close();
+  });
+}
+
 test('a main turn that fails while a sub-agent works fails the turn, and ends the sub-agent', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {
     if (who === MAIN && k === 0) return { tools: [spawn('a', { run_in_background: true })] };
