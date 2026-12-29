@@ -4147,7 +4147,7 @@ prefix: that is how the listing above, and the janitor behind it, never see one.
 | Call | What it does |
 | --- | --- |
 | `fork` | A sandbox from the disk of a stopped template, with a name that stands for one request, its own labels and its own time limit. A fork starts with its template's outbound rule, so a template is refused unless it is stopped, reads "deny everything", pauses at its limit, mounts no disk and publishes no port |
-| `start`, `stop`, `pause`, `resume` | Read the state first, send the change once, and wait for the state it leads to. A change that is done or under way is not sent |
+| `start`, `stop`, `pause`, `resume` | Read the state first, send the change once, and wait for the state it leads to. A change that is done or under way is not sent. `start` also takes a sandbox that reads `failed`, and boots it from its disk as Archil last saved it |
 | `deny`, `denied` | Set the outbound rule to deny everything and read it back; read it alone. A rule with anything allowed over it, or with a field this package does not know, is not "deny" |
 | `limit` | Has Archil pause the sandbox this long from now, at most 36 hours after its session began, and reads that back |
 | `openPort`, `closePorts` | A token for one port, sent as `X-Archil-Token`; and every token of the sandbox taken back. A request with a good token wakes a paused sandbox, so take them back before a pause |

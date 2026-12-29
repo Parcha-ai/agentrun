@@ -13,8 +13,9 @@ import { type HostCall, HostError } from "./host.js";
 import type { PortOpen } from "./provider.js";
 
 /**
- * A lasting machine's state as the vendor reads it. failed: it ended by itself, its disk not saved by a stop. unknown: a
- * state this package has no word for, which is never taken for any other.
+ * A lasting machine's state as the vendor reads it. failed: it ended without a stop or a pause. Its memory is gone, and
+ * its disk is as the vendor last saved it, which a start boots it from. unknown: a state this package has no word for,
+ * which is never taken for any other.
  */
 export type LastingState = "starting" | "running" | "pausing" | "paused" | "stopping" | "stopped" | "failed" | "deleting" | "unknown";
 
@@ -90,7 +91,12 @@ export interface LastingMachines {
 	 * one.
 	 */
 	fork(template: string, request: ForkRequest, ctx: HostCall): Promise<LastingMachine>;
-	/** Boots a stopped machine from its disk. One that runs already is left as it is. */
+	/**
+	 * Boots a stopped machine from its disk, or a failed one from what the vendor last saved of it. One that runs already is
+	 * left as it is. One that fails on its way up is an error. After the start of a failed one the vendor may still read the
+	 * failure from before: that is waited out, and where nothing tells it from a new failure within ctx.timeoutMs, the error
+	 * is an UnclearAnswer.
+	 */
 	start(id: string, ctx: HostCall): Promise<void>;
 	/** Ends every process and connection, and keeps the disk. One that is stopped or failed is left as it is. */
 	stop(id: string, ctx: HostCall): Promise<void>;
