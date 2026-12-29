@@ -31,6 +31,8 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const quiet = () => {};
 const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
+/** The id the server gives a message sent with none: `m`, the time in base 36, eight hex digits. */
+const MESSAGE_ID = /^m[0-9a-z]{8,9}[0-9a-f]{8}$/;
 /** A server whose operator turned files on a message on. */
 const serve = (t, more = {}) => serveOff(t, { messageFiles: true, ...more });
 
@@ -73,7 +75,9 @@ for (const [where, more] of [["in the runner's process", {}], ["in the run's own
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     const text = await said(api, runId, "Read the plan.");
     const dir = `inputs/${sent.body.message_id}`;
-    assert.ok(text.includes(`${dir}/docs/plan.md`) && text.includes(`${dir}/blob.bin`), text);
+    // Hosts read both shapes: the id names the folder, and the line ends the message's words.
+    assert.match(sent.body.message_id, MESSAGE_ID);
+    assert.equal(text, `Read the plan.\n\nFiles for this message: "${dir}/docs/plan.md" (7 B), "${dir}/blob.bin" (5.0 MB).`);
     const work = join(await runDir(server.data, runId), "work");
     assert.equal(await readFile(join(work, dir, "docs/plan.md"), "utf8"), "# Plan\n");
     assert.ok((await readFile(join(work, dir, "blob.bin"))).equals(blob));
@@ -447,7 +451,7 @@ test("a message that declines a waiting call brings its files; refused for a fil
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const text = await said(api, runId, "Use my copy.");
   const path = `inputs/${sent.body.message_id}/cached.txt`;
-  assert.ok(text.includes(path), text);
+  assert.equal(text, `Use my copy.\n\nFiles for this message: "${path}" (6 B).`);
   assert.equal(await readFile(join(await runDir(server.data, runId), "work", path), "utf8"), "cached");
   // Its row is made for who reads the run (run-view.ts withApprovalRows): learning reads the journal's rows, so neither the
   // note nor the line that names its files is a person's words there, however the message was marked.
