@@ -355,7 +355,7 @@ template needs MCP tools or secrets, **Run**, which hands your ticks to your cod
 | `release-notes` | Turns the pull requests merged since the last release into release notes, left as a draft issue for a person |
 | `stream-router` | A workflow for a Sandbar Stream voice ring: one Jev decision on each note wakes your assistant (by the name you start the note with), a researcher or a coder, or no agent at all |
 | `certificate-check` | A workflow that checks one certificate of incorporation with Jev: valid, invalid with the reasons, or sent to a person. Needs a TypeSafe key |
-| `document-review-batch` | A workflow that reviews up to 20 business documents and reports on each. Needs a TypeSafe key |
+| `document-review-batch` | A workflow that reviews up to 20 business documents and reports on each. Needs a TypeSafe key and a model |
 | `kyb-documents` | A workflow that checks a company's registry standing and its three documents, then approves, rejects or asks a person. Needs a TypeSafe key, and a Parallel or OpenRouter key |
 | `merchant-risk` | A workflow that reads a merchant's home page and sets its category code and risk tier. Needs a TypeSafe or OpenRouter key, and a Parallel or OpenRouter key |
 | `gambling-jury` | A workflow where four decision models vote on whether a card payment is for gambling; a split vote goes to a person. Needs an OpenRouter key |
@@ -426,12 +426,13 @@ the same on each. `npx @parcha/agentrun server capabilities` says which harnesse
 
 Signed in with ChatGPT and no key, Codex and pi agents run on your plan. Claude Code, OpenCode, Jev decisions and paid
 tools need their own keys. On a server you alone use, on your own machine, Claude Code can use its own login there
-instead (**Settings → Model keys → Use Claude Code's login on this machine**).
+instead (**Settings → Model keys → Use Claude Code's login on this machine**). That covers an agent that runs
+directly on that machine; one in a sandbox such as Docker still needs a model key.
 
 More harnesses run once you install them: `npx @parcha/agentrun harness install goose` (or `cursor`, `grok`, `muse`,
 `agy`), then restart AgentRun. Cursor runs on your own Cursor key. Grok Build and Muse Code need a model gateway
-(`AGENT_MODEL_BASE_URL`), Antigravity (`agy`) needs that or an `OPENROUTER_API_KEY`, and Muse Code runs on Linux only.
-[Harnesses](packages/serve/README.md#harnesses) has the rest.
+(`AGENT_MODEL_BASE_URL`), Antigravity (`agy`) needs that or an `OPENROUTER_API_KEY`, and Grok Build and Muse Code
+run on Linux only. [Harnesses](packages/serve/README.md#harnesses) has the rest.
 
 **Computers.** An agent gets a computer with one setting. It gets the tools for that kind and nothing else, and changing
 the computer changes nothing else about the agent.
