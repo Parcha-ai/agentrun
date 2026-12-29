@@ -179,6 +179,16 @@ test("a run whose agent was archived says one wake, however many stood", async (
   assert.deepEqual(await missed(two.toReversed(), [], shelved), { at: iso(now + HOUR), reason: GONE });
 });
 
+test("a wake missed after the archive is said, however late the time was that the archived one was set for", async () => {
+  const shelvedOne = wake("w", [], { ...off, source: at(now + DAY) });
+  const later = wake("x", [["skipped", now - HOUR / 4, NO]], rests(now - HOUR / 4, NO));
+  const earlier = wake("y", [["skipped", ARCHIVED - HOUR, NO]], rests(ARCHIVED - HOUR, NO));
+  for (const order of [(all) => all, (all) => all.toReversed()]) {
+    assert.deepEqual(await missed(order([shelvedOne, later]), [ARCHIVED + HOUR / 2]), { at: iso(now - HOUR / 4), reason: NO }, "the agent came back, the run went on and missed another");
+    assert.deepEqual(await missed(order([shelvedOne, earlier]), [], shelved), { at: iso(now + DAY), reason: GONE }, "one missed before the archive gives way to it");
+  }
+});
+
 test("a message after the archive takes it away, one before does not", async () => {
   const one = wake("w", [], { ...off, source: at(now + HOUR) });
   assert.equal((await missed([one], [ARCHIVED - 1], shelved))?.reason, GONE);
