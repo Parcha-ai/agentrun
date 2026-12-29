@@ -13,7 +13,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { agent, client, FAUX, follow, runDir, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, client, FAUX, follow, runDir, runsFolders, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 
@@ -634,7 +634,8 @@ test("on the store these tests run on, a file sent with a message is copied once
   await follow(api, other, ["completed"]);
   const spent = async () => (await api("GET", `/runs/${runId}`)).body.cost.tokens.requests;
   const before = await spent();
-  const work = async (id) => join(await runDir(data, id), "work");
+  // Found on the disk: runDir reads the agent from store.sqlite, which a server on Postgres doesn't have.
+  const work = async (id) => join(runsFolders(data).find((runs) => existsSync(join(runs, id))), id, "work");
   const inputs = async (id) => (await readdir(join(await work(id), "inputs"), { recursive: true })).sort();
   const [had, otherHad] = [await inputs(runId), await inputs(other)];
   const file = await upload(server, "a.txt", Buffer.from("once"));
