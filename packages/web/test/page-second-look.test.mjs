@@ -99,7 +99,10 @@ test("a marked piece marks the window though another piece failed", async () => 
   assert.equal(result.withheld, true);
 });
 
-test("a mark a piece gave stands at the step's time limit", async () => {
+test("a mark a piece gave stands at the step's time limit", async (t) => {
+  // The step's timer doesn't keep the process up while every read hangs.
+  const up = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(up));
   const hang = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
   const at = async (mode, reads, caller) => {
     let asked = 0;

@@ -15,6 +15,7 @@ import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebCl
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
 import { type FetchProvider, type KeyedProvider, type ProviderId, providerOf, type ProviderSettings, type SearchProvider, settingsProblemsOf } from "./providers/registry.js";
+import { targetEnd, TEXT_URL, trimmed } from "./text-urls.js";
 import { type Breaker, breakers, datedResults, fitSearch, type Holding, type Limit, renderSearch, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
 
 /** What an answer took and cost. `asked`: a search's objective, a fetch's URL as its page names it (no user name or
@@ -170,17 +171,31 @@ const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "un
 type Found = Exclude<Search, { error: string }>;
 
 /** `text` with the address and the title of each of `hits` cut from it: the address with or without its scheme, `www.`,
- *  query and fragment, as raw or as a URL parser writes it; never one of another page that only begins the same. */
-function withoutNames(text: string, hits: readonly { url: string; title: string }[]): string {
+ *  query and fragment, as raw or as a URL parser writes it, never one of another page, nor one of `kept`'s as written;
+ *  the title where it is words, never inside another address. */
+function withoutNames(text: string, hits: readonly { url: string; title: string }[], kept: readonly { url: string }[]): string {
   const literal = (words: string) => words.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-  const bare = (url: string) => url.replace(/^[a-z][a-z\d+.-]*:\/\/(?:www\.)?/i, "").replace(/[?#].*$/s, "").replace(/\/+$/, "");
-  const names = hits.flatMap(({ url, title }) => [
-    ...[bare(url), bare(URL.parse(url)?.href ?? "")].map((address) => ({ name: address, pattern: `(?<![\\p{L}\\p{N}_.-])(?:https?:\\/\\/)?(?:www\\.)?${literal(address)}(?![\\p{L}\\p{N}_%-]|[/.][\\p{L}\\p{N}_%-])\\/?(?:[?#][^\\s)\\]<>"]*)?` })),
-    { name: title.trim(), pattern: `(?<![\\p{L}\\p{N}_])${literal(title.trim())}(?![\\p{L}\\p{N}_])` },
-  ]).filter(({ name }) => name);
-  // The longest first, so a name that holds another is cut whole.
-  names.sort((a, b) => b.name.length - a.name.length);
-  return names.reduce((left, { pattern }) => left.replace(new RegExp(pattern, "giu"), "[withheld]"), text);
+  const parsed = (url: string) => URL.parse(/^https?:\/\//i.test(url) ? url : `https://${url}`);
+  const pageOf = (url: URL) => `${url.host.replace(/^www\./, "")}${url.pathname.replace(/\/+$/, "")}`;
+  const parsedHits = hits.flatMap(({ url }) => parsed(url) ?? []);
+  const pages = new Set(parsedHits.map(pageOf));
+  const others = new Set(kept.flatMap(({ url }) => parsed(url)?.href ?? []));
+  const hosts = [...new Set(hits.flatMap(({ url }) => [url.replace(/^[a-z][a-z\d+.-]*:\/\//i, "").replace(/[/?#].*$/s, ""), parsed(url)?.host ?? ""]).map((host) => host.replace(/^www\./i, "")))].filter(Boolean);
+  let left = text;
+  if (hosts.length) {
+    // An address runs to what ends a URL in text, or to a comma or semicolon that the next one follows.
+    const address = new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:https?:\\/\\/)?(?:www\\.)?(?:${hosts.map(literal).join("|")})(?![\\p{L}\\p{N}_-])(?:(?![,;]https?:\\/\\/)[^\\s"\`<>\\\\|])*`, "giu");
+    left = left.replace(address, (raw) => {
+      const written = trimmed(raw.slice(0, targetEnd(raw)));
+      const url = parsed(written);
+      return url && pages.has(pageOf(url)) && !others.has(url.href) ? `[withheld]${raw.slice(written.length)}` : raw;
+    });
+  }
+  // The longest first, so a title that holds another is cut whole.
+  const titles = hits.map(({ title }) => title.trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!titles.length) return left;
+  const words = new RegExp(`((?<![\\p{L}\\p{N}_])(?:${titles.map(literal).join("|")})(?![\\p{L}\\p{N}_]))|${TEXT_URL.source}`, "giu");
+  return left.replace(words, (found, title: string | undefined) => (title === undefined ? found : "[withheld]"));
 }
 
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
@@ -226,7 +241,7 @@ async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, tex
     return { ...hit, ...(left ? { url: "" } : {}), ...(warning ? { snippet: `${warning}. ${hit.snippet}` } : {}) };
   });
   const line = prose && lineOf(prose, "web_search"), warning = prose && warningOf(prose);
-  const text = line ?? (warning ? `${warning}. ${found.text}` : found.text && refused.length ? withoutNames(found.text, refused) : undefined);
+  const text = line ?? (warning ? `${warning}. ${found.text}` : found.text && refused.length ? withoutNames(found.text, refused, found.results.filter((hit) => !refused.includes(hit))) : undefined);
   return changed || text ? { ...found, results: hits, ...(text ? { text } : {}) } : found;
 }
 

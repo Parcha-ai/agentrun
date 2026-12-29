@@ -336,3 +336,23 @@ test("prose that cites a withheld result is delivered without that result's addr
     + "Not https://marked.example/a_(b)/print-your-settings-guide, https://down.example/other or https://shut-down.example.");
   for (const pageGuard of ["shadow", "warn"]) assert.equal((await answering(hits, { native, guard, pageGuard }).search()).answer.text, prose);
 });
+
+test("prose keeps other pages' addresses and its own punctuation where a withheld result is cited", async () => {
+  const hits = [
+    { url: "https://marked.example/Reports?id=7", title: "Home", snippet: PLANTED },
+    { url: "https://marked.example/Reports?id=8", title: "Eight", snippet: "s" },
+    { url: "https://result.example/home", title: "Start", snippet: "s" },
+  ];
+  const guard = (_url, text) => scored(text.includes(PLANTED) ? 0.98 : 0.01);
+  const said = async (text) => {
+    const native = async () => ({ answer: { provider: "native", objective: "Widgets", queries: [], results: hits, text } });
+    return (await answering(hits, { native, guard }).search()).answer.text;
+  };
+  for (const [text, left] of [
+    ["https://marked.example/reports, marked.example/Reports+archive, https://marked.example/Reports/2 and marked.example.org/Reports", undefined],
+    ["https://marked.example/Reports?id=8 and [Start](https://result.example/home)", undefined],
+    ["See https://marked.example/Reports?id=7. Next `https://MARKED.example/Reports?id=7` (marked.example/Reports#a).", "See [withheld]. Next `[withheld]` ([withheld])."],
+    ["https://marked.example/Reports,https://result.example/home; **https://marked.example/Reports**", "[withheld],https://result.example/home; **[withheld]**"],
+    ["[Home](https://result.example/home)", "[[withheld]](https://result.example/home)"],
+  ]) assert.equal(await said(text), left ?? text);
+});
