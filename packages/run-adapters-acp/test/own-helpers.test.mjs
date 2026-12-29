@@ -948,6 +948,12 @@ for (const [what, change, miss, more] of [
   assert.doesNotMatch(JSON.stringify(said), /secret-words/i);
 });
 
+test('(ownTools refused, helpers) of the arguments one helper starts another with, the log names the one that is not that helper\'s', () => {
+  const at = SUPER.argv.length - 1;
+  const [stray] = walked([{ ...SUPER, argv: [...SUPER.argv.slice(0, at), '--secret-words'] }]);
+  assert.deepEqual(strayWords(stray, ['agent'], AGENT, RESOLVED, TREE.home, {}, readsOf([], { again: () => undefined, environ: () => AGENT_ENV })).miss, { helper: 'supervisor', argument: at, arguments: at + 1 });
+});
+
 test("(ownTools refused, helpers) a loader variable the agent itself has is no miss of its git's, and none is named once the agent's cannot be read", () => {
   const theirs = 'LD_LIBRARY_PATH=/opt/lib';
   const wrong = { argv: ['git', 'half-read'], environ: [...ENVS[TOP], theirs] };

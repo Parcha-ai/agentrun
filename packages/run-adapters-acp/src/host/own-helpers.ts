@@ -313,6 +313,11 @@ export interface HelperMiss {
   readonly variables?: readonly string[] | "unread";
 }
 
+/** `argv` with its rest written out as the arguments of the helper it names, so that each is compared by its number. */
+function restWritten(argv: readonly AcpHelperArg[], named: ReadonlyMap<string, AcpHelper>): readonly AcpHelperArg[] {
+  return argv.flatMap((each) => (typeof each === "object" && "rest" in each ? restWritten(named.get(each.rest)?.argv ?? [], named) : [each]));
+}
+
 /** Why the process read as `p`, started by the helpers named `parents`, is none of `helpers`: the entry the fewest parts
  *  of it miss, and those parts. For the log alone: nothing is allowed by it. Undefined with no entry to compare it with. */
 export function missOf(p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">, parents: readonly string[], agent: number, helpers: readonly ResolvedHelper[], home: string, agentEnv: readonly string[] | undefined, given: Readonly<Record<string, string>> = {}): HelperMiss | undefined {
@@ -322,7 +327,8 @@ export function missOf(p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">,
   const known = new Set(helpers.flatMap((h) => Object.keys(h.env ?? {})));
   let nearest: { miss: HelperMiss; parts: number } | undefined;
   for (const h of helpers) {
-    const wrong = argsMatch(p.argv, h.argv, named, matches) ? undefined : p.argv.findIndex((_, i) => !argsMatch(p.argv.slice(0, i + 1), h.argv.slice(0, i + 1), named, matches));
+    const want = restWritten(h.argv, named);
+    const wrong = argsMatch(p.argv, want, named, matches) ? undefined : p.argv.findIndex((_, i) => !argsMatch(p.argv.slice(0, i + 1), want.slice(0, i + 1), named, matches));
     const variables = agentEnv && p.environ?.filter((entry) => !loadsNothingElse([entry], own, h.env)).map((entry) => entry.split("=", 1)[0]!).map((name) => (known.has(name) ? name : "another name"));
     const miss: HelperMiss = {
       helper: h.name,
