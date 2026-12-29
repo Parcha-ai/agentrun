@@ -971,7 +971,12 @@ export class Triggers {
     // One whose last turn broke off is told as a wait (held-waits.ts), and waits for nobody while a wake of its own is to
     // open it.
     const run = await this.store.runs.get(news.run_id);
-    if (run?.state === "stopped" && (await sleeps(this.store, run, this.clock.now()))) return;
+    if (waits === "stopped" || run?.state === "stopped") {
+      if (run?.state !== "stopped" || (await sleeps(this.store, run, this.clock.now()))) return;
+      // Nor is a stop told that is over by now: that wake, or a message, opened the run as this was read. Its next end is.
+      const still = await this.store.runs.get(news.run_id);
+      if (still?.state !== "stopped" || still.endedAt !== run.endedAt) return;
+    }
     if (waits === undefined) {
       // An end the run goes on from is none.
       if (news.goes_on) return;
