@@ -92,7 +92,24 @@ export function cutBytes(text: string, max: number = CONTENT_MAX): string {
  *  than half of it, so that tail is far past the CONTENT_MAX its attribute keeps. */
 function redacted(text: string, redact: Redact, cut: boolean): string {
   const out = redact(text);
-  return cut && out.length <= HELD_MAX / 2 ? CUT_MARK : out;
+  if (!cut) return out;
+  if (out.length <= HELD_MAX / 2) return CUT_MARK;
+  const end = countedEnd(out);
+  return end >= CONTENT_MAX ? out : end > 0 ? `${cutAt(out, end)}${CUT_MARK}` : CUT_MARK;
+}
+
+/** What is not counted of a cut text's end: whitespace, and characters that render as nothing. */
+const UNCOUNTED = /[\s\p{Default_Ignorable_Code_Point}]{1,4096}/gu;
+/** The most of `text`'s head a cut text may show: HELD_MAX / 2 less CONTENT_MAX counted characters stand after it. */
+function countedEnd(text: string): number {
+  let left = HELD_MAX / 2 - CONTENT_MAX;
+  let end = text.length;
+  while (end > 0 && left > 0) {
+    const from = cutAt(text, Math.max(0, end - Math.min(4096, left))).length;
+    left -= text.slice(from, end).replace(UNCOUNTED, "").length;
+    end = from;
+  }
+  return left > 0 ? 0 : end;
 }
 
 /** `text` (an attribute's value, its strings each redacted already) through `redact` once more, whole: a held value

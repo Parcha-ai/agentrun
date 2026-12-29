@@ -2116,3 +2116,17 @@ test("the typing test is linear by construction: every quantifier in SCRIPT_TYPI
   const hostile = [["\\".repeat(100_000), false], [".".repeat(100_000), false], [`.${" ".repeat(100_000)}fill(`, false], [`${". ".repeat(50_000)}value =`, true], [`page.fill('${"\\".repeat(100_000)}`, true], [`[${" ".repeat(100_000)}'value'] =`, false]];
   for (const [text, typing] of hostile) assert.equal(typesIntoAPage(text), typing, text.slice(0, 40));
 });
+
+test("a long text on a span counts its end without whitespace", async () => {
+  const { capturedValue, CONTENT_MAX, CUT_MARK, held } = await import("../dist/otel/content.js");
+  const { redactSecrets } = await import("../dist/redact/secrets.js");
+  const key = ["held", "0123456789abcdef", "ghijklmnop"].join("-");
+  const kept = (text) => capturedValue(held(text), (piece) => redactSecrets(piece, [key], Number.POSITIVE_INFINITY));
+  for (const lead of [0, 1000, 16_000]) for (const blank of [" ", "\u200b"]) for (const blanks of [50_000, 70_000]) {
+    const text = "y ".repeat(lead / 2) + key.slice(0, 16) + blank.repeat(blanks) + key.slice(16) + " end".repeat(20_000);
+    assert.ok(!kept(text).includes(key.slice(0, 8)), `${lead}, ${blanks}`);
+  }
+  // An indented long text is kept as far as before.
+  const lines = `${" ".repeat(32)}the run read a file and went on\n`.repeat(4000);
+  assert.equal(kept(lines), lines.slice(0, CONTENT_MAX - Buffer.byteLength(CUT_MARK)) + CUT_MARK);
+});
