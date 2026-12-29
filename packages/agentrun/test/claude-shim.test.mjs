@@ -2048,6 +2048,32 @@ test("a message no turn answered, and a turn that answers none, leave the time u
   assert.ok(fourth.duration_ms >= 290 && fourth.duration_ms < 900, `got ${fourth.duration_ms}`);
 });
 
+test("a connection lost and back within a turn leaves the turn's time as it was; back in a later turn, that one's own counts", async (t) => {
+  const { hub, id, type, answers, ends } = await timed(t);
+  const back = async (...history) => {
+    const { attaches } = hub;
+    hub.history = { history, open: true };
+    hub.drop(1006);
+    await until(() => hub.attaches > attaches);
+    await sleep(50);
+  };
+  // As the run's history has it: under the time Claude Code took it, later than it was typed.
+  const taken = (n) => ({ type: "user", uuid: id(n), timestamp: new Date().toISOString(), message: { role: "user", content: `message ${n}` } });
+  for (const [n, inHistory] of [[1, true], [2, false]]) {
+    await type(n);
+    await sleep(600);
+    answers(n);
+    await back(...(inHistory ? [taken(n)] : []));
+    const { duration_ms } = await ends(`res-${n}`, 20);
+    assert.ok(duration_ms >= 600 && duration_ms < 1_500, `in the history ${inHistory}: ${duration_ms}`);
+  }
+  await type(3);
+  await sleep(600);
+  answers(3);
+  await back(taken(3), taken(4));
+  assert.ok((await ends("res-4", 20)).duration_ms < 500, "the turn that began meanwhile has its own time");
+});
+
 test("a message from elsewhere counts from its own time where it has one; else the time stays as it came", async (t) => {
   const { hub, id, answers, ends } = await timed(t);
   const elsewhere = (n, more) => hub.send({ message: { type: "user", uuid: id(n), message: { role: "user", content: `from elsewhere ${n}` }, ...more } });

@@ -287,9 +287,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const tools = new Map();
   const waiting = new Set(); // the calls drawn with no result yet, by id
   // When each message no answer has named yet was typed or sent, by its id; when the turn now answered began for the
-  // person; and when the turn before it ended.
+  // person, and the messages it took; and when the turn before it ended.
   const typedAt = new Map();
   let turnBegan;
+  const turnTook = new Set();
   let lastTurnEnd;
   const timestampMs = (value) => {
     if (typeof value !== "string") return undefined;
@@ -438,6 +439,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         turnBegan ??= typedAt.get([...typedAt.keys()].find((id) => named.includes(id)));
         const last = [...typedAt.keys()].findLastIndex((id) => named.includes(id));
         for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id);
+        for (const id of named) turnTook.add(id);
       }
       if (shown.type === "result") {
         const now = Date.now();
@@ -445,6 +447,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         if (shown.duration_ms > 0 && waited > shown.duration_ms) shown = { ...shown, duration_ms: waited };
         lastTurnEnd = now;
         turnBegan = undefined;
+        turnTook.clear();
       }
     }
     if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
@@ -493,7 +496,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();
       if (frame.open === false && last !== "result") idle();
-      turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
+      // Still in the turn it was in when the connection was lost: that one began when it did.
+      const same = frame.open === true && turnBegan !== undefined && (!lastUser || turnTook.has(lastUser.uuid));
+      if (!same) {
+        turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
+        turnTook.clear();
+      }
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
