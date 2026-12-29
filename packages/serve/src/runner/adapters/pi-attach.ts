@@ -196,7 +196,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   let liveSeq = 0;
   /** A generation key already in flight when the hub started or already committed as `pi.assistant`: never streamed. */
   const firstLive = (first.docs["pi.live"] ?? {}) as LiveState;
-  let ignoredGen: string | undefined = !record && liveTextBlocks(firstLive).size > 0 ? generationKey(firstLive) : undefined;
+  let ignoredGen: string | undefined = !record ? generationKey(firstLive) : undefined;
   // Joins and the watch's calls take turns on one line, so a client's history ends exactly where the frames it is sent
   // begin. A failure on it never stops the next.
   let line: Promise<void> = Promise.resolve();
@@ -354,6 +354,15 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const frame: Frame = { live: { id: current.id, clear: true } };
       for (const member of current.to) toMember(member, frame);
     };
+    const resetStreaming = () => {
+      if (!streaming) return;
+      const current = streaming;
+      if (current.emitted) {
+        const frame: Frame = { live: { id: current.id, clear: true } };
+        for (const member of current.to) toMember(member, frame);
+      }
+      streaming = { id: `p${++liveSeq}`, key: current.key, to: current.to.filter((member) => !member.gone), sent: new Map(), emitted: false };
+    };
     const start = (callId: string) => {
       const call = calls.get(callId);
       if (!call || started.has(callId)) return;
@@ -415,19 +424,20 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const frame = { message: event };
       for (const member of members) toMember(member, frame);
     }
-    // Stream text blocks of the active pi generation to clients present when the answer began.
+    // Stream text blocks of the active pi generation to clients present when the generation began.
     if (!record && !committedAssistant && live.run !== undefined) {
       const genKey = generationKey(live);
       if (genKey !== ignoredGen) ignoredGen = undefined;
-      const blocks = liveTextBlocks(live);
       if (genKey === undefined) {
         clearStreaming();
       } else if (genKey !== ignoredGen) {
+        if (streaming && streaming.key !== genKey) clearStreaming();
+        if (!streaming) streaming = { id: `p${++liveSeq}`, key: genKey, to: [...members].filter((member) => !member.gone), sent: new Map(), emitted: false };
+        const blocks = liveTextBlocks(live);
         if (blocks.size === 0) {
-          if (streaming && (streaming.key !== genKey || streaming.sent.size > 0)) clearStreaming();
+          if (streaming.sent.size > 0) resetStreaming();
         } else {
-          if (streaming && (streaming.key !== genKey || !extendsBlocks(streaming.sent, blocks))) clearStreaming();
-          if (!streaming) streaming = { id: `p${++liveSeq}`, key: genKey, to: [...members].filter((member) => !member.gone), sent: new Map(), emitted: false };
+          if (!extendsBlocks(streaming.sent, blocks)) resetStreaming();
           for (const [at, text] of [...blocks.entries()].sort((a, b) => a[0] - b[0])) {
             const prev = streaming.sent.get(at) ?? "";
             if (text.length <= prev.length) continue;
