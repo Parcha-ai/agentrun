@@ -65,6 +65,20 @@ test('line paging passes over a line end that stands inside a span, for an earli
   assert.match(text, new RegExp(`\\[kept lines 1-${end / 40 - 2}: .* Use offset=${end / 40 - 1} to continue\\.\\]$`), text.slice(-120));
 });
 
+test('line paging whose every line end stands inside a span keeps no more than it would with no span', () => {
+  // One short line, then one longer than the bound: the only line end is the short one's.
+  const long = `short line\n${'x'.repeat(5_000)}`;
+  assert.equal(boundTo(long, MAX, { firstLine: 1 }).bound.kept, 11);
+  const one = boundTo(long, MAX, { firstLine: 1, crosses: finder([6, 60]) });
+  assert.equal(one.bound.kept, 6);
+  assert.ok(one.text.startsWith('short \n['), one.text.slice(0, 80));
+  // More line ends inside spans than are passed over, each span ending on the next line.
+  const lines = Array.from({ length: 200 }, (_, n) => `line ${String(n).padStart(3, '0')} ${'x'.repeat(30)}`).join('\n');
+  const plain = boundTo(lines, MAX, { firstLine: 1 }).bound.kept;
+  const many = boundTo(lines, MAX, { firstLine: 1, crosses: finder(...Array.from({ length: 199 }, (_, n) => [n * 40 + 35, n * 40 + 45])) });
+  assert.ok(many.bound.kept < plain, `${many.bound.kept} of ${plain}`);
+});
+
 test('the surrogate pair rule runs after the move, and the place it comes to is asked about again', () => {
   const at = startKept();
   const paired = `${whole.slice(0, at - 31)}\u{1F600}${whole.slice(at - 29)}`;

@@ -556,6 +556,8 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
       return { text: `${endNote(last, text.length, windowed)}${text.slice(from)}`, truncated: true, bound: { kept: last, whole: text.length, max, end: true } };
     }
   }
+  // The line end paging keeps to with no span: what is kept instead of it is never longer.
+  let lineEnd = Number.POSITIVE_INFINITY;
   if (firstLine !== undefined && !how.error) {
     const why = windowed ? " to fit this model's context window" : '';
     const prefix = text.slice(0, max);
@@ -566,7 +568,7 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
       // A line end inside a span is passed over for an earlier one.
       if (end + 1 + note.length <= max && end + 1 <= most) {
         if (crosses?.(text, end + 1) === undefined) return { text: prefix.slice(0, end + 1) + note, truncated: true, bound: { kept: end + 1, whole: text.length, max, firstLine } };
-        passed++;
+        if (passed++ === 0) lineEnd = end + 1;
       }
       if (end === 0) break;
       next--;
@@ -579,7 +581,7 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
     return { text: result.text, truncated: true, bound: { kept: result.kept, whole: text.length, max } };
   }
   // A piece the move leaves short is kept short, with its note.
-  kept = cutPlace(text, Math.min(kept, most), crosses);
+  kept = cutPlace(text, Math.min(kept, most, lineEnd), crosses);
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
 
