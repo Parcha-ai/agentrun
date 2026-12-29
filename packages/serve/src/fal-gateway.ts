@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -1067,12 +1067,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
 function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
   if (deps.route === "direct" || (deps.receiptStep !== undefined && deps.receiptUnpriced !== true) || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
-  if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
-  const { usage, status } = result as { usage?: unknown; status?: unknown };
-  if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
-  if (Object.hasOwn(result, "usage") && (usage === null || typeof usage !== "object" || Array.isArray(usage) || "cost" in usage)) return undefined;
-  if (Object.hasOwn(result, "billable_units")) return undefined;
-  return 0;
+  return statesNoPrice(result) ? 0 : undefined;
 }
 
 /** fal's queue states of a job not yet done, as a result read's envelope may name them. */

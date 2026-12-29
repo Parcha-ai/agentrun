@@ -45,7 +45,7 @@ import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
 import { MCP_ARGS_TOO_DEEP, sendableJson } from "./json-sendable.js";
-import { LEFT_OPEN, paidLedger, paidStep, trackOverage, type PaidBooking } from "./paid-calls.js";
+import { LEFT_OPEN, paidLedger, paidStep, trackOverage, UNSTATED, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
 import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
@@ -115,7 +115,7 @@ export type McpQuote = {
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
   args?: Record<string, unknown>;
-  chargeOf(reply: Record<string, unknown> | undefined): number | null;
+  chargeOf(reply: Record<string, unknown> | undefined): JobCharge;
   /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
    *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
    *  in the reply with its `charge`, one left running by its `requestId`, `chargeOf` the entry that later says how it
@@ -123,8 +123,10 @@ export type McpQuote = {
    *  running is admitted pending and its step left open until each of its jobs has a charge. */
   openOf?(reply: Record<string, unknown> | undefined): McpOpenJob[] | undefined;
 };
+/** What a job charged: null, unknown, counted at its hold; UNSTATED, unknown, finished with no price stated: at $0. */
+export type JobCharge = number | null | typeof UNSTATED;
 /** One job of a call whose step is left open (McpQuote.openOf). */
-export type McpOpenJob = { charge: number | null } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): number | null };
+export type McpOpenJob = { charge: JobCharge } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): JobCharge };
 /** A job a server's answer says has ended, by its request id, with the entry that says how (McpMeter.ended). */
 export type McpEnded = { requestId: string; entry: Record<string, unknown> };
 /** A server's keys scoped to the run (fal's submission keys, fal-price.ts falKeys): `refused`, why a call's keys can't
@@ -981,7 +983,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
   const receiptKey = (server: string, id: string) => falReceiptKey(options.run, server, id);
-  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
+  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (JobCharge | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
   const closedHere = new Set<string>();
@@ -996,14 +998,15 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settled) return Promise.resolve(true);
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
-    const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
+    const unstated = step.charges.length === 1 && step.charges[0] === UNSTATED;
+    const total = step.charges.some((charge) => charge === null || charge === UNSTATED) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
     // A job held at an estimate (its receipt names its limits) settled at that hold, however its claim ended: its receipt
     // goes with that hold as its ceiling, so a later answer lowers it once, never raises it. One an answer already
     // lowered keeps none.
     const only = step.jobs.length === 1 ? step.jobs[0] : undefined;
     const atEstimate = total !== null && total > 0 && step.receipt?.limitUsd !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
     const receipt = total === null && step.receipt ? step.receipt : atEstimate ? { ...step.receipt!, ceilingUsd: total } : undefined;
-    step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
+    step.settling = step.paid.settle(step.id, total, receipt || unstated ? { ...(receipt && { awaitingCharge: receipt }), ...(unstated && { unstated: true as const }) } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;

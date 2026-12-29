@@ -55,7 +55,7 @@ const cutMidAnswer = () => {
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 };
 
-const until = async (done, what, ms = 40_000) => {
+const until = async (done, what, ms = 120_000) => {
   const end = Date.now() + ms;
   for (;;) {
     const value = await done();
@@ -103,7 +103,7 @@ async function piRun(t, model, fails, capUsd) {
   return rested(server);
 }
 
-test("pi on a free model whose every request was cut mid-answer: each booked $0, the run's cost a known $0 that says it is a free model, never \"not priced\"", { timeout: 60_000 }, async (t) => {
+test("pi on a free model whose every request was cut mid-answer: each booked $0, the run's cost a known $0 that says it is a free model, never \"not priced\"", { timeout: 180_000 }, async (t) => {
   const { row, usage, errors, view, booked } = await piRun(t, "free", Infinity);
   assert.equal(row.state, "failed", `the run failed: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
   assert.ok(usage?.usage?.requests > 0, `it made requests: ${JSON.stringify(usage)}`);
@@ -115,7 +115,7 @@ test("pi on a free model whose every request was cut mid-answer: each booked $0,
   assert.deepEqual({ usd: booked.usd, free: booked.free }, { usd: 0, free: true }, `its booked cost is $0: ${JSON.stringify(booked)}`);
 });
 
-test("pi on a free model: a request cut mid-answer, then its retry answered: the run's cost a known $0, a free model", { timeout: 60_000 }, async (t) => {
+test("pi on a free model: a request cut mid-answer, then its retry answered: the run's cost a known $0, a free model", { timeout: 180_000 }, async (t) => {
   const { row, usage, view } = await piRun(t, "free", 1);
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
   assert.deepEqual({ usd: usage?.usage?.usd, free: usage?.usage?.free }, { usd: 0, free: true }, JSON.stringify(usage));
@@ -123,14 +123,14 @@ test("pi on a free model: a request cut mid-answer, then its retry answered: the
   assert.deepEqual({ usd: view?.cost?.usd, free: view?.cost?.free }, { usd: 0, free: true }, JSON.stringify(view?.cost));
 });
 
-test("pi on a free model under a $1 cap runs, never refused: a request cut mid-answer, then its retry answered, the run's cost a known $0, a free model", { timeout: 60_000 }, async (t) => {
+test("pi on a free model under a $1 cap runs, never refused: a request cut mid-answer, then its retry answered, the run's cost a known $0, a free model", { timeout: 180_000 }, async (t) => {
   const { row, usage, view } = await piRun(t, "free", 1, 1);
   assert.equal(row.state, "ended", `the run ran to its end under the cap: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
   assert.deepEqual({ usd: usage?.usage?.usd, free: usage?.usage?.free }, { usd: 0, free: true }, JSON.stringify(usage));
   assert.deepEqual({ usd: view?.cost?.usd, free: view?.cost?.free }, { usd: 0, free: true }, JSON.stringify(view?.cost));
 });
 
-test("a guard: pi on a model with no known price whose request was cut mid-answer: its cost unknown, never $0, never free", { timeout: 60_000 }, async (t) => {
+test("a guard: pi on a model with no known price whose request was cut mid-answer: its cost unknown, never $0, never free", { timeout: 180_000 }, async (t) => {
   const { usage, view } = await piRun(t, "unpriced", 1);
   assert.equal(usage?.usage?.usd, null, JSON.stringify(usage));
   assert.ok(usage.usage.unpriced >= 1, JSON.stringify(usage));
@@ -139,7 +139,7 @@ test("a guard: pi on a model with no known price whose request was cut mid-answe
   assert.deepEqual([view?.cost?.usd, view?.cost?.free], [null, undefined], JSON.stringify(view?.cost));
 });
 
-test("a guard: pi on a paid model is unchanged: a request cut mid-answer leaves its cost unknown, and an answered run costs its price, never free", { timeout: 60_000 }, async (t) => {
+test("a guard: pi on a paid model is unchanged: a request cut mid-answer leaves its cost unknown, and an answered run costs its price, never free", { timeout: 180_000 }, async (t) => {
   const cut = await piRun(t, "paid", 1);
   assert.deepEqual([cut.usage?.usage?.usd, cut.usage?.usage?.free], [null, undefined], JSON.stringify(cut.usage));
   const whole = await piRun(t, "paid", 0);

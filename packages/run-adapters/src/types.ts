@@ -352,6 +352,9 @@ export interface ModelRequest {
 export interface ModelUsage {
   /** Only a paid step answered at unknown cost can carry a later charge. */
   awaitingCharge?: import("./reported-charge.js").AwaitingCharge;
+  /** A paid step that finished and whose result states no price at all: booked at $0 for the cap, its cost unknown
+   *  (`usd` null). A charge reported later still takes its place. */
+  unstated?: true;
   /** Record any amount the provider stated above the admission hold. */
   trackOverage?: true;
   input: number;
