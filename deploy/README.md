@@ -42,7 +42,7 @@ The server and one runner in one container, two processes on one data volume, it
 
 ```sh
 (umask 077; [ -f agentrun.env ] || echo "AGENTRUN_SEAL_KEY=$(openssl rand -base64 32)" > agentrun.env)   # once; keep this file
-docker run -d --name agentrun --restart unless-stopped -p 127.0.0.1:7340:7340 -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ ghcr.io/parcha-ai/agentrun-server:beta
+docker run -d --name agentrun --restart unless-stopped --stop-timeout 45 -p 127.0.0.1:7340:7340 -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ ghcr.io/parcha-ai/agentrun-server:beta
 docker logs agentrun     # the console's link, the first visit's setup code and, the first time, the token
 ```
 
@@ -332,7 +332,7 @@ password. The console says where to look and never shows the code. It is in one 
 | Northflank | The project's **Secrets**, the `agentrun-keys` group: paste the value of `AGENTRUN_TOKEN` as the code. Or the service's logs: the line below. |
 | Fly.io | `launch.sh` prints it. Later: `fly logs -a <app name> --no-tail \| grep 'Set up this server' \| tail -n 1`. Fly never shows `AGENTRUN_TOKEN` again. |
 | A server you rent (`--vps`) | The installer prints it (on a Droplet with the user data, in `/var/log/cloud-init-output.log`). Later: `cd /opt/agentrun && docker compose logs agentrun \| grep 'Set up this server' \| tail -n 1`. Or `AGENTRUN_TOKEN` in `/opt/agentrun/.env`. |
-| Docker | `docker logs agentrun` (compose: `docker compose logs`, which needs no service name: it is `server` in `deploy/compose.yaml` and `agentrun` in the root `compose.yaml`): the newest line `Set up this server: <address>/setup#code=<code>`. Open its link, or paste the code. |
+| Docker | `docker logs agentrun` (the server of [the split pair](#the-images-two-commands): `docker logs agentrun-server`; compose: `docker compose logs`, which needs no service name: it is `server` in `deploy/compose.yaml` and `agentrun` in the root `compose.yaml`): the newest line `Set up this server: <address>/setup#code=<code>`. Open its link, or paste the code. |
 | Any | The API token stands in for the code: `AGENTRUN_TOKEN`, or `/data/.token` when the server made its own. |
 
 A code works once and lasts 30 minutes from the moment its line was printed. When it has run out, get a new one
@@ -355,13 +355,13 @@ Get a new code replaces an expired one. The token does not expire: say where it 
 
 ```sh
 # The server alone, with its runners in their own containers: the API on port 7340, everything under /data.
-docker run -d --name agentrun-server --restart unless-stopped --hostname server -p 127.0.0.1:7340:7340 \
+docker run -d --name agentrun-server --restart unless-stopped --stop-timeout 45 --hostname server -p 127.0.0.1:7340:7340 \
   -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ \
   ghcr.io/parcha-ai/agentrun-server:beta --data /data --listen server --port 7340 --drain-timeout 6s --no-runner
 
 # A runner: the same image, `runner` as its command, the same /data, a name of its own. It also takes --loops N and
 # --drain-timeout D. Until the server has set the store up it exits, and Docker starts it again.
-docker run -d --name agentrun-runner-1 --restart on-failure -v agentrun-data:/data --env-file agentrun.env \
+docker run -d --name agentrun-runner-1 --restart unless-stopped --stop-timeout 45 -v agentrun-data:/data --env-file agentrun.env \
   ghcr.io/parcha-ai/agentrun-server:beta runner --data /data --name runner-1
 ```
 
