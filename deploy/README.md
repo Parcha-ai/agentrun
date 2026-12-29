@@ -23,7 +23,7 @@ store its server set up. Run the server and the runners from the same image tag.
 
 The image tag `:beta` is the newest release, and each release also has its own tag, `v0.1.0-beta.N`
 ([releases](https://github.com/Parcha-ai/agentrun/releases)). The files on `main` that deploy to Render, Fly.io,
-Coolify, Dokploy and Northflank pin an older release, `v0.1.0-beta.83` when this was written. For a newer one, take the
+Coolify, Dokploy and Northflank pin an older release, `v0.1.0-beta.1622` when this was written. For a newer one, take the
 file from that release's git tag, where it pins that release, or change the image's tag in your copy.
 
 None of the ways below needs a model key. Once the server is up, open its console, set your password, then Continue
