@@ -70,7 +70,7 @@ import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, setti
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
-import { answerRead, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
+import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
@@ -1550,6 +1550,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** Serve's words for each lost one, where the loss was not its provider's to explain (gaveUpWords and the like). */
   const lossWords = new WeakMap<ProviderComputer, string>();
+  /** The words each lost one's loss was recorded in. */
+  const lostIn = new WeakMap<ProviderComputer, string>();
   /** The computers this claim is done with whose delete failed: tried again every bounds.deleteAgainMs while the claim
    *  goes on, at the next new one and at the release. */
   const unfreed = new Set<ProviderComputer>();
@@ -1615,6 +1617,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const own = refused ? UNASKED_LOSS_WORDS : told === undefined ? undefined : ofLoss(told);
     if (own !== undefined) lossWords.set(held, own);
     const words = own ?? ofLoss(renewal.said(why, "lost"));
+    lostIn.set(held, words);
     lost.add(held);
     const spent = renewal.replaces && state.made >= renewal.max;
     // The loss is recorded too, so the let go below is, and the release asks for no second delete.
@@ -1647,8 +1650,16 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** A call was answered `how` of `one`. An answer nobody reads tells nobody: the next tool call is told then. Outside the
    *  run's tool calls only a pane reads the loss itself (ComputerForClaimDeps.onLost). */
   const tell = (one: Cut | undefined, how: "cut" | "lost"): void => {
+    if (one && how === "lost") hear(one.held);
     if (one && one.told !== "lost" && answerRead(renewal.lost !== undefined)) one.told = how;
   };
+  /** The conversations of the run (its sub-agents by id; undefined, the main one) answered that this computer was lost. */
+  const heardIn = new WeakMap<ProviderComputer, Set<string | undefined>>();
+  const hear = (held: ProviderComputer): void => {
+    if (answerRead(renewal.lost !== undefined)) heardIn.set(held, (heardIn.get(held) ?? new Set()).add(callConversation()));
+  };
+  /** The computer each of them last sent a call to. */
+  const workedOn = new Map<string | undefined, ProviderComputer>();
   let cut: Cut | undefined;
   /** The claim keeps its computer for a later one, or closed its line: a dead connection is its own doing from here, or
    *  the next claim's to find. Nothing waits for the computer, calls it lost or deletes it. */
@@ -1887,6 +1898,14 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           continue;
         }
         const held = state.current!;
+        // One that worked on a computer whose loss only another conversation was answered hears of it before it runs anything here.
+        const whose = callConversation();
+        const before = workedOn.get(whose);
+        if (renewal.may() && before && before !== held && heardIn.has(before) && !heardIn.get(before)!.has(whose)) {
+          hear(before);
+          return { ok: false, error: unsentAnswer(before, lostIn.get(before) ?? "") };
+        }
+        if (renewal.may()) workedOn.set(whose, held);
         const turn = held.line.turn();
         const id = paidCallId();
         const sent = sentBy.get(held) ?? new Map<string, number>();
@@ -1901,6 +1920,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         if (superseded(state, held)) {
           if (answered.error.code !== "gone") return answered;
           if (untold?.held === held) tell(untold, "lost");
+          else hear(held);
           over(held);
           return { ok: false, error: cutBy(held, answered.error) };
         }

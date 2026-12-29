@@ -46,6 +46,7 @@ const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, record
 const ARCHIL_SETTINGS = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing");
 const { linkHarnesses } = await import("./support.mjs");
+const { sandboxForClaim } = await import("./workspace-fake-processes.mjs");
 const spec = await import("../dist/runner/cli-run-spec.js").catch(() => ({}));
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
@@ -554,6 +555,26 @@ for (const [listed, launch, handed] of [
     );
   });
 }
+
+// A sub-agent never sees the session's prompt on every harness, so on a computer that mounts the run's folder the adapter is
+// handed the words that name it, and, on one that replaced an earlier claim's, the note the main conversation gets.
+for (const replaced of [undefined, { kind: "sandbox", folderKept: true }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
+  const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
+  t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+  writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
+  const box = sandboxForClaim();
+  let data;
+  const failed = await specOn(t, "codex", {
+    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
+    deps: { computerForClaim: async (...args) => ({ ...(await box.forClaim(...args)), ...(replaced ? { replaced } : {}) }) },
+  }).then(() => assert.fail("handed nothing"), (error) => error.message);
+  assert.match(failed, /^handed /);
+  const { startNote, resumeNote, ...limits } = JSON.parse(failed.slice("handed ".length));
+  assert.deepEqual(limits, { maxThreads: 4, maxDepth: 1 });
+  const alias = scratchFolder(data, "agent-1", RUN);
+  assert.equal(startNote, `AgentRun server note: you work in /workspace, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with /workspace: only files under it are the run's files.`);
+  assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.");
+});
 
 // web_search's default, auto, on codex: the session codex is handed lists agentrun's own web_search, on the plane the
 // server resolves for the run (tool-plane.ts planeFor), keyless Firecrawl with no Parallel key. Codex's own search is

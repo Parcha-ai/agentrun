@@ -19,7 +19,8 @@ import { endsWith } from "./fixtures/endings.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { linkScript } = await import("../dist/workspace/folder-link.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
@@ -96,7 +97,7 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.equal(RUNNER_CWD_ENV, PREFIX_CWD_ENV, "the prefix reads the working directory the pane sets");
   assert.equal(PANE_SH, fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url)), "the prefix's program is the package's own dist/runner/pane-sh.js");
   assert.equal(linkScript("/workspace"), "");
-  assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
+  assert.match(linkScript("/srv/it's"), /ln -sn \/workspace '\/srv\/it'\\''s'/);
 });
 
 test("a Claude pane on a translated route (a Claude model through OpenRouter) answers Claude Code as Messages does: a request with no stream whole, as JSON, never the stream the translation writes", async () => {

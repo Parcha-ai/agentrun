@@ -2180,6 +2180,55 @@ test("two calls that come after a loss, at once: one is told that it did not run
   await answer.release();
 });
 
+for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]]) {
+  /** One call of the main conversation's (`whose` undefined) or of a sub-agent's. */
+  const callsOf = (client) => {
+    let calls = 0;
+    return (whose, method = STAT) => bookedIn({ call: `call-${++calls}`, ...(whose === undefined ? {} : { conversation: whose }), pause: async () => {} }, () => inside(() => client.call(...method)));
+  };
+  const sentTo = (seen, id) => seen.sent.filter(([on]) => on === id).length;
+
+  test(`a computer lost and replaced, ${where}: each conversation that worked on it is told before anything of its own runs on the new one, once; one that never did is not`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    for (const whose of [undefined, "a", "b"]) assert.equal((await call(whose)).ok, true);
+    const before = seen.sent.length;
+    machine.hold = () => new Promise(() => {});
+    const cut = call("a", RUN);
+    await until(() => seen.sent.length === before + 1);
+    machine.cut();
+    await tells(cut, WAS_CUT);
+    await until(() => seen.released.length === 1);
+    const told = await call(undefined);
+    await tells(told, NOT_RUN);
+    assert.equal((await call(undefined)).ok, true, "the main conversation goes on");
+    for (const whose of ["a", "b"]) {
+      const sent = sentTo(seen, "c2");
+      const said = await call(whose, START);
+      assert.deepEqual([said, sentTo(seen, "c2") - sent], [told, 0], `${whose}: told as the first was, and nothing sent`);
+      assert.equal((await call(whose, START)).ok, true, `${whose}: once`);
+    }
+    assert.equal((await call("c", START)).ok, true, "one that starts on the new computer");
+    for (const whose of [undefined, "a", "b", "c"]) assert.equal((await call(whose)).ok, true);
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+
+  test(`two conversations' calls at work on a computer as it is lost, ${where}: each is told by its own call, and goes on with its next`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    machine.hold = () => new Promise(() => {});
+    const both = [call(undefined, RUN), call("a", RUN)];
+    await until(() => seen.sent.length === 2);
+    machine.connect = err("gone", { goneReason: "provider_deleted" });
+    machine.cut();
+    for (const one of both) await tells(one, RAN);
+    for (const whose of ["a", undefined]) assert.equal((await call(whose)).ok, true, "told already");
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+}
+
 for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])
   for (const lost of [true, false]) test(`a paid request of a tool call whose computer is then ${lost ? "lost" : "cut off"}, ${where}: held once and settled once, and nothing the call still sends books it again`, async (t) => {
     const { seen, answer, call, client, machine } = await claim(t);

@@ -31,6 +31,7 @@ import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_CLI } from "../attach-clis.js";
 import { servePath } from "../serve-file.js";
 import { BOX_CWD } from "./codex-attach.js";
+import { linkScript, shellWord } from "../workspace/folder-link.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
@@ -214,16 +215,6 @@ export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" |
     write: [opts.home, opts.cwd],
     ...(opts.mcp ? { connect: [...new Set(claudeMcpServers(opts.mcp).map((server) => portOf(server.url)))] } : {}),
   };
-}
-
-/** A word for a POSIX shell: in single quotes, each one in it closed, escaped and opened again. */
-const shellWord = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
-
-/** The text a command runs after in the sandbox: a link at `cwd` to the workspace, made when nothing is there (its parent
- *  made first); quiet, whatever it finds. */
-export function linkScript(cwd: string): string {
-  if (cwd === BOX_CWD) return "";
-  return `{ [ -e ${shellWord(cwd)} ] || { mkdir -p ${shellWord(dirname(cwd))} && ln -s ${BOX_CWD} ${shellWord(cwd)}; }; } >/dev/null 2>&1; `;
 }
 
 /** An Anthropic model under another name: OpenRouter's "anthropic/claude-opus-5.5", or a dot for the minor version. */
