@@ -170,6 +170,25 @@ for (const [what, said, beside, counted] of [
   });
 }
 
+for (const [what, body, headers] of [
+  ["an unknown queue state", { status: "RETRYING" }, {}], ["a status of null", { status: null }, {}], ["an array", [], {}],
+  ["an unknown queue state beside billed units", { status: "RETRYING" }, { "x-fal-billable-units": "0.5" }],
+]) {
+  test(`limited to an amount, a 200 that is no finished result (${what}): nothing is booked until the result's own cost, once`, async () => {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 20);
+    const gw = fake("gateway", { submit: upTo("4.5"), result: json(body, 200, headers) });
+    await submit(cap, gw);
+    assert.equal((await charges(store)).length, 0, "not booked");
+    near(cap.paid.spentUsd(), 3, "counted at its hold");
+    gw.routes[`GET ${gw.requests}/${REQ}`] = bill(0.4);
+    await collect(cap, gw);
+    await collect(cap, gw);
+    near(cap.paid.spentUsd(), 0.4, "the cap");
+    assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0.4]);
+  });
+}
+
 test("an amount that can't be read, at submit and result: the whole bill counts, and the job is handed over", async () => {
   for (const said of ["", " ", "-1", "+1", "1e3", "0x5", "NaN", "Infinity", "1,5", ".5", "5.", "5 USD", "9999999999"]) {
     const store = memorySessionStore();

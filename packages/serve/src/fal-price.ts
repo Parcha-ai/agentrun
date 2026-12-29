@@ -3115,12 +3115,15 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
   return reportedFalCost(item.result, units, unitUsd);
 }
 
-/** Whether a finished job's `result` states no price evidence at all, on either route: it is the result itself (an
- *  object, any `status` in it "COMPLETED") and carries no `billable_units` (of any value) and no `usage` but an object
+/** Whether `result` is a job's result itself: an object, any `status` in it "COMPLETED". */
+export const finishedResult = (result: unknown): result is Record<string, unknown> =>
+  isObject(result) && (!Object.hasOwn(result, "status") || result.status === "COMPLETED");
+
+/** Whether a finished job's `result` states no price evidence at all, on either route: it is the result itself
+ *  (finishedResult) and carries no `billable_units` (of any value) and no `usage` but an object
  *  with no `cost`. Its cost is then unknown, and the cap counts it at $0. */
 export function statesNoPrice(result: unknown): boolean {
-  if (!isObject(result)) return false;
-  if (Object.hasOwn(result, "status") && result.status !== "COMPLETED") return false;
+  if (!finishedResult(result)) return false;
   if (Object.hasOwn(result, "usage") && (!isObject(result.usage) || "cost" in result.usage)) return false;
   return !Object.hasOwn(result, "billable_units");
 }

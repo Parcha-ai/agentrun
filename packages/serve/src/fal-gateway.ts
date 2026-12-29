@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, finishedResult, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -1295,9 +1295,9 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     const upTo = typeof now === "number" ? { ...limits, countUpToUsd: Math.min(now, limits?.countUpToUsd ?? now) } : limits;
     if (unstated !== undefined) return upTo?.countUpToUsd ?? unstated;
     const cost = report(...asked);
-    // A result whose cost or billed units can't be priced (no rate, a fraction, a figure that can't be read): the job counts
-    // at the amount, the most the gateway charges for it.
-    if (cost === undefined) return ceilingUsd === undefined && answered.status === 200 ? upTo?.countUpToUsd : undefined;
+    // A finished result whose cost or billed units can't be priced (no rate, a fraction, a figure that can't be read): the
+    // job counts at the amount, the most the gateway charges for it. Any other answer leaves it for a later collection.
+    if (cost === undefined) return ceilingUsd === undefined && answered.status === 200 && finishedResult(result) ? upTo?.countUpToUsd : undefined;
     return countedReport(cost, upTo);
   };
   if (usd === undefined ? billable_units !== null || answered.unitsSaid || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
