@@ -97,6 +97,27 @@ test("wrong run id in all five terminals, with and without --base-url, names the
   }
 });
 
+test("wrong run id with --task in all five terminals says --task was not sent, names the server, and where to list runs", { timeout: 30_000 }, async (t) => {
+  const { bin, env } = scratch(t, "wrong-run-id-task");
+  const { base } = await standIn(t, { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Run hello not found." } }) });
+
+  for (const terminal of terminals(bin)) {
+    const withFlag = await runTerminal(terminal, ["--run", "hello", "--task", "continue", "--base-url", base], env);
+    assert.equal(withFlag.code, 1, `${terminal.name} with --base-url: ${withFlag.err}`);
+    assert.equal(
+      withFlag.err,
+      `agentrun ${terminal.name}: --task was not sent: there is no run hello on ${base}, or it isn't yours to see. \`agentrun runs list --base-url ${base}\` shows your runs.\n`,
+    );
+
+    const withoutFlag = await runTerminal(terminal, ["--run", "hello", "--task", "continue"], { ...env, AGENTRUN_BASE_URL: base });
+    assert.equal(withoutFlag.code, 1, `${terminal.name} without --base-url: ${withoutFlag.err}`);
+    assert.equal(
+      withoutFlag.err,
+      `agentrun ${terminal.name}: --task was not sent: there is no run hello on ${base}, or it isn't yours to see. \`agentrun runs list\` shows your runs.\n`,
+    );
+  }
+});
+
 test("wrong agent id in all five terminals has no server code (not_found:) behind the sentence", { timeout: 30_000 }, async (t) => {
   const { bin, env } = scratch(t, "wrong-agent-id");
   const { base } = await standIn(t, { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Nothing is at this path." } }) });

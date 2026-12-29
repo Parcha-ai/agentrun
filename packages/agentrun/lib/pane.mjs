@@ -197,14 +197,17 @@ const OLD_END_MS = 10_000;
  *  that waits for an answer or an approval by then gets nothing, since the person has not seen what it asks. A refusal is
  *  the command's failure. Returns what paneUp asks each later read (`sent`): whether it still shows the end from before; a
  *  run that took the message and then refused it is the command's failure too. Undefined when nothing was sent. */
-async function sendNext({ cli, target, io, name, what, runId, flags, content }) {
+async function sendNext({ cli, target, io, name, what, runId, flags, content, known = false }) {
   const say = `agentrun ${name}`;
   const path = `/runs/${encodeURIComponent(runId)}`;
   const headers = { "idempotency-key": randomUUID() };
   let run;
   const post = async () => {
     const read = await call(cli, target, io, "GET", path);
-    if (read.refused) throw cli.fail(1, `${say}: ${what} was not sent: run ${runId} was not read: ${spoken(read.refused.message)}`);
+    if (read.refused) {
+      const none = !known && !run && noRunThere({ runId, base: target.base, flags, refused: read.refused });
+      throw cli.fail(1, none ? `${say}: ${what} was not sent: ${none}` : `${say}: ${what} was not sent: run ${runId} was not read: ${spoken(read.refused.message)}`);
+    }
     run = read.answer ?? {};
     if (run.pending && !endOf(run)) return;
     return call(cli, target, io, "POST", `${path}/messages`, { content }, { headers });
@@ -390,10 +393,11 @@ export const noAgentThere = (agent, refused) =>
 
 /** The sentence for a run that is not on the server, by the refusal (refusalOf) of a read of that run: a `not_found`
  *  that is not the router's "no route" (a wrong address). Undefined for any other refusal, a proxy's 404 too, so the
- *  caller keeps its plain words and does not send the reader to a list on the wrong server. */
-export const noRunThere = ({ name, runId, base, flags = "", refused }) =>
+ *  caller keeps its plain words and does not send the reader to a list on the wrong server. Callers put their own
+ *  beginning (`agentrun <name>: ...`) before it. */
+export const noRunThere = ({ runId, base, flags = "", refused }) =>
   refused.status === 404 && refused.code === "not_found" && !noRoute(refused)
-    ? `agentrun ${name}: there is no run ${printable(runId)} on ${printable(base)}, or it isn't yours to see. \`agentrun runs list${flags}\` shows your runs.`
+    ? `there is no run ${printable(runId)} on ${printable(base)}, or it isn't yours to see. \`agentrun runs list${flags}\` shows your runs.`
     : undefined;
 
 /** Every agent the server lists (not archived), page by page. */
@@ -1387,7 +1391,10 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
         continue;
       }
       // 404: no run of that id the caller may see; the route's 404 meanwhile is a session not up yet.
-      if (read.refused?.status === 404) throw cli.fail(1, (!patient && noRunThere({ name, runId, base: target.base, flags, refused: read.refused })) || `Run ${runId} was not found.`);
+      if (read.refused?.status === 404) {
+        const none = !patient && noRunThere({ runId, base: target.base, flags, refused: read.refused });
+        throw cli.fail(1, none ? `agentrun ${name}: ${none}` : `Run ${runId} was not found.`);
+      }
       // 503: a server still starting (its store opening), waited for like a session not yet up.
       if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
       const run = read.answer ?? {};
@@ -1405,7 +1412,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
-            sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content });
+            sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content, known: true });
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;
