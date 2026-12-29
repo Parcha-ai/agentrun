@@ -41,7 +41,9 @@ export default async function reply(context, faux) {
 export function script(spec) {
   const text = spec.system.join("\n");
   const wait = /^Wait for (.+)$/m.exec(text)?.[1];
-  if (/^End interrupted\.$/m.test(text)) return [{ say: "I begin.", usd: 0.001, ...(wait ? { until: wait } : {}) }, { end: true, turn: "interrupted", usd: 0.001 }];
+  // A run's next turn goes on behind the request its last one was cut at, so there is one more to wait at.
+  const begins = { say: "I begin.", usd: 0.001 };
+  if (/^End interrupted\.$/m.test(text)) return [...(wait ? [{ ...begins, until: wait }, { ...begins, until: wait }] : [begins]), { end: true, turn: "interrupted", usd: 0.001 }];
   const fails = /^Fail with (.+)$/m.exec(text)?.[1];
   if (fails) return [{ fail: fails }];
   const each = JSON.parse(/^Turn by turn (\[.*\])$/m.exec(text)?.[1] ?? "[]");
