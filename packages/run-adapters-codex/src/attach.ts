@@ -75,7 +75,7 @@ export interface AttachPoint {
 
 /** The message ids the runner and the harness give their own words (a recovery note, "agentrun:continue", a background
  *  process's end, a retry's note), which app-server says back as the user message's `clientId`. Not "agentrun:input" and
- *  "agentrun:command:N": a person's words go in under those. */
+ *  "agentrun:command:N": a person's words go in under those. A recovery can also carry submissions (see shown). */
 export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 
 /** How long a session holds app-server after its last client left. */
@@ -201,7 +201,7 @@ export class CodexAttachHub implements AttachPoint {
    * `children`: the sub-agents' threads the session's log holds, known before a drive links.
    */
   /** `host`: the session's host signal, whose abort is a stop. `stopping`: a client is stopping the run's turn. */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; used?: (id: string) => boolean; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; submissions?: () => readonly { id: string; text?: string }[]; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -273,31 +273,47 @@ export class CodexAttachHub implements AttachPoint {
     for (const refuse of this.asking) refuse(new Refused(INVALID_REQUEST, reason));
   }
 
-  /** `notification`, or for the runner's own user message (RUNNER_ID) a `warning` (its client draws a notice, never a typed
-   *  prompt), or none: its start is not sent, its end is the notice. app-server's own `warning`s are not sent, so one a
-   *  client gets is always agentrun's. */
-  private shown(notification: { method: string; params?: unknown }): { method: string; params?: unknown } | undefined {
-    const params = notification.params as { threadId?: unknown; item?: { type?: unknown; clientId?: unknown; content?: unknown } } | undefined;
+  /** Only the runner's own words become warnings. Drop app-server warnings as before. */
+  private shown(notification: { method: string; params?: unknown }): RpcMessage[] {
+    const { method } = notification;
+    if (method === 'warning') return [];
+    const params = notification.params as { threadId?: unknown; item?: { type?: unknown; id?: string; clientId?: unknown; content?: unknown } } | undefined;
     const item = params?.item;
-    if (notification.method === 'warning') return undefined;
-    if ((notification.method !== 'item/started' && notification.method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return notification;
-    if (notification.method === 'item/started') return undefined;
+    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+
     const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
-    return { method: 'warning', params: { threadId: params?.threadId, message: content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n') } };
+    const warning = (message: string) => method === 'item/started' ? [] : [{ method: 'warning', params: { threadId: params?.threadId, message } }];
+    // recoveryClientId lists submissions in wire order. Codex reconciles a receipt with the first pending
+    // client id, so each needs its own item. Blank lines can also be paragraphs within one submission.
+    const carried = /^recover:\d+:(.+)$/.exec(item.clientId);
+    if (carried && content.length === 1 && content[0]?.type === 'text') {
+      const texts = new Map(this.options.submissions?.().map((s) => [s.id, s.text]));
+      const ids = carried[1]!.split(',');
+      const words = ids.map((id) => texts.get(id));
+      // Never attribute an extra runner note or an unknown message to a person.
+      if (words.every((word): word is string => !!word) && words.join('\n\n') === content[0].text) {
+        return ids.flatMap((clientId, i): RpcMessage[] => {
+          const text = words[i]!;
+          if (RUNNER_ID.test(clientId)) return warning(text);
+          const id = i === 0 ? item.id : `${item.id}:${i}`;
+          return [{ method, params: { ...params, item: { ...item, id, clientId, content: [{ ...content[0], text }] } } }];
+        });
+      }
+    }
+    return warning(content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n'));
   }
 
-  notify(sent: { method: string; params?: unknown }, child = false): void {
-    const notification = this.shown(sent);
-    if (!notification) return;
+  notify(notification: { method: string; params?: unknown }, child = false): void {
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (child) {
       // The run's turn is the main thread's alone.
     } else if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
-    const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
-    for (const resume of this.resuming.values()) resume.kept.push(message);
-    // A client still resuming (one that started a turn before its resume was answered, too) gets these after the answer.
-    for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
+    for (const message of this.shown(notification)) {
+      for (const resume of this.resuming.values()) resume.kept.push(message);
+      // A client still resuming gets these after the answer.
+      for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
+    }
   }
 
   /** A message to one client: one whose send throws loses it, and no other client or the session does. */
@@ -465,7 +481,7 @@ export class CodexAttachHub implements AttachPoint {
       case 'turn/steer': {
         const text = textOf(params.input);
         const given = params.clientUserMessageId;
-        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
+        const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.submissions?.().some((s) => s.id === given) ? given : randomUUID();
         if (method === 'turn/steer') {
           const expected = params.expectedTurnId;
           if (this.turnId === undefined) throw new StaleSteer();
