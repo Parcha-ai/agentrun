@@ -1055,6 +1055,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
     ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
     ...(options.keySpent ? { keySpent: options.keySpent } : {}),
+    spentUsd: () => spentUsd,
     beforeRequest: (request: ModelRequest) => {
       const admitted = admitting.then(() => admit(request));
       admitting = admitted.catch(() => {});
