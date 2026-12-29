@@ -149,23 +149,24 @@ test("the release builds it from the archive npm serves: its hash is the one an 
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "browser-release-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of [...RECIPE, "browser/recipe.mjs", "package.json"]) cpSync(join(PACKAGE, name), join(dir, "package", name));
-  mkdirSync(join(dir, ".release/packages"), { recursive: true });
-  execFileSync("tar", ["-czf", ".release/packages/computer-1.tgz", "package"], { cwd: dir });
-  writeFileSync(join(dir, ".release/release-plan.json"), JSON.stringify({ packages: [{ directory: "computer-use", filename: "other.tgz" }, { directory: "computer", filename: "computer-1.tgz" }] }));
-  const run = (temp) => {
-    mkdirSync(join(dir, temp));
-    writeFileSync(join(dir, temp, "out"), "");
-    const done = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], { cwd: dir, encoding: "utf8", env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, RUNNER_TEMP: join(dir, temp), GITHUB_OUTPUT: join(dir, temp, "out") } });
-    return { ...done, out: readFileSync(join(dir, temp, "out"), "utf8") };
+  /** The step as a runner runs it, in a checkout of its own that holds the archive packed now. */
+  const run = (checkout) => {
+    const root = join(dir, checkout);
+    mkdirSync(join(root, ".release/packages"), { recursive: true });
+    execFileSync("tar", ["-czf", join(root, ".release/packages/computer-1.tgz"), "package"], { cwd: dir });
+    writeFileSync(join(root, ".release/release-plan.json"), JSON.stringify({ packages: [{ directory: "computer-use", filename: "other.tgz" }, { directory: "computer", filename: "computer-1.tgz" }] }));
+    writeFileSync(join(root, "out"), "");
+    const done = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], { cwd: root, encoding: "utf8", env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, GITHUB_WORKSPACE: root, GITHUB_OUTPUT: join(root, "out") } });
+    return { ...done, out: readFileSync(join(root, "out"), "utf8") };
   };
   const good = run("good");
   assert.equal(good.status, 0, good.stderr);
-  assert.equal(good.out, `package=${join(dir, "good/computer")}\nhash=${browserRecipeHash()}\n`);
+  assert.equal(good.out, `package=${join(dir, "good/.release/listed-browser")}\nhash=${browserRecipeHash()}\n`);
   // An archive without a program of the recipe names no image.
   rmSync(join(dir, "package/dist/listed-browser/gate.js"));
-  execFileSync("tar", ["-czf", ".release/packages/computer-1.tgz", "package"], { cwd: dir });
   const bad = run("bad");
   assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /listed-browser\/gate\.js/);
   assert.equal(bad.out, "");
 });
 

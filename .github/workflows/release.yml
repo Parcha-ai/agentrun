@@ -21,10 +21,10 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: '60'
 
 # No run-wide concurrency group: pypi and box each have their own, and publish keeps its order from the runs' steps instead (its
-# job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its uploads
-# (fresh-install, image-release, chart, github-release, website) hold nothing; browser-image has a group nothing else waits in. The cut tags a release only once every release before
-# it has started its uploads (scripts/release-cut.mjs --wait-for-release), so no more than one run waits for a group, where a newer
-# job would cancel the pending one.
+# job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its
+# uploads (fresh-install, image-release, browser-image, chart, github-release, website) hold nothing. The cut tags a release only
+# once every release before it has started its uploads (scripts/release-cut.mjs --wait-for-release), so no more than one run waits
+# for a group, where a newer job would cancel the pending one.
 
 jobs:
   # The release's preconditions, checked once before anything publishes: the tag is a reviewed beta tag, the run was
