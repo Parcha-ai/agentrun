@@ -389,7 +389,7 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
   await tick();
   assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
-  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'timestamp', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
 test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
