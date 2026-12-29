@@ -24,7 +24,7 @@ const { computerFilesNote, computerReachNote, computerReplacedNote } = await imp
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
 
-const REPLACED = computerReplacedNote({ kind: "desktop", folderKept: false });
+const REPLACED = computerReplacedNote({ kind: "desktop" });
 const FIRST = "Say hello.";
 const NOTE = /AgentRun server note: [^<]*/g;
 

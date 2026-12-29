@@ -19,7 +19,7 @@ const kept = { ...computer, id: "old", name: "old", epoch: 3, until: now + 100, 
 const key = "computer_kept:run";
 const ok = (value) => ({ ok: true, value });
 const ready = { provider: "Modal", kind: "sandbox", hello: { os: "linux", arch: "amd64" } };
-const plain = { kind: "sandbox", folderKept: true };
+const plain = { kind: "sandbox", folder: "bind" };
 
 // Start directly from the row a park left. Compare the serialized rows at
 // the store boundary, including the order of the fields in each receipt.
