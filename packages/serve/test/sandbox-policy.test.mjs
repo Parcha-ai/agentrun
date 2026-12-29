@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { recordedClient } from "../dist/computer-calls.js";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { heldRedactor } from "../dist/runner/redact.js";
 import { computerObservation, denial, runnerPolicy, sandboxReporter } from "../dist/sandbox-policy.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
 import { sandboxEvent } from "../dist/timeline/sandbox.js";
 import { keepPresence } from "../dist/runner/presence.js";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { serve } from "./support.mjs";
 
 test("capabilities require current process marks, ignore refused runners and expose no runner identity", async t => {
@@ -50,12 +56,12 @@ test("a computer can still receive command grants without a run-folder shell", (
 
 test("only host decisions can assert non-dispatch, never a provider code or arbitrary returned text", () => {
   for (const code of ["denied", "refused", "timeout", "unreachable", "gone", "unfinished"]) {
-    const event = computerObservation(code);
+    const event = computerObservation(code, "exec.run");
     assert.equal(event.evidence, "observation");
     assert.equal(event.dispatch, "unknown");
     assert.equal(event.next, "reconcile");
   }
-  assert.equal(computerObservation("denied at https://private.invalid/?key=test"), undefined);
+  assert.equal(computerObservation("denied at https://private.invalid/?key=test", "exec.run"), undefined);
   const launch = runnerPolicy("process", "local", "private policy", true);
   assert.equal(launch.user, "shared");
   assert.equal(launch.serverless_network, "deny_requested");
@@ -93,7 +99,7 @@ test("imported evidence cannot upgrade a specification or an uncertain outcome",
   assert.ok(read(spec));
   assert.equal(read({ ...spec, enforced: "open" }), undefined);
   assert.equal(read({ ...spec, evidence: "provider_readback" }), undefined);
-  for (const event of [computerObservation("timeout"), denial("approval_denied", true)]) {
+  for (const event of [computerObservation("timeout", "exec.run"), denial("approval_denied", true)]) {
     assert.ok(read(event));
     assert.equal(read({ ...event, dispatch: "not_sent", next: "request_scoped_access" }), undefined);
     assert.equal(read({ ...event, next: "request_scoped_access" }), undefined);
@@ -101,4 +107,145 @@ test("imported evidence cannot upgrade a specification or an uncertain outcome",
   assert.equal(read({ ...denial("gate_denied"), layer: "computer" }), undefined);
   assert.equal(read({ ...denial("gate_denied"), reason: "outcome_unknown" }), undefined);
   assert.equal(read({ ...runnerPolicy("uid", "local", undefined, false), surface: "computer" }), undefined);
+});
+
+const READ_ONLY_METHODS = [
+  "apps.list",
+  "files.list",
+  "files.read",
+  "files.stat",
+  "hello",
+  "ping",
+  "process.list",
+  "process.read",
+  "process.wait",
+  "screen.read",
+  "screen.shot",
+  "ui.observe",
+];
+
+const UNKNOWN_OUTCOME_CODES = ["timeout", "unreachable", "gone", "unfinished"];
+
+test("unknown-outcome computer calls that only read emit no uncertain warning", () => {
+  for (const method of READ_ONLY_METHODS) {
+    for (const code of UNKNOWN_OUTCOME_CODES) {
+      assert.equal(computerObservation(code, method), undefined, `${method} with ${code}`);
+    }
+  }
+});
+
+test("mutating and unknown methods still warn on unknown outcomes, and refused reads still warn", () => {
+  for (const method of ["process.start", "exec.run", "files.write", "input.actions", "unknown.method", undefined]) {
+    for (const code of UNKNOWN_OUTCOME_CODES) {
+      const event = computerObservation(code, method);
+      assert.ok(event, `${String(method)} with ${code}`);
+      assert.equal(event.evidence, "observation");
+      assert.equal(event.reason, "outcome_unknown");
+      assert.equal(event.dispatch, "unknown");
+      assert.equal(event.next, "reconcile");
+    }
+  }
+  for (const method of READ_ONLY_METHODS) {
+    for (const code of ["denied", "refused"]) {
+      const event = computerObservation(code, method);
+      assert.ok(event, `${method} with ${code}`);
+      assert.equal(event.evidence, "observation");
+      assert.equal(event.reason, "reported_denial");
+      assert.equal(event.dispatch, "unknown");
+      assert.equal(event.next, "reconcile");
+    }
+  }
+});
+
+test("a tool call ending with an open process.list and answered process.start leaves no timeline warning and keeps unfinished in the record", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+
+  let finishList;
+  const openList = new Promise((resolve) => { finishList = resolve; });
+  t.after(() => finishList({ ok: true, value: { processes: [], truncated: false, next: 0 } }));
+
+  const recorded = recordedClient({
+    call: async (method) => {
+      if (method === "process.start") return { ok: true, value: { id: "p1", pid: 42 } };
+      if (method === "process.list") return await openList;
+      return { ok: false, error: { kind: "unsupported", message: "unexpected" } };
+    },
+    close() {},
+  });
+
+  const tool = {
+    name: "bg_start",
+    description: "Start a background command",
+    inputSchema: { type: "object" },
+    replay: "never",
+    call: async () => {
+      await recorded.call("process.start", { argv: ["sleep", "1"] });
+      void recorded.call("process.list", {});
+      return { text: "started" };
+    },
+  };
+
+  const adapter = {
+    id: "cli",
+    check: () => [],
+    async open(spec, io) {
+      let turn;
+      return {
+        state: "new",
+        async send() {
+          turn = (async () => {
+            const call = { callId: "call-1", tool: tool.name, args: {} };
+            await io.gate(call);
+            io.onEvent({ type: "tool_start", name: call.tool, callId: call.callId, args: {} });
+            await spec.tools.find((item) => item.name === tool.name).call({}, { callId: call.callId, signal: io.signal });
+            io.onEvent({ type: "tool_end", callId: call.callId, name: call.tool, isError: false, result: "started" });
+            io.onEvent({ type: "text", delta: "Started." });
+            io.onEvent({ type: "turn_end", status: "completed" });
+            return { status: "completed" };
+          })();
+        },
+        turnEnd: () => turn,
+        async recover() {},
+        async settleOpenTurn() {},
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+
+  const make = createAdapterLoop(() => ({
+    adapter,
+    record: "loop",
+    input: "Start a command.",
+    gate: () => "allow",
+    session: { key: "root", label: "root", system: [], tools: [tool], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+  }), { restartLimit: 0, tracing: Promise.resolve(undefined) });
+
+  const loop = make({
+    journal: () => store.journal(claim),
+    signal: new AbortController().signal,
+    delivered: Promise.resolve(),
+    flush: () => store.flush(),
+    redact: heldRedactor((s) => s),
+  });
+
+  const end = await loop.start(claim);
+  assert.equal(end.state, "ended");
+
+  const rows = await runTimeline(store, "run-1", ctx);
+  const warnings = rows.filter((row) => row.sandbox?.evidence === "observation" || /Computer call outcome uncertain/.test(row.summary ?? ""));
+  assert.deepEqual(warnings, [], `expected no uncertain warning on timeline, got: ${JSON.stringify(warnings)}`);
+
+  const result = rows.find((row) => row.kind === "tool_result" && row.computer_calls);
+  assert.ok(result, `expected tool_result row with computer_calls: ${JSON.stringify(rows.map((r) => r.kind))}`);
+  assert.deepEqual(
+    result.computer_calls.map(({ ms, started_at, ...rest }) => (assert.equal(typeof ms, "number"), assert.ok(Date.parse(started_at) > 0), rest)),
+    [
+      { method: "process.start", ok: true },
+      { method: "process.list", ok: false, code: "unfinished" },
+    ],
+  );
 });
