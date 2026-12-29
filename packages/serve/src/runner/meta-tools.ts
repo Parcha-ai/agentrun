@@ -29,7 +29,7 @@ import { computerOver, withoutImageData } from "@parcha/agentrun-computer/surfac
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from "@parcha/agentrun-kernel/kernel";
 
-import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
+import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_CALL_KEY, TOOLS_SEARCH } from "../meta-tool-names.js";
 import { slots } from "../slots.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
@@ -191,7 +191,7 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       const refused = refusedName(TOOLS_CALL, name, tools, options.hostName);
       if (refused) return { text: refused, isError: true };
       if (!context.nested) return { text: NO_NESTED(TOOLS_CALL), isError: true };
-      return answered(await context.nested.call(toolNamed(name, tools, options.hostName)!.name, (given ?? {}) as Record<string, unknown>, "call"));
+      return answered(await context.nested.call(toolNamed(name, tools, options.hostName)!.name, (given ?? {}) as Record<string, unknown>, TOOLS_CALL_KEY));
     },
   };
   // A few of the run's tools as the script writes them (`tools.<name>`): names that resolve, as the model's own tool list

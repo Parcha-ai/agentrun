@@ -50,7 +50,7 @@ const EXACT = JSON.stringify({ successful: true, pad: "x".repeat(64_000 - JSON.s
 /** A structured body beside the text of a mixed answer. */
 const BESIDE = { note: "Invoice for Ines Aldana", ref: "ref_7788" };
 
-async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } = {}) {
+async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard, resultMaxBytes } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const answers = {
@@ -82,9 +82,10 @@ async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } 
     credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: workOf ?? (() => localWorkspace(work)),
     ...(filed ? { filed } : {}),
+    ...(resultMaxBytes ? { resultMaxBytes } : {}),
     ...(send ? { fetch: send } : {}),
   });
-  const call = (tool) => gateway.call("fake", tool, {}, { signal: new AbortController().signal });
+  const call = (tool, callId) => gateway.call("fake", tool, {}, { signal: new AbortController().signal, ...(callId ? { callId } : {}) });
   return { fake, gateway, work, call };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
@@ -544,4 +545,160 @@ test("a long answer of a tool with no setting reads as before: its first part, t
   const { call, work } = await setup(t, { resultGuard: moderated() });
   assert.deepEqual(await call("long"), { content: [{ type: "text", text: `${BIG.slice(0, READ)}\nThe rest of this result was not read.` }] });
   assert.deepEqual(await readdir(work), []);
+});
+
+// A harness that hands its model at most so many UTF-8 bytes of one result (AdapterFacts.resultMaxBytes): the gateway's
+// text is within them, its note included, so no later cut takes the line that says where the rest is.
+const numbered = (count, word) => Array.from({ length: count }, (_, i) => `line ${i} ${word}`).join("\n");
+const LONG_TEXT = numbered(3000, "of a long answer");
+const LONG_JSON = JSON.stringify({ rows: Array.from({ length: 2000 }, (_, i) => ({ id: i, note: "a row of a long answer" })) });
+const DIFF = Array.from({ length: 400 }, (_, i) => [`diff --git a/src/part-${i}.ts b/src/part-${i}.ts`, `--- a/src/part-${i}.ts`, `+++ b/src/part-${i}.ts`, "@@ -1,4 +1,4 @@", ...Array.from({ length: 4 }, (_, j) => `+const value${j} = "${"v".repeat(30)}";`)].join("\n")).join("\n");
+const CJK_LINE = "\u6f22".repeat(200_000);
+const WIDE = Array.from({ length: 500 }, () => "\u6f22".repeat(99)).join("\n");
+const FIRST_LINE_LONG = `diff --git a/a.ts b/a.ts\n+${"\u6f22".repeat(9_000)}\n${DIFF}`;
+const PAIRS = `a${"\u{1F600}".repeat(20_000)}`;
+const image = { type: "image", data: "YWJj", mimeType: "image/png" };
+
+async function answered(t, content, resultMaxBytes, options = {}) {
+  const set = await setup(t, { ...options, resultMaxBytes });
+  set.fake.tools.words.run = () => ({ content });
+  return { ...set, text: textOf(await set.call("words")) };
+}
+const words = (text) => [{ type: "text", text }];
+const filedLines = async (work) => {
+  const [name] = await filedIn(work, "evidence/mcp/fake");
+  return (await readFile(join(work, "evidence", "mcp", "fake", name), "utf8")).split("\n");
+};
+const CUT = /\n\[cut at line (\d+) of (\d+) \(/;
+const within = (text, bound) => {
+  assert.ok(Buffer.byteLength(text) <= bound, `${Buffer.byteLength(text)} bytes, over ${bound}`);
+  assert.ok(text.endsWith("]"), "the note ends the text");
+  assert.ok(!/\p{Surrogate}/u.test(text), "no half of a surrogate pair");
+};
+/** The lines shown are the file's first, and the offset named is the next one. */
+const goesOn = (text, lines) => {
+  const [, shown, total] = CUT.exec(text);
+  assert.equal(Number(total), lines.length);
+  assert.ok(Number(shown) >= 1, "at least one line shown");
+  assert.equal(text.slice(0, CUT.exec(text).index), lines.slice(0, Number(shown)).join("\n"));
+  assert.match(text, new RegExp(`: read it with offset=${Number(shown) + 1} to go on`));
+  return Number(shown);
+};
+
+for (const bound of [40_000, 30_000]) {
+  for (const [what, answer] of [["a long text", LONG_TEXT], ["a long JSON", LONG_JSON], ["a diff of 400 files", DIFF], ["one line of CJK", CJK_LINE], ["3-byte text within the clip", WIDE], ["a long line whose bytes are past its first piece", `${"a".repeat(10_000)}${"\u6f22".repeat(20_000)}`], ["a diff with a long line near its start", FIRST_LINE_LONG]]) {
+    test(`within ${bound} bytes, ${what}: filed, whole lines shown beside the note, the offset the next line`, async (t) => {
+      const { text, work } = await answered(t, words(answer), bound);
+      within(text, bound);
+      const lines = await filedLines(work);
+      const shown = goesOn(text, lines);
+      // As many lines as fit: what is left over holds no further line, the diff's index aside.
+      const index = text.indexOf("; files past the cut");
+      if (index < 0) assert.ok(Buffer.byteLength(text) + Buffer.byteLength(lines[shown] ?? "") + 1 > bound - 100, "as many lines as fit");
+      else assert.ok(Buffer.byteLength(text.slice(index)) <= bound / 5 + 1, "the index within a fifth of the bound");
+    });
+  }
+
+  // 10,000 characters of CJK are 30,000 bytes: they fit beside the note within 40,000, not within 30,000.
+  test(`within ${bound} bytes, a line of CJK is broken short enough that one fits, and the note says the length`, async (t) => {
+    const { text, work } = await answered(t, words(CJK_LINE), bound);
+    const [, length] = /longer than ([\d,]+) characters broken into pieces of that length/.exec(text);
+    const max = Number(length.replaceAll(",", ""));
+    assert.ok(bound === 40_000 ? max === 10_000 : max < 10_000 && max * 3 < bound, length);
+    for (const line of await filedLines(work)) assert.ok(line.length <= max);
+  });
+
+  test(`within ${bound} bytes, a diff's index names files past the cut`, async (t) => {
+    const { text } = await answered(t, words(DIFF), bound);
+    assert.match(text, /; files past the cut, from the line each starts at \(its lines\): src\/part-\d+\.ts \d+ \(8\), /);
+  });
+
+  for (const [what, answer] of [["a long text", LONG_TEXT], ["surrogate pairs", PAIRS], ["3-byte text within the clip", WIDE]]) {
+    test(`within ${bound} bytes, ${what} with an image: cut at a character, the note at the end`, async (t) => {
+      const { text } = await answered(t, [...words(answer), image], bound);
+      within(text, bound);
+      const [, kept, whole] = /\n\[cut at (\d+) of (\d+) characters; the whole answer is in the run's files at [^\]]+\.json\]$/.exec(text);
+      assert.equal(Number(whole), answer.length);
+      assert.equal(text.slice(0, text.lastIndexOf("\n[cut at ")), answer.slice(0, Number(kept)));
+      assert.ok(Buffer.byteLength(text) > bound - 100, "as much as fits");
+    });
+  }
+
+  test(`within ${bound} bytes, a write that fails still says so at the end`, async (t) => {
+    const work = () => Promise.reject(Object.assign(new Error("no"), { code: "EACCES" }));
+    for (const content of [words(LONG_TEXT), words(WIDE), [...words(WIDE), image]]) {
+      const { text } = await answered(t, content, bound, { work });
+      within(text, bound);
+      assert.match(text, /the whole answer could not be saved \([^)]+\)\]$/);
+    }
+  });
+
+  test(`within ${bound} bytes, a short answer is the model's as it is`, async (t) => {
+    const { text, work } = await answered(t, words(PAGE.slice(0, 20_000)), bound);
+    assert.equal(text, PAGE.slice(0, 20_000));
+    assert.deepEqual(await readdir(work), []);
+  });
+}
+
+// The kernel's tool bridge is what cuts a result at a harness's bytes (boundResult alone holds characters only).
+test("the bound of each facts file that states one: the kernel's bridge hands the gateway's text on unchanged", async (t) => {
+  const { grokFacts, museFacts } = await import("@parcha/agentrun-harness-acp/harness-facts");
+  const { openDrive } = await import("@parcha/agentrun-kernel/kernel");
+  const { toolBridge } = await import("@parcha/agentrun-kernel/process");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  assert.deepEqual([grokFacts.resultMaxBytes, museFacts.resultMaxBytes], [40_000, 30_000]);
+  for (const facts of [grokFacts, museFacts]) {
+    const bridged = async (text) => {
+      const drive = await openDrive({ writer: await memorySessionStore().open("bound"), signal: new AbortController().signal });
+      const tool = { name: "answer", description: "Answers.", inputSchema: { type: "object" }, replay: "safe", execute: async () => text };
+      return (await toolBridge(drive, [tool], { budget: { maxBytes: facts.resultMaxBytes } }).call("answer", {}, "call-1")).text;
+    };
+    assert.notEqual(await bridged(WIDE), WIDE, "the bridge cuts a text past the bytes");
+    const { text } = await answered(t, words(WIDE), facts.resultMaxBytes);
+    assert.equal(await bridged(text), text);
+  }
+});
+
+// Under the result check in gate mode, an answer longer than the check reads is answered with the checked start and a
+// note, before textOf. That start gives way to the bytes too.
+const UNREAD = "\nThe rest of this result was not read.";
+for (const bound of [40_000, 30_000]) {
+  for (const [what, answer] of [["plain text", "a".repeat(70_000)], ["3-byte text", "\u6f22".repeat(70_000)], ["surrogate pairs", `a${"\u{1F600}".repeat(40_000)}`]]) {
+    test(`within ${bound} bytes, a checked start of ${what}: less of it, the note at the end, nothing filed`, async (t) => {
+      const questions = [];
+      const resultGuard = { runId: "run-a", agentId: "agent-a", mode: "gate", check: async (q) => { questions.push(q.result_text); return { verdict: "allow" }; } };
+      const { text, work } = await answered(t, words(answer), bound, { resultGuard });
+      within(`${text}]`, bound + 1);
+      assert.ok(text.endsWith(UNREAD), "the note ends the text");
+      assert.ok(questions[0].startsWith(text.slice(0, -UNREAD.length)), "nothing the check has not read");
+      assert.ok(Buffer.byteLength(text) > bound - 4, "as much as fits");
+      assert.deepEqual(await readdir(work), []);
+    });
+  }
+}
+
+// A call nested in another (`<outer id>/<key>`) by a script or a learned workflow is read by code: a JSON answer is its
+// object there, as with no bound. tools_call's nested call is the model's to read, so it keeps the bound and the note.
+test("the harness's bytes are on what its model reads: a script's and a workflow's call get a JSON answer whole, tools_call's is cut with its note", async (t) => {
+  const { scriptValue, metaTools } = await import("../dist/runner/meta-tools.js");
+  const ROWS = { rows: Array.from({ length: 700 }, (_, i) => ({ id: i, note: "a row of a JSON answer of 35 KB" })) };
+  const json = JSON.stringify(ROWS);
+  assert.ok(json.length > 30_000 && json.length < MCP_CLIP, `${json.length} characters`);
+  const allowed = { runId: "run-a", agentId: "agent-a", mode: "gate", check: async () => ({ verdict: "allow" }) };
+  for (const options of [{}, { resultGuard: allowed }]) {
+    const { fake, call, work } = await setup(t, { ...options, resultMaxBytes: 30_000 });
+    fake.tools.words.run = () => ({ content: words(json) });
+    for (const id of ["call-1/s1", "call-1/s12", "call-2/fetch-0123456789abcdef", "call-2/call-0123456789abcdef-1"]) {
+      const text = textOf(await call("words", id));
+      assert.equal(text, json, id);
+      assert.deepEqual(scriptValue({ text }), ROWS, id);
+    }
+    assert.deepEqual(await readdir(work), [], "nothing filed for code");
+    // The id tools_call gives its call, taken from the tool itself.
+    const tool = { name: "words", description: "Words.", inputSchema: { type: "object" }, replay: "never", call: async () => ({ text: "" }) };
+    let key;
+    const nested = { call: async (_name, _args, given) => { key = given; return { text: "", fresh: true }; }, memo: async (_key, value) => value };
+    await metaTools({ tools: () => [tool], granted: async () => true, discovery: { search: true, call: true } }).find((one) => one.name === "tools_call").call({ name: "words", args: {} }, { callId: "call-3", signal: new AbortController().signal, nested });
+    for (const id of ["call-3", `call-3/${key}`]) within(textOf(await call("words", id)), 30_000);
+  }
 });

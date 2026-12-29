@@ -1118,6 +1118,23 @@ test("a long answer of a filed paid tool: its first part filed, its summary, the
   await run.settleOpen();
 });
 
+for (const bound of [40_000, 30_000]) test("within " + bound + " bytes, a checked start gives way to its note and the pending receipts after it, both whole", async (t) => {
+  const questions = [];
+  const resultGuard = { mode: "gate", runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q.result_text); return { verdict: "allow" }; } };
+  const run = await setup(t, { resultGuard, gatewayOptions: { resultMaxBytes: bound }, run: () => asText({ results: [
+    { index: 0, status: "completed", request_id: receiptId(0), result: { text: "\u6f22".repeat(70_000) } },
+    { index: 1, status: "submitted", request_id: receiptId(1) },
+  ] }) });
+  const answer = textOf(await run.call("submit_jobs", { requests: [{ index: 0, ...smallJob }, { index: 1, ...smallJob }] }));
+  const note = "\nThe rest of this result was not read.\n";
+  const [start, pending, ...more] = answer.split(note);
+  assert.deepEqual(more, []);
+  assert.deepEqual(JSON.parse(pending).results.map((row) => row.request_id), [receiptId(1)], "the receipts whole");
+  assert.ok(questions[0].startsWith(start), "nothing the check has not read");
+  assert.ok(Buffer.byteLength(answer) <= bound && Buffer.byteLength(answer) > bound - 4, `${Buffer.byteLength(answer)} of ${bound}`);
+  await run.settleOpen();
+});
+
 test("a split batch keeps scoped keys and distinguishes compacted positions from explicit indices", async (t) => {
   const questions = [];
   const run = await setup(t, { resultGuard: receiptGuard(questions), capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
