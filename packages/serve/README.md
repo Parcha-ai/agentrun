@@ -6992,7 +6992,8 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over.
+`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+as it was: the same firing goes in once the setting is on, while its time lasts.
 
 A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
 repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
