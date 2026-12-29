@@ -162,6 +162,19 @@ for (const shell of ["bash", "sh"]) {
   });
 }
 
+test("output a computer lost is said to the agent and in the log of the command's output", async () => {
+  const root = scratch();
+  const local = localWorkspace(root);
+  const exec = local.exec.bind(local);
+  local.exec = async (argv, options) => ({ ...await exec(argv, options), lost: 512 });
+  const env = piEnv(local, { cwd: root, env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 10 });
+  let text = "";
+  const result = await env.exec("printf 'one\\ntwo\\nthree\\n'", { spill: { afterBytes: 4, afterLines: 1 }, onOutput: (data) => { text += data; } }, ctx);
+  assert.equal(result.ok, true, String(result.error?.message));
+  assert.match(text, /^one\ntwo\nthree\n\n\[512 bytes of this command's output were lost: [^\]]+\]\n$/);
+  assert.equal(readFileSync(result.value.spillPath, "utf8"), text);
+});
+
 test("an argument list runs directly with separate streams", async () => {
   const { env } = bashOn(scratch());
   const chunks = { stdout: "", stderr: "" };
