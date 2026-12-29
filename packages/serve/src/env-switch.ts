@@ -81,6 +81,10 @@ export function runGoesOnFrom(env: NodeJS.ProcessEnv = process.env): "wakes" | "
 }
 export const goalReaders = (env: NodeJS.ProcessEnv): readonly string[] => (env[GOAL_READERS_ENV]?.trim() || GOAL_READERS).split(",").map((name) => name.trim()).filter(Boolean);
 
+/** A run of an agent that lists agents starts and leads runs of them (team.ts). It needs AGENTRUN_RUN_WAKES, since a lead
+ *  hears of its workers by its wake. */
+export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
+
 /** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
  *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
  *  it does with this off. */
@@ -98,6 +102,7 @@ const SWITCHES = {
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
+  [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
@@ -150,6 +155,15 @@ export function webJevOff(env: NodeJS.ProcessEnv): boolean {
 export function runWakes(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether agents lead teams here: AGENTRUN_RUN_TEAMS on, and runs woken (a lead would hear nothing otherwise). */
+export function runTeams(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(RUN_TEAMS_ENV, env) && runWakes(env);
   } catch {
     return false;
   }

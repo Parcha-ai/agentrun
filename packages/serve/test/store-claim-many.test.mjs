@@ -60,3 +60,14 @@ test("two runners claiming batches at once never claim the same run, and togethe
   assert.deepEqual([...taken].sort(), ids, "every run claimed");
   for (const c of batches) assert.equal(c.epoch, 1);
 });
+
+test("a claim brings its run's labels, from the poll, by name and read back; a run without any brings none", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const labels = { started_by: "run-1", worker: "a" };
+  for (const id of ["run-2", "run-3"]) await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", labels });
+  const polled = await store.runs.claimMany("runner-a", 2);
+  assert.deepEqual(polled.map((claim) => [claim.runId, claim.labels]), [["run-1", undefined], ["run-2", labels]]);
+  assert.deepEqual((await store.claim("run-3", "runner-a")).labels, labels);
+  assert.deepEqual((await store.runs.claimsOf("runner-a")).map((claim) => [claim.runId, claim.labels]).sort(), [["run-1", undefined], ["run-2", labels], ["run-3", labels]]);
+});

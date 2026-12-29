@@ -1,0 +1,116 @@
+// The workers of a lead and how each stands, and the wake that brings the lead their news. The tool, the wake tool's
+// reading of a sleeping run and the engine all ask here.
+import { createHash } from "node:crypto";
+import { momentOverStore } from "./store-view.js";
+import { offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
+import { sleeps } from "./runner/wake-rows.js";
+import { isFinalRunState } from "./store/run-states.js";
+import type { RunRow, Store, TriggerRow } from "./store/index.js";
+import { workerOf } from "./team-proof.js";
+import { teamRows } from "./team-stop.js";
+import { LEAD, TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
+import { ANY_RUN, runSource, STARTED_BY } from "./wake-run.js";
+
+const iso = (ms: number) => new Date(ms).toISOString();
+/** What is read to tell a lead's workers and how each stands. */
+export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
+
+/** `incoming`: the messages written to it. */
+export type Worker = { readonly name: string; row?: TriggerRow; run?: RunRow; incoming?: TriggerRow[] };
+
+/** The workers of run `lead`, by name: those asked for and those that run. */
+export async function workersOf(store: Workers, lead: string): Promise<Map<string, Worker>> {
+  const workers = new Map<string, Worker>();
+  const of = (name: string) => workers.get(name) ?? workers.set(name, { name }).get(name)!;
+  for (const row of await teamRows(store, lead)) {
+    const { name } = teamOf(row.target)!;
+    // A message to the lead, no worker's.
+    if (name === LEAD) continue;
+    const worker = of(name);
+    if ((row.target as { kind: string }).kind === "start_run") worker.row = row;
+    else (worker.incoming ??= []).push(row);
+  }
+  // A run found by its label counts only with its row.
+  for (const run of await store.runs.list({ labels: { [STARTED_BY]: lead } })) if ((await workerOf(store, run.id, run.labels))?.lead === lead) of(run.labels[WORKER_LABEL]!).run = run;
+  return workers;
+}
+
+/** Whether row `row` is written, or turned on again, and not fired yet: the engine's next look fires it. */
+export const yetToFire = (row: TriggerRow): boolean => row.disabled === null && row.enabled && row.nextAt !== null;
+
+/** Whether one of the messages `rows` is still to be delivered. */
+async function onItsWay(store: Workers, rows: readonly TriggerRow[], now: number): Promise<boolean> {
+  for (const row of rows) {
+    if (row.disabled !== null) continue;
+    const firings = await store.triggers.firings(row.id);
+    if (firings.length === 0 && yetToFire(row)) return true;
+    for (const { status, state } of firings) if (status === "due" || (state.kind === "awaiting_host_delivery" && state.startBy >= now)) return true;
+  }
+  return false;
+}
+
+/** Where a worker stands, in one line, and whether it is still open. */
+export async function standing(store: Workers, { row, run, incoming }: Worker, now: number): Promise<{ state: string; open: boolean }> {
+  if (!run) {
+    if (offReason(row?.disabled) === TEAM_STOPPED) return { state: "ended: stopped before it started", open: false };
+    // A name tried again: its last try's end is not this one's.
+    if (row && yetToFire(row)) return { state: "starting", open: true };
+    const [firing] = row ? await store.triggers.firings(row.id) : [];
+    if (!firing && row?.disabled) return { state: "ended: removed before it started", open: false };
+    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `ended: did not start: ${firing.error?.message ?? firing.reason ?? ""}`, open: false };
+    // Its host took it and may no longer start it.
+    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: "ended: did not start: its host took it and started no run in time", open: false };
+    return { state: "starting", open: true };
+  }
+  if (isFinalRunState(run.state)) {
+    // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
+    if (await sleeps(store, run, now)) {
+      const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
+      return { state: next.length ? `sleeps until ${iso(Math.min(...next))}` : "sleeps", open: true };
+    }
+    // A message on its way opens it again: it counts as open until it is there.
+    if (await onItsWay(store, incoming ?? [], now)) return { state: "working", open: true };
+    return { state: `ended: ${run.outcome ?? (run.state === "ended" ? "completed" : run.state)}`, open: false };
+  }
+  if (run.state === "queued") return { state: "working", open: true };
+  if ((await momentOverStore(store as Store, run.id))?.awaitingAnswer) return { state: "asks", open: true };
+  return { state: run.state === "running" && run.runner !== null ? "working" : "waits", open: true };
+}
+
+/** Whether a worker of run `lead` is still open. `ended`: the run whose end is being told, which counts only for what is
+ *  on its way to it. */
+export async function anyOpen(store: Workers, lead: string, now: number, ended?: string): Promise<boolean> {
+  for (const worker of (await workersOf(store, lead)).values()) {
+    if (ended !== undefined && worker.run?.id === ended ? await onItsWay(store, worker.incoming ?? [], now) : (await standing(store, worker, now)).open) return true;
+  }
+  return false;
+}
+
+/** The id of the one wake that brings run `lead` its workers' news. */
+export const teamWakeId = (lead: string): string => `trg_${createHash("sha256").update(`team wake\n${lead}`).digest("hex").slice(0, 24)}`;
+
+/** That wake, while it takes news: none once a person or a stop turned it off. Off with no reason it takes news still: the
+ *  last open worker's news turns it off, so the lead no longer sleeps, and news that ends at the same time is not lost. */
+export async function teamWake(store: Pick<Store, "triggers">, lead: string): Promise<TriggerRow | undefined> {
+  const row = await store.triggers.get(teamWakeId(lead));
+  return row && row.disabled === null && wakeOf(row.target) ? row : undefined;
+}
+
+/** The lead's wake, written by its first start and turned on again by each later one. False where a person took it away:
+ *  it stays away. */
+export async function ensureTeamWake(store: Store, run: { readonly runId: string; readonly agentId: string }): Promise<boolean> {
+  const id = teamWakeId(run.runId);
+  let row = await store.triggers.get(id);
+  if (!row) {
+    try {
+      await store.triggers.create({ id, agentId: run.agentId, name: `wake ${id.slice(4, 16)}`, enabled: true, source: runSource(ANY_RUN), target: wakeTarget(run.runId, { by: "run", reason: "Your workers' news." }), nextAt: null, catchupWindowS: 3600 });
+      return true;
+    } catch (error) {
+      row = await store.triggers.get(id);
+      if (!row) throw error;
+    }
+  }
+  if (row.disabled !== null && offReason(row.disabled) !== WAKE_RESTS) return false;
+  if (!row.enabled) await store.triggers.update(id, { enabled: true, disabled: null });
+  return true;
+}
