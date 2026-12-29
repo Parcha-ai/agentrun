@@ -38,6 +38,23 @@ test("no account: an email trigger is refused, naming Settings → Email; a sour
   assert.deepEqual(fields, ["source.account", "source.accept[0].event", "source.every_s", "source.folder"].sort(), JSON.stringify(bad.body));
 });
 
+test("an agent in a workspace has no email trigger on the server's account: its poll reads nothing", { timeout: 60_000 }, async (t) => {
+  const clock = fakeClock(T0);
+  const { api, store } = await serve(t, { triggerClock: clock, runner: false });
+  const faux = await mailbox(t);
+  await saved(api, faux);
+  await made(api, "mail");
+  const created = await trigger(api, emailTrigger("mail", { every_s: 60 }));
+  await store.agents.adoptWorkspace("mail", "sample-workspace");
+  const before = faux.commands().length;
+  faux.seed({ from: "ana@example.com", subject: "Hello", text: "New." });
+  clock.to(minute(1));
+  const view = await checked(api, created.id, minute(1));
+  assert.equal(view.last_check.ok, false, JSON.stringify(view.last_check));
+  assert.match(view.last_check.message, /no email account/);
+  assert.equal(faux.commands().length, before, "the mailbox was asked nothing");
+});
+
 test("its creation fires nothing and says so; one new message then starts one run, its payload whole and marked untrusted, its title the sender and subject; every read is a PEEK", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock(T0);
   const { api, baseUrl, data } = await serve(t, { triggerClock: clock });

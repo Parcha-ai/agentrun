@@ -264,8 +264,9 @@ export type TriggerDeps = {
   /** The refusal of a trigger of source `kind` made or turned on here, when it cannot be (the connection it needs is not
    *  there: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string): ApiError | undefined | Promise<ApiError | undefined>;
-  /** A polled source's credentials, read as it polls (the email account, opened); undefined when there are none. */
-  credentials?(kind: string): Promise<unknown>;
+  /** The credentials of a polled source of `agentId`'s trigger, read as it polls (the email account, opened); undefined
+   *  when there are none it may use. */
+  credentials?(kind: string, agentId: string): Promise<unknown>;
   /** What keeps a target from starting runs here, by field (its agent, its kind, its input). */
   targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   /** The providers a target's allowance may name (`limits`, run-limits.ts KnownProviders). */
@@ -1520,7 +1521,7 @@ export class Triggers {
         this.deps.say({ condition: "trigger_cursor_unread", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
         throw new Error("Where this trigger last read to could not be read, so its source was not checked this time.");
       });
-      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting, credentials: async () => this.deps.credentials?.(adapter.id) });
+      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting, credentials: async () => this.deps.credentials?.(adapter.id, trigger.agentId) });
     } catch (error) {
       result = { check: { ok: false, message: String((error as Error)?.message ?? error) } };
     }

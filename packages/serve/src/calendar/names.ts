@@ -10,6 +10,9 @@ export const CALENDAR_SETTING = "PUT /v2/settings/calendar";
 /** The refusal for the tool, or a test of the saved calendar, when none is saved. */
 export const NO_CALENDAR = `This server has no calendar: its owner saves its iCal address with ${CALENDAR_SETTING}.`;
 
+/** Why calendar_events reads nothing for a run in a workspace: the saved calendar is the server's operator's. */
+export const WORKSPACE_NO_CALENDAR = "a workspace doesn't use this server's calendar: connect a calendar app to read events";
+
 /** The window a call reads by default (from now), and at most. */
 export const WINDOW_DAYS_DEFAULT = 7;
 export const WINDOW_DAYS_MAX = 62;
