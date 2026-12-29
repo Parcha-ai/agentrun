@@ -102,6 +102,31 @@ export function probeNetworkDrift(probe: ProbeReport): string[] {
 }
 
 /**
+ * What `computerd probe --diagnose`'s report says of the network it ran in: the well-known public addresses that answered,
+ * and those that accepted a connection and sent nothing back; or what is wrong with the report, in words. Its verdict is
+ * held to its results, so a report cut short is never read as no way out.
+ */
+export function diagnosisOf(stdout: string): { answered: string[]; accepted: string[] } | { not: string } {
+	const notReport = { not: `wrote what is not its report: ${stdout.trim().slice(0, 200)}` };
+	let value: { verdict?: unknown; results?: unknown } | null;
+	try {
+		value = JSON.parse(stdout) as typeof value;
+	} catch {
+		return notReport;
+	}
+	if (!Array.isArray(value?.results) || value.results.length === 0) return notReport;
+	const found = { answered: [] as string[], accepted: [] as string[] };
+	for (const one of value.results as ({ target?: unknown; port?: unknown; proto?: unknown; outcome?: unknown } | null)[]) {
+		const name = `${text(one?.target)}:${text(one?.port)}${one?.proto === "udp" ? "/udp" : ""}`;
+		if (one?.outcome === "answered") found.answered.push(name);
+		else if (one?.outcome === "accepted") found.accepted.push(name);
+		else if (one?.outcome !== "refused") return notReport;
+	}
+	const verdict = found.answered.length > 0 ? "egress" : found.accepted.length > 0 ? "accepted-only" : "none";
+	return value.verdict === verdict ? found : notReport;
+}
+
+/**
  * What the probe recorded that does not refuse the computer: under network none, the targets that accepted a connection
  * and sent nothing back. A firewall that accepts first and decides after looks so from inside; only an answer is drift.
  */

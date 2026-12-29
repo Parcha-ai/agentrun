@@ -6992,7 +6992,8 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over.
+`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+as it was: the same firing goes in once the setting is on, while its time lasts.
 
 A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
 repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
@@ -9614,7 +9615,8 @@ A refusal for room (what is left of the cap cannot buy the next request's least)
 refused request was not sent, so the cap holds, and a higher cap would send it. The run is `input_required` and
 `waiting`, `error` null, with `pending: {kind: "budget", cap_usd, spent_usd, needs_usd, least_cap_usd, suggested_cap_usd, said, at}`:
 its cap, what the cap counted as taken (spent, and held for requests still answering) and the least the refused request
-needs (a cap above their sum sends it), the least cap that sends it, the raise it is offered, the refusal's words above,
+needs (a cap above their sum sends it), what a new run that carries the same input needs for it (`fresh_needs_usd`, never
+below `needs_usd`; absent when it is not known), the least cap that sends it, the raise it is offered, the refusal's words above,
 and when it came. `least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
 cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the

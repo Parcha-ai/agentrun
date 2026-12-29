@@ -41,6 +41,12 @@ func Descendants(root int) []int {
 	return found
 }
 
+// Parent is the pid of pid's parent; ok is false once pid is gone.
+func Parent(pid int) (ppid int, ok bool) {
+	ppid, _, _, ok = stat(pid)
+	return ppid, ok
+}
+
 // Zombie reports whether pid has ended and waits to be reaped.
 func Zombie(pid int) bool {
 	_, state, _, ok := stat(pid)

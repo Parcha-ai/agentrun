@@ -57,6 +57,7 @@ export interface components {
           spent_usd?: number;
           held_usd?: number;
           needs_usd?: number;
+          fresh_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -1514,6 +1515,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2221,6 +2223,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2410,7 +2413,7 @@ export interface components {
     interrupted?: true;
     reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
     turn_error?: true;
-    phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
+    phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
     origin?: "server" | "trigger";
     source?: "user_shell";
     trigger?: {

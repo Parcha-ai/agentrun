@@ -404,7 +404,9 @@ test('the count says how many sealed reasoning items the body carried and how ma
     await responsesLocalInputTokens({ model: MODEL, input: [user, ...carried] }, sealedOf, tally);
     counted.push(tally);
   }
-  assert.deepEqual(counted, [{ sealed: 2, matched: 1 }, { sealed: 2, matched: 1 }, { sealed: 0, matched: 0 }]);
+  // And how much lower than at its bytes the known one made the count.
+  const matchedLess = known.encrypted_content.length - 300;
+  assert.deepEqual(counted, [{ sealed: 2, matched: 1, matchedLess }, { sealed: 2, matched: 1, matchedLess }, { sealed: 0, matched: 0, matchedLess: 0 }]);
 });
 
 test("the input bound's log line says the local count beside the bound and the bill, with a note's bytes where one went", async (t) => {

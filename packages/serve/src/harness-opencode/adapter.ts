@@ -11,13 +11,14 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolSchemaProblems, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AgentAdapter, GateCall, HostTool, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AgentAdapter, GateCall, HostTool, PlanLimit, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { answerStoppedCalls, INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { OpenCodeEgress } from "./host/egress.js";
+import { GO_SESSION_HEADER, goFetch, goRefusedWords, goSessionId } from "./host/go.js";
 import type { ConfineChild } from "./host/server.js";
 import type { FoundOpenCode } from "./binary.js";
 import { verifyOpenCode } from "./verify.js";
@@ -40,6 +41,15 @@ export interface OpenCodeProvider {
   headers?: Readonly<Record<string, string>>;
   /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
   gateway?: "litellm";
+  /** The upstream is OpenCode Go, a person's own subscription, and `origin` its `<base>/openai` (host/go.ts): each request
+   *  names the session to it, its usage is booked as the plan's, and the turn ends once the plan does not pay. */
+  go?: true;
+  /** Told the credential the provider answered 401 to; a credential it answers has that request sent again on it, once
+   *  (ModelProxyOptions.credentialRefused). */
+  refused?: ModelProxyOptions["credentialRefused"];
+  /** The words a turn on Go ends in where Go refuses a request for the plan or the model, or stops paying for its answers
+   *  (ModelProxyOptions.planRefused). Absent, or undefined for one: the adapter's own. */
+  planRefused?: ModelProxyOptions["planRefused"];
   /** Hold OpenCode's network, and that of all it starts, to the session's own model proxy and tools: it runs in this jail
    *  (agentrun-jail), where this process alone reaches its server, or the turn ends in words that begin
    *  `model_login_egress`. Linux 6.7 or newer, with CONFIG_TCP_MD5SIG. Absent: this process's own network. */
@@ -61,8 +71,8 @@ export interface OpenCodeAdapterOptions {
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
   /** The model's context window, in tokens: OpenCode is told it (its model's `limit.context`), and the host's bound on one
-   *  tool result is its share of it (the kernel's resultMaxChars). A session's own (SessionSpec.contextWindow) wins. With
-   *  neither, OpenCode is told 272 000 and the host's bound alone holds a result. */
+   *  tool result is its share of it (the kernel's resultMaxChars). A session's own (SessionSpec.contextWindow) wins; on
+   *  OpenCode Go, the smaller. With neither, OpenCode is told 272 000 and the host's bound alone holds a result. */
   contextWindow?: number;
   /** Where sessions keep their private directories when the host lends none (`io.dir`): one per session key. */
   sessionsDir?: string;
@@ -178,7 +188,19 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
       }
       const instructions = [...spec.system, ...(skills.length ? [skillsNote(skills)] : [])].join("\n\n");
       const effort = spec.effort ?? spec.thinking;
-      const window = spec.contextWindow ?? options.contextWindow;
+      const go = options.provider.go === true;
+      const window = go && spec.contextWindow !== undefined && options.contextWindow !== undefined ? Math.min(spec.contextWindow, options.contextWindow) : spec.contextWindow ?? options.contextWindow;
+      /** Where the person's plan stands: what the running turn met of its limit, which its end says. */
+      let planLimit: PlanLimit | undefined;
+      const provider: OpenCodeProvider = go ? {
+        ...options.provider,
+        headers: { ...options.provider.headers, [GO_SESSION_HEADER]: goSessionId(spec.key) },
+        planRefused: (refusal) => {
+          if (refusal.why === "plan_limit") planLimit = refusal.limit;
+          return options.provider.planRefused?.(refusal) ?? goRefusedWords(refusal);
+        },
+      } : options.provider;
+      const forward = go ? goFetch(provider.origin, options.fetch ?? fetch, options.log) : options.fetch;
       let control: DriveControl | undefined;
       const harness = openCodeHarness({
         ownerSignal: io.signal,
@@ -192,7 +214,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         command: options.standIn ? { command: options.standIn.command, args: [...(options.standIn.args ?? []), ...SERVE_ARGS], ...(options.standIn.env ? { env: options.standIn.env } : {}) } : { command: checked!, args: [...SERVE_ARGS] },
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.provider.egress ? { egress: options.provider.egress } : {}),
-        provider: options.provider,
+        provider,
         hooks: io.models as never,
         ...(options.price ? { price: options.price } : {}),
         ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
@@ -202,7 +224,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         ...windowBudget(window, spec.system),
         ...(options.eventConnectMs ? { eventConnectMs: options.eventConnectMs } : {}),
         ...(options.log ? { log: options.log } : {}),
-        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(forward ? { fetch: forward } : {}),
         // The host's gate, asked by the kernel's tool bridge before anything of a call is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
@@ -239,6 +261,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         const before = turnsIn(drive).length;
         const current = drive;
         interrupted = false;
+        planLimit = undefined;
         return session.start(async (finish) => {
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string };
@@ -262,7 +285,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
             if (current.signal.aborted) next = holdsTurn(current.state()) ? "open_turn" : "idle";
           }
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...(cut && outcome.status === "completed" ? cut : {}) });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...(cut && outcome.status === "completed" ? cut : {}), ...(planLimit ? { planLimit } : {}) });
           return outcome;
         });
       };
@@ -279,16 +302,18 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
       // an approved call runs before any turn. Side keys only; its policy object is its own. Closed with the session.
       // Started once the session's drive is open, the last step that can fail: an open that fails leaves no listener.
       const hostPort = await startModelProxy({
-        policy: openCodePolicy({ model: modelFor(spec), tools: [], ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}) }),
+        policy: openCodePolicy({ model: modelFor(spec), tools: [], ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(go ? { go } : {}) }),
         hooks: io.models as never,
         model: modelFor(spec),
-        origin: options.provider.origin,
-        credential: async () => (await options.provider.credential()) ?? "",
-        ...(options.provider.headers ? { headers: options.provider.headers } : {}),
-        ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
+        origin: provider.origin,
+        credential: async () => (await provider.credential()) ?? "",
+        ...(provider.headers ? { headers: provider.headers } : {}),
+        ...(provider.gateway ? { gateway: provider.gateway } : {}),
+        ...(provider.refused ? { credentialRefused: provider.refused } : {}),
+        ...(provider.planRefused ? { planRefused: provider.planRefused } : {}),
         ...(options.price ? { price: options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
-        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(forward ? { fetch: forward } : {}),
       }, randomBytes(32).toString("base64url"));
       let hostClosed = false;
       async function closeHost() {

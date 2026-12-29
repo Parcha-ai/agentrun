@@ -268,7 +268,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
-    const firing = { triggerId, key, ...(conversation === undefined ? { completedOnly: true as const, ...(wake ? { told: wake.told } : {}) } : { conversation }), admittedAt: handed?.admittedAt };
+    const firing = { triggerId, key, ...(conversation === undefined ? { completedOnly: true as const, ...(wake ? { told: wake.told } : {}) } : { conversation }), ...(handed?.newKey ? { keyed: true as const } : {}), admittedAt: handed?.admittedAt };
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
       // A wake never lands in a turn under way: it opens the run again, or waits.
@@ -325,7 +325,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (wake && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && !(await deps.momentOf(run.id))?.terminal) return { skipped: WAKE_BEHIND_TURN, working: true };
       // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
       // words. A host's delivery (`handed`) without a key keeps its 422.
-      if (!handed && error instanceof ApiError && error.message === new RunKeyNeeded().message) return { skipped: error.message };
+      if (!handed && error instanceof ApiError && [false, true].some((wake) => error.message === new RunKeyNeeded(wake).message)) return { skipped: error.message };
       // It ended between its write turn's read and its door: read again, a run that completed opens again with the
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.

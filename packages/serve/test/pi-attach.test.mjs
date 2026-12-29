@@ -13,6 +13,8 @@ const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { piAttachHub, EMPTY, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { stoppedLine } = await import("@parcha/agentrun-kernel/kernel");
+const { HOST_PHASE } = await import("../dist/timeline/index.js");
 const { TOO_LONG } = await import("../dist/too-long.js");
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -482,6 +484,21 @@ test("of every kind of entry a journal holds, a client is shown only pi's user, 
   root.store.push(...fresh);
   await root.emit({ entries: fresh, docs: {} });
   assert.deepEqual(transcript(one), [...expected("history"), ...expected("live")]);
+});
+
+test("a message stopped before its turn began is shown stopped, as pi shows it, in the history and live alike, never in the record's own words; any other step of the host's is not shown", async (t) => {
+  const user = (id, text) => ({ id, kind: "pi.user", model: [{ role: "user", content: text }] });
+  const step = (id, model) => ({ id, kind: HOST_PHASE, data: { summary: "a step", at: id }, ...(model ? { model: [{ role: "user", content: [{ type: "text", text: stoppedLine(1) }], timestamp: id }] } : {}) });
+  const root = fakeRoot({ store: [user(1, "one"), step(2, true), step(3, false)], first: { entries: [], before: 3, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  const stopped = { role: "assistant", content: [], stopReason: "aborted" };
+  assert.deepEqual(one.frames[0].history, [{ role: "user", content: "one" }, stopped]);
+  await root.emit({ entries: [user(4, "two"), step(5, true), step(6, false)], docs: {} });
+  assert.deepEqual(one.frames.slice(1), [{ role: "user", content: "two" }, stopped].map((message) => ({ message: { type: "message_end", message } })));
 });
 
 test("a history and a window's read back each end exactly where the frames begin: no message twice, none missed", async (t) => {

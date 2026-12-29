@@ -146,8 +146,11 @@ function deferred() {
  * For lasting sandboxes: fail(name, { taken, status, times, hang, after }) makes the next `times` calls of that name throw
  * as the SDK does for a lost answer (no status, or the one given), after Archil took the call (taken) or before; with hang
  * the call answers only once the function fail() gives is called; `after` calls go through first. seed(fields) puts a
- * sandbox on the account as it is, settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
- * resume in its passing state until settle.
+ * sandbox on the account as it is (services: what `archil services create` left in it, which its forks have too;
+ * servicesSaid: { exitCode, stdout, stderr }, what Archil's tool answers of them instead), settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
+ * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
+ * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
+ * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start.
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -157,7 +160,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	/** Each shell not yet exited, by its exit promise: what it runs and how far it got. */
 	const pending = new Map();
 	const fake = fakeHost(hostOptions);
-	const held = { pauses: false, moves: false };
+	const held = { pauses: false, moves: false, lag: 0 };
+	/** What the next reads of a sandbox answer in place of what it is now, by its id (lag). */
+	const behind = new Map();
 	/** The faults waiting, by the call's name (fail). */
 	const faults = new Map();
 	/** The SDK's error for a request whose answer never came: no HTTP status. */
@@ -196,6 +201,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		if (m) {
 			m.init = undefined;
 			m.processes = [];
+			m.boot = randomUUID();
 		}
 		for (const child of rec.children) killGroup(child);
 		rec.children.clear();
@@ -218,7 +224,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const id = randomUUID();
 		const network = fields.network ?? { egress: { default: "deny" } };
 		const m = fake.add({ labels: fields.labels ?? {}, image: "seeded", network: network.egress?.default === "deny" ? "none" : "open" });
-		const rec = { id, name: `seeded-${id.slice(0, 8)}`, labels: {}, status: "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: m.id, network, maxTtlSeconds: 86_400, idleTtlSeconds: 0, onTimeout: "pause", mounts: [], endpoints: [], ports: [], tokens: new Map(), ...fields };
+		const rec = { id, name: `seeded-${id.slice(0, 8)}`, labels: {}, status: "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: m.id, network, maxTtlSeconds: 86_400, idleTtlSeconds: 0, onTimeout: "pause", mounts: [], endpoints: [], ports: [], tokens: new Map(), services: [], ...fields };
 		records.set(id, rec);
 		return rec;
 	}
@@ -321,6 +327,14 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			const proc = await fake.host.exec(rec.machine, argv, { timeoutMs: 2_000 });
 			return shell(rec, { output: merged(proc.stdout, proc.stderr), code: proc.wait(), sendInput: (data) => proc.write(data), closeStdin: () => proc.end(), kill: () => proc.kill() }, mark, kind);
 		}
+		if (argv.join(" ") === "/opt/archil/archil-sandbox services list") {
+			// Archil's own tool: a JSON array of the sandbox's services, or what the record has it write and exit with.
+			const { exitCode = 0, stdout = `${JSON.stringify(rec.services ?? [])}\n`, stderr = "" } = rec.servicesSaid ?? {};
+			const [out, err] = [new PassThrough(), new PassThrough()];
+			out.end(stdout);
+			err.end(stderr);
+			return shell(rec, { output: merged(out, err), code: Promise.resolve(exitCode), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
+		}
 		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
 			// One file of the sandbox's own, read from its machine, never this host's.
 			const bytes = fake.machines.get(rec.machine)?.files.get(argv[1]);
@@ -366,6 +380,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			memSizeMiB: rec.memSizeMiB,
 			createdAt: rec.createdAt,
 			...(rec.exitReason === undefined ? {} : { exitReason: rec.exitReason }),
+			...(rec.finishedAt === undefined ? {} : { finishedAt: rec.finishedAt }),
 			maxTtlSeconds: rec.maxTtlSeconds,
 			idleTtlSeconds: rec.idleTtlSeconds ?? 0,
 			onTimeout: rec.onTimeout,
@@ -383,9 +398,12 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				calls.push(["start", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "running") return sandboxOf(now);
-				if (now.status !== "stopped") throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}, not stopped`);
+				if (!["stopped", "failed", "exited"].includes(now.status)) throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}, not stopped`);
+				if (held.lag > 0) behind.set(rec.id, { reads: held.lag, as: { ...now } });
 				now.status = held.moves && options.wait === false ? "pending" : "running";
-				return sandboxOf(now);
+				const answer = sandboxOf(now);
+				held.started?.(now);
+				return answer;
 			},
 			async stop(options = {}) {
 				calls.push(["stop", rec.id]);
@@ -442,8 +460,13 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const source = record(rec.id);
 				const memory = source.status === "running";
 				if ([...records.values()].some((other) => other.name === name && other.status !== "deleted")) throw new ArchilApiError(409, "sandbox_name_conflict", `Sandbox name ${name} is already in use`);
-				const { network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts } = structuredClone({ ...source, children: undefined, tokens: undefined, paused: undefined });
-				const made = seed({ name, labels: { ...(labels ?? source.labels) }, status: held.moves ? "pending" : "running", network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, forkedFrom: memory ? "memory" : "disk" });
+				const { network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, services, servicesSaid } = structuredClone({ ...source, children: undefined, tokens: undefined, paused: undefined });
+				const made = seed({ name, labels: { ...(labels ?? source.labels) }, status: held.moves ? "pending" : "running", network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, services, servicesSaid, forkedFrom: memory ? "memory" : "disk" });
+				// Its disk is the source's: its files, the daemon installed there, and what the source's machine reads of itself.
+				const [from, to] = [fake.machines.get(source.machine), fake.machines.get(made.machine)];
+				if (from.daemon !== undefined) to.daemon = { ...from.daemon };
+				to.files = new Map(from.files);
+				to.box = structuredClone(from.box);
 				return sandboxOf(made);
 			},
 			async getNetwork() {
@@ -510,7 +533,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		get: (id) =>
 			faulty("get", async () => {
 				calls.push(["get", id]);
-				return sandboxOf(record(id));
+				const old = behind.get(id);
+				return sandboxOf(old !== undefined && old.reads-- > 0 ? old.as : record(id));
 			}),
 		list: (options = {}) =>
 			faulty("list", async () => {
@@ -543,6 +567,12 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		},
 		set moves(hold) {
 			held.moves = hold;
+		},
+		set lag(reads) {
+			held.lag = reads;
+		},
+		set onStart(hook) {
+			held.started = hook;
 		},
 		/** Called as a resume takes, before it answers. */
 		set onResume(hook) {
