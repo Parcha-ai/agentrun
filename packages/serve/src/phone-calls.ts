@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { fetch as undiciFetch } from "undici";
 import { CALL_OPERATIONS, type CallOperationName, PROVIDERS, type ProviderCalls, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type AskStore, asked, type HostAsk, type HostVerdict, PHONE_ANSWER_POLL_MS } from "./learning-judge.js";
+import { PHONE_CALLS_ENV } from "./env-switch.js";
 import { logLine } from "./print.js";
 import { seal, unseal } from "./sealing.js";
 import { readLaunchBody } from "./run-launch.js";
@@ -39,8 +40,6 @@ import { settingOf } from "./workspace/computer-for-claim.js";
 import type { ComputerSetting } from "./computer-setting.js";
 import type { Claim, Settings, Store } from "./store/index.js";
 
-/** The server's switch, read by the CLI's start alone: 1 on; unset, empty or 0 off. */
-export const PHONE_CALLS_ENV = "AGENTRUN_PHONE_CALLS";
 /** The store.settings key of whether this server makes the calls: `{ v: 1, on }`, written at its start; a runner reads it at each claim. */
 export const PHONE_CALLS_KEY = "phone_calls";
 /** One call's bound, from the runner's ask to its answer (the provider's own requestMs is 30 s). */

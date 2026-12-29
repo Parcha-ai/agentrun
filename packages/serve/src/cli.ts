@@ -21,12 +21,11 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
 import { MESSAGE_CHECK_ENV, messageCheckFrom } from "./message-check.js";
-import { PHONE_CALLS_ENV } from "./phone-calls.js";
 import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
 import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";

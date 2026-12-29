@@ -38,7 +38,7 @@ import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { EMAIL_HOOK_SECRET_ENV } from "../email-hook.js";
 import { WEBHOOK_SECRET_ENV } from "../webhooks.js";
-import { PHONE_CALLS_ENV } from "../phone-calls.js";
+import { PHONE_CALLS_ENV } from "../env-switch.js";
 
 /** The store.settings key a server keeps the names of its run-facing environment under at each start: `{ v: 1, names }`. */
 export const RUN_ENV_KEY = "server.run_env";
