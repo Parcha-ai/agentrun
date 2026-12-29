@@ -61,6 +61,26 @@ test("a command in the background finds the folder there too, though it is the c
   assert.deepEqual(sent.map((argv) => argv.slice(3)), [["agentrun-background", "1", command]], "it is listed as it was given");
 });
 
+test("several first commands at the same moment, one in the background: the folder holds what they wrote and nothing else", async (t) => {
+  const { dir, root, other } = folders(t);
+  const wanted = [];
+  for (let round = 0; round < 12; round++) {
+    const { run, bash } = await computerOver(root, { aliases: [other] });
+    const names = [0, 1, 2, 3, 4].map((n) => `${round}-${n}.txt`);
+    const [background, ...rest] = names;
+    await Promise.all([
+      boundTools({ hands: run.hands }).find(({ name }) => name === "bash_background").call({ command: `echo said > "${other}/${background}"` }, { signal: new AbortController().signal, callId: `call-${round}` }),
+      ...rest.map((name) => bash(`echo said > "${other}/${name}"`)),
+    ]);
+    for (let n = 0; n < 200 && !existsSync(join(root, background)); n++) await new Promise((resolve) => setTimeout(resolve, 25));
+    wanted.push(...names);
+    assert.deepEqual(readdirSync(root).filter((name) => name !== ".agentrun").toSorted(), wanted.toSorted());
+    assert.equal(readlinkSync(other), root);
+    // The next round's computer has no link yet.
+    rmSync(join(dir, "runner"), { recursive: true });
+  }
+});
+
 test("what stands at that path already is left as it is: a folder, a file, a link to elsewhere", async (t) => {
   const { dir, root, other } = folders(t);
   const { bash } = await computerOver(root, { aliases: [other] });
