@@ -1083,6 +1083,15 @@ test("many folders over the cap together: the smaller ones are saved while there
 	assert.ok(held() <= SYNC_MAX_ENTRIES);
 });
 
+test("over the entry cap: a new folder whose whole content is left out is still made, and a move of a folder that something of was left out of says so", async () => {
+	const { state, sink, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([dir("app"), ...many("app/deps", SYNC_MAX_ENTRIES + 1), dir("site"), ...many("site/deps", SYNC_MAX_ENTRIES + 1), file("site/main.js")]);
+	const { unsaved } = (await sync.sync()).error;
+	assert.deepEqual([written(sink), written(sink, "mkdir")], [["site/main.js"], ["app"]]);
+	assert.deepEqual(["app", "site", "site/deps", "site/main.js", "other"].map((path) => unsaved.left(path)), [true, true, true, false, false]);
+});
+
 test("over the byte cap: the same, by size; a saved file grown past what is left keeps its saved version", async () => {
 	const { state, sink, sync } = overCap([file("log.txt", 10), file("old.txt", 10)]);
 	assert.equal((await sync.baseline()).ok, true);

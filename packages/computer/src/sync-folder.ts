@@ -631,6 +631,8 @@ export class FolderSync {
 		const over = listed.value.size > SYNC_MAX_ENTRIES || bytes > SYNC_MAX_BYTES ? fitOf(listed.value, manifest) : undefined;
 		await breathe?.();
 		const listing = over?.kept ?? listed.value;
+		// A directory all of whose content is left out holds nothing that would make it on the sink.
+		const holdsSaved = over === undefined ? holdsNow : parents(listing);
 		const cut = over?.cut ?? NO_PATHS;
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
@@ -799,7 +801,7 @@ export class FolderSync {
 		for (const [path, entry] of dirs) {
 			const isNew = newDirs.has(path);
 			let made = false;
-			if (!holdsNow.has(path) && (isNew || (heldBefore.has(path) && unsaved.size === 0 && over === undefined))) {
+			if (!holdsSaved.has(path) && (isNew || (heldBefore.has(path) && unsaved.size === 0 && over === undefined))) {
 				const wrote = await this.#sink.mkdir(path).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 				if (!wrote.ok) {
 					failed(wrote.error.code, `${path}/: ${wrote.error.message}`);
@@ -870,7 +872,7 @@ export class FolderSync {
 				error: {
 					code: "limit",
 					message: paths.length === 0 ? words : `${words}; ${unsavedWords(paths)}`,
-					unsaved: { paths, left: (path) => over.without.has(path), leftEntries: over.without.size, ...(found || this.#left > leftBefore ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) },
+					unsaved: { paths, left: (path) => over.without.has(path) || over.cut.has(path), leftEntries: over.without.size, ...(found || this.#left > leftBefore ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) },
 				},
 			};
 		}
