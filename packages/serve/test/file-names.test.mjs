@@ -96,6 +96,19 @@ test("a list keeps at most FILE_NAMES_MAX names and FILE_NAMES_BYTES of the comm
   assert.deepEqual(await paths(ask, "-5999."), []);
 });
 
+test("a few very deep files don't make the list longer than FILE_NAMES_BYTES of names; a name shorter than the query is no answer", () => {
+  const deep = namesOf(Array.from({ length: 26 }, (_, i) => `./${i}/${"a/".repeat(2000)}f\0`).join(""));
+  assert.ok(deep.reduce((sum, one) => sum + one.path.length, 0) <= FILE_NAMES_BYTES, `${deep.length} names`);
+  const names = namesOf("./src/deep/one.ts\0./src/deep/two.ts\0./top.ts\0");
+  assert.deepEqual(names.map((one) => one.path), ["src/", "top.ts", "src/deep/", "src/deep/one.ts", "src/deep/two.ts"]);
+  assert.deepEqual(search(names, "src/deep/one.tsx", (text) => text), []);
+  assert.deepEqual(search(names, "sdone", (text) => text), [{ path: "src/deep/one.ts" }]);
+});
+
+test("a name with a sign that turns the writing direction is left out", () => {
+  assert.deepEqual(namesOf("./plain.ts\0./tur\u202ened.ts\0./iso\u2066lated.ts\0").map((one) => one.path), ["plain.ts"]);
+});
+
 test("a name the run's redactor changes is left out, a folder's too", async (t) => {
   const folder = await folderWith(t, ["hold-me.txt", "hold-me/inside.txt", "shown.txt"]);
   const ask = askOf(shell(folder), { redact: (text) => text.replaceAll("hold-me", "[redacted]") });

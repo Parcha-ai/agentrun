@@ -36,9 +36,9 @@ interface Name {
   readonly last: number;
 }
 
-/** A name with a control character or a line break, or bytes that were no UTF-8 (U+FFFD): it names no file a person can
- *  send. */
-const UNSENDABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufffd]/;
+/** A name with a control character, a line break, a sign that turns the writing direction, or bytes that were no UTF-8
+ *  (U+FFFD): it names no file a person can send. */
+const UNSENDABLE = /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ufffd]/;
 
 /** The names in a listing's output, with the folders they are in, the shortest first. What follows the last NUL is cut
  *  short, and dropped. */
@@ -48,7 +48,12 @@ export function namesOf(output: string): readonly Name[] {
   // (`S`) is not there either.
   const gone = new Set(records.filter((record) => record.startsWith("R ")).map((record) => record.slice(2)));
   const paths = new Set<string>();
-  const add = (path: string): void => void (paths.size < FILE_NAMES_MAX && paths.add(path));
+  // A few very deep files name thousands of long folders: the names together are bounded as the output is.
+  let chars = 0;
+  const add = (path: string): void => {
+    if (paths.size >= FILE_NAMES_MAX || paths.has(path) || (chars += path.length) > FILE_NAMES_BYTES) return;
+    paths.add(path);
+  };
   for (const record of records) {
     if (paths.size >= FILE_NAMES_MAX) break;
     const walked = record.startsWith("./");
@@ -56,7 +61,12 @@ export function namesOf(output: string): readonly Name[] {
     if (!walked && (record.startsWith("R ") || record.startsWith("S ") || gone.has(path))) continue;
     // `.agentrun/` is the runner's own scratch in the run's folder.
     if (!path || UNSENDABLE.test(path) || path.startsWith(".agentrun/")) continue;
-    for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) add(path.slice(0, slash + 1));
+    // Its folders, from the nearest up: one that is there already has its own there too.
+    for (let slash = path.lastIndexOf("/", path.length - 2); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const folder = path.slice(0, slash + 1);
+      if (paths.has(folder)) break;
+      add(folder);
+    }
     add(path);
   }
   return [...paths]
@@ -67,11 +77,8 @@ export function namesOf(output: string): readonly Name[] {
 /** Whether `text` holds the characters of `query`, in that order. */
 function inOrder(text: string, query: string): boolean {
   let at = 0;
-  for (const char of query) {
-    at = text.indexOf(char, at) + 1;
-    if (at === 0) return false;
-  }
-  return true;
+  for (let i = 0; i < text.length && at < query.length; i++) if (text.charCodeAt(i) === query.charCodeAt(at)) at++;
+  return at === query.length;
 }
 
 /** The names that answer `query`, best first: those whose last part begins with it (with a `/` in it, those whose path
@@ -83,6 +90,8 @@ export function search(names: readonly Name[], query: string, redact: (text: str
   const ranks: [Name[], Name[], Name[]] = [[], [], []];
   for (const name of names) {
     const { lower, last } = name;
+    // One shorter than the query can't hold it.
+    if (lower.length < wanted.length) continue;
     if (!wanted) {
       if (last === 0) ranks[0].push(name);
     } else if (lower.startsWith(wanted, last) || (wanted.includes("/") && lower.startsWith(wanted))) ranks[0].push(name);
