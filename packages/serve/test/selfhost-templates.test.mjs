@@ -85,8 +85,10 @@ function renderDokploy(toml, service, domain) {
 test("both templates run the newest release's image, never the old version main holds", () => {
   for (const [name, compose] of Object.entries(templates)) {
     const { image, pull_policy } = only(compose);
-    // The tag moves: a host that has an earlier release's image under it would start that one again.
-    assert.deepEqual({ image, pull_policy }, { image: "ghcr.io/parcha-ai/agentrun-server:beta", pull_policy: "always" }, name);
+    // The tag moves, so a deploy has to pull it. Coolify's deploy does by itself, and its plain restart must not; Dokploy's
+    // does not unless the file says so.
+    const pull = name === "dokploy" ? "always" : undefined;
+    assert.deepEqual({ image, pull_policy }, { image: "ghcr.io/parcha-ai/agentrun-server:beta", pull_policy: pull }, name);
   }
 });
 
