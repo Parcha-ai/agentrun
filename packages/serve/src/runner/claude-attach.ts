@@ -60,7 +60,7 @@ export function claudeSubagentEnv(subagents?: SubagentPolicy): Record<string, st
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
-/** The beta the pinned CLI's terminal UI (2.1.358) adds to its side requests that ask a structured answer (its
+/** The beta the pinned CLI's terminal UI (2.1.355) adds to its side requests that ask a structured answer (its
  *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
  *  alone, beside CLAUDE_PANE_BETA. */
 export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";

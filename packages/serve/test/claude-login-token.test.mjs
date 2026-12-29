@@ -2148,7 +2148,7 @@ test("a run's own process holds each token its runner hands before its CLI has i
 });
 
 test("the pinned CLI's own write of a login (credentials-cli-2.1.355.json) reads: its access token, to its end; within the margin it is renewed with the login's own client id and scopes", async (t) => {
-  // The fixture is the shape Claude Code 2.1.358 writes to .credentials.json in its credentials directory, made by reading
+  // The fixture is the shape Claude Code 2.1.355 writes to .credentials.json in its credentials directory, made by reading
   // the pinned CLI's own write path (no run of it, no real login): its plaintext store's update writes
   // `{ ...existing, claudeAiOauth: { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt, scopes,
   // subscriptionType, rateLimitTier, clientId } }` as JSON at mode 0600, `expiresAt` in milliseconds. Every value in it is
