@@ -29,7 +29,7 @@
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
-import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH } from "./protocol.js";
+import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_OUTPUT_BYTES } from "./protocol.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 import { type TarEntry, tarStream, untarPieces } from "./tar.js";
@@ -56,6 +56,11 @@ const CUT_CALLS = 3;
 const ENDS_TAR: ReadonlySet<ComputerErrorCode> = new Set(["not_found", "denied", "invalid"]);
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
+/** From how many bytes in all the files due their second read are first summed in the computer (#summed): fewer are as soon read. */
+const SUMMED_BYTES = 1024 * 1024;
+/** The most the sums of one sync may take, a small part of what a run's last sync has; a file with none by then is read
+ *  again as any other. */
+const SUMS_MS = 3000;
 /**
  * The mtime (whole seconds) a push into a synced folder gives each file, in its tar header, which computerd's extraction
  * keeps: 2000-01-01T00:00:00Z. Older than any reading of the computer's clock, so a write after the push, even in its
@@ -365,6 +370,9 @@ interface Pieces {
 	same(path: string, size: number, chunks: AsyncIterable<Uint8Array>, entry: FileEntry): Promise<boolean>;
 }
 
+/** The length of a sha256 in hex, and how a record of sha256sum -z begins for a name under "./". */
+const SUM_CHARS = 64;
+const SUM_RECORD = /^[0-9a-f]{64} [ *]\.\//;
 const NO_PATHS: ReadonlySet<string> = new Set();
 /** How many entries of a long listing are read in one turn. */
 const TURN_ENTRIES = 10_000;
@@ -717,11 +725,21 @@ export class FolderSync {
 
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
 		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
-		const files = [...listing].filter(([path, entry]) => {
-			if (entry.type !== "file" || !open(path) || unsaved.has(path)) return false;
+		const files: [string, FileEntry][] = [];
+		// Those the listing shows as they were saved, due their second read alone.
+		let again: [string, FileEntry][] = [];
+		for (const [path, entry] of listing) {
+			if (entry.type !== "file" || !open(path) || unsaved.has(path)) continue;
 			const known = manifest.get(path);
-			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs || due(path);
-		});
+			if (known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs) files.push([path, entry]);
+			else if (due(path)) again.push([path, entry]);
+		}
+		// Few bytes are read with the rest. More are summed in the computer while the rest is read, and only one whose sum is
+		// not the one last put, or that has none, is read, after the rest: what is new never waits for what is saved.
+		if (again.reduce((sum, [, entry]) => sum + entry.size, 0) < SUMMED_BYTES) {
+			files.push(...again);
+			again = [];
+		}
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
 		// under every such directory above it, in the files' order.
 		// One something was left out of is never read whole: what of it is saved is read apart.
@@ -851,15 +869,36 @@ export class FolderSync {
 					};
 		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal));
 		const tasks: Promise<unknown>[] = [];
-		for (const dir of trees) {
-			const wanted = wantedIn.get(dir) as Map<string, FileEntry>;
-			// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
+		// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
+		const tree = (dir: string, wanted: Map<string, FileEntry>) => {
 			const pull = () => pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
-			const tree = partTrees.has(dir) ? partPulls.run(pull) : pull();
-			tasks.push(tree.then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry)))));
-		}
+			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry))));
+		};
+		for (const dir of trees) tasks.push(tree(dir, wantedIn.get(dir) as Map<string, FileEntry>));
 		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));
+		const summed = again.length === 0 ? undefined : this.#summed(again, signal);
 		await Promise.all(tasks);
+		if (summed !== undefined) {
+			const sums = await summed;
+			const differ = again.filter(([path, entry]) => {
+				const sha256 = sums.get(path);
+				if (sha256 === undefined || sha256 !== manifest.get(path)?.sha256) return true;
+				landed(path, entry, sha256);
+				return false;
+			});
+			const read: Promise<unknown>[] = [];
+			const together = mostlyRead(listing, differ, treed, cut);
+			const inTree = new Set<string>();
+			for (const [dir, wanted] of together) {
+				for (const [part, files] of treesOf(dir, wanted) ?? [[dir, wanted] as const]) {
+					if (part !== dir) partTrees.add(part);
+					for (const path of files.keys()) inTree.add(path);
+					read.push(tree(part, files));
+				}
+			}
+			for (const [path, entry] of differ) if (!inTree.has(path)) read.push(alone(path, entry));
+			await Promise.all(read);
+		}
 
 		// Directories and links carry no bytes. An empty directory is recorded (new, or emptied since: a file or directory
 		// under it in the manifest and none in the listing). A new one advances once something records it: its own mkdir,
@@ -1229,6 +1268,46 @@ export class FolderSync {
 		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
 		for (const path of wanted.keys()) if (!taken.has(path)) went(path);
 		return [];
+	}
+
+	/**
+	 * The sha256 of each of `files` as the computer's own sha256sum says it, by path: a file it gave none for is not there.
+	 * The names go as arguments, never through a shell, each under "./" so none reads as an option or as its input. The
+	 * computer's word decides here alone, whether this run's own folder is read once more, and proves nothing else. A
+	 * program that is missing, cut, or ran past SUMS_MS gives none, and so does an answer not in its form.
+	 */
+	async #summed(files: readonly [string, FileEntry][], signal?: AbortSignal): Promise<Map<string, string>> {
+		const sums = new Map<string, string>();
+		const until = Date.now() + SUMS_MS;
+		// A call that never answers ends then too.
+		const late = AbortSignal.timeout(SUMS_MS);
+		for (let at = 0; at < files.length; ) {
+			const names: string[] = [];
+			// A name's record in the answer: its sum, two characters, "./", the name and a NUL.
+			for (let room = MAX_OUTPUT_BYTES; at < files.length; at++) {
+				const path = (files[at] as [string, FileEntry])[0];
+				room -= SUM_CHARS + 5 + Buffer.byteLength(path);
+				if (room < 0) break;
+				names.push(path);
+			}
+			const timeoutMs = until - Date.now();
+			if (names.length === 0 || timeoutMs <= 0 || signal?.aborted) break;
+			const ran = await this.#client
+				.call("exec.run", { argv: ["sha256sum", "-z", "--", ...names.map((path) => `./${path}`)], cwd: this.#root, timeoutMs }, { signal: signal ? AbortSignal.any([signal, late]) : late })
+				.catch(() => undefined);
+			// Its exit is 1 where a file could not be read: the others' sums stand.
+			if (!ran?.ok || ran.value.timedOut || ran.value.truncated || (ran.value.exitCode !== 0 && ran.value.exitCode !== 1)) break;
+			const asked = new Set(names);
+			const records = Buffer.from(ran.value.stdout, "base64").toString("utf8").split("\0");
+			// What follows the last NUL is no whole record.
+			records.pop();
+			for (const record of records) {
+				const path = record.slice(SUM_CHARS + 4);
+				if (SUM_RECORD.test(record) && asked.delete(path)) sums.set(path, record.slice(0, SUM_CHARS));
+			}
+			if (records.length > 0) this.#moved?.();
+		}
+		return sums;
 	}
 
 	/**
