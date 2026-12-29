@@ -1,4 +1,4 @@
-// A stop right after a message stops that message (runner/run-front-open.ts, loop/turn-messages.ts), on each session that
+// A stop right after a message stops that message (runner/unbegun-messages.ts, loop/turn-messages.ts), on each session that
 // takes terminals: Claude Code, Codex and pi. A terminal sends its message and then its stop, and the stop can reach the
 // run before the message's turn has begun: while its door still holds it, or before the session has it. The stop is that
 // message's: its turn ends before the model is asked, and the person's next message carries its words, once, with the note
