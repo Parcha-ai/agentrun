@@ -69,8 +69,8 @@ you pay for every token of it.
 
 Bring your agent on the harness it runs best on: Claude Code, Codex, OpenCode or pi. AgentRun does everything around it:
 
-- **It learns the work.** After each run, the agent keeps what will help next time: a note, a skill, or a workflow
-  that does the job without the loop. The next run starts from there.
+- **It learns the work.** With learning on, the agent keeps your corrections, and turns a job it repeats into a
+  workflow that does it without the loop. The next run starts from there.
 - **It never loses a run.** Every run lives in one store. Kill the server mid-run, start it again, and the run carries
   on. Give each agent the computer the job needs: a sandbox, a Linux desktop, an Android phone or a browser.
 - **You stay in control.** Approvals, spend caps and one console for every agent: what needs you, what failed, what's
@@ -133,11 +133,12 @@ start a new agent from a template.
    (on the first screen, or under **Settings → Model keys**) and sign in on OpenAI's page: Codex and pi agents run on
    your ChatGPT plan, with no key. Or add a key in the same place: one `OPENROUTER_API_KEY` gives every harness a model;
    an Anthropic key runs pi and Claude Code; an OpenAI key runs pi, Codex and OpenCode.
+   A model in Ollama on this computer that can call tools works too, with no key.
 
-3. **Run your first agent.** Open **Templates**, apply **KYB due diligence**, and start a run with a company's name and
-   website. It needs nothing but your ChatGPT sign-in or your model key. When it finishes, the run's **Report** tab has
-   a due diligence report with a verdict and every claim cited. Then open the agent's **Learning** tab to see what it
-   kept for next time.
+3. **Run your first agent.** Open **Templates**, press **Configure** on **KYB due diligence**, then **Apply**, and start
+   a run with a company's name and website. It needs nothing but your ChatGPT sign-in or your model. When it finishes,
+   the run's **Report** tab has a due diligence report with a verdict and every claim cited. The agent's **Learning**
+   tab shows what it keeps as you correct it and as it repeats the job.
 
 </details>
 
@@ -164,10 +165,10 @@ Keep the project, instructions, skills, MCP tools and sign-in you already use in
 start new jobs with that setup and show their activity and results in the console.
 
 **Development build:** remote connections currently require the server and the Python connector from the same
-reviewed checkout. The published observation-only CLI does not include this remote execution mode. Follow the
-[source connector setup](connector/README.md) for installation and the matching Node bridge.
+reviewed build. Follow the [source connector setup](connector/README.md) for installation and the matching Node
+bridge.
 
-1. **Choose your coding agent.** In Mission Control or Connected agents, open the **Connect agent** dropdown and
+1. **Choose your coding agent.** In Mission Control, open the menu of the **Connect a coding agent** button and
    select your coding agent. The button remembers your choice and provides a prompt that reads the skill from
    this server's build.
 2. **Choose what to bring.** The skill first distinguishes **observing existing sessions** from letting AgentRun
@@ -235,40 +236,42 @@ cost, by day, by harness and by tool.
 
 ## Agents that learn the work
 
-Turn it on with `"learning": true` in an agent's definition. An agent learns two things, both kept in its own git
-folder, and every run starts from that folder's `main`.
+Turn it on with `"learning": true` in an agent's definition. An agent learns two things, both kept in the server's
+store, and every run starts from the newest save.
 
 ```mermaid
 flowchart LR
-    start["Run starts from<br/>the agent's main"] --> work["Run does the job"]
+    start["Run starts from<br/>what the agent learned"] --> work["Run does the job"]
     work --> fin["Run's end: your words to corrections.md,<br/>a workflow draft when one is due"]
     fin --> check["Code checks,<br/>then one replay check"]
-    check -->|kept| commit["Commit to main"]
+    check -->|kept| commit["Save"]
     commit --> start
 ```
 
 - **Corrections** are your words. A grade's words, or a message you send after a run's first answer, become one line
   of the agent's `corrections.md` at that run's end. Every later run is given the file whole, under `# Learned`.
 - **Learned workflows** run as one tool call on any harness, under the run's own cap and tool permissions. Once the
-  agent has 20 completed runs (`learning: { "compile_after": 20 }` is the default), one run's end compiles the job into
-  a workflow draft. Code checks the draft and dry-runs it (no model is asked and no tool runs), then it is replayed
-  once on those runs' inputs and serves only when it answers enough of them alone and agrees with the agent's answers.
-  `serve_after` is `compile_after`'s new name. To draft earlier, opt in with `draft_after` under it
+  agent has 20 completed runs (`learning: { "serve_after": 20 }` is the default; `compile_after` is its old name), one
+  run's end compiles the job into a workflow draft. Code checks the draft and dry-runs it (no model is asked and no tool
+  runs), then it is replayed once on those runs' inputs and serves only when it answers enough of them alone and agrees
+  with the agent's answers. To draft earlier, opt in with `draft_after` under it
   (`{ "draft_after": 3, "serve_after": 20 }`): the draft compiles after 3 runs, and until its check the agent may call
   it as a tool, told it is unchecked. Nothing runs it first before the check passes.
 
 The agent's **Learning** tab shows its corrections, its workflows and the log of changes. Edit the corrections there,
-or with `PUT /v2/agents/{id}/learning/corrections`. Git keeps the history. `DELETE /v2/agents/{id}/learning` resets
-it: everything the agent learned is deleted, history included, and the agent and its runs stay. Learning starts over
-from the runs after it: `compile_after` counts from the reset.
+or with `PUT /v2/agents/{id}/learning/corrections`. Every save stays in the log. `DELETE /v2/agents/{id}/learning`
+resets it: everything the agent learned is deleted, history included, and the agent and its runs stay. Learning starts
+over from the runs after it: `serve_after` counts from the reset.
 
 <details>
 <summary>What gets kept, and what gets refused</summary>
 
-Each agent has a learning folder: plain git with one branch, `main`. Over a cap a write is refused whole, never cut:
-2048 bytes for `corrections.md`, 16384 for a draft's `workflow.json`, 1024 for its README. A secret or a secret's
-shape in a correction or a draft refuses it too. A held draft gets one revision, shown the inputs it disagreed on;
-held again, it stops, and nothing compiles again until you act.
+An agent's learning reads as a folder: `corrections.md`, and one folder for each learned workflow. A draft's
+`workflow.json` holds 49152 bytes and its README 1024; a write over that is refused whole, never cut. `corrections.md`
+holds 8192 bytes: a run's new correction drops the oldest lines to fit, and your own edit past the cap is refused. A
+secret or a secret's shape in a correction or a draft refuses it too. A held draft gets one revision, shown the inputs
+it disagreed on; held again, it stops until there is new evidence: a new correction, or another `serve_after` completed
+runs.
 
 </details>
 
@@ -313,8 +316,10 @@ A workflow is a JSON document of typed steps:
 
 Steps can call tools, run a model, ask a fast typed question, branch on the answer, map over a list in parallel, loop a
 bounded number of times, call other workflows, or hand the hard case to an agent. Save one as an agent's `workflow`
-field; `npx @parcha/agentrun workflows validate` checks it first. The [workflow language](packages/dsl/README.md) also
-runs on its own inside your app, with a [TypeScript builder](docs/authoring.md).
+field. To check one first, put it in `check.json` as `{"workflow": …}` and run
+`npx @parcha/agentrun workflows validate --body @check.json`: it answers `"ok": true` or lists the issues. The
+[workflow language](packages/dsl/README.md) also runs on its own inside your app, with a
+[TypeScript builder](docs/authoring.md).
 
 </details>
 
@@ -335,13 +340,13 @@ step is never run again; a write a crash cut off mid-call is marked interrupted 
 
 ## Templates
 
-Seven ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
-one folder: the agent's instructions, its skills, its rules and its eval cases, or a workflow the agent runs. **Templates → Apply** grants nothing
-until you tick each MCP tool yourself.
+Twelve ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
+one folder: the agent's instructions, its skills, its rules and its eval cases, or a workflow the agent runs. Applying a
+template grants no MCP tool by itself: you tick each one on its screen (**Configure**), then press **Apply**, or, where a
+template needs MCP tools or secrets, **Run**, which hands your ticks to your coding agent.
 
 | Template | What it does |
 | --- | --- |
-| `agent-scout` | Reads a GitHub repository on a read-only checkout and suggests up to five agents its app could call, each with the lines of code that show why. The **Suggested agents** page shows them: Create opens a pull request that adds the agent and a client to your repository; Discard hides it for good |
 | `code-review` | Reviews a pull request (or a pasted diff) for real bugs, posts one comment review and returns the findings as JSON. A re-review says which open findings are fixed. It sets up its own GitHub trigger |
 | `code-review-composio` | A code review for a server that reaches GitHub through Composio: eight reviewers, no checkout or shell. It posts one COMMENT review with a comment on each finding's line, and sets up its own Composio trigger on each new pull request |
 | `kyb` | Due diligence on one company: registries, owners, sanctions lists, dated adverse media, and a verdict with every claim cited |
@@ -349,19 +354,26 @@ until you tick each MCP tool yourself.
 | `inbound-lead` | Researches each lead a webhook sends and scores it 0 to 100 against your ideal customer profile |
 | `release-notes` | Turns the pull requests merged since the last release into release notes, left as a draft issue for a person |
 | `stream-router` | A workflow for a Sandbar Stream voice ring: one Jev decision on each note wakes your assistant (by the name you start the note with), a researcher or a coder, or no agent at all |
+| `certificate-check` | A workflow that checks one certificate of incorporation with Jev: valid, invalid with the reasons, or sent to a person. Needs a TypeSafe key |
+| `document-review-batch` | A workflow that reviews up to 20 business documents and reports on each. Needs a TypeSafe key |
+| `kyb-documents` | A workflow that checks a company's registry standing and its three documents, then approves, rejects or asks a person. Needs a TypeSafe key, and a Parallel or OpenRouter key |
+| `merchant-risk` | A workflow that reads a merchant's home page and sets its category code and risk tier. Needs a TypeSafe or OpenRouter key, and a Parallel or OpenRouter key |
+| `gambling-jury` | A workflow where four decision models vote on whether a card payment is for gambling; a split vote goes to a person. Needs an OpenRouter key |
 
 `npx @parcha/agentrun template eval DIR` runs a template's eval cases as real runs on a throwaway server and grades
 them. [Template packages](packages/serve/templates/README.md) has the folder format.
 
-**Agents → Suggested** connects a repository and runs `agent-scout` for you. A scan reads with a token for that one
+**Suggested**, in the sidebar, connects a repository and runs the `agent-scout` template for you: it suggests up to
+five agents the app could call, each with the lines of code that show why. **Create** opens a pull request that adds the
+agent and a client to your repository; **Discard** hides it for good. A scan reads with a token for that one
 repository, contents read-only. Opening a pull request needs the GitHub App's Contents write, asked for only when you
 tick it at Connect GitHub ([Suggested agents](packages/serve/README.md#suggested-agents)).
 
 Want a template to know your code? [Tune a template on your own code](docs/tutorials/tune-a-template.md) walks
 through the loop we ran on `code-review`.
 
-**Triggers** start capped runs on their own: schedules, signed webhooks, GitHub pull request events and Composio
-events.
+**Triggers** start capped runs on their own: schedules, signed webhooks, new email, GitHub pull request events and
+Composio events.
 
 ## Connect your tools
 
@@ -381,7 +393,7 @@ you from a toolkit to a run that a Composio event starts:
      <img alt="After saving the github toolkit: its tools need your github account, with a link to connect it on Composio" src="docs/assets/tutorials/composio-2-connect.png" width="100%">
    </p>
 
-3. Tick the actions an agent may use and save the server, then tick its tools in the agent's **Tools & skills** step.
+3. Tick the actions an agent may use and save the server, then tick its tools in the agent's **Tools** step.
 
    <p align="center">
      <img alt="The hackernews toolkit's six actions, two of them ticked, saved as the server hackernews" src="docs/assets/tutorials/composio-3-actions.png" width="100%">
@@ -413,7 +425,13 @@ the same on each. `npx @parcha/agentrun server capabilities` says which harnesse
 | OpenCode | `opencode` | No: an OpenAI or OpenRouter key | Needs its `opencode-ai` package beside the server; AgentRun prints the line that installs it |
 
 Signed in with ChatGPT and no key, Codex and pi agents run on your plan. Claude Code, OpenCode, Jev decisions and paid
-tools need their own keys.
+tools need their own keys. On a server you alone use, on your own machine, Claude Code can use its own login there
+instead (**Settings → Model keys → Use Claude Code's login on this machine**).
+
+More harnesses run once you install them: `npx @parcha/agentrun harness install goose` (or `cursor`, `grok`, `muse`,
+`agy`), then restart AgentRun. Cursor runs on your own Cursor key. Grok Build and Muse Code need a model gateway
+(`AGENT_MODEL_BASE_URL`), Antigravity (`agy`) needs that or an `OPENROUTER_API_KEY`, and Muse Code runs on Linux only.
+[Harnesses](packages/serve/README.md#harnesses) has the rest.
 
 **Computers.** An agent gets a computer with one setting. It gets the tools for that kind and nothing else, and changing
 the computer changes nothing else about the agent.
@@ -427,10 +445,10 @@ computer:
 | Kind | What the agent can do | Providers |
 | --- | --- | --- |
 | `none` | Read and write files in its run folder; no shell (with Archil in an AWS region, `bash` runs on Archil's exec; Archil's GCP region has no exec) | none needed |
-| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Archil (with Archil on, in an AWS region), Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
-| `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
+| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Archil (with Archil on, in an AWS region), Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy), Agent37, Lambda Cloud (GPUs), Morph, Fly Machines, Render, boxd, smol cloud, Groundbox, Vercel Sandbox, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Tensorlake |
+| `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), Agent37, boxd, Groundbox, and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
 | `phone` | Tap, swipe, type, open apps and read the screen on Android | phone harness (a rented cloud Android) |
-| `browser` | Browse the web, and hand the controls to you at any point | Browserbase, Kernel |
+| `browser` | Browse the web, and hand the controls to you at any point | Local Chrome (the Chrome on the server's machine, no key), Browserbase, Kernel |
 
 Every kind but `none` names its provider. An agent with no computer setting gets the Docker sandbox where the server
 has Docker, and no computer otherwise. Remote computers bill through your own account with the vendor.
@@ -449,11 +467,11 @@ has Docker, and no computer otherwise. Remote computers bill through your own ac
   nothing and still run. Archil's own sandbox needs no other account: it runs on the Archil key and region the server
   already holds (AWS regions only), mounts the run's folder from the agent's disk, and is paused while the run waits for
   a person (kept up to 10 minutes), then resumed with its processes as they were.
-- **Watching and taking over.** A browser run streams to the run's **Screen** tab through your own server, never
-  through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
+- **Watching and taking over.** A browser, desktop or phone run shows on the run's **Screen** tab through your own
+  server, never through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
   a login or a captcha.
 - **Proof.** Each provider has a conformance suite for its kind. Run it against the vendor yourself, from a checkout
-  after `pnpm install --frozen-lockfile && pnpm run build`:
+  after `pnpm install --frozen-lockfile && pnpm run build` ([how to get pnpm](docs/examples.md#run-the-support-example)):
   `pnpm --filter @parcha/agentrun-computer run conformance --provider docker --kind sandbox`.
 
 [`@parcha/agentrun-computer`](packages/computer/README.md) is the protocol underneath: one small daemon in every
@@ -484,8 +502,12 @@ flowchart LR
 ## From the terminal and from code
 
 `npx @parcha/agentrun` is also the server's CLI. Run these in a second terminal while the server is up; the CLI finds
-it and its token by itself. The script makes an agent, starts a run, lets the agent ask you a question,
-answers it, and reads the file the agent wrote. With Docker on, the first run waits for the sandbox image.
+it and its token by itself (if you started the server with `--data DIR`, add the same `--data DIR` to each command).
+The script makes an agent, starts a run, lets the agent ask you a question, answers it, and reads the file the agent
+wrote. With Docker on, the first run waits for the sandbox image.
+
+The run needs a model: connect one first ([step 2 above](#run-locally-in-three-steps)). With none, step 1 makes the
+agent with a warning and step 2 is refused with `agent_not_runnable` and the ways to connect one.
 
 ```sh
 # 1. Make an agent that can write files and ask you things.
@@ -516,12 +538,14 @@ teaches your coding agent the CLI.
 
 With the TypeScript client (`npm install @parcha/agentrun-client`, no dependencies). The client reads its server and
 token from the environment; the server prints both when it starts (with `npx @parcha/agentrun`, the token is in
-`~/.agentrun/.token`, and the address is normally `http://127.0.0.1:7340`):
+`~/.agentrun/.token`, or `.token` in your `--data` folder, and the address is normally `http://127.0.0.1:7340`):
 
 ```sh
 export AGENTRUN_BASE_URL=http://127.0.0.1:7340/v2
 export AGENTRUN_API_KEY=$(cat ~/.agentrun/.token)
 ```
+
+Save this as `run.mts` and run `node run.mts`. It uses the `notes` agent made above.
 
 ```ts
 import { AgentRun } from "@parcha/agentrun-client";
@@ -534,8 +558,15 @@ run = await client.runs.wait(run.run_id);
 console.log(run.status, run.cost.usd);
 ```
 
-The Python client is `pip install parcha-agentrun`, with the same methods
-([TypeScript client](packages/client/README.md), [Python client](python/README.md)).
+The Python client has the same methods. It needs Python 3.10 or newer. Install it in a virtual environment, so that
+`pip` doesn't write to your system's Python:
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install parcha-agentrun
+```
+
+More: [TypeScript client](packages/client/README.md), [Python client](python/README.md).
 
 </details>
 
@@ -641,8 +672,8 @@ and the agent editor's place say which one a container lacks: the socket, or its
 
 Set `AGENTRUN_STORE_URL` to a `postgres://` URL on the server and every runner (the compose file's `pg` profile runs
 one), start the server with `--no-runner`, and start each runner from the same image with
-`runner --data /data --name <name>`. Give every process the same `AGENTRUN_SEAL_KEY`. Runners still share the `/data`
-volume in this release.
+`runner --data /data --name <name>`. Give every process the same `AGENTRUN_SEAL_KEY`. Runners share the `/data`
+volume, unless runs' folders are on Archil ([a runner on a disk of its own](deploy/README.md#a-runner-on-a-disk-of-its-own)).
 
 </details>
 
@@ -682,9 +713,7 @@ The server counts itself anonymously (a random id, its version, its platform): n
 - A computer chosen per call, not only per agent
 - First-party computers
 - iPhone, macOS and Windows computers
-- Watching and taking over a desktop or phone run, as a browser run does today
 - Composio as a tool catalog
-- Harnesses over the Agent Client Protocol
 - A Slack trigger and a Parallel monitor trigger
 
 ## License and thanks

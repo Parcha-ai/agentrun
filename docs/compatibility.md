@@ -1,6 +1,6 @@
 # Compatibility and maintenance
 
-AgentRun is a Node.js ESM library. The supported floors are Node 24.22.3 (Node's November 2026 security release) and TypeScript 5.4 for TypeScript consumers; CI tests on the Node floor and a TypeScript 5.4.5 consumer. Python, browser execution and a hosted runtime are not part of this beta.
+AgentRun's packages are Node.js ESM. The supported floors are Node 24.22.3 (Node's November 2026 security release) and TypeScript 5.4 for TypeScript consumers; CI tests on the Node floor and a TypeScript 5.4.5 consumer. Running the libraries in a browser or in Python is not part of this beta: Python programs call a server through the [Python client](../python/README.md). [AgentRun Cloud](cloud.md) is the hosted server.
 
 The public interfaces are the package-root exports documented in each package README, the CLI commands, and the generated Workflow v2 schema. Internal source modules are not compatibility promises. Zod support is limited to JSON-representable contracts; intermediate state paths remain runtime-validated.
 

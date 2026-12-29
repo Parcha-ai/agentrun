@@ -38,7 +38,8 @@ npx @parcha/agentrun
 
 It opens a console on your machine and keeps its data in `~/.agentrun`. Set a password, then Continue with ChatGPT
 (Settings → Model keys, or the first screen) or add a model key, and apply a template to run your first agent. Codex
-and pi agents run on your ChatGPT plan; Claude Agent, OpenCode, Jev decisions and paid tools need their own keys.
+and pi agents run on your ChatGPT plan; Claude Agent, OpenCode, Jev decisions and paid tools need their own keys (on a
+server you alone use, Claude Agent can use Claude Code's login on the same machine instead).
 The README's [three-step local quickstart](../README.md#set-it-up-with-one-prompt) walks
 through a due diligence agent and its results. The [inbox quickstart](inbox-quickstart.md) sets up an assistant that
 files your new mail and drafts your replies, on your ChatGPT plan, in three minutes.
