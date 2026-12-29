@@ -1,3 +1,5 @@
+import type { ComputerRef } from "./provider.js";
+
 /** An expected outcome: a value, or an error in words. Expected failures are results, not throws. */
 export type Result<T, E = ComputerError> = { ok: true; value: T } | { ok: false; error: E };
 
@@ -88,6 +90,13 @@ export interface ComputerError {
 	 */
 	readonly left?: true;
 	/**
+	 * With code timeout: the machine this create made and gave up on before anything was put in it (CreateContext.startWithinMs),
+	 * its delete not asked yet: that is the caller's, by this ref. Said from what the provider itself sent, never from the
+	 * vendor's word for the machine's state: its create request held no token, key, folder or volume, and nothing was sent
+	 * after it, nor will be, though it comes up later. So a caller may start one other machine beside it.
+	 */
+	readonly unstarted?: ComputerRef;
+	/**
 	 * The HTTP status the vendor's API answered with, where the failure is that answer (hosted/rest.ts, orgo-channel.ts):
 	 * absent where no answer came (a socket not opened, a bound passed) or the provider has no HTTP API. A caller reads
 	 * whether the vendor's own server answered from it (a 500) or a gateway did for it (a 502), never from the words.
@@ -146,6 +155,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "refused" && error.code === "refused" && error.spec === true ? { spec: true as const } : {}),
 		// A machine left running stays said whatever the words or code over it: no caller may start another beside it.
 		...(error.left === true ? { left: true as const } : {}),
+		...(error.unstarted !== undefined ? { unstarted: error.unstarted } : {}),
 		...(error.parking === true ? { parking: true as const } : {}),
 		...(error.standing !== undefined ? { standing: error.standing } : {}),
 		...(error.refusal !== undefined ? { refusal: error.refusal } : {}),

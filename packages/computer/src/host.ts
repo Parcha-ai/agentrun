@@ -463,6 +463,8 @@ export interface HostFacts {
 	 * before create answers.
 	 */
 	uniqueNames?: true;
+	/** Its machines with no GPU read running within seconds of the create, so one that does not is stuck, not slow. */
+	startsInSeconds?: true;
 	/**
 	 * The bridge carries ready: a child's create from a baked image runs ready in the bridge's own command (ready && the
 	 * daemon's stdio, ready's words on stderr) rather than as a command before it, where each command is a round trip of
