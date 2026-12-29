@@ -51,7 +51,7 @@ import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
-import { BEGIN_MS, childContext, Children } from './children.js';
+import { BEGIN_MS, childContext, Children, ChildNotice } from './children.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type SubagentsOption, type TomlValue, toToml } from './config.js';
@@ -2161,6 +2161,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       // An earlier invocation that ended before its snapshot: the manifest catches up first.
       await driveFiles.catchUp();
+      const notice = children?.notice() ?? (resume ? await ChildNotice.fromLog({ ctx, journal, guard, rpc: () => rpc }, resume.threadId) : undefined);
       // A turn a crash cut off.
       const note = recoveryNote(ctx.state());
       // With no recovery note, calls the rollout left unanswered still get their outputs before any turn is sent. A drive
@@ -2169,7 +2170,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       if (!note && resume && !callsLeft) {
         await code.repairUnnoted(lines);
         await code.tellCutOff(lines);
-        await children?.tell(lines, synced);
+        await notice?.tell(lines, synced);
       }
       if (note) {
         const summary = summarizeRollout(lines);
@@ -2194,7 +2195,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           summary.idle &&
           summary.lastTurn === 'completed' &&
           summary.dangling.length === 0 &&
-          !(await children?.owes(lines)) &&
+          !(await notice?.owes(lines)) &&
           owed.length === 0 &&
           [...summary.lastTurnClientIds].some((id) => note.turn.placed.includes(id) || id.startsWith(RECOVER_PREFIX));
         if (finished) {
@@ -2215,7 +2216,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           }
           text = await code.resumeTurn(note, owed, lines);
           if (resume) await code.tellCutOff(lines);
-          if (resume) await children?.tell(lines, synced);
+          if (resume) await notice?.tell(lines, synced);
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
           journal.message({ type: 'message', role: 'user', text: notes ? `${notes}\n\n${text}` : text, synthetic: 'recovery' } satisfies TranscriptEntry);
           await placeSubmissions(ctx, note.pending);
