@@ -667,11 +667,14 @@ async function unread(t, at, extra) {
   t.after(() => { rowCutBudget.ms = ms; });
   rowCutBudget.ms = 0;
   const runId = await at.start(extra);
+  let now;
   const row = await until(async () => {
-    const now = await at.store.runs.get(runId);
+    now = await at.store.runs.get(runId);
     return now.state !== "running" && now.state !== "queued" && now;
-  }, 60_000, "the run waits on its person");
-  assert.equal((await at.api("GET", `/runs/${runId}`)).status, 503, "its cut is refused");
+  }, 60_000);
+  assert.ok(row, `the run waits on its person: it is ${now.state} after ${at.posts().length} model requests`);
+  const read = await at.api("GET", `/runs/${runId}`);
+  assert.equal(read.status, 503, `its cut is refused: the run is ${row.state}, its read ${JSON.stringify(read.body).slice(0, 600)}`);
   return { runId, row, served: () => { rowCutBudget.ms = ms; } };
 }
 const commandsOf = async (at, runId) => (await at.store.commands(runId, 0)).length;
@@ -711,9 +714,8 @@ test("a raise of a run stopped at its cap while a long text of it can't be check
 });
 
 test("a wait at the cap whose cut is refused is told to no one until it can be read, then once, as the cap's", { timeout: 200_000 }, async (t) => {
-  const { ms } = rowCutBudget;
   const { againMs } = lateReads;
-  t.after(() => { rowCutBudget.ms = ms; lateReads.againMs = againMs; });
+  t.after(() => { lateReads.againMs = againMs; });
   lateReads.againMs = 500;
   withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64"), AGENTRUN_HELD_WAIT_REREAD_MS: "250" }, ["AGENTRUN_SEAL_KEY", "AGENTRUN_HELD_WAIT_REREAD_MS"]);
   const hook = await receiver(t);
@@ -721,12 +723,10 @@ test("a wait at the cap whose cut is refused is told to no one until it can be r
   const set = await at.api("PUT", "/settings/webhook", { url: hook.url });
   assert.equal(set.status, 201, JSON.stringify(set.body));
   const told = () => hook.got.map((sent) => JSON.parse(sent.body)).filter((notice) => notice.type === "run.needs_input");
-  rowCutBudget.ms = 0;
-  const runId = await at.start({ max_cost_usd: 0.3 });
-  await until(async () => (await at.store.runs.get(runId)).state !== "running" && (await at.api("GET", `/runs/${runId}`)).status === 503, 60_000, "the run parked, its read refused");
+  const { runId, served } = await unread(t, at, { max_cost_usd: 0.3 });
   await new Promise((resolve) => setTimeout(resolve, 1_500));
   assert.deepEqual(told(), [], "not told from a view that shows nothing");
-  rowCutBudget.ms = ms;
+  served();
   await until(() => told().length > 0, 30_000, "the wait told once it can be read");
   await new Promise((resolve) => setTimeout(resolve, 1_000));
   assert.deepEqual(told().map((notice) => [notice.data.run_id, notice.data.pending]), [[runId, { kind: "budget" }]], "once, as the cap's");

@@ -194,7 +194,8 @@ async function askingRun(t, [name, specOf, close], asks) {
   const events = [];
   const runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 10, resumeBackoffMs: 10, onEvent: (event) => events.push(event) });
   t.after(async () => { await runner.close(); await close(); });
-  const rests = (count) => until(async () => { const now = await server.runs.get("run"); return seen.claims === count && now.state === "parked" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
+  /** The run at rest after its `count`th claim. The claims are read before the run, as in `waiting` above. */
+  const rests = (count) => until(async () => { const claims = seen.claims; const now = await server.runs.get("run"); return claims === count && now.state === "parked" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
   const final = () => until(async () => { const now = await server.runs.get("run"); return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null ? now : undefined; }, "the run to end", 20_000);
   const view = () => viewOverStore(server, "run", VIEW_DEPS);
   await rests(1);
