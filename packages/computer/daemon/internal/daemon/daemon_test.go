@@ -40,6 +40,8 @@ func TestMain(m *testing.M) {
 			os.Exit(execrun.Guard())
 		case "stdio":
 			os.Exit(daemon.Bridge(daemon.SocketPath(), os.Stdin, os.Stdout, os.Stderr))
+		case firstThreadEndsArg:
+			firstThreadEnds()
 		case daemon.NoNewPrivsChildArg:
 			os.Exit(daemon.NoNewPrivsChild())
 		}

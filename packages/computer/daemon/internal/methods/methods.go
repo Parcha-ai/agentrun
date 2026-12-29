@@ -15,6 +15,7 @@ import (
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/archilsync"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/desktop"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/execrun"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/holder"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/lifetime"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/process"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/rpc"
@@ -43,6 +44,8 @@ type Options struct {
 	Fence string
 	// WindowManager is the desktop's window manager init starts (init --window-manager), as hello reports it; nil is none.
 	WindowManager *windowmanager.Manager
+	// Holders is who holds the computer (holder.take); nil is a gate of the handlers' own.
+	Holders *holder.Gate
 }
 
 type mountSyncParams struct{}
@@ -146,6 +149,17 @@ func Handlers(version string, table *process.Table, options Options) map[string]
 	maps.Copy(handlers, processHandlers(table))
 	maps.Copy(handlers, display.Handlers())
 	maps.Copy(handlers, apps.Handlers(display, table, apps.Options{}))
+	holders := options.Holders
+	if holders == nil {
+		holders = holder.NewGate()
+	}
+	for method, handler := range handlers {
+		// hello and ping change nothing, and say whether the daemon answers: they are never refused.
+		if method != "hello" && method != "ping" {
+			handlers[method] = holders.Wrap(method, handler)
+		}
+	}
+	handlers["holder.take"] = handleCtx(holders.Take)
 	return handlers
 }
 

@@ -54,6 +54,24 @@ test("a request is one JSON-RPC 2.0 line with a numeric id", async () => {
 	client.close();
 });
 
+test("takeHolder sends holder.take, and tells a later holder (refused) from a daemon older than holders (unsupported)", async () => {
+	const { client, next, send } = pair();
+	const take = async (reply) => {
+		const pending = client.takeHolder(7);
+		const request = await next();
+		assert.deepEqual([request.method, request.params], ["holder.take", { holder: 7 }]);
+		send({ jsonrpc: "2.0", id: request.id, ...reply });
+		return pending;
+	};
+	assert.deepEqual(await take({ result: { holder: 7 } }), { ok: true, value: { holder: 7 } });
+	const later = await take({ error: { code: -32000, message: "a later holder has this computer", data: { kind: "refused" } } });
+	assert.deepEqual(later, { ok: false, error: { code: "refused", message: "a later holder has this computer" } });
+	// What every daemon made before holders answers a method it does not have.
+	const older = await take({ error: { code: -32601, message: 'this daemon has no method "holder.take"', data: { kind: "unsupported" } } });
+	assert.equal(older.error.code, "unsupported");
+	client.close();
+});
+
 test("a reply split across chunks resolves its call", async () => {
 	const { client, next, fromDaemon } = pair();
 	const pending = client.call("ping", {});
