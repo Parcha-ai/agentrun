@@ -5597,9 +5597,9 @@ question, a follow-up that opens a completed run again. Its text is the event's 
 it, not the trigger's input again. It is the trigger's, never the owner's: its origin is
 `{kind: "trigger", trigger_id, source: "webhook", owner: false}`, and the timeline shows it with `origin: "trigger"`. Its
 firing is `sent`, with the run's id. A run waiting on an approval or its cap takes no event (`skipped`, "The run is
-waiting on a person."), nor one that no longer takes messages (`skipped` in the run's words); neither counts toward the
-trigger's pause. An event with `opens: false` in a thread with no run is `skipped`, reason `no conversation`, answered
-`200`, and starts nothing.
+waiting on a person."), nor one a person stopped (`skipped`: only a person's message goes on with it), nor one that no
+longer takes messages (`skipped` in the run's words); none of these counts toward the trigger's pause. An event with
+`opens: false` in a thread with no run is `skipped`, reason `no conversation`, answered `200`, and starts nothing.
 
 The answer is the firing, with its `conversation` and its `run_id`: at once for an event that reaches a run, `null`
 for one that starts a run until that run has started. A client reads it then from

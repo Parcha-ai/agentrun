@@ -263,7 +263,7 @@ export function stopEnd(cancel: boolean | undefined): { readonly state: "stopped
 
 /** Whether `end` is a person's stop (stopEnd), not another end that stands as stopped and waits for a message (a turn its
  *  harness interrupted on its own, a model login or key at its limit). */
-export function stoppedByPerson(end: { readonly state: string; readonly summary?: string; readonly outcome?: string }): boolean {
+export function stoppedByPerson(end: { readonly state: string; readonly summary?: string | null; readonly outcome?: string | null }): boolean {
   const stop = stopEnd(false);
   return end.state === stop.state && end.outcome === stop.outcome && end.summary === stop.summary;
 }
