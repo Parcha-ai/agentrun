@@ -1291,16 +1291,12 @@ jobs:
   # release's computer package byte for byte, which only an approved publish job makes true. So it runs after publish, one that
   # failed on another package included (as image-release does), and publishes nothing for a release nobody approved.
   # Nothing waits for it: a failed build, a failed test or a private package holds no part of the release, and a re-run finishes it.
+  # So it holds no concurrency group: two releases that build one new recipe at once push the same files under its hash.
   browser-image:
     needs: publish
     if: >-
       github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && !cancelled() &&
       (needs.publish.result == 'success' || needs.publish.result == 'failure')
-    concurrency:
-      group: browser-image-release
-      cancel-in-progress: false
-      # Every pending job waits its turn, so two releases never build one recipe at once and its tag keeps its digest.
-      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1327,11 +1323,13 @@ jobs:
       # Exit 3 is npm's 404: this release's computer package is not published, so its image is not either.
       - name: Check that npm serves the verified computer package
         run: node scripts/verify-published.mjs --package computer --allow-absent
+      # Unpacked inside the checkout: buildx takes the repository and the commit it writes into the image's provenance from the
+      # Git checkout its context is in, and writes neither for a folder outside one.
       - name: Unpack it, and its recipe's hash
         id: recipe
         run: |
           archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === "computer").filename')"
-          package="$RUNNER_TEMP/computer"
+          package="$GITHUB_WORKSPACE/.release/listed-browser"
           mkdir "$package"
           tar -xzf ".release/packages/$archive" -C "$package" --strip-components=1
           hash="$(node "$package/browser/recipe.mjs")"

@@ -395,7 +395,7 @@ test('the listed browser\'s image is published only for a release whose computer
   assert.equal(job.environment, undefined, 'it asks for no approval of its own, and can read none of the environment\'s secrets');
   assert.deepEqual(job.permissions, { contents: 'read', packages: 'write' });
   assert.deepEqual([...new Set(JSON.stringify(job).match(/secrets\.\w+/g))], ['secrets.GITHUB_TOKEN']);
-  assert.deepEqual(job.concurrency, { group: 'browser-image-release', 'cancel-in-progress': false, queue: 'max' });
+  assert.equal(job.concurrency, undefined, 'no group: two releases that build one new recipe at once push the same files under its hash');
   for (const name of Object.keys(jobs)) assert.ok(!upstream(name).has('browser-image'), `${name} never waits for it`);
   pinned(job.steps.filter(step => !step.uses?.startsWith('./')));
   const checkout = job.steps.find(step => /^actions\/checkout@/.test(step.uses ?? ''));
@@ -407,6 +407,9 @@ test('the listed browser\'s image is published only for a release whose computer
   assert.ok(served > job.steps.findIndex(step => step.with?.name === 'release-verified' && step.with.path === '.release'), 'against the archives the verify job checked');
   assert.ok(job.steps.slice(0, served + 1).every(step => step.if === undefined && step['continue-on-error'] === undefined), 'and its refusal ends the job');
   assert.ok(served < at(/^docker\/login-action@/) && served < at(/^docker\/build-push-action@/) && served < at(/imagetools create/));
+  // The provenance names the repository and the commit only for a context inside the checkout.
+  assert.match(job.steps.find(step => step.id === 'recipe').run, /^package="\$GITHUB_WORKSPACE\/\.release\/listed-browser"$/m);
+  assert.equal(job.steps[at(/^docker\/build-push-action@/)].with.context, '${{ steps.recipe.outputs.package }}');
 });
 
 test('the Helm chart is packaged from Chart.yaml as it stands and pushed once its image is tagged, with this run\'s token; its logged-out read holds nothing', () => {
