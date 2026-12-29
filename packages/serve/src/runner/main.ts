@@ -420,7 +420,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
     // And a workflow run's own folder under this machine's temporary folder (workflow-temp.ts).
-    const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined));
+    const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key, self: () => ({ runner: name, incarnation }) }) : undefined));
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
