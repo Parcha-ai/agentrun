@@ -7,7 +7,7 @@
 //
 // What the server checks, before the call and again before it hands the answer on (as model-login-claim.ts does):
 //   - create: the claim (run and epoch) holds the run, the run's agent has a phone from this provider, the key is the run's
-//     (its first use binds it, another run's use is refused), the run has made no more than MAX_KEYS_PER_RUN, and the life
+//     (its first use binds it, another run's use is refused), the run has made no more than MAX_KEYS_PER_RUN in an hour, and the life
 //     asked for is within the provider's longest;
 //   - read-request, read (full), adb-on, adb-off: the claim holds the run, and the key or session is the run's;
 //   - end: the session is one this server bound to a run, and no claim other than the asker's holds that run now, read in
@@ -48,8 +48,10 @@ export const PHONE_CALL_MS = 30_000;
 /** The most bytes of the vendor's answer read, and of a list's. */
 const ANSWER_MAX = 64 * 1024;
 const LIST_MAX = 512 * 1024;
-/** The most distinct create keys (phones) one run may bind. */
+/** The most distinct create keys (phones) one run may bind within KEYS_WINDOW_MS: a phone outlives no hour, so this bounds
+ *  the ones up at once, and a long run that takes a phone at each wake is not refused for good. */
 export const MAX_KEYS_PER_RUN = 4;
+const KEYS_WINDOW_MS = 60 * 60_000;
 /** What a runner's provider holds in place of the key: no secret. */
 export const PHONE_KEY_PLACEHOLDER = "the-server-makes-the-calls";
 
@@ -173,7 +175,7 @@ const keySlot = (key: string) => `phone_key:${key}`;
 const runSlot = (run: string) => `phone_run:${run}`;
 const sessionSlot = (id: string) => `phone_session:${id}`;
 type Bound = { readonly v: 1; readonly run: string; readonly key?: string };
-type RunKeys = { readonly v: 1; readonly keys: readonly string[] };
+type RunKeys = { readonly v: 1; readonly keys: readonly { readonly key: string; readonly at: number }[] };
 
 class Refused extends Error {}
 const refuse = (words: string): never => { throw new Refused(words); };
@@ -349,9 +351,10 @@ export function phoneCallsOf(deps: PhoneCallsDeps): PhoneCalls {
     if (kept && kept.run !== run) refuse("that request key belongs to another run");
     for (let tries = 0; tries < 5; tries++) {
       const rec = (await settings.get(runSlot(run))) as RunKeys | undefined;
-      const keys = rec?.keys ?? [];
-      if (!keys.includes(key) && keys.length >= MAX_KEYS_PER_RUN) refuse("the run has made all the phones it may");
-      const next: RunKeys = keys.includes(key) ? (rec as RunKeys) : { v: 1, keys: [...keys, key] };
+      const keys = (rec?.keys ?? []).filter((one) => one.at > now() - KEYS_WINDOW_MS);
+      const known = keys.some((one) => one.key === key);
+      if (!known && keys.length >= MAX_KEYS_PER_RUN) refuse("the run has made all the phones it may in an hour");
+      const next: RunKeys = known ? (rec as RunKeys) : { v: 1, keys: [...keys, { key, at: now() }] };
       if (rec === undefined ? JSON.stringify(await settings.putIfAbsent(runSlot(run), next, undefined, claim)) === JSON.stringify(next) : await settings.replaceIf(runSlot(run), rec, next, claim)) {
         const stored = (await settings.putIfAbsent(keySlot(key), { v: 1, run } satisfies Bound)) as Bound;
         if (stored.run !== run) refuse("that request key belongs to another run");

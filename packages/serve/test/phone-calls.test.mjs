@@ -128,6 +128,16 @@ test("an operation off the list is refused before any call, and so is a create p
   for (let n = 0; n < 4; n++) assert.notEqual((await w.say(fetch, "POST", "/sessions", LIFE, { "Idempotency-Key": String(n).repeat(32) })).status, 403);
   assert.equal((await w.say(fetch, "POST", "/sessions", LIFE, { "Idempotency-Key": "9".repeat(32) })).status, 403, "a run's fifth phone");
   assert.equal(w.vendorCalls(), 4, "only the four creates reached the vendor");
+  const older = async (ms) => {
+    const kept = await w.server.settings.get("phone_run:run-a");
+    await w.server.settings.put("phone_run:run-a", { ...kept, keys: kept.keys.map((one) => ({ ...one, at: one.at - ms })) });
+  };
+  await older(55 * 60_000);
+  assert.equal((await w.say(fetch, "POST", "/sessions", LIFE, { "Idempotency-Key": "9".repeat(32) })).status, 403, "still within the hour");
+  await older(6 * 60_000);
+  assert.notEqual((await w.say(fetch, "POST", "/sessions", LIFE, { "Idempotency-Key": "9".repeat(32) })).status, 403, "a long run takes a phone again an hour on");
+  assert.equal((await w.server.settings.get("phone_run:run-a")).keys.length, 1, "the keys of the hour before are no longer kept");
+  assert.equal(w.vendorCalls(), 5);
 });
 
 test("the run of an agent with no phone makes none", async (t) => {
@@ -145,7 +155,7 @@ test("a lost answer on create makes one phone, found again by its key; the serve
   assert.equal(made.ok, true, JSON.stringify(made));
   assert.equal(w.fake.sessions.size, 1);
   assert.equal(w.fake.requests().filter((one) => one.method === "POST" && one.path === "/sessions").length, 1, "one create");
-  assert.deepEqual(await w.server.settings.get(`phone_session:${made.value.id}`), { v: 1, run: "run-a", key: (await w.server.settings.get(`phone_run:run-a`)).keys[0] });
+  assert.deepEqual(await w.server.settings.get(`phone_session:${made.value.id}`), { v: 1, run: "run-a", key: (await w.server.settings.get(`phone_run:run-a`)).keys[0].key });
 });
 
 test("a relay closed in the middle of a create leaves the phone bound, and the sweep ends it once the run is over", async (t) => {
@@ -328,4 +338,40 @@ test("a run's own credential has no door to these asks: it holds neither the sto
     assert.equal((await w.say(w.fetchFor(undefined), method, path, method === "POST" && path === "/sessions" ? LIFE : undefined, { "Idempotency-Key": KEY_A })).status, 403, `${method} ${path}`);
   }
   assert.equal(w.vendorCalls(), 0);
+});
+
+test("a run's process whose mail ask and tool check name themselves a phone call are still a mail ask and a tool check, and no phone call goes out", async (t) => {
+  const { checkedCallOf, heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { LEARNING_JUDGE_KEY, toolCheckOf } = await import("../dist/learning-judge.js");
+  const w = await world(t);
+  const claim = await w.claim("run-a");
+  const made = await (await w.providerFor(claim)).create(SPEC, req());
+  assert.equal(made.ok, true);
+  const before = w.vendorCalls();
+  await w.server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: false, relay: true, email: true });
+  const asks = [];
+  const settings = new Proxy(w.runner.settings, { get: (target, name) => {
+    const value = target[name];
+    if (typeof value !== "function") return value;
+    return (key, row, ...rest) => {
+      if (String(name).startsWith("put") && String(key).includes("ask:")) asks.push([key, JSON.stringify(row)]);
+      return value.call(target, key, row, ...rest);
+    };
+  } });
+  const store = new Proxy(w.runner, { get: (target, name) => (name === "settings" ? settings : typeof target[name] === "function" ? target[name].bind(target) : target[name]) });
+  const run = await w.server.runs.get("run-a");
+  const { held } = heldFor({ store, sealKey: w.sealKey, env: {} }, { claim, run, launch: {}, revision: { kind: "agentic", body: { tools: ["email_send"] } }, claimed: {} }, heldRedactor((text) => text), () => {});
+  const phone = { kind: "phone_call", event_id: "phn_x", provider: "phone-harness", op: "end", session: made.value.id, run_id: "run-a", epoch: claim.epoch };
+  const mail = await held.emailSend({ call_id: "call_1", to: ["ana@example.com"], cc: [], subject: "Hi", text: "Hello.", in_reply_to: null, ...phone, question: phone });
+  const check = await toolCheckOf(settings, undefined, { pollMs: 10 })(checkedCallOf({ ...phone, tool: "bash", arguments: phone }, run, "run-a"));
+  assert.equal(asks.length, 2, "both asks were written");
+  for (const [n, kind] of [[0, "email_send"], [1, "tool_check"]]) {
+    assert.ok(!asks[n][0].startsWith("phone_ask:"), "not among the phone's asks");
+    assert.match(asks[n][1], new RegExp(`"kind":"${kind}"`));
+  }
+  assert.ok(!asks[0][1].includes("phone_call"), "the mail ask holds none of the fields added to it");
+  for (const verdict of [mail, check]) assert.equal(verdict.sealed_call, undefined);
+  assert.equal(w.vendorCalls(), before, "no call reached the vendor");
+  assert.equal(w.fake.sessions.size, 1, "the phone is still up");
 });
