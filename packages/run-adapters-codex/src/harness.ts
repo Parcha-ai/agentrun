@@ -2,6 +2,7 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-codex/src/harness.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
@@ -450,6 +451,8 @@ interface ActiveTurn {
   /** Agent messages still streaming (item id to text so far). */
   partial: Map<string, string>;
   error?: string;
+  /** Codex recorded a steer after the turn's last error: it is on the thread, and no request of the turn holds it. */
+  unasked?: true;
   /** With sub-agents: how many Codex turns of this one ended, and the end the turn rests on while sub-agents run or one
    *  that finished may still wake it (then `id` is unset): it is the turn's once nothing of theirs is left. */
   ends: number;
@@ -1515,7 +1518,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const p = n.params ?? {};
         code.note(n);
         // The turn took the message: the model's next request holds it, and a stop from here on keeps it on the thread.
-        if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
+        if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) {
+          // Recorded after the turn's last error: the turn asks nothing more, so no request holds it yet (`turn`).
+          if (active?.error !== undefined) active.unasked = true;
+          ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
+        }
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
           if (typeof p.item.id === 'string' && p.item.id) {
@@ -1922,24 +1929,26 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       // Steers Codex refused (their turn ended first): each gets the next Codex turn of the same session turn.
       const carry: Submission[] = [];
-      /** A Codex turn's start with the user's `text`. */
-      const turnStart = (text: string, clientId: string) => ({
+      /** A Codex turn's start with the user's `text`; none, the model is asked with the thread as it stands. */
+      const turnStart = (text: string | undefined, clientId: string) => ({
         threadId,
         clientUserMessageId: clientId,
-        input: [{ type: 'text', text, text_elements: [] }],
+        input: text === undefined ? [] : [{ type: 'text', text, text_elements: [] }],
         // No environment is no shell and no apply_patch: the built-ins off.
         ...(builtinsOn ? {} : { environments: [] }),
         approvalPolicy: 'untrusted',
         ...(options.effort ? { effort: options.effort } : {}),
       });
+      /** Whether the last Codex turn failed with a steer on the thread that no request held. */
+      let unasked = false;
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
-      const codexTurn = async (text: string, clientId: string, answers: readonly string[] = []): Promise<TurnOutcome> => {
+      const codexTurn = async (text: string | undefined, clientId: string, answers: readonly string[] = []): Promise<TurnOutcome> => {
         // A Codex turn of its own: the model proxy, which refuses answer requests once a turn's answer stopped, admits them.
         machine.openTurn?.();
         // The invocation's first message carries, once, what the model must hear about the sandbox (its files were lost).
         if (notes) {
           if (!clientId.startsWith(RECOVER_PREFIX)) journal.message({ type: 'message', role: 'user', text: notes, synthetic: 'environment' });
-          text = `${notes}\n\n${text}`;
+          text = text === undefined ? notes : `${notes}\n\n${text}`;
           notes = undefined;
           invocation.notesShown = true;
           invocation.notesKey = machine.notesKey;
@@ -2014,6 +2023,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
         const error = status === 'completed' ? undefined : (t.error ?? result.error?.message ?? undefined);
+        unasked = status === 'failed' && t.unasked === true;
         return { status, ...(error ? { error } : {}) };
       };
       const endTurn = async (outcome: TurnOutcome) => {
@@ -2040,16 +2050,19 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        * A turn of the session: Codex's turn, then one more Codex turn per
        * steer it refused because its turn had just ended. Those steers were
        * placed in this turn, so the turn ends only after them: a crash in
-       * one of them is recovered as part of it.
+       * one of them is recovered as part of it. A steer Codex recorded as its
+       * turn failed is on the thread with no request after it: a carried
+       * steer's turn asks with it, or one more Codex turn with no new words.
        */
       const turn = async (text: string, clientId: string, answers: readonly string[] = []) => {
         let outcome = await codexTurn(text, clientId, answers);
         // A script the code-mode host did not run fails the whole session turn: a carried steer's Codex turn that completes
         // after it does not end the turn completed.
         let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
-        for (let s = carry.shift(); s; s = carry.shift()) {
-          untaken.add(s.id);
-          outcome = await codexTurn(s.text ?? '', s.id);
+        for (let s = carry.shift(); s || unasked; s = carry.shift()) {
+          unasked = false;
+          if (s) untaken.add(s.id);
+          outcome = await (s ? codexTurn(s.text ?? '', s.id) : codexTurn(undefined, randomUUID()));
           if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
         }
         await endTurn(hostFailure ?? outcome);
