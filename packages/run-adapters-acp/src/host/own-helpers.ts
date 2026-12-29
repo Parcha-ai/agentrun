@@ -9,10 +9,11 @@ import { endedSince, environOf, EXEC_GRACE_MS, readAgain, type FileId, type Orig
 
 /** One of a helper's arguments, in order:
  *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
- *    HOME of the agent's start, `{agent}` the agent's own pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly
- *    N lowercase hex digits (N from 1 to 128), none of which holds a `/` or a `.`, so a path written with them stays
- *    where it is written; and `{env:NAME}` the value the session's model proxy gave this start in that variable
- *    (AcpProxy's `env`), exactly: with none given, or an empty one, nothing matches;
+ *    HOME of the agent's start, `{work}` the folder it works in (none given: nothing matches), `{agent}` the agent's own
+ *    pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly N lowercase hex digits (N from 1 to 128), none of
+ *    the last three holding a `/` or a `.`, so a path written with them stays where it is written; and `{env:NAME}` the
+ *    value the session's model proxy gave this start in that variable (AcpProxy's `env`), exactly: with none given, or
+ *    an empty one, nothing matches;
  *  - `{ sha256 }`: an argument whose UTF-8 bytes have this sha256 (a script the helper runs, pinned with its release);
  *  - `{ rest }`: the last one, at most one, never the first: the arguments left are those of the helper it names, which
  *    this one starts with them ("$@"). They are matched against that helper's here, and again when that process shows. */
@@ -51,7 +52,7 @@ const ARGS_MOST = 128;
 const ARG_CHARS = 4096;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 /** A hole in a string argument. */
-const HOLE = /\{(home|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|env:[A-Z][A-Z0-9_]{0,63})\}/g;
+const HOLE = /\{(home|work|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|env:[A-Z][A-Z0-9_]{0,63})\}/g;
 const SHA256 = /^[0-9a-f]{64}$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -91,7 +92,7 @@ export function helperProblems(helpers: unknown, ownTools: unknown): string[] {
     argv.forEach((arg: unknown, i: number) => {
       if (typeof arg === "string") {
         if (arg.length > ARG_CHARS) problems.push(`${at}'s argument ${i} is longer than ${ARG_CHARS} characters`);
-        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {agent}, {int}, {hex:N}, {env:NAME})`);
+        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {work}, {agent}, {int}, {hex:N}, {env:NAME})`);
         else if (/(?:^|\/)\.\.(?:\/|$)/.test(arg)) problems.push(`${at}'s argument ${i} holds a .. path segment`);
       } else if (isObject(arg) && only(arg, "sha256")) {
         if (typeof arg.sha256 !== "string" || !SHA256.test(arg.sha256)) problems.push(`${at}'s argument ${i} is a sha256 that is not 64 lowercase hex digits`);
@@ -134,7 +135,7 @@ export function resolveHelpers(helpers: readonly AcpHelper[], log: (message: str
 const escaped = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
 /** `template` (a string argument) as a pattern, its holes filled for this start: `home`, the agent's `agent` pid, and
- *  what its proxy gave it (`given`). */
+ *  what this start was given (`given`): its work folder as `work`, and its proxy's variables by their names. */
 function patternOf(template: string, home: string, agent: number, given: Readonly<Record<string, string>>): RegExp {
   const parts = template.split(HOLE);
   // split with the hole's one group: text, a hole's word, text, and so on.
@@ -143,8 +144,8 @@ function patternOf(template: string, home: string, agent: number, given: Readonl
     if (part === "home") return escaped(home);
     if (part === "agent") return String(agent);
     if (part === "int") return "[0-9]{1,10}";
-    if (part!.startsWith("env:")) {
-      const name = part!.slice("env:".length);
+    if (part === "work" || part!.startsWith("env:")) {
+      const name = part === "work" ? part : part!.slice("env:".length);
       // No value for it: a pattern nothing meets.
       return Object.hasOwn(given, name) && given[name] ? escaped(given[name]) : "(?!)";
     }
@@ -207,11 +208,12 @@ function loadsNothingElse(entries: readonly string[], agent: ReadonlySet<string>
 /** The processes below the launch that are the agent's helpers, by pid, each with the names of every helper it is. A
  *  process is a helper when what started it is a process its entry names as parent (the agent, at pid `agent`, or a
  *  process that is that helper), it runs the entry's file (its real path, and the device and inode it had when the
- *  adapter was made), its arguments are the entry's (`given`: what the start's proxy gave it, for {env:NAME}), and its
- *  environment holds no loader variable the agent was not started with but those its entry names (loadsNothingElse),
- *  each as the walk read them in one pass (ownProcesses). One whose file and environment the kernel refuses this user
- *  (`sealed`) is matched by its parent and arguments alone, and only to an entry whose program is a file this user may
- *  execute and not read. The agent's own environment is read at most once a call. One on
+ *  adapter was made), its arguments are the entry's (`given`: the start's work folder as `work`, for {work}, and what
+ *  its proxy gave it, for {env:NAME}), and its environment holds no loader variable the agent was not started with but
+ *  those its entry names (loadsNothingElse), each as the walk read them in one pass (ownProcesses). One whose file and
+ *  environment the kernel refuses this user (`sealed`) is matched by its parent and arguments alone, and only to an
+ *  entry whose program is a file this user may execute and not read. The agent's own environment is read at most once a
+ *  call. One on
  *  the launch's way (`way`), or whose program cannot be read yet (pending: forked, not exec'd), is never one: a pending
  *  one has its grace (strayOf), and what it starts no helper's parent. `below` lists a parent before its children, as
  *  ownProcesses does. A process may exec while the walk reads it or its children (env into the shell it runs, in the

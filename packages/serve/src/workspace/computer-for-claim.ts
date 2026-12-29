@@ -483,9 +483,12 @@ export type Replaced = { readonly kind: MadeKind; readonly folder?: MountKind; r
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
 
-/** Whether the claim resumes a turn that was cut (its claim's `from` running: taken over from a lost runner, or handed
- *  back), never a run's first claim nor a parked run brought back. */
-const resumedClaim = (launch: ClaimLaunch): boolean => (launch.claim as { from?: unknown } | undefined)?.from === "running";
+/** A claim resumes a cut turn when its `from` is running and its `attempt` is past 1, or when `attempt` is absent.
+ *  A follow-up on an ended run starts a fresh turn (`attempt` 1) with `from` running, so it is not a resume. */
+const resumedClaim = (launch: ClaimLaunch): boolean => {
+  const claim = launch.claim as { from?: unknown; attempt?: unknown } | undefined;
+  return claim?.from === "running" && (typeof claim.attempt !== "number" || claim.attempt > 1);
+};
 
 /** The workspace of the claim's run (null: none), as Runs.workspace reads it: the run's own, else its agent's. A held
  *  computer (POST /computers/held) is a run of one agent every held computer of its kind and provider shares, in no

@@ -221,28 +221,28 @@ async function agentMissing(t, { agent, message, name = "claude", harness = "cla
 }
 const WAY_OUT = "`agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID.";
 
-test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the server's words, then the way out", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   for (const [name, harness] of [["claude", "claude-agent"], ["codex", "codex"], ["grok", "grok"], ["muse", "muse"], ["pi", "pi"]]) {
     const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "Nothing is at this path.", name, harness });
     assert.equal(code, 1, err);
-    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. not_found: Nothing is at this path. ${WAY_OUT}\n`);
+    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
   }
 });
 
-test("an agent that isn't there, on a server whose 404 names it already: the id stands there twice at most", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names it already: the id stands there once, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "no agent wrong-id" });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. not_found: no agent wrong-id. ${WAY_OUT}\n`);
-  assert.ok(err.split("wrong-id").length - 1 <= 2, err);
+  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
+  assert.equal(err.split("wrong-id").length - 1, 1, err);
 });
 
-test("the default agent isn't there: its own next step is the one way out, after the server's words", { timeout: 30_000 }, async (t) => {
+test("the default agent isn't there: its own next step is the one way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { noAgentHint } = await import("../lib/pane.mjs");
   const missing = noAgentHint("claude", "AGENTRUN_CLAUDE_AGENT");
   const { code, err } = await agentMissing(t, { agent: "claude", message: "Nothing is at this path.", missing });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. not_found: Nothing is at this path. ${missing}\n`);
-  assert.doesNotMatch(err, /agents list/);
+  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. ${missing}\n`);
+  assert.doesNotMatch(err, /agents list|not_found:/);
 });
 
 test("the way out names the server the command named: --base-url and --data both, as a shell reads them", { timeout: 30_000 }, async (t) => {
