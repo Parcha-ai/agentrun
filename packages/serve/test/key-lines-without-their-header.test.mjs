@@ -52,6 +52,7 @@ const LAYOUTS = {
   "numbered, in a JSON string of ASCII alone": (lines) => JSON.stringify({ content: lines.map((line, i) => `${String(i + 7).padStart(6)}→${line}`).join("\n") }).replaceAll("→", "\\u2192"),
   "a search's path and number, in a JSON string": (lines) => JSON.stringify({ content: lines.map((line, i) => `conf/site.pem-${i + 8}-${line}`).join("\n") }),
   "a log's own words before each, in a JSON string": (lines) => JSON.stringify({ log: lines.map((line) => `web-1  | ${line}`).join("\n") }),
+  "a log's time before each": (lines) => lines.map((line, i) => `2026-01-01T00:00:${String(i).padStart(2, "0")}.5Z ${line}`).join("\n"),
   "string literals, numbered": (lines) => lines.map((line, i) => `${String(i + 97).padStart(6)}→${i ? "  " : "const pem = "}"${line}\\n" +`).join("\n"),
 };
 
