@@ -12,6 +12,7 @@ import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
 import { isFinalRunState } from "./store/run-states.js";
+import { stoppedByPerson } from "./runner/loop-contract.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
@@ -238,9 +239,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   /** A conversation's event, its message to `run`, the conversation's run (TriggerTargets.message `conversation`): sent as
    *  a person's message is (runs-over-store message, answers "question": a steer, the answer to its question, a
    *  follow-up), from the trigger. A run that has not ended takes it through the trigger's door (store.triggers.message:
-   *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
-   *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
-   *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
+   *  its row and the firing marked sent in one write, within `bound`); one that completed opens again with it as a
+   *  person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen `firing`), so a firing
+   *  driven again after a stop between the two never opens it twice. One a person stopped stays stopped. */
   /** `run` read again inside its write turn when the delivery names the mode it is sent as (expect_mode): another message
    *  may have opened or ended it while this one waited for the turn, and the write goes only as the mode it named. */
   async function stillAs(run: RunMoment, expected: MessageMode | undefined): Promise<RunMoment> {
@@ -252,14 +253,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   }
 
   /** A message that opens a completed run again, its firing marked sent in that write: a conversation's event, and, with
-   *  AGENTRUN_RUN_WAKES on, any message_run trigger's (no `conversation`), which answers no question and leaves a run a
-   *  person stopped as it is. */
+   *  AGENTRUN_RUN_WAKES on, any message_run trigger's (no `conversation`), which answers no question. Either leaves a run
+   *  a person stopped as it is, and its firing is skipped in words: no failure of its trigger. */
   async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend, move?: RevisionMove | null): Promise<void | { skipped: string; working?: true }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
-    const firing = { triggerId, key, ...(conversation === undefined ? { completedOnly: true as const, ...(wake ? { told: wake.told } : {}) } : { conversation }), admittedAt: handed?.admittedAt };
+    const firing = { triggerId, key, completedOnly: true as const, ...(conversation === undefined ? (wake ? { told: wake.told } : {}) : { conversation }), admittedAt: handed?.admittedAt };
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
       // A wake never lands in a turn under way: it opens the run again, or waits.
@@ -270,10 +271,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     // A run a person stopped waits for that person: only their message goes on with it.
     // Stopped from the moment they ask: the run's end is written by its runner, some time after the command.
     const stopped = async () => {
-      if (conversation !== undefined) return false;
-      const state = (await store.runs.get(run.id))?.state;
-      if (state === undefined || isFinalRunState(state)) return state === "stopped";
-      return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
+      const row = await store.runs.get(run.id);
+      // A conversation's event tells a person's stop from a turn that stopped on its own by the end's words.
+      if (!row || isFinalRunState(row.state)) return row?.state === "stopped" && (conversation === undefined || stoppedByPerson(row));
+      return (await store.commands(run.id, 0)).some((command) => command.kind === "stop" && command.takenAt === null && command.refused === null);
     };
     if (await stopped()) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.

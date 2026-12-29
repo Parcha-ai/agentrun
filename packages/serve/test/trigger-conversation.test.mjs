@@ -11,6 +11,8 @@ import { ApiError } from "../dist/errors.js";
 import { openStore } from "../dist/store/index.js";
 import { webhook } from "../dist/trigger-webhook.js";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { fakeClock, firings, hookServer, keyOf, made, until } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 
@@ -245,4 +247,85 @@ test("GET /triggers/{id}/conversations/{key} reads a thread's state through conv
   assert.deepEqual(await read(THREAD), { key: THREAD, state: "open", run_id: runId, last_at: opening.last_at }, "open with the host's run");
 
   assert.equal((await api("GET", `/triggers/trg_${"0".repeat(26)}/conversations/${encodeURIComponent(THREAD)}`)).status, 404, "an unknown trigger");
+});
+
+const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
+const STOPPED = "The run is stopped: it goes on with a person's message, never a trigger's.";
+const GATE = { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs"), accounts: true, openSetup: true };
+
+// A run a person stopped goes on with that person's message alone. Five events, since five failures in a row pause a trigger.
+for (const hooked of [false, true]) test(`a thread's events after a person stopped its run ${hooked ? "and the launch hook's host delivers them " : ""}are skipped in words, after a restart too: the run stays stopped, the trigger stays on, and the thread is heard again once the person writes`, { timeout: 200_000 }, async (t) => {
+  withEnv(t, { ...SEAL, FAUX_WEB_LOG: join(await scratch(t), "dialled.txt") });
+  await serverStoreOnTarget();
+  let api;
+  const answers = [];
+  const hook = hooked && await hookServer(t, async (res, sent) => {
+    const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
+    if (sent.kind === "message") answers.push(await api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing }));
+    else await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing });
+    res.writeHead(202, { "content-type": "application/json" }).end("{}");
+  });
+  const data = join(await scratch(t), "agents");
+  const served = await serve(t, { ...GATE, data, ...(hooked ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
+  ({ api } = served);
+  assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
+  const ask = "Fetch http://public.example/ once.";
+  await made(api, "threads", { harness: "pi", instructions: ask, tools: ["web_fetch"] });
+  const created = await api("POST", "/triggers", conversational("threads"));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: secret } = created.body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: ask }, secret);
+  const { run_id: runId } = await settled(api, id, opened.body.key);
+  await follow(api, runId, ["input_required"], { deadlineMs: 55_000 });
+  assert.equal((await api("POST", `/runs/${runId}/stop`, {})).body.stopped, true);
+  await until(async () => (await served.store.runs.get(runId)).state === "stopped", 30_000, "the run stopped");
+
+  for (let n = 1; n <= 5; n++) {
+    const next = await post(served.baseUrl, id, { conversation: THREAD, text: `Event ${n}` }, secret);
+    assert.deepEqual([next.status, next.body.run_id], [202, runId], JSON.stringify(next.body));
+    const firing = await settled(api, id, next.body.key);
+    assert.deepEqual([firing.status, firing.reason], ["skipped", STOPPED], JSON.stringify(firing));
+  }
+  assert.deepEqual(answers.map(({ status, body }) => [status, body.error.code]), hooked ? Array(5).fill([409, "not_continuable"]) : []);
+  assert.equal((await served.store.runs.get(runId)).state, "stopped");
+  const { enabled, failures_in_a_row: failures } = (await api("GET", `/triggers/${id}`)).body;
+  assert.deepEqual([enabled, failures], [true, 0]);
+  const said = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.ok(!JSON.stringify(said).includes("Event "), "no event reached the run");
+
+  // After a restart too, by a server that delivers the events itself.
+  await served.close();
+  const next = await serve(t, { ...GATE, data });
+  const deaf = await post(next.baseUrl, id, { conversation: THREAD, text: "Event 6" }, secret);
+  const kept = await settled(next.api, id, deaf.body.key);
+  assert.deepEqual([kept.status, kept.reason], ["skipped", STOPPED], JSON.stringify(kept));
+
+  // The person's message opens it, and with it the thread is heard again.
+  assert.equal((await next.api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
+  await follow(next.api, runId, ["completed"], { done: (rows) => rows.some((row) => /Go on\./.test(JSON.stringify(row))), deadlineMs: 55_000 });
+  const heard = await post(next.baseUrl, id, { conversation: THREAD, text: "Event 7" }, secret);
+  const taken = await settled(next.api, id, heard.body.key);
+  assert.deepEqual([taken.status, taken.run_id], ["sent", runId], JSON.stringify(taken));
+  await follow(next.api, runId, ["completed"], { done: (rows) => rows.some((row) => row.origin === "trigger" && /Event 7/.test(JSON.stringify(row))), deadlineMs: 55_000 });
+});
+
+test("a thread's event to a run a person asked to stop is skipped before the stop is taken", { timeout: 60_000 }, async (t) => {
+  withEnv(t, SEAL);
+  await serverStoreOnTarget();
+  const data = join(await scratch(t), "agents");
+  const first = await serve(t, { data });
+  await made(first.api, "threads");
+  const { id, signing_secret: secret } = (await first.api("POST", "/triggers", conversational("threads"))).body;
+  const opened = await post(first.baseUrl, id, { conversation: THREAD, text: "Hello." }, secret);
+  const { run_id: runId } = await settled(first.api, id, opened.body.key);
+  await follow(first.api, runId, ["completed"]);
+  await first.close();
+
+  // No runner here: the message opens the run again, and the stop after it stays asked.
+  const { api, baseUrl } = await serve(t, { data, runner: false });
+  assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
+  assert.equal((await api("POST", `/runs/${runId}/stop`, {})).body.stopped, true);
+  const next = await post(baseUrl, id, { conversation: THREAD, text: "And now?" }, secret);
+  const firing = await settled(api, id, next.body.key);
+  assert.deepEqual([firing.status, firing.reason], ["skipped", STOPPED], JSON.stringify(firing));
 });
