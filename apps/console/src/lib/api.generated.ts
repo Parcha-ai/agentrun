@@ -57,6 +57,7 @@ export interface components {
           spent_usd?: number;
           held_usd?: number;
           needs_usd?: number;
+          fresh_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -1514,6 +1515,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2221,6 +2223,7 @@ export interface components {
       spent_usd?: number;
       held_usd?: number;
       needs_usd?: number;
+      fresh_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2418,6 +2421,14 @@ export interface components {
       source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection" | "run";
       owner: boolean;
       name?: string;
+    };
+    wake?: {
+      why: string;
+      at: string | null;
+      pull_request?: {
+        repository: string;
+        number: number;
+      };
     };
     learned_nodes?: {
       label: string;

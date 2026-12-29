@@ -41,7 +41,7 @@ export const pendingAllowance = (room: AllowanceRoom): PendingAllowance => ({
 /** The run's end for `refusal` under `capUsd`. */
 export function parkOf(refusal: CapRefused, capUsd: number): Park {
   if (refusal.forGood || !refusal.figures) return { outcome: "failed", error: refusal.message };
-  const { spentUsd, heldUsd = 0, needsUsd, leastCapUsd, allowance, wholeAsk } = refusal.figures;
+  const { spentUsd, heldUsd = 0, needsUsd, freshNeedsUsd, leastCapUsd, allowance, wholeAsk } = refusal.figures;
   const suggested = suggestedRaise(capUsd, spentUsd + heldUsd, needsUsd);
   // Its words without the refusal's code: a model request's ("spend_cap_reached (out of budget): ") or a paid step's
   // ("spend_cap_reached: "), so a pause reads its sentence alone, whichever step was refused.
@@ -50,7 +50,7 @@ export function parkOf(refusal: CapRefused, capUsd: number): Park {
     outcome: "parked",
     // What it spent is what it spent, never a hold of a step still running (those settle at what they cost); the raise it
     // is offered counts the holds too, so it covers them whatever they settle at.
-    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), least_cap_usd: leastCapUsd, suggested_cap_usd: wholeAsk ? coveringRaise(suggested, leastCapUsd) : suggested, ...(allowance ? { allowance: pendingAllowance(allowance) } : {}), ...(wholeAsk ? { whole_ask: true as const } : {}) },
+    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), ...(freshNeedsUsd === undefined ? {} : { fresh_needs_usd: micro(freshNeedsUsd) }), least_cap_usd: leastCapUsd, suggested_cap_usd: wholeAsk ? coveringRaise(suggested, leastCapUsd) : suggested, ...(allowance ? { allowance: pendingAllowance(allowance) } : {}), ...(wholeAsk ? { whole_ask: true as const } : {}) },
     words,
     event: { kind: "pause", text: words },
   };

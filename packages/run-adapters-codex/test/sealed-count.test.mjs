@@ -24,10 +24,12 @@ test('a carried reasoning item counts at the output of the answer that made it, 
   const ask = async (carried) => {
     const answer = await fetch(new URL('/v1/responses', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream' }, body: JSON.stringify({ ...REQUEST, input: [...REQUEST.input, carried] }) });
     assert.equal(answer.status, 200, await answer.text());
-    return asked.at(-1).inputTokensMax;
+    return asked.at(-1);
   };
   // Asked before any answer made it, then after: the same request.
   const unknown = await ask(item);
   const known = await ask(item);
-  assert.equal(unknown - known, item.encrypted_content.length - 250);
+  assert.equal(unknown.inputTokensMax - known.inputTokensMax, item.encrypted_content.length - 250);
+  // By itself it is what a run that never read that answer is held at.
+  assert.equal(known.alone.inputTokensMax, unknown.inputTokensMax);
 });

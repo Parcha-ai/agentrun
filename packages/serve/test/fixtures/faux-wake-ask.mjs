@@ -12,7 +12,7 @@ export default async function reply(context, faux) {
   const calls = plan(personText(people[0]))[people.length - 1] ?? [];
   const made = context.messages.slice(context.messages.lastIndexOf(people.at(-1))).filter((one) => one.role === "toolResult").length;
   if (made < calls.length) return faux.message(faux.toolCall(...calls[made]), { stopReason: "toolUse" });
-  // Record the answer in Pi's model input in the same format as faux-table's adapter answers.
+  // Record the actual answer Pi receives for the last call of this turn.
   const file = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
   const result = context.messages.findLast((one) => one.role === "toolResult");
   if (file && made && result.toolName === "wake") {
@@ -23,6 +23,8 @@ export default async function reply(context, faux) {
 }
 
 export function script(spec) {
+  const file = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
+  if (file) appendFileSync(file, JSON.stringify({ tools: spec.tools.map((tool) => tool.name) }) + "\n");
   const turns = plan(spec.system.join("\n"));
   const last = (n) => [{ say: over(n), usd: 0.001 }, { end: true, usd: 0.001 }];
   // A question that holds the run is its turn's last step: nothing is said after it.

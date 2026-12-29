@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { quiet, rootEntries, SONNET, specCap, STEADY } from "./adapter-pi-cap-support.mjs";
-import { agent, follow, scratch, serve } from "./support.mjs";
+import { agent, follow, journalOf, scratch, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -23,11 +23,17 @@ after(closeOpenSessions);
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const WRAPUP_SILENT = new URL("./fixtures/faux-wrapup-silent.mjs", import.meta.url).pathname;
+const TOLD_SILENT = new URL("./fixtures/faux-told-silent.mjs", import.meta.url).pathname;
 /** The faux model priced on output only: a request's least is $0.1024, so a $0.105 cap has room for one turn and no more. */
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
 
+/** Leases short enough that a crashed runner's run is claimed again within seconds. */
+const CRASHABLE = { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
+
 /** The server's one message to a model whose turn ended with no answer. */
 const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** The same message to a run told to wrap up near its cap. */
+const CONTINUE_NEAR_CAP = "Your last turn ended without an answer, and this run is near its spend cap. Don't start new work or sub-agents. Reply now with your final answer: what is done, and what is not.";
 /** The words a run fails in when the turn after that message has no answer either. */
 const NO_ANSWER = "The model ended its turn without an answer, and again when asked to go on.";
 /** The timeline's one line on a completed run whose turn had no answer and whose cap left no room to ask again. */
@@ -38,8 +44,11 @@ const RETRY = /^Your final JSON did not match the output schema: /;
 const DIGEST = { type: "object", additionalProperties: false, required: ["quiet"], properties: { quiet: { type: "boolean" } } };
 const MET = { quiet: true };
 
+const PAGES = { instructions: "Write the pages.", tools: ["write"] };
+
 /** The server's continue rows a run's timeline shows. */
 const continuesOf = (rows) => rows.filter((row) => row.text === CONTINUE);
+const askedNearCap = (rows) => rows.filter((row) => row.text === CONTINUE_NEAR_CAP);
 const retriesOf = (rows) => rows.filter((row) => row.origin === "server" && RETRY.test(row.text ?? ""));
 
 /** A run of agent `id` on `content`, followed to `until`: its view and its timeline's rows. */
@@ -136,7 +145,7 @@ test("pi: a turn a person stops is not asked to go on: the run ends stopped as b
   assert.ok(!existsSync(gate));
 });
 
-test("pi at its cap's wrap-up: a turn with no answer is the cap's end, never asked to go on (completed, stopped_for budget, as before)", { timeout: 240_000 }, async (t) => {
+test("pi at its cap's wrap-up: a turn with no answer is the cap's end, asked for no more than its answer (completed, stopped_for budget, as before)", { timeout: 240_000 }, async (t) => {
   const { api } = await serve(t, { faux: WRAPUP_SILENT });
   assert.equal((await api("POST", "/agents", agent("wrap", { instructions: "Write the pages.", tools: ["write"] }))).status, 201);
   const runId = (await api("POST", "/agents/wrap/runs", { input: { content: "go" }, max_cost_usd: 2 })).body.run_id;
@@ -144,8 +153,96 @@ test("pi at its cap's wrap-up: a turn with no answer is the cap's end, never ask
   const run = (await api("GET", `/runs/${runId}`)).body;
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.deepEqual([run.status, run.stopped_for], ["completed", "budget"], JSON.stringify(run.error ?? run.pending));
-  assert.equal(continuesOf(rows).length, 0, "the cap's wrap-up is never asked to go on");
+  assert.deepEqual([continuesOf(rows).length, askedNearCap(rows).length], [0, 1], "asked for its answer alone, once");
   assert.ok(run.cost.usd <= 2, `under its cap: $${run.cost.usd}`);
+});
+
+/** A run on the told-and-silent model under a $2 cap, about to end its turn with nothing once `gate` exists. */
+async function toldSilent(t, words) {
+  const { api } = await serve(t, { faux: TOLD_SILENT });
+  assert.equal((await api("POST", "/agents", agent("told", PAGES))).status, 201);
+  const gate = join(await scratch(t), "go");
+  const started = await api("POST", "/agents/told/runs", { input: { content: `${words} once ${gate} exists` }, max_cost_usd: 2 });
+  const runId = started.body.run_id;
+  const rowsNow = async () => (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+  await until("the model read the wrap-up note", () => existsSync(`${gate}.waits`), 100_000);
+  const ended = async () => {
+    await writeFile(gate, "");
+    await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 55_000 });
+    return { run: (await api("GET", `/runs/${runId}`)).body, rows: await rowsNow() };
+  };
+  return { api, runId, ended };
+}
+
+test("pi told to wrap up, with room left: a turn with no answer is asked once for its answer alone, which is the run's, its request counted under the cap", { timeout: 240_000 }, async (t) => {
+  const { run, rows } = await (await toldSilent(t, "write")).ended();
+  assert.deepEqual([run.status, run.stopped_for, run.result.final_answer], ["completed", "budget", "The pages are written."], JSON.stringify(run.error ?? run.pending));
+  assert.deepEqual([askedNearCap(rows).length, askedNearCap(rows)[0]?.origin, continuesOf(rows).length], [1, "server", 0]);
+  const calls = rows.filter((row) => row.kind === "tool_use").length;
+  assert.equal(run.cost.tokens.requests, calls + 2, "the pages' requests, the empty one and the one asked for");
+  assert.ok(run.cost.usd <= 2, `under its cap: $${run.cost.usd}`);
+});
+
+test("pi told to wrap up, with room left: nothing again ends the run as a told run that says nothing ends, never failed, and never asked twice", { timeout: 240_000 }, async (t) => {
+  const { run, rows } = await (await toldSilent(t, "mute")).ended();
+  assert.deepEqual([run.status, run.stopped_for, run.error], ["completed", "budget", null], JSON.stringify(run.pending));
+  assert.equal(askedNearCap(rows).length, 1);
+});
+
+test("pi told to wrap up, with no room left for one more step and an answer: a turn with no answer ends the run with no question", { timeout: 240_000 }, async (t) => {
+  const { run, rows } = await (await toldSilent(t, "write until refused")).ended();
+  assert.deepEqual([run.status, run.stopped_for, run.budget_refused_calls], ["completed", "budget", 1], JSON.stringify(run.error ?? run.pending));
+  assert.deepEqual([askedNearCap(rows).length, continuesOf(rows).length], [0, 0]);
+});
+
+test("pi told to wrap up, its cap raised since: a turn with no answer is asked in the usual words, and nothing again fails the run as anywhere", { timeout: 240_000 }, async (t) => {
+  const told = await toldSilent(t, "mute");
+  const raised = await told.api("PATCH", `/runs/${told.runId}`, { max_cost_usd: 6 });
+  assert.equal(raised.status, 200, JSON.stringify(raised.body));
+  const { run, rows } = await told.ended();
+  assert.deepEqual([run.status, run.error?.details], ["failed", { reason: "no_answer" }], JSON.stringify(run.error ?? run.result));
+  assert.deepEqual([askedNearCap(rows).length, continuesOf(rows).length], [0, 1]);
+});
+
+test("pi told to wrap up: a stop that comes before the turn ends is never answered with a question", { timeout: 240_000 }, async (t) => {
+  const told = await toldSilent(t, "write");
+  assert.equal((await told.api("POST", `/runs/${told.runId}/stop`)).body.stopped, true);
+  const { run, rows } = await told.ended();
+  assert.equal(run.status, "input_required", JSON.stringify(run.error));
+  assert.equal(askedNearCap(rows).length, 0);
+});
+
+/** A claude-agent run under a $1.50 cap whose $0.40 first request makes the wrap-up due, its turn ending with nothing. */
+async function toldCli(t, instructions, options = {}) {
+  const server = await serve(t, { faux: OUTPUT_PRICED, harnessTable: fauxTable(FAUX_HARNESS), ...options });
+  assert.equal((await server.api("POST", "/agents", agent("told", { harness: "claude-agent", instructions, tools: ["read"] }))).status, 201);
+  const started = await server.api("POST", "/agents/told/runs", { input: { content: "go" }, max_cost_usd: 1.5 });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const ended = async () => {
+    await follow(server.api, runId, ["completed", "failed", "input_required"], { deadlineMs: 55_000 });
+    return { run: (await server.api("GET", `/runs/${runId}`)).body, rows: (await server.api("GET", `/runs/${runId}/timeline`)).body.rows };
+  };
+  return { ...server, runId, ended };
+}
+
+test("claude-agent told to wrap up, with room left: a turn with no answer is asked once for its answer alone, which is the run's, its request counted under the cap", { timeout: 120_000 }, async (t) => {
+  const { run, rows } = await (await toldCli(t, "Near the cap, the first turn answers nothing.")).ended();
+  assert.deepEqual([run.status, run.stopped_for, run.result?.final_answer], ["completed", "budget", "What is done."], JSON.stringify(run.error ?? run.pending));
+  assert.deepEqual([askedNearCap(rows).length, continuesOf(rows).length], [1, 0]);
+  assert.ok(run.cost.tokens.requests >= 3 && run.cost.usd > 0.41 && run.cost.usd <= 1.5, JSON.stringify(run.cost));
+});
+
+test("claude-agent told to wrap up: its runner lost while the question is out, the next claim sends it no second time and ends the run as a told run that says nothing", { timeout: 120_000 }, async (t) => {
+  const go = join(await scratch(t), "go");
+  const told = await toldCli(t, `Near the cap, the first turn answers nothing, the next one's request cut at ${go}.`, { runnerTiming: CRASHABLE });
+  const requests = () => journalOf(told.data, told.runId).filter((entry) => entry.kind === "runner.request" && !entry.data.side).length;
+  await until("the question's request is admitted", () => requests() === 3);
+  await told.crashRunner();
+  await writeFile(go, "");
+  const { run, rows } = await told.ended();
+  assert.deepEqual([run.status, run.stopped_for, run.pending], ["completed", "budget", null], JSON.stringify(run.error ?? run.pending));
+  assert.deepEqual([askedNearCap(rows).length, continuesOf(rows).length, requests()], [1, 0, 3], "asked once, its request never sent again");
 });
 
 for (const harness of ["claude-agent", "codex", "opencode"]) {
@@ -243,7 +340,6 @@ function silentAtCap({ id, content, answer, usd, basis, cap, room, tokens }) {
   return { run, item: { ...item, agent_name: id } };
 }
 
-const PAGES = { instructions: "Write the pages.", tools: ["write"] };
 const SILENT_CLI = { harness: "claude-agent", instructions: "The first turn writes, then answers nothing.", tools: ["write"] };
 
 /** The line is there once, a plain step of the server's, below everything the turn did and above the run's usage. */
@@ -303,7 +399,7 @@ test("pi: the line is not on a run paused at its cap", { timeout: 120_000 }, asy
 /** One silent pi run at its cap on a store of its own: `start(name, extra)` starts a runner on it, its spec carrying
  *  `extra`; `ended()` is its row once no runner holds it; `kinds()` its root's entries by kind, the line as "line" (read
  *  only while no runner holds the run: the reader opens the session too). */
-async function silentRun(t, script = [{ say: "" }, { say: "Went on." }]) {
+async function silentRun(t, script = [{ say: "" }, { say: "Went on." }], { capUsd = 0.05, tools = {}, fetch = scriptedOrigin(script), price } = {}) {
   const dataDir = await scratch(t);
   const server = await openSqliteStore({ dataDir, role: "server" });
   const open = [server];
@@ -315,8 +411,8 @@ async function silentRun(t, script = [{ say: "" }, { say: "Went on." }]) {
   let store;
   const start = async (name, extra = {}) => {
     store = await openSqliteStore({ dataDir, role: "runner" });
-    const spec = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script) });
-    const capped = { agentId: "agent-1", cap: specCap(0.05), runCap: { capUsd: () => 0.05, modelOf: () => SONNET } };
+    const spec = piAdapterSpec({ script, tools, hooks: quiet }, { fetch, ...(price ? { price } : {}) });
+    const capped = { agentId: "agent-1", cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => SONNET } };
     const runner = startRunner({ store, name, ...STEADY, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), ...capped, ...extra })) });
     open.push(store, runner);
     return runner;
@@ -327,7 +423,8 @@ async function silentRun(t, script = [{ say: "" }, { say: "Went on." }]) {
     return row;
   };
   const kinds = async () => (await rootEntries(store)).map((entry) => (entry.data?.summary === NO_ROOM ? "line" : entry.kind.replace("agentrun.", "")));
-  return { server, start, ended, kinds };
+  const asked = async () => (await rootEntries(store)).filter((entry) => JSON.stringify(entry.data ?? {}).includes('"reason":"continue"'));
+  return { server, start, ended, kinds, asked };
 }
 
 /** A promise and what settles it. */
@@ -397,4 +494,27 @@ test("pi: a message to the ended run whose turn is silent too adds no second lin
   const after = (await run.kinds()).slice((await run.kinds()).indexOf("end") + 1);
   assert.ok(after.includes("pi.user") && after.includes("pi.assistant"), `the later turn was asked and answered nothing: ${after}`);
   assert.ok(!after.includes("line"), `the first turn's line alone: ${after}`);
+});
+
+test("pi told to wrap up: its runner lost while the question is out, the next claim asks no second time and ends the run as a told run that says nothing", { timeout: 120_000 }, async (t) => {
+  // The first request costs $0.30 of the $1.05 cap: the second is told to wrap up, with room left for a step and an answer.
+  const script = [{ call: "note", args: {} }, { say: "" }, { say: "" }];
+  const origin = scriptedOrigin(script, [], { inputOf: (body) => (body.messages.some((message) => message.role === "assistant") ? 100 : 100_000) });
+  const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
+  const asking = signal();
+  let lost = false;
+  const fetch = (url, init) => {
+    if (lost || !String(init?.body ?? "").includes("near its spend cap. Don't start")) return origin(url, init);
+    asking.tell();
+    return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+  };
+  const run = await silentRun(t, script, { capUsd: 1.05, tools: { note: { name: "note", replaySafe: true, run: async () => "noted" } }, fetch, price });
+  const first = await run.start("runner-a");
+  await asking.told;
+  await first.close();
+  lost = true;
+  await run.start("runner-b");
+  const row = await run.ended();
+  assert.deepEqual([row.state, row.summary ?? null], ["ended", null], JSON.stringify(row));
+  assert.equal((await run.asked()).length, 1, "the question is on the record once");
 });

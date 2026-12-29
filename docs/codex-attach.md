@@ -38,7 +38,8 @@ app-server.
    run's sub-agents and never the run's own thread (a TUI that finds its own thread there stops sending prompts); a
    client can read and follow a sub-agent's thread, and a turn, correction or stop sent to one is refused.
    `turn/interrupt` is the host's interrupt of the run's turn (the console's stop-turn); while sub-agents work it is
-   Codex's own, of the main thread alone, and they work on. A `turn/steer` or `turn/interrupt` naming a turn that is not running is
+   Codex's own, of the main thread alone, and they work on. A `turn/interrupt` that names no turn, with none running yet,
+   stops the oldest message sent whose turn has not begun. A `turn/steer` or `turn/interrupt` naming a turn that is not running is
    refused, so a late correction never starts work of its own. `hooks/list` and `plugin/installed` are answered with none, since the
    run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
    passes. Every other method is refused.

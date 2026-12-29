@@ -37,8 +37,9 @@ export interface AttachDoor {
    *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
    *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. */
   submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
-  /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
-  interrupt(): Promise<void>;
+  /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
+   *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
+  interrupt(): Promise<boolean | void>;
   /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
    *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
   stopTask?(id: string): Promise<void>;
@@ -452,11 +453,12 @@ export class ClaudeAttachHub implements AttachTap {
   join(client: AttachClient, door: AttachDoor): Attached {
     let open = true;
     // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
-    // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
-    // door has not taken yet are stopped too, once taken: it stops what it typed. If the door refuses them all, that
-    // second stop is not sent: the turn running then may be another client's, started after this stop. A failure that
-    // may still have reached the run (`mayHaveReached`) is no refusal: its stop still goes. The turns it
-    // sends after the stop wait for it: a door refuses a turn while a stop winds the running one down.
+    // a turn only once the running one ends, and the stop must reach that one. One stop stops one thing: with no answer
+    // from the door that it found it, the turns sent before the stop that the door has not taken yet are stopped too, once
+    // taken. If the door refuses them all, that second stop is not sent: the turn running then may be another client's,
+    // started after this stop. A failure that may still have reached the run (`mayHaveReached`) is no refusal: its stop
+    // still goes. The turns it sends after the stop wait for it: a door refuses a turn while a stop winds the running one
+    // down.
     let turns: Promise<void> = Promise.resolve();
     let waiting = 0;
     let taken = 0;
@@ -487,11 +489,13 @@ export class ClaudeAttachHub implements AttachTap {
           turns = logged(turns.then(() => this.answer(client, door, frame)).then((took) => void (took && (taken += 1))).finally(() => void (waiting -= 1)));
           return;
         }
-        const answered = logged(this.answer(client, door, frame).then(() => undefined));
         const request = event.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
-        if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return;
+        if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return void logged(this.answer(client, door, frame).then(() => undefined));
         const before = taken;
-        const held = waiting > 0 ? logged(turns.then(() => (taken > before ? door.interrupt() : undefined))) : turns;
+        let found = false;
+        // A turn that came in the same read as its stop is with the door first.
+        const answered = logged(Promise.resolve().then(() => this.answer(client, door, frame)).then((did) => void (found = did)));
+        const held = waiting > 0 ? logged(Promise.all([turns, answered]).then(async () => void (taken > before && !found && (await door.interrupt())))) : turns;
         turns = Promise.all([held, answered]).then(() => undefined);
       },
       close: () => {
@@ -528,7 +532,7 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** A frame receive() let in: its ack, when it has one, a client id, and its event an object. */
   /** Answers one frame of a client's; true when it was a turn the door took, or one it failed that may still have
-   *  reached the run. */
+   *  reached the run, or a stop that found what it stops (AttachDoor.interrupt). */
   private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<boolean> {
     const ack = frame.ack as string | undefined;
     const event = frame.event as Frame;
@@ -578,9 +582,10 @@ export class ClaudeAttachHub implements AttachTap {
       // A command's id is a number; a sub-agent's, in the same list, is not.
       if (subtype === 'stop_task' && !(typeof task === 'string' && /^[1-9][0-9]{0,8}$/.test(task))) return (reply(NO_SUCH_COMMAND), done(), false);
       try {
-        await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
+        const found = await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
         reply();
         done();
+        return found === true;
       } catch (error) {
         reply(said(error));
         done(error);
