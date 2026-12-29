@@ -152,6 +152,28 @@ for (const [name, harness] of Object.entries(HARNESSES)) {
   });
 }
 
+for (const [name, harness] of Object.entries(HARNESSES)) {
+  test(`${name}: a stopped follow-up after an answer read nearly whole from the cache ${name === "grok" ? "counts what that answer reported" : "costs what it does after any other answer"}`, async (t) => {
+    const small = harness.wire === messages
+      ? { ...harness.first, messages: [...harness.first.messages, { role: "user", content: [{ type: "text", text: "Go on." }] }] }
+      : { ...harness.first, input: [...harness.first.input, asItem("Go on.")] };
+    /** The stop of `small` in a new process, after a first answer that reported `cached` tokens from the cache. */
+    const after = async (cached) => {
+      const store = memorySessionStore();
+      const one = await (await open(t, store, harness))(harness.first, undefined, harness.headers, cached);
+      assert.equal(one.turn.usage.cacheRead, cached);
+      return { first: one.billed.tokens, two: await ask(t, store, harness, small, {}) };
+    };
+    const { first, two: plain } = await after(0);
+    const { two: hit } = await after(first - 8);
+    if (name !== "grok") return assert.equal(hit.turn.stoppedCostUsd, plain.turn.stoppedCostUsd);
+    const own = price(harness.model, { input: hit.billed.tokens - (first - 8), cacheRead: first - 8, output: 2 });
+    t.diagnostic(`${hit.turn.stoppedCostUsd} after a hit, ${plain.turn.stoppedCostUsd} after none, ${own} by its own bill`);
+    assert.ok(hit.turn.stoppedCostUsd < plain.turn.stoppedCostUsd && Math.abs(hit.turn.stoppedCostUsd - own) / own <= 0.05, `${hit.turn.stoppedCostUsd} against ${own}`);
+    assert.deepEqual([hit.turn.usd, hit.turn.bookedUsd], [plain.turn.usd, plain.turn.bookedUsd], "no cap figure moves");
+  });
+}
+
 /** What each harness sends when its conversation is full: the summary's request, and the first step after it. */
 const SUMMED_UP = {
   grok: {
@@ -287,6 +309,8 @@ test("Codex, Grok and Muse give a cached share across processes, each its own; n
   // Each is right only while a run's harness keeps one folder name for its messages (cli-run-spec.ts).
   assert.equal(grokPolicy({ ...options, server: "agentrun" }).cachedAcrossTurns, 0.79);
   assert.equal(musePolicy(options).cachedAcrossTurns, 0.68);
+  // Grok's alone goes by what the last answer reported.
+  assert.deepEqual([codexPolicy(options), grokPolicy({ ...options, server: "agentrun" }), musePolicy(options)].map((policy) => policy.cachedAsReported), [undefined, true, undefined]);
   for (const policy of [codexPolicy({ ...options, plan: true }), openCodePolicy(options), goosePolicy(options)]) {
     assert.equal(policy.cachedAcrossTurns, undefined, policy.id);
   }
