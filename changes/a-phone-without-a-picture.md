@@ -1,0 +1,7 @@
+### serve
+
+- A run or a held computer whose new phone shows no picture of its screen asks for one other phone by itself: once, within the start's own time, and only after the vendor says the first one is gone. A stop in between ends the start. A second phone without a picture ends the start as before, in the same words; its error is now `retryable`, since another start gets another phone.
+
+### computer
+
+- A provider may say whether a computer it released is gone (`gone(ref)`), for a vendor that answers a delete before the computer has ended. The phone provider says it.

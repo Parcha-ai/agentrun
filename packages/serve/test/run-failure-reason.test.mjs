@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { closedForGood, diedForGood, storeFailedForGood, storeRefused } from "../dist/runner/run-death.js";
 
 const { errorOfRow } = await import("../dist/run-failure.js");
+const { NO_SCREEN_WORDS, startRefusedEnd } = await import("../dist/computer-capacity.js");
 
 const { lostTooOftenWords } = await import("../dist/runner/runner.js");
 
@@ -50,4 +51,12 @@ test("a class the run's end kept is served before the runner's end words: with o
   assert.equal(errorOfRow(storeRefused("x"), undefined, keptFailureCause(true, undefined, run)).details.reason, "platform");
   // No class kept: the words decide, as before.
   assert.equal(keptFailureCause(false, undefined, {}), undefined);
+});
+
+test("a start refused for a phone that gave no picture is retryable, since another start gets another phone; any other refused start is not", () => {
+  const served = (words) => errorOfRow(startRefusedEnd("Phone harness", "phone", words));
+  const black = served(NO_SCREEN_WORDS);
+  assert.deepEqual([black.code, black.retryable, black.details], ["computer_unavailable", true, { reason: "start_refused" }]);
+  assert.match(black.message, /Start again for another one$/);
+  assert.equal(served("its key was refused").retryable, false);
 });

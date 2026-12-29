@@ -67,7 +67,7 @@ import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, O
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
+import { capacityEndMessage, createRefusal, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
@@ -997,9 +997,6 @@ async function connectFailed(provider: ComputerProvider, ref: ComputerRef, ended
  *  the second, for a phone that still starts. */
 export type ScreenLook = { readonly withinMs: number; readonly pauseMs: number };
 export const SCREEN_LOOK: ScreenLook = { withinMs: 15_000, pauseMs: 5_000 };
-/** A new phone that gave no picture of its screen, as its start's failure says it. */
-export const NO_SCREEN_WORDS = "the phone could not show its screen, so the run did not use it. Start again for another one";
-
 /** The connection to the new phone `ref`, once a look at its screen brought a picture; undefined when two did not. No app
  *  opens on such a phone. The picture is dropped unread. A failed look may have cut the connection (`first`), so the
  *  second has one of its own. A phone a run uses already is never looked at. */
@@ -1019,6 +1016,23 @@ async function screenShown(provider: ComputerProvider, ref: ComputerRef, first: 
   if (await shows(second.value)) return second.value;
   await second.value.close().catch(() => undefined);
   return undefined;
+}
+
+/** How many times a phone let go is asked after until its vendor says it is gone, a pause apart. */
+const GONE_ASKS = 6;
+
+/** Whether the vendor says that `ref`, let go, is gone: asked every `pauseMs`, a few times at most and only while another
+ *  try could still begin (`roomMs`). A vendor that doesn't say, a read that fails to the end, or a stop is false. */
+async function vendorGone(provider: ComputerProvider, ref: ComputerRef, pauseMs: number, roomMs: (wait: number) => number, signal: AbortSignal | undefined): Promise<boolean> {
+  if (provider.gone === undefined) return false;
+  for (let asked = 1; ; asked++) {
+    if (signal?.aborted || roomMs(0) < 0) return false;
+    const bound = AbortSignal.timeout(Math.max(1, Math.min(pauseMs * 2, roomMs(0))));
+    const answer = await provider.gone(ref, { signal: signal ? AbortSignal.any([signal, bound]) : bound }).catch(() => undefined);
+    if (answer?.ok && answer.value) return true;
+    if (asked === GONE_ASKS || roomMs(pauseMs) < 0) return false;
+    await launchPause(pauseMs, signal);
+  }
 }
 
 /** The run's computer `ref` of `provider`, connected (`connection`), as the claim holds it (ProviderComputer). `ended`:
@@ -1234,7 +1248,7 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  `request`: the first create's request, the claim's own unless given (pushRequestId). `heal`: a create refused, the
  *  image it answers started from instead, once (ImageHeal), under the launch's whole budget again. `look`: how the
  *  screen of the phone made is looked at before its connection counts (screenShown); one that shows none is deleted, never
- *  connected to as its interval says it, and no other is made. */
+ *  connected to as its interval says it, and once its vendor says it is gone one other is made, and no third. */
 async function providerLaunch(
   provider: ComputerProvider,
   claim: ClaimIdentity,
@@ -1251,6 +1265,8 @@ async function providerLaunch(
   let healed = false;
   // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
   let machineRetried = false;
+  // A phone that gave no picture (screenShown) is given back and one other asked for, once.
+  let screenRetried = false;
   // The second sandbox, asked for beside a first that never started: from when, and how long the first was waited for.
   let second: { readonly at: number; readonly waitedMs: number } | undefined;
   // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a run
@@ -1480,6 +1496,15 @@ async function providerLaunch(
       if (gone.released) await interval.meter?.stop(entry, ref.id);
       if (aborted()) throw refusal({ code: "aborted", message: "the run was stopped before its computer started" });
       log(logLine("phone_no_picture", { run: claim.runId, provider: entry, seconds: Math.round((Date.now() - made) / 1000), ended: String(gone.released) }));
+      // One other phone, a request of its own, under the first create's deadline: only once the vendor itself says that
+      // the first is gone (vendorGone) and lists no other of this claim's, so two are never up for one start.
+      const screenRoom = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
+      if (!screenRetried && gone.released && (await vendorGone(provider, ref, look!.pauseMs, screenRoom, signal)) && (await cleared(screenRoom)) === "nothing" && !aborted() && screenRoom(0) >= 0) {
+        screenRetried = true;
+        log(`run ${claim.runId}: ${entry}'s phone, try ${times + 1}, gave no picture and is gone; trying once more on a new one`);
+        continue;
+      }
+      if (aborted()) throw refusal({ code: "aborted", message: "the run was stopped before its computer started" });
       throw ownWords(NO_SCREEN_WORDS);
     }
     await writes.connected(entry, ref.id);

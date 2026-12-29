@@ -143,8 +143,15 @@ export const unreachedEndMessage = (summary: string | null | undefined): string 
 
 /** The run's error's `details.reason` for a computer its provider would not start for any other reason than capacity or
  *  an unreached provider (a key refused, a setting it rejects, a workspace to pick): what a client matches, not the
- *  words. Not retryable: the same start fails the same way until its owner changes something. */
+ *  words. Not retryable: the same start fails the same way until its owner changes something. Only a phone that gave no
+ *  picture is (startRefusedRetryable). */
 export const START_REFUSED_REASON = "start_refused";
+
+/** A new phone that gave no picture of its screen, as its start's failure says it. */
+export const NO_SCREEN_WORDS = "the phone could not show its screen, so the run did not use it. Start again for another one";
+
+/** Whether the same start may do better another time: for a phone that gave no picture, and for no other refusal. */
+export const startRefusedRetryable = (message: string): boolean => message.endsWith(NO_SCREEN_WORDS);
 
 /** A start-refused end's `details` (the message startRefusedEndMessage read): its reason, and `spec` where its provider
  *  refused the computer's spec itself before any call to its vendor (SpecRefused): data a client reads, never the words. */
