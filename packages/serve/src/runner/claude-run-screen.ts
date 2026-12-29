@@ -226,16 +226,31 @@ export function frameIn(data: unknown, binary: boolean, rules: ScreenRules): Fra
 export const claudeFrameIn = (data: unknown, binary: boolean): FrameIn => frameIn(data, binary, CLAUDE_SCREEN);
 
 /** The pieces of the answer being written, as one client is sent them: each of its blocks of text is a text of its own
- *  (liveAnswer), and what is held back at a block's end is dropped, as the whole message follows. */
+ *  (liveAnswer), and what is held back at a block's end is dropped, as the whole message follows. A clear drops the
+ *  answer's held-back text and goes through only when a piece of that answer was already sent. */
 function pieces(redact: (text: string) => string, held: () => readonly string[]): (piece: unknown) => string | undefined {
-  let of = "";
-  let shown = liveAnswer(redact, held);
+  let id = "";
+  let sent = false;
+  let blocks = new Map<number, (piece: string) => string>();
   return (piece) => {
-    if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id) || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return undefined;
-    const { id, at } = piece;
-    if (of !== `${id} ${at}`) (of = `${id} ${at}`), (shown = liveAnswer(redact, held));
+    if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id)) return undefined;
+    if (piece.clear === true) {
+      if (id !== piece.id) return undefined;
+      const had = sent;
+      id = "";
+      sent = false;
+      blocks = new Map();
+      return had ? JSON.stringify({ live: { id: piece.id, clear: true } }) : undefined;
+    }
+    if (typeof piece.at !== "number" || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return undefined;
+    const { at } = piece;
+    if (id !== piece.id) (id = piece.id), (sent = false), (blocks = new Map());
+    let shown = blocks.get(at);
+    if (!shown) (shown = liveAnswer(redact, held)), blocks.set(at, shown);
     const text = shown(piece.text);
-    return text ? JSON.stringify({ live: { id, at, text } }) : undefined;
+    if (!text) return undefined;
+    sent = true;
+    return JSON.stringify({ live: { id, at, text } });
   };
 }
 
