@@ -103,7 +103,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }) } = {}) {
   const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [], messages: [] };
   let status = first;
   let stale = [];
@@ -143,7 +143,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     }
     const read = req.method === "GET" && req.url === "/v2/runs/run-7" && (stale.shift() ?? status);
     if (read) return json(200, { run_id: "run-7", ...(typeof read === "string" ? { status: read } : read) });
-    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, timeline(Number(new URL(req.url, "http://127.0.0.1").searchParams.get("after"))));
     // A message sent without a session: kept in `seen.messages`, answered by `messageAnswers` in turn ({ status, message }), else taken.
     if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") {
       seen.messages.push({ key: req.headers["idempotency-key"], ...JSON.parse(body) });
@@ -667,6 +667,37 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   assert.match(question, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
+});
+
+test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped", { timeout: 90_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-away-elsewhere");
+  const row = (id, text, kind = "user_message", more = {}) => ({ id, kind, text, ...more });
+  const pages = {
+    0: { reset: true, rows: [row("1:1", HISTORY.history[0].message.content), row("1:2", "an answer", "final_answer")], has_more: true, next_after: 700 },
+    700: { rows: [row("1:3", "from elsewhere"), row("1:3:feedback", "a grade"), row("1:4", "Two fail.", "final_answer"), row("1:5", "a helper's", "final_answer", { parent_tool_use_id: "call-1" }), row("1:6", "and now?"), row("1:7", "All 12 pass.", "final_answer")], has_more: false, next_after: 900 },
+    900: { rows: [row("1:6", "and now?"), row("1:8", "once more"), row("1:9", "All 12 pass.", "final_answer")], has_more: false, next_after: 950 },
+  };
+  const end = (minute) => ({ status: "completed", ended_at: `2026-01-01T00:0${minute}:00.000Z`, result: { final_answer: "All 12 pass." } });
+  const { base, seen, turn } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: end(1), timeline: (after) => pages[after] });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "80000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  // The person's and the agent's messages drawn, oldest first (the stand-in TUI keeps the whole HTTP answer, newest first).
+  const drawn = () => {
+    const [body = '{"data":[]}'] = existsSync(reads) ? (/\{.*\}/s.exec(readFileSync(reads, "utf8")) ?? []) : [];
+    const said = JSON.parse(body).data.map((event) => event.payload).filter((payload) => payload.type === "user" || payload.type === "assistant");
+    return said.map(({ message }) => (typeof message.content === "string" ? message.content : message.content.map((block) => block.text).join(""))).reverse();
+  };
+  await until(() => drawn().at(-1) === "All 12 pass.", 45_000);
+  const first = drawn();
+  assert.deepEqual(first, ["hello", "an answer", "from elsewhere", "Two fail.", "and now?", "All 12 pass."]);
+  turn(end(2));
+  await until(() => drawn().length > first.length + 1, 45_000);
+  assert.deepEqual(drawn(), [...first, "once more", "All 12 pass."]);
+  assert.deepEqual(seen.requests.filter((one) => one.includes("/timeline?")).map((one) => /after=(\d+)/.exec(one)[1]), ["0", "700", "900"]);
+  job.kill("SIGTERM");
+  await closed;
 });
 
 /** A refusal that is for now only, naming its wait. */

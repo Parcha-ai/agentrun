@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -233,15 +233,39 @@ export const CLAUDE = {
         }
         return await readOnce();
       };
+      // What was said in the run, oldest first, from its timeline: each message a person sent it and each answer of its
+      // agent (never a sub-agent's). Read once for each of the run's ends, on from where the last read stopped.
+      // Undefined when it can't be read to its end in time.
+      const saidRows = new Map();
+      let readTo = 0;
+      let readFor;
+      const talkOf = async ({ ended_at: end }) => {
+        const signal = AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]);
+        while (readFor !== end) {
+          const page = (await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${readTo}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer;
+          if (!Array.isArray(page?.rows)) return undefined;
+          if (page.reset === true) saidRows.clear();
+          for (const row of page.rows) {
+            const type = row?.parent_tool_use_id ? undefined : personMessage(row) ? "user" : row?.kind === "final_answer" && row.text?.trim() ? "assistant" : undefined;
+            // A row can come again as another kind: an answer its turn went on from is none.
+            if (type) saidRows.set(row.id, { type, text: row.text.trim() });
+            else saidRows.delete(row?.id);
+          }
+          if (page.has_more !== true) readFor = end;
+          else if (!(page.next_after > readTo)) return undefined;
+          if (page.next_after > readTo) readTo = page.next_after;
+        }
+        return [...saidRows.values()];
+      };
       // Why the run has no session, by its read; `{}` while its next one isn't up yet, or no answer came. A run this
       // terminal may not read, or that is gone, has none to wait for.
-      const awayOf = ({ answer: run, refused } = {}) => {
+      const awayOf = async ({ answer: run, refused } = {}) => {
         if ([401, 403, 404].includes(refused?.status)) return { over: true };
         const cap = atCap(run, runId, targetFlags(values), "send your message here");
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
         const status = endOf(run);
-        if (status) return GOES_ON.has(status) ? { ended: status, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined } : { over: true };
+        if (status) return GOES_ON.has(status) ? { ended: status, endedAt: run.ended_at, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk: await talkOf(run) } : { over: true };
         if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
@@ -303,8 +327,9 @@ export const CLAUDE = {
       if (soon) soon--;
       const answer = (await pace.read(() => readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]))))?.answer;
       const status = endOf(answer);
-      // A paused or ended run a message woke: the shim dials it again, and the TUI shows it, its end too if it was short.
-      if (shim.paused && wokenOf(answer) && !(status && shim.ended)) shim.woken();
+      // A paused or ended run a message woke: the shim dials it again, and the TUI shows it, its end too if it was short,
+      // and a later end than the one it was told.
+      if (shim.paused && wokenOf(answer) && !(status && shim.ended && answer.ended_at === shim.endedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
       if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
