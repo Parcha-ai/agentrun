@@ -21,6 +21,11 @@ AgentRun runs as two kinds of process on one store:
 Both come from one image, built from `packages/serve/docker/Dockerfile`, so a runner always knows the schema of the
 store its server set up. Run the server and the runners from the same image tag.
 
+The image tag `:beta` is the newest release, and each release also has its own tag, `v0.1.0-beta.N`
+([releases](https://github.com/Parcha-ai/agentrun/releases)). The files on `main` that deploy to Render, Fly.io,
+Coolify, Dokploy and Northflank pin an older release, `v0.1.0-beta.83` when this was written. For a newer one, take the
+file from that release's git tag, where it pins that release, or change the image's tag in your copy.
+
 None of the ways below needs a model key. Once the server is up, open its console, set your password, then Continue
 with ChatGPT (Settings → Model keys, or the first screen), then run your first agent. Or add a model key there instead:
 keys work as before, beside the sign-in. Codex and pi agents run on a ChatGPT plan; Claude Agent, OpenCode, Jev
@@ -43,8 +48,8 @@ docker logs agentrun     # the console's link, the first visit's setup code and,
 
 `agentrun.env` keeps the seal key outside the container and the volume, so a container made again with the same file
 opens the same store. The container has no Docker socket, so its agents get file tools and `web_fetch` but no shell; for
-a Docker sandbox, use `compose.yaml` at the repository's root. Put a TLS proxy in front before you publish the port
-anywhere else.
+a Docker sandbox, use [`compose.yaml`](../compose.yaml) at the repository's root (its first lines give the commands).
+Put a TLS proxy in front before you publish the port anywhere else.
 
 ## One click: Render or Railway
 
@@ -115,8 +120,13 @@ With [flyctl](https://docs.fly.io/flyctl/install) installed and logged in (`fly 
 repository:
 
 ```sh
+git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+cd agentrun
 sh deploy/fly/launch.sh <app name>     # a region may follow the name: iad unless given
 ```
+
+That deploys the release `main`'s `fly.toml` pins. For a newer one, run
+`git fetch origin tag v0.1.0-beta.N && git checkout v0.1.0-beta.N` before the script, with the release's number.
 
 In order, it:
 
@@ -254,9 +264,12 @@ domain, redeploy so `AGENTRUN_PUBLIC_URL` follows it.
 From [`dokploy/agentrun/`](dokploy/agentrun), a `docker-compose.yml` and a `template.toml` in the shape of Dokploy's own
 templates:
 
-1. From `deploy/`, encode the two files:
+1. From `deploy/`, encode the two files. This needs `jq`, which your system's package manager installs; where you may
+   not install it, run this on a computer that has it.
 
    ```sh
+   git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+   cd agentrun/deploy
    jq -n --rawfile compose dokploy/agentrun/docker-compose.yml --rawfile config dokploy/agentrun/template.toml \
      '{compose: $compose, config: $config}' | base64 -w0
    ```
@@ -342,11 +355,14 @@ Get a new code replaces an expired one. The token does not expire: say where it 
 
 ```sh
 # The server alone, with its runners in their own containers: the API on port 7340, everything under /data.
-docker run --hostname server -v agentrun-data:/data --env-file agentrun.env ghcr.io/parcha-ai/agentrun-server:beta \
-  --data /data --listen server --port 7340 --drain-timeout 6s --no-runner
+docker run -d --name agentrun-server --restart unless-stopped --hostname server -p 127.0.0.1:7340:7340 \
+  -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ \
+  ghcr.io/parcha-ai/agentrun-server:beta --data /data --listen server --port 7340 --drain-timeout 6s --no-runner
 
-# A runner: the same image, `runner` as its command, the same /data, a name of its own.
-docker run -v agentrun-data:/data --env-file agentrun.env ghcr.io/parcha-ai/agentrun-server:beta runner --data /data --name runner-1 [--loops N] [--drain-timeout D]
+# A runner: the same image, `runner` as its command, the same /data, a name of its own. It also takes --loops N and
+# --drain-timeout D. Until the server has set the store up it exits, and Docker starts it again.
+docker run -d --name agentrun-runner-1 --restart on-failure -v agentrun-data:/data --env-file agentrun.env \
+  ghcr.io/parcha-ai/agentrun-server:beta runner --data /data --name runner-1
 ```
 
 The image's default command, for one container on its own (above), is
@@ -574,7 +590,15 @@ that raises a provider's `cleanupMs` (and the runner's) above the default gives 
 
 ## With Docker Compose: a server and two runners
 
-`compose.yaml` in this directory runs the server and two runners on one `/data` volume (SQLite). In this directory, once:
+`compose.yaml` in this directory (not the one at the repository's root) runs the server and two runners on one `/data`
+volume (SQLite). Get the files and go to this directory:
+
+```sh
+git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+cd agentrun/deploy
+```
+
+Then, once:
 
 ```sh
 printf 'AGENTRUN_SEAL_KEY=%s\n' "$(openssl rand -base64 32)" > .env && chmod 600 .env
@@ -584,7 +608,7 @@ A model key in `.env` (`ANTHROPIC_API_KEY=...`, say) is optional: with none, Con
 it's up. Then:
 
 ```sh
-docker compose up -d --build     # --build: this checkout's image, until a published one carries the runner command
+docker compose up -d             # the published image, :beta; add --build to build this checkout's instead
 docker compose logs server       # the server's link and, the first time, its token
 docker compose logs runner-1     # Runner runner-1 ready: ...
 ```
