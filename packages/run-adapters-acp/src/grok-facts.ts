@@ -3,6 +3,7 @@
 // says what its recipe holds). Written for AgentRun.
 import type { AdapterFacts } from "@parcha/agentrun-kernel";
 import { MCP_SERVER, START_SERVER } from "./calls.js";
+import { saysNotAnswering } from "./host/failing-step.js";
 import { ACP_CODES } from "./facts.js";
 import { grokPolicy } from "./host/grok-proxy.js";
 import type { AcpPlatform } from "./pinned-binary.js";
@@ -79,6 +80,7 @@ export const grokFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   // One run's memory, beside the run's: the peak anonymous memory of Grok's whole tree over a turn with an MCP call was
   // 263 MiB on the installed runtime (its agent host 235 of it), so 320 leaves a fifth over it.
   runMib: 320,
+  modelNotAnswering: saysNotAnswering,
   // Its model table asks for no thinking: the model thinks at its own level, and no level is passed to it.
   thinking: Object.freeze(["medium"] as const),
   // Its model is the run's on the gateway, GROK_DEFAULT_MODEL when the run names none.

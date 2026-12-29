@@ -499,6 +499,28 @@ test("a token count is free on either answer: a provider's 200 or 404 passes thr
   }
 });
 
+test("a request that arrives once its drive has ended is refused: not asked of the host, not sent, not booked", async (t) => {
+  const seen = [];
+  const drive = new AbortController();
+  const machine = await localMachine({ dir: scratch(), proxy: {
+    hooks: { beforeRequest: async () => { seen.push('asked'); }, afterRequest: async () => { seen.push('booked'); } },
+    tools: [],
+    fetch: async () => { seen.push('sent'); return Response.json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-main', content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }); },
+  } })({ ctx: { runId: 'r', signal: drive.signal }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+  t.after(() => machine.close());
+  const ask = async () => {
+    const res = await fetch(`${machine.modelUrl}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${machine.modelKey}` }, body: JSON.stringify({ model: 'claude-main', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }) });
+    return { status: res.status, text: await res.text() };
+  };
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual(seen.splice(0), ['asked', 'sent', 'booked']);
+  drive.abort(new Error('the turn stopped here'));
+  const late = await ask();
+  assert.ok(late.status >= 400 && late.status < 500 && late.status !== 429, `no status its client asks again on: ${late.status}`);
+  assert.match(late.text, /refused before it was sent: the turn stopped here/);
+  assert.deepEqual(seen, []);
+});
+
 test("a main-model request that would not think is said (thinking.disabled), never passed silently; the small model's background calls and token counts are exempt", () => {
   const told = [];
   const watched = anthropicPolicy({ model: 'claude-main', smallModel: 'claude-small', tools: [], onThinkingDisabled: (r) => told.push(r.model) });
@@ -615,7 +637,7 @@ async function runMachine(t, runId) {
     },
     fetch: async () => { seen.forwarded += 1; return new Response(MESSAGE_REPLY, { status: 200, headers: { 'content-type': 'application/json' } }); },
   } });
-  const machine = await acquire({ ctx: { runId }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+  const machine = await acquire({ ctx: { runId, signal: new AbortController().signal }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
   // Closed when the test ends, whatever happens after: a second machine that fails to start never leaves this one open.
   t.after(() => machine.close());
   return { machine, seen };
@@ -739,7 +761,7 @@ test("each web search is booked at Anthropic's rate into the session's cost, str
       return spentUsd === null || spentUsd >= budgetUsd ? { refuse: 'the session is past its cap' } : undefined;
     } });
     const handler = gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: provider.url });
-    const machine = await localMachine({ dir: scratch(), proxy: { hooks: booking.models, tools: [], builtins: ['WebSearch'], webSearch: true, price: priced } })({ ctx: { runId: 'r' }, model: handler });
+    const machine = await localMachine({ dir: scratch(), proxy: { hooks: booking.models, tools: [], builtins: ['WebSearch'], webSearch: true, price: priced } })({ ctx: { runId: 'r', signal: new AbortController().signal }, model: handler });
     const post = async (tools) => {
       const res = await fetch(`${machine.modelUrl}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${machine.modelKey}`, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ ...CLI_SEARCH.body, model: 'claude-main', stream, ...(tools ? { tools } : {}) }) });
       return { status: res.status, text: await res.text() };

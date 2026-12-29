@@ -118,15 +118,33 @@ test("a Python script's worker process holds none of the server's environment", 
   const sentinel = "AGENTRUN_TEST_SENTINEL";
   process.env[sentinel] = "not-a-secret";
   const seen = [];
+  // A child listed may end before it is read (a worker an earlier test killed): it has no arguments then, or no files.
+  const argvOf = (pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    } catch (error) {
+      if (error.code === "ESRCH" || error.code === "ENOENT") return [""];
+      throw error;
+    }
+  };
   try {
     // While the script waits on its call, its worker is this process's `monty` child, or, jailed, its script host (and
     // the idle one kept for the next script): what each was started with.
     const nested = {
       call: async () => {
         for (const pid of childrenOf(process.pid)) {
-          const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+          const argv = argvOf(pid);
           if (argv[0].split("/").pop() !== "monty" && !argv.some((arg) => arg.endsWith("/script-host.js"))) continue;
-          seen.push(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))));
+          let environ, refused;
+          try {
+            environ = readFileSync(`/proc/${pid}/environ`, "utf8");
+          } catch (error) {
+            refused = error;
+          }
+          // Ended by now: what was read, or refused, is no living worker's.
+          if (argvOf(pid)[0] === "") continue;
+          if (refused) throw refused;
+          seen.push(environ.split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))));
         }
         return { text: "ran", fresh: true };
       },

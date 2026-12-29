@@ -29,16 +29,18 @@ const until = async (ok, what, ms = 20_000) => {
   }
 };
 
-/** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted. */
-async function session(script, tools, standInEnv = {}, answer = Promise.resolve()) {
+/** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted;
+ *  `refused`: the requests, by number, the provider answers with an error Codex does not try again. */
+async function session(script, tools, standInEnv = {}, answer = Promise.resolve(), refused = []) {
   const dir = mkdtempSync(join(ROOT, `s${n++}-`));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
   const methods = join(dir, 'methods');
   const requests = [];
   const fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body));
+    const nth = requests.push(JSON.parse(init.body));
     await answer;
+    if (refused.includes(nth)) return new Response('{"error":{"type":"invalid_request_error","message":"refused by the test"}}', { status: 400, headers: { 'content-type': 'application/json' } });
     const events = [{ delta: 'ok' }, { delta: '', type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
     return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
@@ -58,7 +60,7 @@ async function session(script, tools, standInEnv = {}, answer = Promise.resolve(
   const open = async () => codex.open(spec, { store, writer: await store.open('k'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   const folded = async () => foldSession('k', await store.read('k'));
   const sent = () => (existsSync(methods) ? readFileSync(methods, 'utf8').split('\n') : []);
-  return { codex, spec, open, folded, sent, requests, booked, answered, events, store, dir };
+  return { codex, spec, open, folded, sent, requests, models, booked, answered, events, store, dir };
 }
 
 /** A tool that waits for the test to let it go (`release`), saying when it started (`started`). */
@@ -137,6 +139,30 @@ test('a steer Codex refuses mid-turn (turn/steer answered with an error) is carr
   await a.close();
 });
 
+// Codex takes the steer, its request fails, and it records the steer as the turn ends: on the thread, in no request.
+for (const [said, steers, refused, requests, end] of [
+  ['one message', ['check the totals'], [1], 2, 'completed'],
+  ['two messages', ['check the totals', 'and the dates'], [1], 2, 'completed'],
+  ['one message, and the next request fails too', ['check the totals'], [1, 2], 2, 'failed'],
+]) test(`a steer Codex records as its turn fails is asked in one more Codex turn of the same session turn, with its words once: ${said}`, { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: 'late' }, new Promise((resolve) => (answer = resolve)), refused);
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  for (const [i, words] of steers.entries()) await a.steer(words, `steer-${i}`);
+  await until(() => s.sent().filter((m) => m === 'turn/steer').length === steers.length, 'Codex has the steers');
+  answer();
+  assert.equal((await a.turnEnd()).status, end);
+  assert.equal(s.requests.length, requests, 'one more request, and no other');
+  const times = (text, words) => text.split(words).length - 1;
+  for (const words of steers) assert.deepEqual(s.requests.map((body) => times(JSON.stringify(body.input), words)), [0, 1], `in the next request once: ${words}`);
+  assert.equal(turnsOf(await s.folded()).length, 1, 'one session turn');
+  assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids), steers.map((_, i) => `steer-${i}`), 'each said taken once');
+  assert.deepEqual([s.booked.length, s.answered.length], [requests, requests], 'each request admitted and booked');
+  await a.close();
+});
+
 test('a steer that comes after the turn\'s inbox read empty and before its drive ends is a turn of its own, tracked, never left pending', { timeout: 60_000 }, async () => {
   // The stand-in lingers once its stdin closes (the drive is past its inbox and waiting on app-server's exit).
   const s = await session(['say done', 'say the steer'], [], { FAKE_CODEX_LINGER: '1' });
@@ -157,7 +183,7 @@ test('a steer that comes after the turn\'s inbox read empty and before its drive
 
 const pendingIds = (state) => state.submissions.filter((x) => x.kind !== 'withdraw' && !state.placed.has(x.id) && !state.withdrawn.has(x.id)).map((x) => x.id);
 
-test('a steer during a stop is refused; one written before the stop and not yet placed is dropped by the settle, never carried into the next message', { timeout: 60_000 }, async () => {
+test('a steer that comes during a stop waits for its end; it and one written before the stop, neither placed, are dropped by the settle, never carried into the next message', { timeout: 60_000 }, async () => {
   const { tool, begun } = waiting();
   const s = await session(['call wait {}', 'say after'], [tool]);
   const a = await s.open();
@@ -165,15 +191,15 @@ test('a steer during a stop is refused; one written before the stop and not yet 
   await begun;
   await a.steer('before the stop', 'steer-3');
   const stopping = a.interrupt();
-  await assert.rejects(a.steer('during the stop', 'steer-4'), /stopping/);
+  const during = a.steer('during the stop', 'steer-4');
   await stopping;
+  await during;
   await a.turnEnd();
   if (a.state === 'open_turn') await a.settleOpenTurn();
   await a.send('and now?');
   await a.turnEnd();
   const state = await s.folded();
-  assert.ok(!state.placed.has('steer-3') && state.withdrawn.has('steer-3'), 'the unplaced steer was dropped');
-  assert.ok(!state.submissions.some((x) => x.id === 'steer-4'), 'the refused one was never written');
+  for (const id of ['steer-3', 'steer-4']) assert.ok(!state.placed.has(id) && state.withdrawn.has(id), `the unplaced ${id} was dropped`);
   const last = state.submissions.filter((x) => state.placed.has(x.id)).at(-1);
   assert.equal(last.text, 'and now?', 'the next message carries no steer');
   await a.close();
@@ -214,8 +240,15 @@ const takenBy = (events) => events.filter((e) => e.type === 'message_taken').fla
 async function lost(s, store = s.store, writer) {
   const died = new AbortController();
   const events = [];
-  const session = await s.codex.open(s.spec, { store, writer: writer ?? (await store.open('k')), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: died.signal, onEvent: (e) => events.push(e) });
+  const session = await s.codex.open(s.spec, { store, writer: writer ?? (await store.open('k')), models: s.models, signal: died.signal, onEvent: (e) => events.push(e) });
   return { session, died, events };
+}
+
+/** Its process dead, whatever its turn was doing. */
+async function gone(one) {
+  one.died.abort(new Error('the process died'));
+  await one.session.turnEnd().catch(() => {});
+  await one.session.close().catch(() => {});
 }
 
 async function recovered(s) {
@@ -249,6 +282,57 @@ test('a steer Codex recorded, its runner lost before the host\'s record: the rec
   assert.equal(toldCodex(s.dir, 'check the totals').length, 1, 'not sent again');
 });
 
+/** How often the user messages of Codex's thread say `text`, one message that says it twice counted twice. */
+const inThread = (dir, text) => rolloutLines(dir).filter((line) => line.type === 'response_item' && line.payload?.role === 'user')
+  .reduce((n, line) => n + JSON.stringify(line.payload.content).split(text).length - 1, 0);
+
+/** A session's log whose process dies once it holds the line of the message `text` and not the next, which names it. */
+async function cutAt(s, text) {
+  const inner = await s.store.open('k');
+  let dead = false;
+  let last;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (dead) throw new Error('the process died');
+    const kept = structuredClone(records);
+    for (const one of kept) for (const stream of Object.values(one.data?.input?.streams ?? {})) {
+      const at = stream.entries.findIndex((entry) => typeof entry.data === 'string' && entry.data.includes('"client_id"') && entry.data.includes(text));
+      if (at < 0) continue;
+      assert.ok(at > 0 && stream.entries[at - 1].data.includes(text), 'setup: the message is the line before');
+      stream.entries.length = at;
+      last = one.data.stepId;
+    }
+    const done = await inner.append(kept);
+    // Its write is whole once its end is in.
+    if (last && kept.some((one) => one.kind === 'kernel.end' && one.data.stepId === last)) dead = true;
+    return done;
+  } };
+  return { writer, dead: () => dead };
+}
+
+/** Every request that left was let out once and settled once, whichever process sent it. */
+const eachOnce = (s) => {
+  assert.ok(s.requests.length > 0, 'setup: requests were sent');
+  assert.deepEqual([s.booked.length, s.answered.length], [s.requests.length, s.requests.length], 'each request booked once');
+};
+
+// Codex writes a message and then, on a line of its own, whose it is: a log that ends between the two holds the message.
+for (const [how, texts] of [['a steer', ['check the totals']], ['one of two steers', ['check the totals', 'and the dates']], ['one of two steers with the same words', ['check the totals', 'check the totals']]]) test(`${how} in the log's copy of the thread, its runner lost before the line that names it: the recovery does not send it again`, { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'say recovered'], [tool]);
+  const { writer, dead } = await cutAt(s, texts[0]);
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go');
+  await begun;
+  for (const [i, text] of texts.entries()) await first.session.steer(text, `steer-${i + 1}`);
+  release();
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  const next = await recovered(s);
+  for (const text of texts) assert.equal(inThread(s.dir, text), texts.filter((one) => one === text).length, `${text}: in the thread as often as it was sent`);
+  assert.deepEqual([...new Set(takenBy(next.events))].sort(), texts.map((_, i) => `steer-${i + 1}`), 'each said taken');
+  eachOnce(s);
+});
+
 test('steers Codex never recorded, one placed in the turn and one not yet: the recovery\'s turn carries each once and says it taken', { timeout: 60_000 }, async () => {
   const s = await session(['say recovered'], []);
   const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
@@ -260,6 +344,76 @@ test('steers Codex never recorded, one placed in the turn and one not yet: the r
   assert.deepEqual(takenBy(next.events).sort(), ['steer-1', 'steer-2']);
   assert.equal(toldCodex(s.dir, 'check the totals').length, 1);
   assert.equal(toldCodex(s.dir, 'and the dates').length, 1);
+});
+
+test('a recovery whose own message is in the log\'s copy of the thread, its runner lost before the line that names it: the next recovery does not send its steers again', { timeout: 60_000 }, async () => {
+  const s = await session(['say recovered'], []);
+  const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
+  await drive.submit({ id: 'steer-1', kind: 'steer', text: 'check the totals' });
+  await placeSubmissions(drive, drive.pending());
+  await drive.submit({ id: 'steer-2', kind: 'steer', text: 'and the dates' });
+  const { writer, dead } = await cutAt(s, 'check the totals');
+  const first = await lost(s, s.store, writer);
+  first.session.recover().catch(() => {});
+  await until(dead, 'the log cut at the line');
+  first.died.abort(new Error('the process died'));
+  await first.session.turnEnd().catch(() => {});
+  await first.session.close().catch(() => {});
+  const next = await recovered(s);
+  for (const text of ['go', 'check the totals', 'and the dates']) assert.equal(inThread(s.dir, text), 1, `${text}: in the thread once`);
+  assert.deepEqual([...new Set(takenBy(next.events))].sort(), ['steer-1', 'steer-2'], 'each said taken');
+  eachOnce(s);
+});
+
+// The runner of the recovery is lost too, once Codex has the recovery's own message by name: the first message is still there.
+test('a message in the log\'s copy of the thread without the line that names it, and two runners lost after it: no recovery sends it again', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'call wait {}', 'say recovered'], [tool]);
+  const { writer, dead } = await cutAt(s, 'check the totals');
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go');
+  await begun;
+  await first.session.steer('check the totals', 'steer-1');
+  release();
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  // The second's process dies at the append of the turn's end.
+  const inner = await s.store.open('k');
+  let second;
+  second = await lost(s, s.store, { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (second?.died.signal.aborted || JSON.stringify(records).includes('"type":"turn","status"')) {
+      second.died.abort(new Error('the process died'));
+      throw new Error('the process died');
+    }
+    return inner.append(records);
+  } });
+  await second.session.recover();
+  await gone(second);
+  assert.equal(turnsOf(await s.folded()).length, 0, 'setup: the turn is still open');
+  await recovered(s);
+  assert.equal(inThread(s.dir, 'check the totals'), 1, 'in the thread once');
+  eachOnce(s);
+});
+
+test('a message like one of an earlier turn, which the log holds without the line that names it: its runner lost before Codex had it, the recovery sends it', { timeout: 60_000 }, async () => {
+  const s = await session(['say first', 'say recovered'], []);
+  const { writer, dead } = await cutAt(s, 'go on');
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go on');
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  const stopped = await lost(s);
+  assert.equal(stopped.session.state, 'open_turn');
+  await stopped.session.settleOpenTurn();
+  await stopped.session.close();
+  // The same words again, placed, and the runner lost before Codex wrote them.
+  const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 'p2', kind: 'prompt', text: 'go on' });
+  await placeSubmissions(drive, drive.pending());
+  await recovered(s);
+  assert.equal(inThread(s.dir, 'go on'), 2, 'in the thread twice, as it was sent');
+  eachOnce(s);
 });
 
 test('a steer of a turn Codex had finished, the runner lost before the host\'s record of either: the recovery says it taken and sends nothing', { timeout: 60_000 }, async () => {
@@ -295,7 +449,7 @@ test('a steer of a turn Codex had finished, the runner lost before the host\'s r
 // script's yield, the request made while the tool is still running.
 const binary = verifyCodexBinary(findCodex());
 const skip = binary instanceof Error && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? binary.message : false;
-test('code mode: a steer that comes while a script waits on a tool reaches the model at the script\'s yield, before the tool returns', { skip, timeout: 240_000 }, async () => {
+for (const [whose, how] of [['a person\'s', undefined], ['the host\'s own', { origin: { kind: 'server', reason: 'background_ended' } }]]) test(`code mode: ${whose} steer that comes while a script waits on a tool reaches the model at the script\'s yield, before the tool returns`, { skip, timeout: 240_000 }, async () => {
   const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
   const sse = (k, items) => [{ type: 'response.created', response: { id: `resp_${k}` } }, ...items.map((item) => ({ type: 'response.output_item.done', item })), { type: 'response.completed', response: { id: `resp_${k}`, usage } }].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
   const { tool, begun, release } = waiting();
@@ -317,7 +471,7 @@ test('code mode: a steer that comes while a script waits on a tool reaches the m
   const a = await codex.open(spec, { store, writer: await store.open('cm'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   await a.send('wait, then answer');
   await begun;
-  await a.steer('change of plan', 'steer-cm');
+  await a.steer('change of plan', 'steer-cm', 'steer', how);
   await until(() => seen.some((r) => JSON.stringify(r.body.input ?? []).includes('change of plan')), 'a request that holds the steer', 60_000);
   const first = seen.find((r) => JSON.stringify(r.body.input ?? []).includes('change of plan'));
   assert.equal(first.toolDone, false, 'the model had it at the yield, while the tool still ran');

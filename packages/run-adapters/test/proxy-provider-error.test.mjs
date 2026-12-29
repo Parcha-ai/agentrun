@@ -22,14 +22,14 @@ const policy = {
 
 /** One request through a proxy whose provider answers `status` with `text`; what the client read, what the host was
  *  told (`errors`) and how the request was booked (`ended`). `providerError`: the host's callback (default: kept). */
-async function ask(t, status, text, { redact, providerError, method = 'POST', path = '/v1/test' } = {}) {
+async function ask(t, status, text, { redact, providerError, method = 'POST', path = '/v1/test', failedAnswer } = {}) {
   const errors = [];
   let booked;
   const done = new Promise((resolve) => (booked = resolve));
   const hooks = { beforeRequest: async () => undefined, afterRequest: async (_usage, _ticket, ended) => booked(ended) };
   const fetch = async () => new Response(text, { status, headers: { 'content-type': 'application/json' } });
   const p = await startModelProxy({
-    policy, model: 'm', origin: 'https://provider.invalid', credential: () => CREDENTIAL, hooks, price: () => 0, log: () => {}, fetch,
+    policy: failedAnswer ? { ...policy, refusedStatus: 402, failedAnswer } : policy, model: 'm', origin: 'https://provider.invalid', credential: () => CREDENTIAL, hooks, price: () => 0, log: () => {}, fetch,
     providerError: providerError ?? ((error) => errors.push(error)),
     ...(redact ? { redact } : {}),
   }, KEY);
@@ -92,4 +92,22 @@ test("nothing is told for an answer with a 2xx status, a gateway's 504, or a fre
   const thrown = await ask(t, 400, '{"error":{"message":"bad"}}', { providerError: () => { throw new Error('the host failed'); } });
   assert.equal(thrown.got.status, 400);
   assert.deepEqual(thrown.ended, { end: 'nothing', label: 'status' });
+});
+
+test("where the client is told the policy's words in place of a failed answer, the host is told the provider's own, and it is booked as ever", async (t) => {
+  const failedAnswer = () => 'OUR_WORDS';
+  const told = { status: 402, text: JSON.stringify({ error: { message: 'OUR_WORDS', type: 'agentrun_proxy' } }) };
+  for (const status of [400, 429, 500]) {
+    const said = JSON.stringify({ error: { message: `the provider is over its limit, ${CREDENTIAL}`, type: 'server_error' } });
+    const { got, errors, ended } = await ask(t, status, said, { failedAnswer });
+    assert.deepEqual(got, told, `${status}`);
+    assert.deepEqual(errors.map(({ status: was, type }) => [was, type]), [[status, 'server_error']]);
+    assert.match(errors[0].words, /^the provider is over its limit/);
+    assert.ok(!errors[0].words.includes(CREDENTIAL), 'cut of the credential');
+    assert.deepEqual(ended, { end: 'nothing', label: 'status' });
+  }
+  // An error body that breaks off part way: still an error answer of that status, with no words to tell.
+  const half = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"error":{"mess')); }, pull(c) { c.error(new Error('broken off')); } });
+  const cut = await ask(t, 500, half, { failedAnswer });
+  assert.deepEqual([cut.got, cut.errors, cut.ended], [told, [{ status: 500, words: '' }], { end: 'nothing', label: 'status' }]);
 });

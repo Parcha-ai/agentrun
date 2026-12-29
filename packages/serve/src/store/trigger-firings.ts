@@ -87,11 +87,16 @@ export async function linkConversation(tx: Tx, triggerId: string, key: string, a
 
 /** A due event, or a host delivery for the same recipient within its admitted window. */
 export const deliverable = `${undelivered} AND (status = 'due' OR retry_at >= ?)`;
-const DELIVERY_CLEARED = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
+export const DELIVERY_CLEARED = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
 
 /** A queue-bound delivery skips under the trigger lock, before any command is written. */
 export function skipDelivery(tx: Tx, { triggerId, key }: MessageFiring, reason: string): Promise<void> {
   return tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ?`, reason, triggerId, key);
+}
+
+/** The other firings one message tells of (MessageFiring.told), settled with it: only those still due. */
+export async function skipTold(tx: Tx, { told = [] }: MessageFiring): Promise<void> {
+  for (const { triggerId, key, reason } of told) await tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ? AND status = 'due'`, reason, triggerId, key);
 }
 
 /** The command and receipt share a transaction. A moved receipt rolls back the command and any reopen. */

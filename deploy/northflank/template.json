@@ -52,14 +52,14 @@
                 "ref": "agentrun",
                 "spec": {
                   "name": "agentrun",
-                  "description": "AgentRun Server and one runner, from the release's published image.",
+                  "description": "AgentRun Server and one runner, from the newest release's published image.",
                   "billing": {
                     "deploymentPlan": "nf-compute-100-2"
                   },
                   "deployment": {
                     "instances": 1,
                     "external": {
-                      "imagePath": "ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.83"
+                      "imagePath": "ghcr.io/parcha-ai/agentrun-server:beta"
                     },
                     "docker": {
                       "configType": "default"

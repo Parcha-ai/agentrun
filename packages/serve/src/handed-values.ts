@@ -45,21 +45,24 @@ export async function handedValuesOf(deps: { readonly signIns?: SignInReader }, 
   return handedPointers(deps.signIns, runRow.agentId, browser, handedOf(runRow));
 }
 
-/** Run `runId`'s launch row as a cut reads it: its body, its sealed part (null when it holds none) and its census (null when
- *  no end erased a sealed part). A run with no launch row (one started before launch rows) holds neither; a read that fails
- *  is `unreadable`, so the run is withheld, never cut of a shorter set. */
-export async function launchRowOf(store: Pick<Store, "runs">, runId: string): Promise<{ readonly body: RunLaunch | undefined; readonly sealed: Uint8Array | null; readonly census: string | null } | "unreadable"> {
+/** Run `runId`'s launch row as a cut reads it: its body, its sealed part (null when it holds none) and its census's digest
+ *  (null when no end erased a sealed part). A run with no launch row (one started before launch rows) holds neither; a read
+ *  that fails, or that says nothing of the census, is `unreadable`, so the run is withheld, never cut of a shorter set or
+ *  as one with no census. */
+export async function launchRowOf(store: Pick<Store, "runs">, runId: string): Promise<{ readonly body: RunLaunch | undefined; readonly sealed: Uint8Array | null; readonly censusDigest: string | null } | "unreadable"> {
   try {
-    const row = await store.runs.launch(runId);
+    const row = await store.runs.launchWithCensusDigest(runId);
+    // Null is the store's answer that there is none; anything else that is no digest is a census not read.
+    if (row.censusDigest !== null && typeof row.censusDigest !== "string") return "unreadable";
     let body: RunLaunch | undefined;
     try {
       body = readLaunchBody(row.body);
     } catch {
       body = undefined;
     }
-    return { body, sealed: row.sealed, census: row.census };
+    return { body, sealed: row.sealed, censusDigest: row.censusDigest };
   } catch (error) {
-    return error instanceof StoreLaunchMissing ? { body: undefined, sealed: null, census: null } : "unreadable";
+    return error instanceof StoreLaunchMissing ? { body: undefined, sealed: null, censusDigest: null } : "unreadable";
   }
 }
 

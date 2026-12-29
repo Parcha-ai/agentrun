@@ -17,6 +17,7 @@
 import type { DriveContext } from '../kernel/index.js';
 import { openTurn } from './records.js';
 import { type ToolBridge, toolKey } from './tools.js';
+import type { EditHunk } from '../types.js';
 
 /** A tool use the CLI's transcript left with no result: its id, the host tool it calls and its input. */
 export interface DanglingCall {
@@ -29,10 +30,12 @@ export interface DanglingCall {
 export interface CallOutcome {
   text: string;
   isError: boolean;
+  /** An edit's hunks, for the transcript's display field, never its content. */
+  hunks?: EditHunk[];
 }
 
 /** The dangling calls that never reached their intent: no effect of theirs in the drive's records. */
-export function unstartedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
+export function unstartedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly DanglingCall[]): DanglingCall[] {
   const effects = ctx.state().effects;
   return dangling.filter((call) => !effects.has(toolKey(call.callId)));
 }
@@ -69,7 +72,7 @@ export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall
 }
 
 /** The dangling calls whose end the drive's records hold: completed, or failed of their own accord (not cut off). */
-export function endedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
+export function endedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly DanglingCall[]): DanglingCall[] {
   const effects = ctx.state().effects;
   return dangling.filter((call) => {
     const effect = effects.get(toolKey(call.callId));
@@ -93,6 +96,21 @@ export async function resumeUnstartedCalls(
   for (const call of dangling) {
     if (!taken.has(call)) continue;
     const result = await bridge.call(call.tool, call.args, call.callId);
-    await settle(call, { text: result.text, isError: result.isError });
+    await settle(call, { text: result.text, isError: result.isError, ...(result.hunks ? { hunks: result.hunks } : {}) });
   }
+}
+
+/** What a CLI is told of a host call its turn's stop came before: the call was never run. */
+export const STOPPED_CALL = 'agentrun: not run: the turn was stopped before this call ran';
+/** What it is told of one that had begun when it was stopped, no end of it recorded. */
+export const STOPPED_BEGUN_CALL = 'agentrun: stopped: this call had begun when the turn was stopped and may have run; check before repeating it';
+
+/**
+ * The answers to the calls a turn a person stopped left dangling, so that no later turn runs one: a call that never
+ * reached its intent was not run, and one that had begun may have run. A call whose end the records hold is left out: the
+ * next turn reads that end back (resumeUnstartedCalls), and nothing of it runs. Nothing is run or asked here.
+ */
+export function stoppedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly DanglingCall[]): { call: DanglingCall; outcome: CallOutcome }[] {
+  const [unstarted, ended] = [new Set(unstartedCalls(ctx, dangling)), new Set(endedCalls(ctx, dangling))];
+  return dangling.filter((call) => !ended.has(call)).map((call) => ({ call, outcome: { text: unstarted.has(call) ? STOPPED_CALL : STOPPED_BEGUN_CALL, isError: true } }));
 }

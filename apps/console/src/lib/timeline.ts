@@ -1,3 +1,4 @@
+import { visibleQuestionPlaces } from "@timeline/question-places";
 import type { TimelinePage, TimelineRow } from "./v2";
 
 /** The rows held after one timeline page: a reset replaces them, `drop` removes rows by id, and a row sent again (a
@@ -27,17 +28,23 @@ export const rowDetail = (row: TimelineRow): string | null =>
 /** A call refused before it ran (the server's `refused` mark: a tool set to deny, a person's deny, a call held for an
  *  approval the run ended without): it never ran, so it never failed. */
 export const rowRefused = (row: TimelineRow) => row.refused === true;
-/** A row that failed: a call that ran and whose result says it did not do its work, or an error. A refused call is not. */
-export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && !rowRefused(row)) || row.kind === "error";
+/** A call cut off before it ended (the server's `interrupted` mark: its run was stopped, or the process running it ended):
+ *  no failure of its own. */
+export const rowInterrupted = (row: TimelineRow) => row.interrupted === true;
+/** A row that failed: a call that ran and whose result says it did not do its work, or an error. A refused call is not,
+ *  nor one cut off. */
+export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && !rowRefused(row) && !rowInterrupted(row)) || row.kind === "error";
 /** The server's mark of a run paused at its spend cap (a `phase` row it writes with `paused: true`): the run paused,
  *  nothing failed. A request that failed at the cap is an `error` row with no `paused`. */
 export const rowPaused = (row: TimelineRow) => row.paused === true;
+
+type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { place: number; picked: string[] };
 
 /** One step of a run as a person reads it: a row, and what folds into it. `ms`: how long a tool took (its call to its
  *  result; absent for a media job, whose end is not recorded); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
  *  how many times and its last; `detail`: what opens under it (a tool's input, then its result); `above`: a question
  *  the page shows above the timeline while the run waits on it, so the step points there instead of saying it again. */
-export type Step = { row: TimelineRow; ms?: number; saved?: string; times?: number; until?: string; detail?: string | null; above?: boolean };
+export type Step = { row: TimelineRow; questions?: AskedQuestion[]; ms?: number; saved?: string; times?: number; until?: string; detail?: string | null; above?: boolean };
 
 /** A run's rows told as steps. The server sends a call row, then its result row.
  *  - Each tool's result folds into its call: one step, its outcome without the trailing ": ok", how long it took. A
@@ -45,6 +52,9 @@ export type Step = { row: TimelineRow; ms?: number; saved?: string; times?: numb
  *  - A question's `ask_person` rows fold away behind its own waiting row (the waiting row's id is its row's, plus
  *    ":waiting"), so an ask with no waiting row (one interrupted) still shows.
  *  - A failure repeated in a row is said once, with how many times: the same message, detail and agent.
+ *  - What the server told the model about its computer (`phase: "model_note"`) asks nothing of a person: no step.
+ *  - An unpriced tool's "Not metered:" phase row is shown once per tool (at its first row); later rows of the same
+ *    tool make no step, without disturbing the row that follows.
  *  - Of the cumulative "cost so far" rows, only the last stays, at the end. */
 export function steps(rows: readonly TimelineRow[]): Step[] {
   const results = new Map(rows.filter((r) => r.kind === "tool_result" && r.tool_use_id).map((r) => [r.tool_use_id!, r]));
@@ -54,11 +64,19 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
   const asked = (r: TimelineRow) => waited.has(r.id) || (r.tool_use_id ? waited.has(results.get(r.tool_use_id)?.id ?? "") : false);
   const lastUsage = rows.findLast((r) => r.kind === "usage");
   const out: Step[] = [];
+  // One ask can span several waiting rows. The next user message in that conversation
+  // answers the whole group, even when it contains only free text.
+  const pending = new Map<number | undefined, Map<number, AskedQuestion>>();
   const byCall = new Map<string, Step>();
+  const unmetered = new Set<string>();
   // The step the row before this one belongs to: a phase's saved file goes to the step of the result it follows.
   let before: Step | undefined;
   for (const r of rows) {
-    if (r.kind === "usage") continue;
+    if (r.kind === "usage" || r.phase === "model_note") continue;
+    if (r.kind === "phase" && !r.usage && r.tool_name && !r.path && (r.summary ?? "").startsWith("Not metered:")) {
+      if (unmetered.has(r.tool_name)) continue;
+      unmetered.add(r.tool_name);
+    }
     if (r.tool_name === "ask_person" && (r.kind === "tool_use" || r.kind === "tool_result") && asked(r)) { before = undefined; continue; }
     // A result whose call is on the timeline folds into the call's step.
     if (r.kind === "tool_result" && r.tool_use_id && called.has(r.tool_use_id)) { before = byCall.get(r.tool_use_id); continue; }
@@ -85,6 +103,27 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
         detail: parts.length === 2 ? `${parts[0]}\n\n→ ${parts[1]}` : parts[0] ?? null,
       };
     } else step = { row: r };
+    const conversation = r.conversation_id;
+    if (r.kind === "waiting" && r.questions?.length) {
+      const first = r.first ?? 0;
+      const group = (first > 0 && pending.get(conversation)) || new Map<number, AskedQuestion>();
+      pending.set(conversation, group);
+      const questions = r.questions;
+      if (questions.some(q => q.options?.length)) {
+        step.questions = visibleQuestionPlaces(questions).map(i => {
+          const question: AskedQuestion = { ...questions[i], place: first + i, picked: [] };
+          group.set(question.place, question);
+          return question;
+        });
+      }
+    } else if (r.kind === "user_message") {
+      const group = pending.get(conversation);
+      for (const answer of r.answers ?? []) {
+        const question = group?.get(answer.question);
+        if (question && answer.picked) question.picked = answer.picked;
+      }
+      pending.delete(conversation);
+    }
     out.push(step);
     if (r.kind === "tool_use" && r.tool_use_id) byCall.set(r.tool_use_id, step);
     before = step;

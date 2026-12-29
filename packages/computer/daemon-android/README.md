@@ -55,7 +55,7 @@ phoned's real core over a scripted phone (`src/fake`, `test/phoned/`).
   `Node`), InputManager (`PhoneInput`), the clipboard, the screen (`PhoneScreen`), and the activity and package
   managers (`PhoneApps`). `Main` is the entry point.
 - `src/fake`: a scripted phone for the tests (a launcher; Settings with its scrolling list, search field and Internet
-  page; Chrome; the ui fixture), and `FakeMain`, phoned's core on stdio over it, which the TypeScript tests, the
+  page; Chrome; the ui fixture; a permission question), and `FakeMain`, phoned's core on stdio over it, which the TypeScript tests, the
   conformance suite (`test/phoned/phone-conformance.test.mjs`) and the live probe's dry run start in a phone's place.
 
 ## What it answers
@@ -74,7 +74,9 @@ phoned's real core over a scripted phone (`src/fake`, `test/phoned/`).
   point, a key, a drag, or an element without the action (a canvas). Injected input reaches the focused display
   directly, so phoned reports it as `foreground`, and a call without `foreground: true` gets it refused `denied`. A
   step is `verified` only when the window, read back, differs from before it: an event or a frame alone verifies
-  nothing. A step after which another app is in front (Settings' search opens Settings Intelligence's page) is read
+  nothing. A scroll without `foreground` that the element accepts and that moves nothing is tried once more with the
+  element's other action for the same direction (`ACTION_SCROLL_FORWARD` after `ACTION_SCROLL_DOWN`, and so on), unless
+  it also scrolls the other way; still nothing, and it answers unverified. A step after which another app is in front (Settings' search opens Settings Intelligence's page) is read
   against that app's window once it shows. The `expect` is checked after the last step.
 - `input.actions`: taps, long presses, swipes and paths, a two-finger pinch, buttons (back, home, app switch), keys and
   combos, holds, and text: typed by the key map when every character has a key, else pasted through the clipboard,
@@ -82,7 +84,9 @@ phoned's real core over a scripted phone (`src/fake`, `test/phoned/`).
 - `screen.shot`, `screen.read`, `screen.watch`: the display read on the phone, scaled there to `maxWidth`. A watch
   reads the screen at most every 200 ms and only while a `screen.watch` call waits, so a phone with no viewer is not
   read; a read whose pixels are the last one's (`Bitmap.sameAs`) is neither scaled nor encoded.
-- `apps.list`, `apps.launch` (an app id, a deep link, or both), `apps.terminate`.
+- `apps.list`, `apps.launch` (an app id, a deep link, or both), `apps.terminate`. A launch that ends in a `timeout`
+  with Android's permission screen in front says that the app was started and a question waits: look with `ui.observe`
+  and answer it. phoned never answers it itself.
 - `exec.run`: a program as the shell user, with a minimal environment, killed with its whole process tree at its
   timeout or cancel.
 

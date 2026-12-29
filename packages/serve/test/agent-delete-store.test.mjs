@@ -160,7 +160,7 @@ function storeHost(store, crashAt) {
     forgetSignIns: async () => {},
     removeOwnComputer: async () => {},
     removeDisk: async () => {},
-    forgetRun: async () => {},
+    forgetRun: async () => {}, forgetLeftMark: async () => {},
     forgetAgent: async () => {},
     waitMs: 5_000,
     pollMs: 5,

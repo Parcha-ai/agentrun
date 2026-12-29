@@ -45,7 +45,7 @@ Each step can be proved before the next one starts.
 | 2 | **The rule for which runs take it.** Add the tool to `RUN_ATTACH_CLIS` and `runAttachCliOf`. | `packages/serve/src/attach-clis.ts` | A run of another harness answers as a missing run. So does one with no sandbox, if the tool needs one (pi does). |
 | 3 | **The screen on the server.** A list of what may go out and what may come in. Everything else is dropped or refused. Each message out is rebuilt from known fields and redacted whole. | `packages/serve/src/runner/claude-run-screen.ts`, `pi-run-screen.ts` | A held secret printed by a tool never reaches a client, in history or live. |
 | 4 | **The front.** Open it on the run's session, and hand the run's loop its holds: clients, background commands, idle pause. | `packages/serve/src/runner/run-front-open.ts`, `codex-run-front.ts`, and `attached` in `cli-run-spec.ts` | The run stays open between turns while a client is there, and ends after the last one leaves. |
-| 5 | **The command.** `agentrun <tool>`, with `--agent`, `--run`, `--task` and `--max-cost-usd`. Reuse the shared start, wait and end words. | `packages/agentrun/lib/pane.mjs`, `claude.mjs`, `codex.mjs`, `pi.mjs` | With no flags it starts a run and opens the screen, or says the next step. |
+| 5 | **The command.** `agentrun <tool>`, with `--agent`, `--run`, `--continue`, `--task` and `--max-cost-usd`. Reuse the shared start, wait and end words. | `packages/agentrun/lib/pane.mjs`, `claude.mjs`, `codex.mjs`, `pi.mjs` | With no flags it starts a run and opens the screen, or says the next step. |
 | 6 | **The pin.** One exact version of the tool, with a checksum for each platform. The command and the server use the same one. | `packages/agentrun/lib/codex-pin.mjs` | A test fails when the two versions differ. |
 
 A complete hub is not enough. Background commands, their ends and the idle pause live in the run's loop (step 4), and a
@@ -68,10 +68,10 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Attach a second terminal to the same run. | Both show each turn once, whoever typed it. |
 | Leave. | The way back is printed. The turn in flight goes on. |
 | Attach again within 30 seconds. | The same conversation, with what happened while you were away. |
-| Stay away longer. Then send the run a message and attach. | The run had ended. The message continues it, with the history kept. |
+| Stay away longer. Then attach again with `--continue`. | The run had ended. The command prints its last answer and asks for your next message, then opens the whole conversation with the new turn. |
 | Cut the network for 20 seconds with text half typed. | The terminal says it is reconnecting, comes back by itself and keeps the text. What was sent meanwhile is shown once. |
-| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it. |
-| Attach to a wrong id, an ended run, and a run of another harness. | Each is refused in words. |
+| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it (Codex's stays open: the next message goes on with the run). |
+| Attach to a wrong id, a failed run, and a run of another harness. | Each is refused in words. |
 | Take the caller's key away while attached. | The terminal closes within seconds. |
 
 ### Messages from elsewhere
@@ -90,7 +90,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Press Esc in the middle of a turn. | The turn stops. The run does not. The next message is its next turn. |
 | Send a message, then press Esc before it is read. | The message runs as the next turn. |
 | Press Esc while idle. | Nothing happens. |
-| Stop the run from the API or the console. | The terminal closes, says the run was stopped and prints how to continue it. |
+| Stop the run from the API or the console. | The terminal says the run was stopped. It stays, and the next message goes on with the run, as in `agentrun claude`; or it closes and prints how to continue it. |
 
 ### Approvals
 

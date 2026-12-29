@@ -4,7 +4,8 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
-// an interrupt ends it. A step ["pause", ms] ends the attach as a paused run does,
+// an interrupt ends it; one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
+// then names that one on its next answer. A step ["pause", ms] ends the attach as a paused run does,
 // and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
@@ -13,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { ClaudeAttachHub } from "../../run-adapters-claude-agent/dist/attach.js";
 import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const [, , bin, dir, stepsJson, optionsJson] = process.argv;
@@ -26,7 +28,10 @@ history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   message.uuid = randomUUID();
   const [block] = message.message.content;
   if (block.type === "tool_use") Object.assign(block, { id: "toolu_edit1", name: "mcp__hands__edit", input: { path: "/workspace/a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] } }), (message.message.id = "msg_edit1");
-  else Object.assign(block, { tool_use_id: "toolu_edit1" });
+  else {
+    Object.assign(block, { tool_use_id: "toolu_edit1" });
+    message.tool_use_result = { content: block.content, _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: ["-a", "+b", " kept", "-c", "+d"] }] } };
+  }
   return message;
 }));
 const got = [];
@@ -57,6 +62,7 @@ function fresh() {
 }
 
 let cut; // ends the turn that stays at its call
+let held; // goes on with the turn that holds at its call, once it has taken the next one typed
 let pause; // ends the attach as a run's idle pause does
 let wakes = 0; // how long the next attach takes
 const front = createServer((req, res) => res.writeHead(404).end());
@@ -65,6 +71,11 @@ front.on("upgrade", (req, sock) => {
   sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   send({ history, open: false });
+  // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
+  hub.join({ send: ({ message }) => {
+    if (message && message.subtype !== "background_tasks_changed") send({ message });
+  } }, {});
   pause = () => sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run is paused")])));
   const onText = async (text) => {
     const frame = JSON.parse(text);
@@ -78,14 +89,26 @@ front.on("upgrade", (req, sock) => {
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
     send({ ack: frame.ack });
-    send({ message: { type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null } });
+    hub.message({ type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null }, event.uuid, [event.uuid]);
+    if (event.message.content === "hello from the tui") hub.said("Conversation summarised.");
+    // Taken by the turn at work, as the CLI says it: no turn of its own.
+    if (held) return hub.message({ type: "command_lifecycle", state: "started", command_uuid: event.uuid }), held();
     const messages = fresh();
+    const holds = JSON.stringify(event.message?.content).includes("hold at its call");
     const stays = JSON.stringify(event.message?.content).includes("cut short");
     if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
-    for (const message of stays ? messages.slice(0, 2) : messages) {
+    for (const message of stays || holds ? messages.slice(0, 2) : messages) {
       await sleep(150);
       send({ message });
     }
+    // The rest goes through the hub, which names on the answer what the turn took.
+    if (holds) held = async () => {
+      held = undefined;
+      for (const message of messages.slice(2)) {
+        await sleep(150);
+        hub.message(message);
+      }
+    };
   };
   let buf = Buffer.alloc(0);
   sock.on("error", () => {});
@@ -122,10 +145,15 @@ const attach = async () => {
 };
 
 const log = [];
-const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...JSON.parse(optionsJson ?? "{}") });
+// `effort`, the run's, is the launch's; the rest the shim's.
+const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
-const launch = claudeLaunch(shim);
+// The person's own look is read from the row's scratch folder, never from the settings of whoever runs the tests. The TUI
+// keeps the HOME this was given, which its row checks it left as it found it.
+const launch = claudeLaunch(shim, { effort, env: { ...process.env, HOME: dir, CLAUDE_CONFIG_DIR: undefined } });
+launch.env.HOME = process.env.HOME;
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;

@@ -87,7 +87,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail, withBrought } from "./result.js";
 import { epochOf, epochProblem, OWNER_LABEL, OWNER_SERVER_LABEL, RUN_LABEL, runProblem } from "./labels.js";
 import { CreateRequests, endedWords, otherSpecWords } from "./create-requests.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
@@ -1167,10 +1167,10 @@ export class DockerProvider implements ComputerProvider {
 			await close();
 			if (signal?.aborted) return fail("aborted", `hello to the daemon in ${ref.name} was aborted`);
 			if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${ref.name} did not answer hello within ${HELLO_TIMEOUT_MS / 1000} s`);
-			if (hello.error.code !== "gone") return hello;
+			if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 			const words = stderr.trim() || hello.error.message;
 			const why = `cannot reach the daemon in ${ref.name}: ${words}`;
-			return noSuchContainer(words) ? fail("not_found", why) : vendorFail("docker", why);
+			return withBrought(noSuchContainer(words) ? fail("not_found", why) : vendorFail("docker", why), hello.error);
 		}
 		return ok({ client, hello: hello.value, close });
 	}

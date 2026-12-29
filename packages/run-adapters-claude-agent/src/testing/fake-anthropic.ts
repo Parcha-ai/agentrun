@@ -63,6 +63,7 @@ type Thought = { thinking?: string; redacted?: string };
 /** What the model says for one request. */
 export type FakeReply =
   | ({ text: string } & Thought)
+  /** A call's `input` given as a string is sent as it is: arguments broken off before their end. */
   | ({ tool: { name: string; input: unknown; id?: string }; text?: string } & Thought)
   /** Several calls in one answer, in this order (the model's parallel calls). */
   | ({ tools: { name: string; input: unknown; id?: string }[]; text?: string } & Thought)
@@ -302,7 +303,7 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
         ev('content_block_start', { type: 'content_block_start', index, content_block: b });
       } else {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: b.type, id: b.id, name: b.name, input: {} } });
-        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: typeof b.input === 'string' ? b.input : JSON.stringify(b.input) } });
       }
       ev('content_block_stop', { type: 'content_block_stop', index });
     });

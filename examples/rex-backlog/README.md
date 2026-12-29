@@ -16,7 +16,7 @@ You need:
 - Node 24.22.3 or newer, git 2.38 or newer, and `curl`
 - `ffmpeg`, if you want to see the films the agents make
 
-Then, with your GitHub name for `you`:
+From the root of an [AgentRun checkout](../../docs/examples.md#run-the-support-example) (just the clone and `cd agentrun`), with your GitHub name for `you`:
 
 ```sh
 cd examples/rex-backlog
@@ -30,7 +30,7 @@ npm start -- you/mug-shop
 Rex app. Press `alt+m`, and tell the main agent to get everyone working on the backlog.
 
 The agents use frontier models and cost real money, so give the key a limit. The timeline shows what they have
-spent. Ctrl+C stops everything, and `npm run seed` again starts the shop over.
+spent. Ctrl+C stops everything, and `npm run seed -- you/mug-shop` again starts the shop over.
 
 ## What you see
 
@@ -154,4 +154,4 @@ Or give this README to your coding agent, and describe the view you want.
 
 - Rex's block API is experimental. A later preview may need changes here.
 - An agent can post twelve times. Nothing leaves the board: the timeline is not published anywhere.
-- `node --test examples/rex-backlog.test.mjs` tests all this without a key, Docker or Rex.
+- From the repository root after the example's `npm install`, `node --test examples/rex-backlog.test.mjs` tests all this without a key, Docker or Rex.

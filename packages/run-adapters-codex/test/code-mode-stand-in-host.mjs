@@ -8,6 +8,8 @@
 //   node code-mode-stand-in-host.mjs kill-after-call REAL_HOST ARGS...   (the same, SIGKILLed as Codex answers the script's
 //                                                                         first nested call: the call ran, the script never
 //                                                                         ended)
+//   node code-mode-stand-in-host.mjs end-after-call REAL_HOST ARGS...    (the same, but the script's stream is ended in order
+//                                                                         first, with no outcome, then the host is SIGKILLed)
 // ARGS are the arguments Codex started the host with, handed to the real host as they came.
 // STAND_IN_QUIET, a file: written once the stand-in has gone quiet in MODE's way, so a test moves its clock only from there.
 import { spawn } from 'node:child_process';
@@ -36,23 +38,29 @@ const hang = () => setInterval(() => {}, 1 << 30);
 const quiet = () => { if (process.env.STAND_IN_QUIET) writeFileSync(process.env.STAND_IN_QUIET, mode); };
 const method = (headers) => String(headers[':path'] ?? '').split('/').pop();
 
-const MODES = ['open-unimplemented', 'open-error', 'open-exit0', 'open-exit1', 'open-hang', 'open-notproto', 'open-ended', 'opened-exit0', 'opened-exit1', 'opened-closeout', 'opened-hang', 'nolimits-hang', 'execute-error', 'execute-exit1', 'execute-kill9', 'started-exit1', 'started-garbage', 'started-stray', 'started-hang'];
+const MODES = ['open-unimplemented', 'open-error', 'open-exit0', 'open-exit1', 'open-hang', 'open-notproto', 'open-ended', 'opened-exit0', 'opened-exit1', 'opened-closeout', 'opened-hang', 'nolimits-hang', 'execute-error', 'execute-exit1', 'execute-kill9', 'started-exit1', 'started-garbage', 'started-stray', 'started-hang', 'started-ended', 'started-ended-exit', 'started-ended-late'];
 
-if (mode === 'kill-on-execute' || mode === 'kill-after-call') {
+if (mode === 'kill-on-execute' || mode === 'kill-after-call' || mode === 'end-after-call') {
   // The real host behind an HTTP/2 relay: each call goes through as it came, until the one MODE names (Execute, or the
   // CompleteToolCall that answers the script's nested call after the tool ran), which kills the host before it reaches it.
   const kill = mode === 'kill-on-execute' ? 'Execute' : 'CompleteToolCall';
   const child = spawn(real, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   child.on('exit', (_code, signal) => process.kill(process.pid, signal ?? 'SIGTERM'));
+  /** The script's own stream to Codex, open while it runs. */
+  let execute;
   const upstream = http2.connect('http://code-mode-host', { createConnection: () => duplexOf(child.stdout, child.stdin) });
   upstream.on('error', () => {});
   const server = http2.createServer();
   server.on('stream', (stream, headers) => {
     stream.on('error', () => {});
     if (method(headers) === kill) {
-      child.kill('SIGKILL');
+      if (mode === 'end-after-call' && execute) {
+        execute.once('close', () => setImmediate(() => child.kill('SIGKILL')));
+        execute.end();
+      } else child.kill('SIGKILL');
       return;
     }
+    if (method(headers) === 'Execute') execute = stream;
     const sent = { ':method': headers[':method'], ':path': headers[':path'] };
     for (const [key, value] of Object.entries(headers)) if (!key.startsWith(':')) sent[key] = value;
     const call = upstream.request(sent);
@@ -175,6 +183,9 @@ if (mode === 'kill-on-execute' || mode === 'kill-after-call') {
         case 'started-garbage': return setTimeout(() => process.stdout.write('garbage-garbage-garbage'), 50);
         case 'started-stray': stream.write(STRAY); return finish(stream);
         case 'started-hang': return quiet();
+        case 'started-ended': return finish(stream);
+        case 'started-ended-exit': stream.once('close', () => setImmediate(() => process.exit(1))); return finish(stream);
+        case 'started-ended-late': setTimeout(() => process.exit(1), 400); return finish(stream);
       }
     },
   };

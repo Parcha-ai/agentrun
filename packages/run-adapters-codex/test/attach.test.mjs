@@ -19,7 +19,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true, answer } = {}) {
+async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true, answer, tools = [] } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
   if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
@@ -39,7 +39,7 @@ async function attachedSession(t, { graceMs = 300, script, env = {}, attach = tr
     fetch,
     ...(attach ? { attach: { graceMs, linkWaitMs: 20_000 } } : {}),
   });
-  const spec = { key: `step:attach-${n}`, label: 'attach', system: [], tools: [], context: 'fresh' };
+  const spec = { key: `step:attach-${n}`, label: 'attach', system: [], tools, context: 'fresh' };
   const store = memorySessionStore();
   const models = { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.usd) };
   const events = [];
@@ -49,6 +49,12 @@ async function attachedSession(t, { graceMs = 300, script, env = {}, attach = tr
     await session.close();
     stop.abort();
   });
+  // The session as its next runner opens it, on the same records.
+  const reopen = async () => {
+    const next = await adapter.open(spec, { writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+    t.after(() => next.close());
+    return next;
+  };
   const folded = async () => foldSession(spec.key, await store.read(spec.key));
   const transcript = async () => transcriptOf(await folded()).map((r) => r.data);
   const resumed = () => (existsSync(resumes) ? readFileSync(resumes, 'utf8') : '').split('\n').filter(Boolean);
@@ -61,7 +67,7 @@ async function attachedSession(t, { graceMs = 300, script, env = {}, attach = tr
       if (session.state === 'open_turn') await session.settleOpenTurn();
     },
   };
-  return { session, folded, transcript, booked, events, door, resumed, dir, stop };
+  return { session, folded, transcript, booked, events, door, resumed, dir, stop, reopen };
 }
 
 /** A client: what it was sent, and a request that resolves with its answer. */
@@ -371,7 +377,7 @@ test("a client's stop naming a turn that already ended stops nothing; one naming
   await s.session.turnEnd();
   const busy = await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] });
   const late = await tui.ask('turn/interrupt', { threadId: 'x', turnId: one.result.turn.id });
-  assert.match(late.error?.message ?? '', /not running/, JSON.stringify(late));
+  assert.deepEqual(late.error, { code: -32600, message: NOT_RUNNING });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'the running turn was not stopped');
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
@@ -569,12 +575,17 @@ test("a correction naming a turn that is not running is refused and starts nothi
   await tick();
   hub.notify({ method: 'turn/started', params: { turn: { id: 'live' } } });
   attached.receive({ id: 2, method: 'turn/steer', params: { expectedTurnId: 'gone', input: [{ type: 'text', text: 'stale' }] } });
+  await tick();
+  assert.deepEqual(got, [
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
+    { id: 2, error: { code: -32600, message: 'expected active turn id `gone` but found `live`' } },
+  ]);
+  assert.deepEqual(submitted, []);
   attached.receive({ id: 3, method: 'turn/steer', params: { expectedTurnId: 'live', input: [{ type: 'text', text: 'on time' }] } });
   await tick();
-  assert.equal(got.find((m) => m.id === 1)?.error?.message, NOT_RUNNING);
-  assert.equal(got.find((m) => m.id === 2)?.error?.message, NOT_RUNNING);
   assert.deepEqual(got.find((m) => m.id === 3)?.result, { turnId: 'live' });
   assert.deepEqual(submitted, ['on time']);
+  assert.deepEqual(got.filter((m) => m.method === 'warning'), []);
   attached.close();
 });
 
@@ -811,19 +822,31 @@ test("a stopped turn's unstarted call is settled the same way whether the next t
 
 test("a turn the hub or the door refuses subscribes no one: a client whose stale steer or refused start failed hears no other client's turn", async () => {
   const h = bareHub();
+  h.attached.receive({ id: 0, method: 'thread/resume', params: {} });
+  h.release();
+  await h.tick();
+  assert.ok(h.got[0].result.thread);
   const viewer = { got: [] };
-  const refusing = { submit: async () => { throw new Error('a viewer: no turns'); }, interrupt: async () => {} };
+  const envelope = { code: 'input_invalid' };
+  const refusing = { submit: async () => { throw Object.assign(new Error('a viewer: no turns'), { envelope }); }, interrupt: async () => {} };
   viewer.attached = h.hub.join({ send: (m) => viewer.got.push(m) }, refusing);
   // No turn running: a steer is refused before the door. Then a start the door refuses.
   viewer.attached.receive({ id: 1, method: 'turn/steer', params: { input: [{ type: 'text', text: 'late' }], expectedTurnId: 'gone' } });
   viewer.attached.receive({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text: 'mine' }] } });
   await h.tick();
-  assert.deepEqual(viewer.got.map((m) => m.error?.message ?? 'answered'), [NOT_RUNNING, 'agentrun: a viewer: no turns']);
+  const message = 'agentrun: a viewer: no turns';
+  assert.deepEqual(viewer.got, [
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
+    { method: 'warning', params: { threadId: 'run-thread', message } },
+    { id: 2, error: { code: -32000, message, data: envelope } },
+  ]);
+  assert.deepEqual(h.got.slice(1), [], 'the subscribed client heard a private refusal');
   // Another client's turn: the session's notifications go to it alone.
   h.attached.receive({ id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: 'theirs' }] } });
   await h.tick();
   assert.ok(h.got.some((m) => m.method === 'turn/completed'), 'the other client hears its turn');
-  assert.deepEqual(viewer.got.filter((m) => m.method), [], 'a client whose turn was refused was subscribed');
+  assert.ok(!h.got.some((m) => m.method === 'warning'));
+  assert.deepEqual(viewer.got.slice(3), [], 'a client whose turn was refused was subscribed');
   viewer.attached.close();
   h.attached.close();
 });
@@ -861,13 +884,17 @@ test("a steer the door refuses while a turn runs subscribes no one: its client h
   const running = h.begin();
   viewer.attached.receive({ id: 1, method: 'turn/steer', params: { ...said('steer'), expectedTurnId: running } });
   await h.pause(20);
-  assert.equal(viewer.got.find((m) => m.id === 1)?.error?.message, 'agentrun: a viewer: no turns');
+  const message = 'agentrun: a viewer: no turns';
+  assert.deepEqual(viewer.got, [
+    { method: 'warning', params: { threadId: 'run-thread', message } },
+    { id: 1, error: { code: -32000, message } },
+  ]);
   h.item(running);
   h.end(running);
   other.attached.receive({ id: 1, method: 'turn/start', params: said('theirs') });
   await h.pause(50);
   assert.ok(h.heard(other).includes('turn/completed'), 'the other client hears its turn');
-  assert.deepEqual(h.heard(viewer), [], 'a client whose steer was refused was subscribed');
+  assert.deepEqual(viewer.got.slice(2), [], 'a client whose steer was refused was subscribed');
 });
 
 test("a steer the door takes subscribes its client for the rest of the running turn", async () => {
@@ -1062,4 +1089,154 @@ test("a joining client is shown a thread's long outputs, and its oldest past the
   const live = { method: 'item/completed', params: { threadId: 'run-thread', turnId: 'b', item: items[1] } };
   hub.notify(live);
   assert.deepEqual(got.at(-1), live, 'a live one is whole');
+});
+
+/** A `wait` tool whose call runs until its drive is halted. `ran`: its runs; `inCall` resolves once one runs. */
+function waitTool() {
+  let running;
+  const inCall = new Promise((resolve) => (running = resolve));
+  const ran = [];
+  const call = (args, { signal }) => {
+    ran.push(args);
+    running();
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true }));
+  };
+  return { tool: { name: 'wait', description: 'Wait.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call }, ran, inCall };
+}
+
+/** A turn with a call running, stopped from the terminal as a host that holds the run stops it: the turn left open, its
+ *  unstarted calls answered; with `settle`, ended. */
+async function stoppedFromTerminal(t, { settle = false } = {}) {
+  const wait = waitTool();
+  const s = await attachedSession(t, { tools: [wait.tool], script: ['call wait {}', 'after the stop'] });
+  const interrupt = async () => {
+    await s.session.interrupt();
+    if (s.session.state === 'open_turn') await (settle ? s.session.settleOpenTurn() : s.session.stopCalls());
+  };
+  const door = { submit: s.door.submit, interrupt };
+  const tui = client(s.session, door);
+  await tui.ask('thread/resume', {});
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
+  await wait.inCall;
+  assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: started.result.turn.id })).result, {});
+  assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  return { s, tui, door, ran: wait.ran };
+}
+
+const STOPPED_WORDS = /the turn was stopped: the next message goes on/;
+
+test('a turn stopped from the terminal and left open: what the terminal asks next is refused at once, in words that say so', { timeout: 60_000 }, async (t) => {
+  const { s, tui, door } = await stoppedFromTerminal(t);
+  assert.equal(s.session.state, 'open_turn');
+  const asked = Date.now();
+  const listed = await tui.ask('thread/list', {});
+  assert.match(listed.error?.message ?? JSON.stringify(listed), STOPPED_WORDS);
+  // A terminal that attaches again is told the same.
+  const again = client(s.session, door);
+  assert.match((await again.ask('thread/resume', {})).error?.message ?? '', STOPPED_WORDS);
+  assert.ok(Date.now() - asked < 10_000, `refused at once, not after the 20 s link wait: ${Date.now() - asked} ms`);
+  again.close();
+  tui.close();
+});
+
+for (const from of ['the terminal', 'the console']) test(`the next message after a stop, from ${from}: the turn runs, the terminal hears it, and the stopped call is not run again`, { timeout: 60_000 }, async (t) => {
+  const { s, tui, ran } = await stoppedFromTerminal(t);
+  const heard = () => tui.got.filter((m) => m.method === 'turn/completed' && m.params.turn.status === 'completed');
+  if (from === 'the terminal') {
+    const next = await tui.ask('turn/start', { input: [{ type: 'text', text: 'next' }] });
+    assert.ok(next.result?.turn?.id, JSON.stringify(next));
+  } else {
+    // Asked while the message is on its way: it waits for that turn's drive, never refused.
+    const sent = s.session.send('next');
+    const listed = await tui.ask('thread/list', {});
+    assert.equal(listed.result?.data.length, 1, JSON.stringify(listed));
+    await sent;
+  }
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  await until(() => heard().length === 1);
+  assert.equal((await tui.ask('thread/list', {})).result?.data.length, 1);
+  assert.equal(ran.length, 1);
+  tui.close();
+});
+
+test("a person's command recorded after a stop waits for the next message's drive: only the terminal's requests are refused", { timeout: 60_000 }, async (t) => {
+  const { s, tui } = await stoppedFromTerminal(t);
+  let failed;
+  const recorded = s.session.record('<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>').catch((error) => (failed = error));
+  assert.match((await tui.ask('thread/list', {})).error?.message ?? '', STOPPED_WORDS);
+  assert.equal(failed, undefined, String(failed));
+  await s.session.send('next');
+  await recorded;
+  assert.equal(failed, undefined, String(failed));
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  tui.close();
+});
+
+for (const [how, fails] of [['is answered by its turn\'s drive', false], ['is refused at once when the door refuses the message', true]]) test(`a request sent right behind the person's next message, still on its way through the door, ${how}`, { timeout: 60_000 }, async (t) => {
+  const { s, tui, door } = await stoppedFromTerminal(t);
+  const { submit } = door;
+  let arrive;
+  const way = new Promise((resolve) => (arrive = resolve));
+  door.submit = async (text, id) => {
+    await way;
+    if (fails) throw new Error('not queued');
+    return submit(text, id);
+  };
+  const started = tui.ask('turn/start', { input: [{ type: 'text', text: 'next' }] });
+  let listed;
+  const list = tui.ask('thread/list', {}).then((one) => (listed = one));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(listed, undefined, JSON.stringify(listed));
+  const arrived = Date.now();
+  arrive();
+  await list;
+  if (fails) {
+    assert.match((await started).error?.message ?? '', /not queued/);
+    assert.match(listed.error?.message ?? JSON.stringify(listed), STOPPED_WORDS);
+    assert.ok(Date.now() - arrived < 10_000, `refused at once, not after the 20 s link wait: ${Date.now() - arrived} ms`);
+  } else {
+    assert.equal(listed.result?.data.length, 1, JSON.stringify(listed));
+    assert.ok((await started).result?.turn?.id);
+    assert.equal((await s.session.turnEnd()).status, 'completed');
+  }
+  tui.close();
+});
+
+// Neither is a person's stop: the host recovers the turn by itself, so the terminal waits for it.
+for (const [how, cut] of [
+  ['a lost runner', async (s) => {
+    s.stop.abort();
+    await s.session.turnEnd();
+    await s.session.close();
+    return s.reopen();
+  }],
+  ["the host's own cut", async (s) => {
+    await s.session.interrupt();
+    return s.session;
+  }],
+]) test(`a turn left open by ${how}: a terminal that waits is answered once the host recovers it, not refused`, { timeout: 60_000 }, async (t) => {
+  const wait = waitTool();
+  const s = await attachedSession(t, { tools: [wait.tool], script: ['call wait {}', 'recovered'] });
+  await s.session.send('go');
+  await wait.inCall;
+  const session = await cut(s);
+  assert.equal(session.state, 'open_turn');
+  const tui = client(session, s.door);
+  let answer;
+  const read = tui.ask('thread/read', {}).then((one) => (answer = one));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(answer, undefined, JSON.stringify(answer));
+  await session.recover();
+  assert.ok((await read).result?.thread?.id, JSON.stringify(answer));
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(wait.ran.length, 1);
+  tui.close();
+});
+
+test('a stopped turn that was settled: the terminal gets its drive and its answer', { timeout: 60_000 }, async (t) => {
+  const { s, tui } = await stoppedFromTerminal(t, { settle: true });
+  assert.equal(s.session.state, 'idle');
+  const listed = await tui.ask('thread/list', {});
+  assert.equal(listed.result?.data.length, 1, JSON.stringify(listed));
+  tui.close();
 });

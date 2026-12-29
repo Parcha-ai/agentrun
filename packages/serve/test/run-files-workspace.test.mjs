@@ -93,3 +93,22 @@ test("a file bigger than one Workspace read is served whole, in ranges; HEAD giv
   assert.equal(bytes.subarray(-3).toString(), "end");
   assert.equal(bytes.subarray(0, 4096).every((byte) => byte === 0), true);
 });
+
+test("each run of an agent has files of its own: the next run neither lists nor reads the file an earlier run wrote, and the earlier run keeps it", async (t) => {
+  const { api, baseUrl, token, run_id: first } = await finishedRun(t);
+  const next = await api("POST", "/agents/writer/runs", { input: { content: "hi" } });
+  assert.equal(next.status, 202, JSON.stringify(next.body));
+  const second = next.body.run_id;
+  await follow(api, second, ["completed"]);
+  const paths = async (id) => {
+    const list = await api("GET", `/runs/${id}/files`);
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    return list.body.files.map((file) => file.path);
+  };
+  assert.ok(!(await paths(second)).includes("report.md"), "the next run lists no file of the first");
+  assert.equal((await get(baseUrl, token, `/runs/${second}/files/report.md`)).status, 404, "nor reads one");
+  assert.ok((await paths(first)).includes("report.md"), "the first run still lists its own");
+  const kept = await get(baseUrl, token, `/runs/${first}/files/report.md`);
+  assert.equal(kept.status, 200);
+  assert.match(await kept.text(), /The answer is 42\./);
+});

@@ -9,14 +9,13 @@
 // test's process (the server and the runner) holds no token it did not open itself; the vectors are checked against the
 // module and the host. Every token is made up, and nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, request as forward } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
@@ -24,108 +23,23 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
-import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
-import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
+import { absent, filesText, keepingHelper, relayed, spellings, standInHelper, storeText, withEnv } from "./host-login-support.mjs";
+import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree } from "./support.mjs";
+import { ofType, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, modelLoginStop, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
 const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
-const { SECRETS_LEN_ENV } = await import("../dist/secrets.js");
-const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { launchBody } = await import("../dist/run-launch.js");
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
-const { LEARNING_ASK_PREFIX, LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
+const { LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
 
 const VECTORS = JSON.parse(readFileSync(new URL("./fixtures/model-login-envelope.json", import.meta.url), "utf8"));
-const HOST = new URL("./fixtures/model-login-host.mjs", import.meta.url).pathname;
 const marker = (what) => `not-a-secret-model-login-${what}-${randomBytes(6).toString("hex")}`;
 const accessOf = (connection) => modelAccessOf({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 });
 const snakeBinding = (b) => ({ eventId: b.event_id, runId: b.run_id, epoch: b.epoch, turn: b.turn, provider: b.provider, connectionId: b.connection_id, generation: b.generation, workerPublicKey: b.worker_public_key, expiresAt: b.expires_at });
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
-
-/** Every spelling of `token` a leak could take: as written, hex, JSON- and percent-escaped, and base64 / base64url at
- *  each of the three byte alignments it could sit at inside a longer encoded text. */
-function spellings(token) {
-  const bytes = Buffer.from(token, "utf8");
-  const out = new Set([token, bytes.toString("hex"), JSON.stringify(token).slice(1, -1), encodeURIComponent(token)]);
-  for (let pad = 0; pad < 3; pad++) {
-    for (const enc of ["base64", "base64url"]) {
-      const text = Buffer.concat([Buffer.alloc(pad), bytes]).toString(enc).replace(/=+$/, "");
-      out.add(text.slice(pad ? 4 : 0, text.length - 4));
-    }
-  }
-  return [...out];
-}
-/** Asserts no spelling of any of `tokens` is in `text`, said as `where`. */
-function absent(text, where, tokens) {
-  for (const token of tokens) for (const form of spellings(token)) assert.ok(!text.includes(form), `${where} holds a token (as ${form === token ? "written" : "an encoding"})`);
-}
-/** Every value of every row of every table of the store at `data`. */
-function storeText(data) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
-  try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
-    return tables.map((name) => db.prepare(`SELECT * FROM "${name}"`).all().map((row) => Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n")).join("\n")).join("\n");
-  } finally {
-    db.close();
-  }
-}
-/** Every regular file under `dir`, read as bytes (latin1). */
-function filesText(dir) {
-  const out = [];
-  const walk = (at) => {
-    let names;
-    try {
-      names = readdirSync(at);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const path = join(at, name);
-      const stat = lstatSync(path);
-      if (stat.isDirectory()) walk(path);
-      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
-        try {
-          out.push(readFileSync(path).toString("latin1"));
-        } catch {
-          // A file shut to this user (a run's own chmod): the run's user wrote nothing it could not read back.
-        }
-      }
-    }
-  };
-  walk(dir);
-  return out.join("\n");
-}
-
-/** The tokens the host seals, made from `seed` as it makes them: each read builds its text, so a test that never reads
- *  them holds none (`bytes`, as bytes alone, for a look at this process's heap). */
-const markersOf = (seed) => ({
-  seed,
-  get a() { return `not-a-secret-model-login-a-${seed}`; },
-  get b() { return `not-a-secret-model-login-b-${seed}`; },
-  bytes: () => ["a", "b"].map((which) => Buffer.concat([Buffer.from(`not-a-secret-model-login-${which}-`), Buffer.from(seed)])),
-});
-
-/** The host, in a process of its own, on the launch hook's `secret`, sealing the tokens of `markers` (markersOf). */
-async function fakeHost(t, secret, markers) {
-  const child = spawn(process.execPath, [HOST], { env: { PATH: process.env.PATH, MARKER_SEED: markers.seed, HOOK_SECRET: secret }, stdio: ["ignore", "pipe", "inherit"] });
-  const asks = [];
-  const port = await new Promise((resolve, reject) => {
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      const one = JSON.parse(line);
-      if (one.port) resolve(one.port);
-      else asks.push(one);
-    });
-    child.once("exit", (code) => reject(new Error(`the fake host exited ${code}`)));
-  });
-  t.after(() => new Promise((resolve) => {
-    if (child.exitCode !== null) return resolve();
-    child.once("exit", resolve);
-    child.kill("SIGTERM");
-  }));
-  return { url: `http://127.0.0.1:${port}/agentrun/firings`, asks };
-}
 
 /** A claimed run whose launch names `connection`, in the relay's store: the server asks the host for no other. `before`:
  *  how many claims held it and let it go first. Its claim, on `turn`. */
@@ -136,30 +50,6 @@ async function heldRun(store, runId, connection, { turn = 0, before = 0 } = {}) 
   return { ...(await store.claim(runId, "runner-1", { leaseMs: 300_000 })), turn };
 }
 
-/** A server apart from its runner (the ask relayed through the store), with a launch hook on the fake host (none with
- *  `hook: false`), and the runner's store, data folder and seal key; the relay's rows recorded as they pass. */
-async function relayed(t, { hook = true } = {}) {
-  const secret = mintSecret();
-  const markers = markersOf(randomBytes(6).toString("hex"));
-  const host = hook ? await fakeHost(t, secret, markers) : undefined;
-  const sealKey = randomBytes(32);
-  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-model-login-"));
-  const data = join(dir, "server");
-  const runnerData = join(dir, "runner");
-  mkdirSync(runnerData);
-  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...PRIVATE_OK, ...(host ? { launchHook: { url: host.url, secret } } : {}) });
-  const store = await openSqliteStore({ dataDir: data, role: "runner" });
-  const rows = [];
-  const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
-  t.after(async () => {
-    clearInterval(poll);
-    await store.close().catch(() => {});
-    await server.close();
-    await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
-  });
-  return { server, store, data, runnerData, sealKey, host, markers, rows, dir, secret };
-}
 
 test("the envelope's vectors: the module seals them byte for byte, opens them, and opens them under no other run, epoch, turn, connection, generation, ask, expiry or key", () => {
   const worker = envelope.newWorkerKeys(Buffer.from(VECTORS.worker_private_key, "base64url"));
@@ -419,13 +309,6 @@ test("an answer the server did not seal for this ask (one written into the store
   assert.equal(answer.login, undefined);
 });
 
-/** A stand-in for the image's helper that runs each run as the same user: `run` becomes the run's process, the rest succeed. */
-function standInHelper(dir) {
-  const helper = join(dir, "agentrun-runas");
-  writeFileSync(helper, `#!/bin/sh\ncase "$1" in\nrun) shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nown) [ "$2" = runner ] && { shift 2; chmod -R u+rwx "$@" 2>/dev/null; }; exit 0 ;;\nesac\nexit 0\n`);
-  chmodSync(helper, 0o755);
-  return helper;
-}
 
 async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
@@ -437,11 +320,12 @@ async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   const runId = made.body.run_id;
   // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
   // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
-  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  // The server is up in this process and commits from this thread, so the write is raw()'s (fixtures/sqlite-guard.mjs).
+  const db = await raw(join(data, "store.sqlite"), { timeout: 10_000 });
   try {
-    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
+    await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?", JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
   } finally {
-    db.close();
+    await db.close();
   }
   return { api, runId, data, runnerData, host, markers, rows, dir };
 }
@@ -457,13 +341,13 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
 }, async t => {
   const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: {
     isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
     testModelLoginBaseUrl: fake.url,
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -507,10 +391,10 @@ test("a server with no runner of its own takes a start with model_access while i
 }, async (t) => {
   const { api, start, data, runnerData, host, dir } = await apartServer(t);
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const runId = await start();
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
@@ -521,12 +405,12 @@ test("a server with no runner of its own takes a start with model_access while i
 test("a runner that runs its runs as one user, there only after the start was taken, refuses the run at its claim and asks for no login", { timeout: 120_000 }, async (t) => {
   const { api, start, store, data, runnerData, host } = await apartServer(t);
   const before = keepPresence(store.runners, "before", null, { settings: store.settings, isolation: "uid" });
-  t.after(() => before.close());
+  endsWith(t, () => before.close());
   const runId = await start();
   await before.close();
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "failed", JSON.stringify(view));
@@ -541,7 +425,7 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
   const run = await loginRun(t, connection, tools, start);
   const helper = (await before(run)) ?? standInHelper(run.dir);
   const fake = await fakeAnthropic({ reply });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   const reached = [];
   const gate = createServer((req, res) => {
     const token = /-login-([ab])-/.exec(req.headers.authorization ?? "")?.[1];
@@ -555,14 +439,14 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
   const startRunner = async () => {
     const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
       isolation: { kind: "uid", helper, first: 0, slots: 1 },
       testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
     } });
-    t.after(() => close());
+    endsWith(t, () => close());
     return close;
   };
   const stopRunner = await startRunner();
@@ -644,10 +528,10 @@ for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGE
   let heard = 0;
   const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}` } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const found = await jailedCli(runnerData);
   assert.ok(found, "the CLI started in the jail");
   assert.match(found.argv[found.argv.indexOf("--") + 1], /\/claude$/);
@@ -745,34 +629,32 @@ test("a plan limit after a finished tool call: the follow-up after the reset has
   assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
 });
 
-/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
- *  `handed()`: every key handed so far. */
-function keepingHelper(dir) {
-  const keys = join(dir, "handed-keys");
-  const helper = join(dir, "keeps-handed-keys");
-  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
-  return { helper, handed: () => readFileSync(keys, "utf8") };
-}
 
-/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with.
+/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with
+ *  and `seen` every request as it came, without its key: when, what it asked, and the status it was answered (null: none).
  *  `saved`: a gateway for the test to save in Settings, which the environment names for Claude's requests alone. */
 async function keyGateway(t, reply = () => ({ text: "done on the key" }), { saved = false } = {}) {
   const fake = await fakeAnthropic({ reply });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   const keys = [];
+  const seen = [];
   const server = createServer((req, res) => {
+    const one = { at: new Date().toISOString(), method: req.method, path: req.url, answered: null };
+    seen.push(one);
+    res.on("finish", () => { one.answered = res.statusCode; });
     if (req.method === "GET" && req.url === "/v1/models") {
       req.resume();
       return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }));
     }
+    if (req.method !== "POST") { req.resume(); return void res.writeHead(404).end(); }
     keys.push(String(req.headers["x-api-key"] ?? req.headers.authorization ?? "none").replace("Bearer ", ""));
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  endsWith(t, () => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   withEnv(t, { ...(saved ? {} : { AGENT_MODEL_BASE_URL: url }), ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY", ...(saved ? ["AGENT_MODEL_BASE_URL"] : [])]);
-  return { keys, fake, url };
+  return { keys, seen, fake, url };
 }
 
 /** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
@@ -906,9 +788,9 @@ for (const moves of [true, false]) test(`where the network of a login's CLI must
   await run.stopRunner();
   // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
   withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
-  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
-  t.after(() => db.close());
-  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
+  endsWith(t, () => db.close());
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
   const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -931,9 +813,9 @@ for (const [what, stop, code, generation] of [
   assert.deepEqual(reached, ["a"], "positive control: a CLI on the open network reaches the provider here");
   await run.stopRunner();
   // As a server set `required` keeps it; neither the server nor the runner is by now.
-  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
-  t.after(() => db.close());
-  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
+  endsWith(t, () => db.close());
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
   const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...access });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -958,8 +840,8 @@ test("a run's cap holds the key it moved to: the turn its login ran took none of
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: `not-a-secret-key-${randomBytes(4).toString("hex")}` });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const view = await run.settled();
-  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, JSON.stringify(view));
-  assert.deepEqual(gateway.keys, [], "nothing was spent past the cap");
+  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, `${JSON.stringify(view)}; the gateway saw ${JSON.stringify(gateway.seen)}`);
+  assert.deepEqual(gateway.keys, [], `nothing was spent past the cap; the gateway saw ${JSON.stringify(gateway.seen)}`);
 });
 
 test("beside a server's Anthropic key and a gateway saved in Settings, a run's process is handed neither key on its host's login, and a move gives it its model key from the next turn on", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
@@ -1001,7 +883,7 @@ for (const connection of ["conn-ok", "conn-revoked"]) {
     const lines = [];
     const helper = standInHelper(dir);
     const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => void lines.push(line) } });
-    t.after(() => close());
+    endsWith(t, () => close());
     const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
     const view = (await api("GET", `/runs/${runId}`)).body;
     assert.equal(view.status, "failed", JSON.stringify(view));
@@ -1054,7 +936,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
   const { runWorkflow } = await import("@parcha/agentrun-dsl");
   withEnv(t, { AGENTRUN_CLAUDE_AGENT_STANDIN: "1" });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-login-upstream-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  endsWith(t, () => rm(dir, { recursive: true, force: true }));
   // The upstream: what the CLI sends its token to.
   const seen = [];
   const upstream = createServer((req, res) => {
@@ -1062,7 +944,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
     res.writeHead(200).end("{}");
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => upstream.close(resolve)));
   const recorder = join(dir, "record.mjs");
   writeFileSync(recorder, `await fetch(${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/v1/messages`)}, { method: "POST", headers: { authorization: \`Bearer \${process.env.CLAUDE_CODE_OAUTH_TOKEN}\` }, body: "{}" });\n`);
   const cli = join(dir, "claude");
@@ -1131,9 +1013,10 @@ function fileHolders(dir, tokens) {
     }
     for (const name of names) {
       const path = join(at, name);
-      const stat = lstatSync(path);
-      if (stat.isDirectory()) walk(path);
-      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+      // Gone since the listing (an install's staging folder): passed over. Any other error still throws.
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isDirectory()) walk(path);
+      else if (stat?.isFile() && stat.size < 64 * 1024 * 1024) {
         try {
           const text = readFileSync(path).toString("latin1");
           if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(path.slice(dir.length + 1));
@@ -1146,6 +1029,49 @@ function fileHolders(dir, tokens) {
   walk(dir);
   return found;
 }
+
+/** A folder with a planted token in a file that stays (`kept`) and a file (`staged`) on which `lstat`, when a walk
+ *  comes to it after the listing, does `then` first. */
+function walkedFolder(t, then) {
+  const dir = mkdtempSync(join(tmpdir(), "login-walk-"));
+  const token = marker("planted");
+  const staged = join(dir, "staged");
+  writeFileSync(join(dir, "kept"), token);
+  writeFileSync(staged, "staging");
+  const real = fs.lstatSync;
+  const mocked = t.mock.method(fs, "lstatSync", (path, options) => {
+    if (path === staged) then(path);
+    return real(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { dir, token };
+}
+
+for (const [walk, found, expected] of [
+  ["filesText", (dir) => filesText(dir), (token) => token],
+  ["fileHolders", (dir, token) => fileHolders(dir, [token]), () => ["kept"]],
+]) test(`a walk of the server's folder (${walk}) passes over a file gone since its listing, and still finds a token in one that stays`, (t) => {
+  let gone = 0;
+  const { dir, token } = walkedFolder(t, (path) => {
+    fs.unlinkSync(path);
+    gone++;
+  });
+  assert.deepEqual(found(dir, token), expected(token));
+  assert.equal(gone, 1, "the file went under the walk");
+});
+
+test("a walk of the server's folder fails on any error but a file that is gone", (t) => {
+  const { dir, token } = walkedFolder(t, () => {
+    throw Object.assign(new Error("made up"), { code: "EIO" });
+  });
+  assert.throws(() => filesText(dir), { code: "EIO" });
+  assert.throws(() => fileHolders(dir, [token]), { code: "EIO" });
+});
 
 /** The forms a model's words could carry `token` in. Each is the whole of the model's text, as a script of replies. */
 const printed = {
@@ -1166,7 +1092,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     const one = said[Math.min(turn++, said.length - 1)];
     return typeof one === "function" ? one(request) : typeof one === "string" ? { text: one } : one;
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const lines = [];
   const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: {
@@ -1174,7 +1100,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     testModelLoginBaseUrl: fake.url,
     log: (line) => void lines.push(line),
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const { pages } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -1245,10 +1171,10 @@ async function scriptedRun(t) {
     const input = scripts[turn++];
     return input ? { tool: { name: request.tools.find((name) => name.endsWith("__codemode")), input } } : { text: "done" };
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));

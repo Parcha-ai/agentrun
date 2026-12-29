@@ -35,6 +35,13 @@ export const BACKSLASH = String.fromCharCode(92);
 const TWO_LINES = [`made-up-first-line-${"q8VxR2mT".repeat(3)}`, `made-up-second-line-${"R2mTq8Vx".repeat(3)}`];
 /** A held value whose longest form needs the most a run's tail read takes (8,192 characters). */
 const LONG = `${CUT_KEY}-${"q8VxR2mT7kPz".repeat(120)}`;
+/** Held values that start with an escape's last character ("1" of "\\x41") and go on as the texts below do up to their
+ *  last characters: one, 200 that begin alike, and 200 that begin alike and hold a backslash each. */
+const TAIL_BODY = "q8VxR2mT7kPz";
+const TAIL_ONE = [`1${TAIL_BODY}W`];
+const numbered = (make) => Array.from({ length: 200 }, (_, i) => make(String(i).padStart(3, "0")));
+const TAIL_MANY = numbered((i) => `1${TAIL_BODY}${i}W`);
+const TAIL_BACKSLASH = numbered((i) => `1q8${BACKSLASH}x41V${i}W`);
 /** A held key as one is held in practice: a 4096-bit RSA key's PKCS #8 PEM, made here (about 3,270 characters, 50 body
  *  lines of 64 and a short last one): 51 parts, each a form and a plain needle, beside its whole forms. */
 const RSA_PEM = generateKeyPairSync("rsa", { modulusLength: 4096, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } }).privateKey.trim();
@@ -56,7 +63,10 @@ const RSA_PEM = generateKeyPairSync("rsa", { modulusLength: 4096, privateKeyEnco
  *  - a held 4096-bit RSA key, over and over, and its body's lines in reverse order (never the key whole, every line a
  *    part cut in place): its 51 parts searched in each view;
  *  - runs too long to read, each with a held value's head glued to its end: each run's tail read again, 8,192
- *    characters of it, for the held value. */
+ *    characters of it, for the held value;
+ *  - Python's escapes, each with what follows it in a held value but for the value's end, so that each escape's last
+ *    characters are read on from and the read fails late: in prose, in the strings of a JSON text that builds every
+ *    view, and in a single-quoted dict written in a JSON string; with one held value, and with 200 that begin alike. */
 export const adversarial = (size) => {
   const f = (unit) => fill(unit, size);
   const shapes = [
@@ -144,6 +154,15 @@ export const adversarial = (size) => {
     { text: f(`${RSA_PEM}\n`), values: [RSA_PEM] },
     { text: f(`${RSA_PEM.split("\n").slice(1, -1).reverse().join("\n")}\n`), values: [RSA_PEM] },
     { text: f(`${"z".repeat(9000)}${LONG.slice(0, 16)} `), values: [LONG] },
+    // Python's escapes, each followed by a held value's characters up to its last ones.
+    { text: `${B}n${fill(`${B}x41${TAIL_BODY} `, size - 2)}`, values: TAIL_ONE },
+    { text: f(`"%41+&#65;${B}"${B}${B}x41${B}${B}'",${`"${B}${B}x41${TAIL_BODY}",`.repeat(200)}`), values: TAIL_ONE },
+    { text: `{"a": "{'a': '${fill(`${B}${B}x41${TAIL_BODY} `, size - 18)}'}"}`, values: TAIL_ONE },
+    // The same with 200 held values that begin alike, and with 200 that go on through the escape after the one they
+    // start in.
+    { text: `${B}n${fill(`${B}x41${TAIL_BODY}0 `, size - 2)}`, values: TAIL_MANY },
+    { text: f(`"%41+&#65;${B}"${B}${B}x41${B}${B}'",${`"${B}${B}x41${TAIL_BODY}0",`.repeat(200)}`), values: TAIL_MANY },
+    { text: `{"a": "{'a': '${fill(`${B}${B}x41q8${B}${B}x41V0 `, size - 18)}'}"}`, values: TAIL_BACKSLASH },
   ];
 };
 

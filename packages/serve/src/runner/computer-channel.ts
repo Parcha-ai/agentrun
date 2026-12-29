@@ -7,6 +7,7 @@ import type { ComputerClient, HelloResult, PortOpen, Result } from "@parcha/agen
 import { type ComputerCallRecord, callRecordOf, unrecorded } from "../computer-calls.js";
 import { type ComputerAnswer, type ComputerCall, PORT_OPEN, CHANNEL_METHODS } from "../computer-channel.js";
 import type { ComputerHold, HeldComputer } from "../workspace/computer-hold.js";
+import { within } from "../workspace/computer-reconnect.js";
 import type { RunComputer } from "../workspace/run-tools.js";
 import type { Command } from "./loop-contract.js";
 
@@ -22,6 +23,9 @@ export type LoopComputer = {
   readonly hello?: HelloResult;
   readonly hold?: ComputerHold;
   readonly port?: OpenPort;
+  /** A phone's: whether it is gone for good, never while its dead connection is made again (RunComputer). A promise where
+   *  the computer is the runner's and this is the run's own process (run-child-deps.ts computerHere). */
+  readonly lost?: () => boolean | Promise<boolean>;
 };
 
 /** The loop's computer for a claim's (computerForClaim's `computer`, `held` and `port`): none for no computer or a
@@ -34,6 +38,7 @@ export function loopComputerOf(computer: RunComputer | undefined, held: HeldComp
     ...("hello" in computer ? { hello: computer.hello } : {}),
     ...(held && held.kind === computer.kind ? { hold: held.hold } : {}),
     ...(port ? { port } : {}),
+    ...(computer.kind === "phone" && computer.computer.lost ? { lost: computer.computer.lost } : {}),
   };
 }
 
@@ -67,6 +72,15 @@ async function portAnswer(computer: LoopComputer, port: unknown, signal: AbortSi
 export type ChannelAnswer = { readonly answer: ComputerAnswer; readonly record: ComputerCallRecord; readonly at: number };
 
 const words = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+/** Whether `lost` says its computer is gone for good. An answer that fails, or has not come once `signal` aborts, is not
+ *  known, and not known is not gone: the runner that holds the computer ends its wait, and its time, on its own. */
+const saysLost = async (lost: NonNullable<LoopComputer["lost"]>, signal: AbortSignal): Promise<boolean> => {
+  try {
+    return (await within(Promise.resolve(lost()), [signal])) === true;
+  } catch {
+    return false;
+  }
+};
 /** A call the run's end cut answers `aborted` in the end's words: it ran out of no time of its own. */
 const cutAnswer = (signal: AbortSignal, ended: AbortSignal | undefined): ComputerAnswer | undefined =>
   ended?.aborted && signal.reason === ended.reason ? { ok: false, error: { code: "aborted", message: words(ended.reason) } } : undefined;
@@ -75,8 +89,9 @@ const cutAnswer = (signal: AbortSignal, ended: AbortSignal | undefined): Compute
  * Runs `call` on `computer` and answers what came of it; never throws. While a person holds the computer the call waits,
  * as the agent's calls do, and counts as in flight once it runs, so a take asked meanwhile waits for it. `timed` bounds
  * the whole of it (the loop's: callBudgetMs, and the claim's): a wait or a call it cuts answers `timeout`. `ended`, the
- * run's end, cuts it too, answering `aborted`. A call whose client failed answers `gone`. The call is no tool call's, so
- * it is recorded on none.
+ * run's end, cuts it too, answering `aborted`. A call whose client failed answers `gone`. A phone's call that its
+ * connection cut, or that came while it is made again, answers `timeout` in the same words: `gone` is for a phone that
+ * is lost, which a caller may then let go. The call is no tool call's, so it is recorded on none.
  */
 export async function runChannelCall(computer: LoopComputer, call: ComputerCall, timed: AbortSignal, now: () => number = Date.now, ended?: AbortSignal): Promise<ChannelAnswer> {
   const signal = ended ? AbortSignal.any([timed, ended]) : timed;
@@ -97,5 +112,6 @@ export async function runChannelCall(computer: LoopComputer, call: ComputerCall,
   } finally {
     leave?.();
   }
+  if (!answer.ok && answer.error.code === "gone" && computer.lost && !(await saysLost(computer.lost, signal))) answer = { ok: false, error: { code: "timeout", message: answer.error.message } };
   return { answer, record: callRecordOf(call.method, call.params, answer, performance.now() - started, startedAt), at: now() };
 }

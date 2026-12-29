@@ -36,3 +36,28 @@ test("pi's tool definitions reach the provider: the request the provider gets of
   // The session's own policy, on the very body the provider got: the turn's request, never a side call.
   assert.equal(piPolicy(MODEL, ["note", "read"]).answers(sent[0]), true, "the turn's answer request");
 });
+
+// A model may name an edit's one replacement as another edit tool does, or send it beside the path: pi checks a call
+// against the tool's schema before it runs, so the repair comes before that check.
+for (const args of [{ path: "a.txt", old_string: "two", new_string: "2" }, { path: "a.txt", oldText: "two", newText: "2" }]) {
+  test(`pi runs an edit whose replacement is named ${Object.keys(args)[1]} beside the path`, async (t) => {
+    const ran = [];
+    const edit = {
+      ...hostTools({ edit: { name: "edit", run: async () => "edited" } })[0],
+      inputSchema: { type: "object", properties: { path: { type: "string" }, edits: { type: "array", items: { type: "object", properties: { oldText: { type: "string" }, newText: { type: "string" } }, required: ["oldText", "newText"] } } }, required: ["path", "edits"] },
+      call: async (given) => (ran.push(given), { text: "edited" }),
+    };
+    const { row } = await capRun(t, {
+      specOf: () => (_claim, run) => ({
+        adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider, fetch: scriptedOrigin([{ call: "edit", args }, { say: "done" }]), price: () => 0 }),
+        session: { key: "root", label: "root", system: ["Follow the script."], tools: [edit], context: "fresh" },
+        input: "Follow the script.",
+        hooks: quiet,
+        gate: () => "allow",
+      }),
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    });
+    assert.equal(row.state, "ended", JSON.stringify(row));
+    assert.deepEqual(ran, [{ path: "a.txt", edits: [{ oldText: "two", newText: "2" }] }]);
+  });
+}

@@ -17,8 +17,19 @@ const runNode = createHarnessRunner(
 );
 ```
 
+- **Codex's own sub-agents, by option.** `subagents: { maxThreads }` lets the model start Codex's own sub-agents, at
+  most `maxThreads` at once (Codex's own default when that is left out); how deep they nest is Codex's to say. Left
+  out, there are none: the model is offered no tool for them. Each has the host's tools and works on the session's
+  model. Its requests go through the same model proxy, so a host's cap counts them with the main thread's, and its
+  calls go through the same gate, so one that needs approval waits for it. A stop ends every sub-agent with the
+  turn, and so does the main thread's turn when it fails or its answer is cut at the output limit: a sub-agent's call
+  that still waits then is not run. A session keeps them after a restart: their history is restored, and the main thread is told which were cut off
+  and can go on with them; none starts again by itself (`test/children-real.test.mjs`).
+  In `packages/serve` the run's setting turns them on, and its tool settings, not the definition's `tools` alone, decide
+  on the web tools and the browser ([Subagents](../serve/README.md#subagents)).
 - **The host's tools only.** Codex's app-server runs with its built-in tools off: no shell, no file edits, no web, no
-  images, no sub-agents. Codex's sandbox stays read-only for those built-ins, and its message describing that sandbox
+  images, and no sub-agents unless `subagents` turns them on (above).
+  Codex's sandbox stays read-only for those built-ins, and its message describing that sandbox
   is not sent, so the model is never told its files are read-only while the host's tools write them
   (`test/developer-messages.test.mjs`). A classic model is offered exactly the host's tools (and the runner's
   `submit`); a code-mode model is offered code mode's `exec` and `wait`, whose runtime has no Node modules, no process and no network, and
@@ -28,8 +39,12 @@ const runNode = createHarnessRunner(
   as text (`test/code-mode-images-taken.test.mjs`). Codex's runtime takes no
   binding of ours, so a computer run offers `computer_op` (`{op, args}`: apps, shell, files, processes, raw input)
   beside the computer's tools, and a script calls it as a nested call like any other, held to the run's gate. The proxy passes `exec` and
-  `wait` and drops the sub-agent and user-input tools Codex lists beside them; it keeps parallel tool calls off for a
-  code-mode request, and offers no `exec` while a script that yielded still runs, so one script is live at a time. A
+  `wait` and drops the user-input tools Codex lists beside them, and its sub-agent tools too
+  unless `subagents` is on; it keeps parallel tool calls off for a
+  code-mode request. One script is live at a time: while one that yielded still runs, `exec` stays offered (the tools open
+  the request, so a change there loses the provider's cache of all of it), and a script the model writes then reaches Codex
+  as one that calls nothing and says to `wait` (`test/held-script-real.test.mjs`); after three in a row the model is offered
+  `wait` alone until the script ends. A
   nested call has an id of Codex's own (`exec-<uuid>`) that no line of the rollout carries and that names no `exec`, so
   the session ties it to the one live script: the `exec` the proxy's latest answer carried (read before Codex has that
   part of the answer) or that the rollout shows unfinished. A `never` tool's call waits for that `exec`'s line to be in
@@ -38,11 +53,16 @@ const runNode = createHarnessRunner(
   `test/code-mode-never.test.mjs` runs a `never` tool from code mode, from a script that yielded, and from a second
   script a model wrote while the first ran. After a crash the harness's note about the interrupted turn reaches the model
   once, as a developer message injected on the recovery resume (Codex ignores new developer instructions on resume, and every
-  turn opens with `thread/resume`), and the resumed turn's user input is the user's own words or `Continue.`.
+  turn opens with `thread/resume`), and the resumed turn's user input is the user's own words or `Continue.`. A thread started in place of
+  an earlier one is given the conversation so far first, once, as a note in a user message (`contextNote`).
 - **The model behind a proxy.** Codex talks to a model proxy on the loopback interface with a key of its session's own;
   it never holds the provider key. The proxy forwards `POST /v1/responses` only, fixes the model, stores nothing at the
   provider, drops any tool that is not the session's, and asks the runner before every paid request, so the turn cap and
   the host's budget hold. Each response's usage comes back to the runner.
+- **A held network, when asked.** With `provider.egress: { jail }` (the path of `agentrun-jail`; Linux 6.7 or newer),
+  Codex and everything it starts can connect to that proxy and to nothing else: no other host or port, no UDP or DNS,
+  nothing listening. The session's tools still work, as the host's process runs them. A jail that can't hold this ends the
+  turn with `model_login_egress`, and Codex never starts without it. Without `egress`, Codex is on the host's network.
 - **Web search, when asked.** The one exception to the above: `webSearch: "live"` sets `web_search = "live"` in Codex's
   config; the proxy then passes exactly the hosted tool Codex sends for it (`{ type: "web_search", external_web_access:
   true }`, recorded in `test/fixtures/responses-request-web-search-live.json`) and refuses any other web search tool.
@@ -113,8 +133,12 @@ const runNode = createHarnessRunner(
   turn in flight places it once its tool calls in flight are in and sends Codex `turn/steer` before their results go
   back, so the model has it at its next step, in the same turn (in code mode, at the script's yield). One Codex refuses
   because its turn had just ended runs before the session's turn ends; one that comes between turns is a turn of its
-  own; a stop drops one still unplaced. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
-  `thread/read` and `thread/list` name the run's thread (a list of sub-agents is empty), so `codex resume --last`
+  own; a stop drops one still unplaced. One that comes while an answer streams stops that answer, and Codex asks again
+  with it. The host's own words (a server's `origin`: a background command ended) stop none: they wait for the answer's
+  end, and go in while a call runs or before its result goes back, else as a turn of their own at the turn's end.
+  `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
+  `thread/read` and `thread/list` name the run's thread (a list of sub-agents names the run's own, and is empty
+  with them off), so `codex resume --last`
   finds it. `hooks/list` and `plugin/installed` are answered with none: the run's hooks and plugins are the
   session's. A few read-only methods pass, and every other method is refused. A client that has resumed the thread
   (or started a turn) gets every app-server notification, and app-server's requests stay the harness's to answer.
@@ -124,8 +148,8 @@ const runNode = createHarnessRunner(
 
 **Tool schemas.** Codex sanitizes the schema its model is given (measured on the pinned binary, recorded in `test/fixtures/schema-column.json`). The adapter refuses, when a session is checked, the shapes Codex drops or retypes (a tuple `items`, `prefixItems`, `patternProperties`, `if`/`then`/`else`, `not`, a non-scalar or untyped non-string `enum`/`const`, a boolean `items`, constraints inside `allOf`), naming the tool, the JSON pointer and the keyword. The keywords Codex only strips (bounds, patterns, formats, titles, defaults, examples) are listed in the tool's description, so the model still reads them; the tool's own server checks its arguments, as on any harness. `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` Codex drops whole, keeping the node's type: they are listed in the description with their value written out, and the adapter checks each call to such a tool against the original schema before it runs, so a call that breaks one is answered with an error and never run. Two shapes Codex would change, it is offered in a form of the same meaning that it carries unchanged: an array with no `items` (which Codex makes an array of strings) is given `items: {}`, and a position with no `type` and none of `anyOf`, `oneOf`, `allOf`, `$ref`, `enum` or `const` (which Codex forwards as `{}`, losing its description, or types from its keywords: `maximum` a number, `format` a string, `properties` an object) is given every JSON type. Only Codex's copy changes; the check and each call use the host's schema. A schema object reused in two places is described at its first path.
 
-The adapter is pinned to Codex 0.179.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
-here (`npm install --save-exact @openai/codex@0.179.0`). `codexAdapter()` checks the binary against the pins when it is
+The adapter is pinned to Codex 0.180.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
+here (`npm install --save-exact @openai/codex@0.180.0`). `codexAdapter()` checks the binary against the pins when it is
 made and throws `CodexNotInstalled` or `CodexPinMismatch` before any run starts. `CODEX_BIN` names another path to the
 same build.
 

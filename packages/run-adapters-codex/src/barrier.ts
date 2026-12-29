@@ -34,7 +34,7 @@ export async function untilLogged(look: Look, waitMs: number, signal?: AbortSign
 }
 
 /** Wait `ms`, or until `signal` is aborted, whichever comes first. */
-function pauseFor(ms: number, signal?: AbortSignal): Promise<void> {
+export function pauseFor(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => {
     const done = () => {
       clearTimeout(timer);

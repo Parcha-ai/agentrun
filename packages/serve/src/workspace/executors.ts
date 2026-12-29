@@ -16,6 +16,7 @@ import { withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import type { EditHunk } from "@parcha/agentrun-kernel";
 import type { ToolAnswer, ToolCall } from "@parcha/agentrun-kernel/kernel";
 
 /** pi's limits on a tool's output (its DEFAULT_MAX_BYTES and DEFAULT_MAX_LINES), unless the tool names its own: read's
@@ -66,7 +67,7 @@ export function bounded(limits: ToolRegistration["outputLimits"]) {
       // Trimmed once it is twice the limit, so a long output costs a bounded amount of memory and work.
       if (kept.length > 2 * maxBytes) kept = trim(kept);
     },
-    /** What is kept so far, and whether any was cut: pi 1.2's `retainedOutput`. */
+    /** What is kept so far, and whether any was cut: pi-durable 1.12.0's `retainedOutput`. */
     retained: () => {
       const text = trim(kept);
       return { text, truncated: cut };
@@ -86,8 +87,24 @@ export const textOf = (content: unknown): string =>
 export const imagesOf = (content: unknown): { mimeType: string; data: string }[] =>
   Array.isArray(content) ? content.flatMap((block) => (block && typeof block === "object" && block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string" ? [{ mimeType: block.mimeType, data: block.data }] : [])) : [];
 
-/** A tool's answer: the kernel registry's ToolAnswer, the failure's words apart (`error`). */
-export type PiAnswer = ToolAnswer;
+/** The most characters of an edit's unified patch whose hunks are kept: a longer one is left out whole. */
+const PATCH_MAX = 4_000;
+
+/** The hunks of a unified patch (pi's edit answers one, `details.patch`), for display beside the answer's text, or
+ *  undefined for none or one too long. The file headers, and "\ No newline at end of file", are no line of a hunk. */
+function hunksOf(patch: unknown): EditHunk[] | undefined {
+  if (typeof patch !== "string" || patch.length > PATCH_MAX) return undefined;
+  const hunks: EditHunk[] = [];
+  for (const line of patch.split("\n")) {
+    const at = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (at) hunks.push({ oldStart: Number(at[1]), oldLines: Number(at[2] ?? 1), newStart: Number(at[3]), newLines: Number(at[4] ?? 1), lines: [] });
+    else if (/^[ +-]/.test(line)) hunks.at(-1)?.lines.push(line);
+  }
+  return hunks.length ? hunks : undefined;
+}
+
+/** A tool's answer: the kernel registry's ToolAnswer, the failure's words apart (`error`), and an edit's hunks. */
+export type PiAnswer = ToolAnswer & { readonly hunks?: EditHunk[] };
 /** A call's world as the kernel registry gives it to an executor: what an executor here reads of it (its signal, where
  *  output streamed goes, and the call's model, whose image limits read uses). */
 export type PiCall = Pick<ToolCall, "signal" | "output" | "model">;
@@ -118,13 +135,16 @@ function callModels(model: unknown): ReturnType<typeof createModels> {
 export const answerText = (answer: PiAnswer): string =>
   [answer.text, answer.error, ...(answer.diagnostics ?? []).map((note) => note.message)].filter((part) => part).join("\n\n");
 
-/** pi's `tool` as an executor on file environment `env`, its context `context` (each call's signal added). */
+/** pi's `tool` as an executor on file environment `env`, its context `context` (each call's signal added). The tool's own
+ *  repair of a call's arguments runs first, as pi's tool task runs it; one that throws is the call's failure. */
 export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: Context): PiExecutor {
   return async (args, call) => {
     const out = bounded(tool.outputLimits);
     const notes: PiAnswer["diagnostics"] & object[] = [];
     const api = {
       env, callId: randomUUID(),
+      // As host-tools.ts gives it: no long output is read back from its file.
+      caller: "model" as const,
       commit: () => { throw new Error("a host tool commits nothing to a run's pi store"); },
       output: (chunk: string | Uint8Array) => {
         out.push(chunk);
@@ -145,19 +165,21 @@ export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: C
       },
     }) as unknown as ToolExecutionApi;
     const signal = call.signal ?? new AbortController().signal;
-    let result: { output?: unknown; isError?: boolean; diagnostics?: readonly { severity: "info" | "warn" | "error"; code?: string; message: string }[] };
+    let result: { output?: unknown; details?: { patch?: unknown }; isError?: boolean; diagnostics?: readonly { severity: "info" | "warn" | "error"; code?: string; message: string }[] };
     try {
-      result = (await tool.execute(args as never, guarded, withAbortSignal(signal, context))) as typeof result;
+      result = (await tool.execute((tool.prepareArguments ? tool.prepareArguments(args) : args) as never, guarded, withAbortSignal(signal, context))) as typeof result;
     } catch (error) {
       if (signal.aborted) throw error;
       return { text: out.text(), isError: true, error: (error as Error)?.message ?? String(error), diagnostics: notes };
     }
     const images = imagesOf(result.output);
+    const hunks = result.isError === true ? undefined : hunksOf(result.details?.patch);
     return {
       text: textOf(result.output) || out.text(),
       isError: result.isError === true,
       diagnostics: [...notes, ...(result.diagnostics ?? [])],
       ...(images.length ? { images } : {}),
+      ...(hunks ? { hunks } : {}),
     };
   };
 }

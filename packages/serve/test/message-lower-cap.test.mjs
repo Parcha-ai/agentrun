@@ -1,18 +1,23 @@
 // A message that continues a stopped or waiting run may lower the run's cap (max_cost_usd) in the same write, before any
 // request of the new turn. From then on a raise of that run names the message that opened its newest turn
 // (after_message_id), so an older raise never undoes the lower cap. The gateway is a loopback stand-in.
+import { lateReads } from "../dist/late-reads.js";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
+import { rowCutBudget } from "../dist/row-cut-pool.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { message } from "../dist/runs-over-store.js";
-import { lastMessageId } from "../dist/store/store.js";
+import { CapFenced, lastMessageId, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { refuseMovedOn } from "../dist/store/sqlite/run-patch.js";
 import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { client, onPostgres, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { until } from "./trigger-support.mjs";
+import { receiver } from "./webhook-support.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 const KEY = (n) => `not-a-secret-${"lower-cap-key"}-${n}`;
@@ -508,7 +513,7 @@ test("a message names the stop it answers: after a 503 and another caller's turn
   const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 0 };
   await at.store.runners.put({ ...runner, version: "0.1.0-beta.1399" });
   assert.equal((await at.send(runId, body, headers)).status, 503);
-  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1400" });
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1443" });
   at.state.refusal = SPENT;
   const other = await at.send(runId, {});
   assert.equal(other.status, 202, JSON.stringify(other.body));
@@ -576,4 +581,153 @@ test("the deny a message declined an approval with is a message: a sender that r
   await server.command("run-1", { kind: "deny", body: { approval: "c2" } });
   const rows = await server.commands("run-1", 0);
   assert.deepEqual([rows.length, lastMessageId(rows)], [2, messageId], "a deny without a message_id is no message");
+});
+
+test("a withdrawn message that lowered the cap is still the newest one; one that lowered nothing is not", async () => {
+  const row = (id, more = {}, refused = null) => ({ kind: "steer", body: { message_id: id, ...more }, refused });
+  const lower = { max_cost_usd: 2, cap_fence: true };
+  const store = (rows) => ({ all: async () => rows.map((one) => ({ ...one, body: JSON.stringify(one.body) })) });
+  const lowered = [row("m1"), row("m2", lower, WITHDRAWN_BY_STOP)], plain = [row("m1"), row("m2", {}, WITHDRAWN_BY_STOP)];
+  assert.deepEqual([lastMessageId(lowered), lastMessageId(plain), lastMessageId([row("m1", lower), row("m2", {}, WITHDRAWN_BY_STOP)])], ["m2", "m1", "m1"]);
+  for (const named of ["m1", undefined, null]) await assert.rejects(refuseMovedOn(store(lowered), "run", named, true), CapFenced, `a raise naming ${named}`);
+  await assert.rejects(refuseMovedOn(store(lowered), "run", "m1"), CapFenced, "a message naming m1");
+  await refuseMovedOn(store(lowered), "run", "m2", true);
+  await refuseMovedOn(store(plain), "run", "m1", true);
+});
+
+for (const end of ["stop", "cancel"]) {
+  test(`a ${end} before the turn withdraws the message that lowered the cap: the lower cap stays, and what was written before that message is refused`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const old = (await at.read(runId)).after_message_id;
+    await at.closeRunner();
+    const lower = await at.send(runId, { max_cost_usd: 2 });
+    assert.equal(lower.status, 202, JSON.stringify(lower.body));
+    // A claim that ends before it takes the message, as a runner whose computer is not up yet does.
+    const claim = await at.store.claim(runId, "runner-gone", { leaseMs: 30_000 });
+    assert.ok(claim, "the message opened the run");
+    assert.ok((await at.api("POST", `/runs/${runId}/${end}`, {})).status < 300);
+    await at.store.runs.update(claim, { state: "stopped", ...(end === "stop" ? { summary: "stopped by a person", outcome: "stopped" } : { summary: "cancelled", outcome: "cancelled" }) });
+    const run = await at.read(runId), id = lower.body.message_id;
+    assert.deepEqual([run.refused_messages.map((one) => one.message_id), run.after_message_id, at.posts().length], [[id], id, 2], JSON.stringify(run));
+    const rows = async () => (await at.store.commands(runId, 0)).length;
+    const before = await rows();
+    // A stopped run takes no raise until a message opens it, whatever the raise names; a cancelled one is over.
+    const raises = [];
+    for (const body of [{}, { after_message_id: old }, { after_message_id: id }]) raises.push((await at.raise(runId, { max_cost_usd: 4, ...body })).body.error?.code);
+    assert.deepEqual(raises, end === "stop" ? ["raise_superseded", "raise_superseded", "not_continuable"] : ["not_continuable", "not_continuable", "not_continuable"]);
+    const stale = await at.send(runId, { max_cost_usd: 4, after_message_id: old });
+    assert.equal(stale.status, 409, JSON.stringify(stale.body));
+    assert.equal(await rows(), before, "nothing is written");
+    if (end === "cancel") return;
+    assert.equal((await at.read(runId)).cost.cap_usd, 2, "the lower cap stays");
+    const close = await startInProcessRunner(at.data, { runnerTiming: { name: at.beside.runner, incarnation: at.beside.incarnation } });
+    t.after(() => close());
+    assert.equal(stale.body.error?.code, "raise_superseded");
+    const keyless = await at.send(runId, { model_key: undefined, after_message_id: id });
+    assert.deepEqual([keyless.status, keyless.body.error?.code, await rows()], [422, "model_key_required", before], JSON.stringify(keyless.body));
+    const next = await at.send(runId, { after_message_id: id });
+    assert.equal(next.status, 202, JSON.stringify(next.body));
+    const done = await at.settle(runId, () => at.posts().length === 3);
+    assert.deepEqual([done.status, done.cost.cap_usd, done.after_message_id, at.posts().length], ["completed", 2, next.body.message_id, 3], JSON.stringify(done));
+  });
+}
+
+for (const [name, first, counted] of [["a withdrawn message that lowered the cap", { max_cost_usd: 2 }, true], ["a withdrawn message that lowered nothing", {}, false]]) {
+  test(`stop and cancel name the newest message as the run read does, after ${name}`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const old = (await at.read(runId)).after_message_id ?? "none";
+    await at.closeRunner();
+    const sent = await at.send(runId, first);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const claim = await at.store.claim(runId, "runner-gone", { leaseMs: 30_000 });
+    assert.ok(claim, "the message opened the run");
+    assert.ok((await at.api("POST", `/runs/${runId}/stop`, {})).status < 300);
+    await at.store.runs.update(claim, { state: "stopped", summary: "stopped by a person", outcome: "stopped" });
+    const id = sent.body.message_id;
+    const [newest, stale] = counted ? [id, old] : [old, id];
+    assert.equal((await at.read(runId)).after_message_id ?? "none", newest);
+    for (const end of ["stop", "cancel"]) {
+      const refused = await at.api("POST", `/runs/${runId}/${end}?last_message_id=${stale}`, {});
+      assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "newer_message", last_message_id: newest }], `${end}: ${JSON.stringify(refused.body)}`);
+      const taken = await at.api("POST", `/runs/${runId}/${end}?last_message_id=${newest}`, {});
+      assert.ok(taken.status < 300, `${end}: ${JSON.stringify(taken.body)}`);
+    }
+    assert.equal((await at.read(runId)).status, "cancelled");
+  });
+}
+
+/** A gateway whose first answer calls a tool with a long text, so the run's rows hold one the server's thread never cuts. */
+const LONG_CALL = (posts) => ({ call: () => (posts.n++ === 0 ? { name: "nothing_here", input: { text: "The widget order shipped on time. ".repeat(6000) } } : undefined) });
+
+/** A run started with every cut refused, once it waits on its person: its read is 503 until `served()`. */
+async function unread(t, at, extra) {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  rowCutBudget.ms = 0;
+  const runId = await at.start(extra);
+  const row = await until(async () => {
+    const now = await at.store.runs.get(runId);
+    return now.state !== "running" && now.state !== "queued" && now;
+  }, 60_000, "the run waits on its person");
+  assert.equal((await at.api("GET", `/runs/${runId}`)).status, 503, "its cut is refused");
+  return { runId, row, served: () => { rowCutBudget.ms = ms; } };
+}
+const commandsOf = async (at, runId) => (await at.store.commands(runId, 0)).length;
+
+test("a message that lowers the cap while a long text of the run can't be checked lowers it once; one below the spend writes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, { gateway: LONG_CALL({ n: 0 }) });
+  at.state.refusal = SPENT;
+  const { runId, row, served } = await unread(t, at);
+  at.state.refusal = undefined;
+  const before = await commandsOf(at, runId);
+  const under = await at.send(runId, { max_cost_usd: row.costUsd / 2 }, { "idempotency-key": "under" });
+  assert.equal(under.body.error?.code, "input_invalid", JSON.stringify(under.body));
+  assert.equal(await commandsOf(at, runId), before, "nothing written");
+  const headers = { "idempotency-key": "lower-long" }, sent = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.deepEqual([sent.status, sent.body.max_cost_usd], [202, 2], JSON.stringify(sent.body));
+  served();
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd, at.posts().length], ["completed", 2, 3], JSON.stringify(done).slice(0, 600));
+  const replay = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.deepEqual([replay.status, replay.body], [202, sent.body]);
+});
+
+test("a raise of a run stopped at its cap while a long text of it can't be checked is taken once, at the new cap; a lower one writes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, { gateway: LONG_CALL({ n: 0 }) });
+  const { runId, served } = await unread(t, at, { max_cost_usd: 0.3 });
+  assert.equal(at.posts().length, 1, "its second request was refused at the cap");
+  const before = await commandsOf(at, runId);
+  const lower = await at.raise(runId, { max_cost_usd: 0.1 });
+  assert.ok(lower.status >= 400 && lower.status < 500, JSON.stringify(lower.body));
+  assert.equal(await commandsOf(at, runId), before, "nothing written");
+  const raised = await at.raise(runId, { max_cost_usd: 2 });
+  assert.deepEqual([raised.status, raised.body.max_cost_usd, raised.body.resumed], [200, 2, true], JSON.stringify(raised.body));
+  assert.equal(await commandsOf(at, runId), before + 1, "one raise written");
+  served();
+  const done = await at.settle(runId, () => at.posts().length === 2);
+  assert.deepEqual([done.status, done.cost.cap_usd, at.posts().length], ["completed", 2, 2], JSON.stringify(done).slice(0, 600));
+});
+
+test("a wait at the cap whose cut is refused is told to no one until it can be read, then once, as the cap's", { timeout: 200_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  const { againMs } = lateReads;
+  t.after(() => { rowCutBudget.ms = ms; lateReads.againMs = againMs; });
+  lateReads.againMs = 500;
+  withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64"), AGENTRUN_HELD_WAIT_REREAD_MS: "250" }, ["AGENTRUN_SEAL_KEY", "AGENTRUN_HELD_WAIT_REREAD_MS"]);
+  const hook = await receiver(t);
+  const at = await behindGateway(t, { gateway: LONG_CALL({ n: 0 }), server: { webhookPrivateTargets: true } });
+  const set = await at.api("PUT", "/settings/webhook", { url: hook.url });
+  assert.equal(set.status, 201, JSON.stringify(set.body));
+  const told = () => hook.got.map((sent) => JSON.parse(sent.body)).filter((notice) => notice.type === "run.needs_input");
+  rowCutBudget.ms = 0;
+  const runId = await at.start({ max_cost_usd: 0.3 });
+  await until(async () => (await at.store.runs.get(runId)).state !== "running" && (await at.api("GET", `/runs/${runId}`)).status === 503, 60_000, "the run parked, its read refused");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.deepEqual(told(), [], "not told from a view that shows nothing");
+  rowCutBudget.ms = ms;
+  await until(() => told().length > 0, 30_000, "the wait told once it can be read");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(told().map((notice) => [notice.data.run_id, notice.data.pending]), [[runId, { kind: "budget" }]], "once, as the cap's");
 });

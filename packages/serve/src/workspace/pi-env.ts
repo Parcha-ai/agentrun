@@ -23,14 +23,16 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
+import { OUTPUT_DIR } from "./attach.js";
+import { editArguments } from "./edit-arguments.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** The most names a read of a folder lists (fileAt). */
 export const FOLDER_ENTRIES = 200;
 /** Where a long bash output is spilled whole, in the run's folder. */
-export const OUTPUT_DIR = ".agentrun/output";
+export { OUTPUT_DIR };
 /** How much of a spill is held before it is appended to its file. */
 const SPILL_FLUSH_BYTES = 1024 * 1024;
 /** How much one step of a line scan reads. */
@@ -120,6 +122,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       return err(failure(error, abs.value));
     }
   }
+  /** A file whole, its wait for other large reads (pieced.ts) ended by a stop of the tool call that asked. */
+  const wholeRead = (rel: string, context: Context | undefined) => workspace.read(rel, context?.abortSignal ? { signal: context.abortSignal } : undefined);
   const infoOf = (stat: Stat, abs: string): FileInfo => ({
     name: posix.basename(abs), path: abs, kind: stat.kind === "dir" ? "directory" : stat.kind === "link" ? "symlink" : "file", size: stat.size, mtimeMs: stat.mtimeMs,
   });
@@ -240,6 +244,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     let spillRel: string | undefined;
     let flushing: Promise<void> = Promise.resolve();
     let spillError: unknown;
+    // Beside the log's path where a cut command's last append failed.
+    const unsure = (): string => (spillError === undefined ? "" : " (may be incomplete)");
     const flush = (): void => {
       if (spillRel === undefined || heldBytes === 0) return;
       const data = Buffer.concat(held);
@@ -272,7 +278,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         keep(data);
       },
     });
-    const line = typeof command === "string" ? `${options.prelude ?? ""}${command}` : undefined;
+    // Merge at the shell so writes stay ordered. Keep the prefix on the same line for shell diagnostics.
+    const line = typeof command === "string" ? `${options.prelude ?? ""}exec 2>&1; ${command}` : undefined;
     const argvs = line !== undefined ? [["bash", "-c", line], ["sh", "-c", line]] : [[...command]];
     let ran: Awaited<ReturnType<typeof run>> | undefined;
     try {
@@ -289,20 +296,27 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       await flushing;
       if (context.abortSignal?.aborted) {
         const aborted = new ExecutionError("aborted", "aborted");
-        if (spillRel !== undefined) aborted.spillPath = `${cwd}/${spillRel}`;
+        if (spillRel !== undefined) aborted.spillPath = `${cwd}/${spillRel}${unsure()}`;
         return err(aborted);
       }
       return err(new ExecutionError("spawn_error", (error as Error)?.message ?? String(error), error as Error));
     }
     emit(decoders.stdout.decode(), "stdout");
     emit(decoders.stderr.decode(), "stderr");
+    // Said in the log too, which else reads as the whole output.
+    if (ran!.lost !== undefined) {
+      const said = noteLine(`${ran!.lost} bytes of this command's output were lost: it wrote faster than they could be read. Send the output to a file to keep all of it.`);
+      emit(said, "stderr");
+      keep(Buffer.from(said));
+    }
+    if (ran!.note !== undefined) emit(noteLine(ran!.note), "stderr");
     flush();
     await flushing;
     if (callbackError) return err(callbackError);
     const spillPath = spillRel === undefined ? undefined : `${cwd}/${spillRel}`;
     if (ran!.timedOut) {
       const timedOut = new ExecutionError("timeout", `timeout:${given?.timeout}`);
-      if (spillPath !== undefined) timedOut.spillPath = spillPath;
+      if (spillPath !== undefined) timedOut.spillPath = `${spillPath}${unsure()}`;
       return err(timedOut);
     }
     if (spillError !== undefined) return err(new ExecutionError("unknown", `Failed to preserve complete shell output: ${(spillError as Error)?.message ?? String(spillError)}`, spillError as Error));
@@ -328,13 +342,13 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
       return infoOf(stat, abs);
     }),
-    readTextFile: (path) => on(path, async (rel, abs) => {
+    readTextFile: (path, context) => on(path, async (rel, abs) => {
       await fileAt(rel, abs);
-      return Buffer.from(await workspace.read(rel)).toString("utf8");
+      return Buffer.from(await wholeRead(rel, context)).toString("utf8");
     }),
-    readBinaryFile: (path) => on(path, async (rel, abs) => {
+    readBinaryFile: (path, context) => on(path, async (rel, abs) => {
       await fileAt(rel, abs);
-      return workspace.read(rel);
+      return wholeRead(rel, context);
     }),
     openBinaryReader: (path) => on(path, async (rel, abs) => reader(rel, abs, await fileAt(rel, abs))),
     openTextLineReader: unoffered("openTextLineReader"),
@@ -425,13 +439,23 @@ export function bashTool(): ToolRegistration {
   return bash;
 }
 
+/** An edit call's arguments as pi's edit takes them: its replacements under pi's names (edit-arguments.ts), then pi's own
+ *  repair. Every harness's call gets it: the executors' and, before pi checks them against the schema, pi's own. */
+export function preparedEdit(args: unknown): unknown {
+  const given = editArguments(args);
+  const edit = ((CodingTools.tools ?? []) as readonly ToolRegistration[]).find((tool) => tool.name === "edit");
+  return edit?.prepareArguments ? edit.prepareArguments(given) : given;
+}
+
 /** pi's read, write and edit, each refusal of a path outside the run's folder named by the path the call gave, as it
  *  gave it ("../../.token: outside the workspace"), and nothing else of a tool changed but read's replay: safe, as it
- *  always was (a read changes nothing, so a call a crash cut off runs again). */
+ *  always was (a read changes nothing, so a call a crash cut off runs again), and edit's repair of its arguments, which
+ *  takes the names other edit tools give a replacement too (edit-arguments.ts). */
 export function fileTools(): ToolRegistration[] {
   return ((CodingTools.tools ?? []) as readonly ToolRegistration[]).filter((tool) => tool.name !== "bash").map((tool): ToolRegistration => ({
     ...tool,
     ...(tool.name === "read" ? { replay: "safe" as const } : {}),
+    ...(tool.name === "edit" ? { prepareArguments: (args: unknown) => preparedEdit(args) as never } : {}),
     async execute(args, api, context) {
       try {
         return await tool.execute(args, api, context);

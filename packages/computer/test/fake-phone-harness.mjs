@@ -19,7 +19,8 @@ export const KEY = "fake-test-key";
 export const SETTINGS = "com.android.settings";
 export const SCREEN = { width: 360, height: 640 };
 /** The phone's adb endpoint and unlock code in the vendor's own shapes (OpenAPI SessionAdb): a DNS name, and ph_ with 26 base32 letters. */
-export const ADB_HOST = "live.phone-harness.test";
+/** A public address, not a name: the provider looks its phone's host up, and no test asks a name server. */
+export const ADB_HOST = "1.1.1.1";
 export const ADB_CODE = "ph_mfwcc5nknqaod7a4nwojzw2lzq";
 /** The version phoned reports by default: this package's, as the jar built beside it says. */
 export const PHONED_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -52,9 +53,10 @@ const json = (status, body, headers = {}) => new Response(JSON.stringify(body), 
 /**
  * A stand-in phoned on one end of a stream pair, answering JSON-RPC lines as phoned does: hello (its facts), ping,
  * apps.list, and exec.run, which answers only when $/cancelRequest names it (cancelled, -32800). Any other method is
- * -32601. Closing the stream's input ends it, as closing phoned's stdin does. `record` gets each request it reads.
+ * -32601. Closing the stream's input ends it, as closing phoned's stdin does. `record` gets each request it reads;
+ * `quiet` says which it never answers (true), or answers only after so many ms; `answers` gives a method the result it answers with.
  */
-export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, onEnd = () => {} } = {}) {
+export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, quiet = () => false, answers = {}, onEnd = () => {} } = {}) {
 	const [provider, phone] = duplexPair();
 	const held = new Map();
 	const send = (message) => {
@@ -71,6 +73,7 @@ export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release =
 			return;
 		}
 		if (method === "hello") return send({ id, result: { protocol: PROTOCOL_VERSION, version, os: "android", ...(release ? { osVersion: release } : {}), kind: "android", arch, groups: [...PHONE_GROUPS] } });
+		if (Object.hasOwn(answers, method)) return send({ id, result: answers[method] });
 		if (method === "ping") return send({ id, result: {} });
 		if (method === "apps.list") return send({ id, result: { apps: [{ id: SETTINGS, name: "Settings" }] } });
 		if (method === "exec.run") return void held.set(id, true);
@@ -91,7 +94,9 @@ export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release =
 			buffer = buffer.slice(at + 1);
 			const request = JSON.parse(line);
 			record(request);
-			answer(request);
+			const late = quiet(request);
+			if (late === false) answer(request);
+			else if (typeof late === "number") setTimeout(() => answer(request), late);
 		}
 	});
 	// stdin closed: phoned cancels what still runs and exits, which closes adb's exec: stream.
@@ -127,7 +132,7 @@ function says(words) {
  * it (GET /sessions/{id}), then is gone (404); `unlockEcho`, a wrong unlock code is answered with the code it was given,
  * twice, on the reply's first line; `onServer(service, stage)`, called with each request to the local adb server
  * before it is handled ("before") and before its answer goes back ("after"): a promise it answers holds the request at
- * that stage until it settles, so a test can order a disconnect against a connect.
+ * that stage until it settles, so a test can order a disconnect against a connect; `me`, what GET /me answers.
  *
  * The phone's phoned: `startPhoned({ jar, log, transport })` starts it when exec: names a jar the phone holds, and
  * answers the provider's end of its stdio, or { stream, pid, exited, kill } for a real process (default the stand-in
@@ -138,7 +143,7 @@ function says(words) {
  * (give it as the provider's phoned option). `pm install -r` installs a file the phone holds (phone.installed, by its
  * sha256), or answers pm's Failure line with `installFails`.
  */
-export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = false, loseRecovery = false, cancelPost, stall, onList, postAnswer, others = [], code, abi = "x86_64", release = "15", phonedVersion = PHONED_VERSION, startPhoned, phonedExits = () => "eof", pushFails = false, pushCorrupts = false, installFails = false, endLag = 0, unlockEcho = false, onServer, clock = fakeClock() } = {}) {
+export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = false, loseRecovery = false, cancelPost, stall, onList, postAnswer, others = [], code, abi = "x86_64", release = "15", phonedVersion = PHONED_VERSION, startPhoned, phonedExits = () => "eof", pushFails = false, pushCorrupts = false, installFails = false, endLag = 0, unlockEcho = false, onServer, me = { id: "acct_1", available: [] }, clock = fakeClock() } = {}) {
 	const requests = [];
 	const adbCalls = [];
 	const sessions = new Map(others.map((s) => [s.id, { ...s }]));
@@ -160,7 +165,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		}
 		if (headers.authorization !== `Bearer ${KEY}`) return json(401, { error: "invalid API key" });
 		const path = u.pathname;
-		if (method === "GET" && path === "/me") return json(200, { id: "acct_1", available: [] });
+		if (method === "GET" && path === "/me") return json(200, me);
 		if (method === "POST" && path === "/sessions") {
 			const key = headers["idempotency-key"];
 			if (!/^[A-Za-z0-9_-]{16,128}$/.test(key ?? "")) return json(400, { error: "bad Idempotency-Key" });
@@ -207,7 +212,24 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 			const s = sessions.get(adb[1]);
 			if (!s) return json(404, { error: "no such session" });
 			// The vendor's AdbConnection, unwrapped: 201, enabled, transport, host, port, code, expires_at.
-			return json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22220 + Number(s.id.slice(5)), code: ADB_CODE, expires_at: s.expires_at });
+			if (s.adbOn) return s.adbOn(json);
+			if (s.adbOff) {
+				// Turned on again after a DELETE: a new code, and the endpoint takes connections.
+				s.adbOff = false;
+				s.code = expected = `ph_${"b".repeat(26)}`;
+				if (!phone.staysRefusing) phone.refusing = false;
+			}
+			return json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22220 + Number(s.id.slice(5)), code: s.code ?? ADB_CODE, expires_at: s.expires_at });
+		}
+		if (method === "DELETE" && adb) {
+			const s = sessions.get(adb[1]);
+			if (!s) return json(404, { error: "no such session" });
+			await s.revoking;
+			if (s.adbOffFails) return s.adbOffFails(json);
+			s.adbOff = true;
+			delete s.adb;
+			for (const endpoint of [...phone.connected]) dropConnection(endpoint);
+			return json(200, { revoked: true });
 		}
 		const one = /^\/sessions\/([^/]+)$/.exec(path);
 		if (one) {
@@ -249,10 +271,11 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 	 * files by path, as their sha256; text: the small files the phone's sh wrote (phoned's pid), by path; phoned: each
 	 * phoned the phone started ({ jar, log, pid, start, ended, gone, stream: the provider's end of its stdio, which a test
 	 * destroys as a phone that kills phoned does }), in order, where ended is its stdio's end and gone its process's;
+	 * silent: those, by their place in phoned, that read on and answer nothing; late: ms a method's answer takes;
 	 * killed: the pids the provider's wait killed; calls: every request the stand-in phoneds read.
 	 */
-	const phone = { connected: new Set(), unlocked: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [] };
-	const expected = code ?? ADB_CODE;
+	const phone = { connected: new Set(), unlocked: new Set(), dead: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [], mark: "mark 7c0e4a52-91d3-4f6b-8a17-2f5be0c4d961:1207", refusing: false, staysRefusing: false, silent: new Set(), late: {} };
+	let expected = code ?? ADB_CODE;
 	const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 	/** One shell command on the phone, by its command string: a chain of `a && b` runs while each exits 0. */
@@ -268,6 +291,8 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 			return result(out);
 		}
 		const w = command.split(/\s+/);
+		// What the phone reads of itself (phone-harness.ts PHONE_MARK).
+		if (command.startsWith('echo "mark ')) return result(`${phone.mark}\n`);
 		if (w[0] === "echo") return result(`${w.slice(1).join(" ")}\n`);
 		if (w[0] === "unlock") {
 			// unlockEcho: a vendor that echoes the code it was given, twice, on the reply's first line.
@@ -291,6 +316,10 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		if (w[0] === "cat") {
 			const text = phone.text.get(w[1]);
 			return text === undefined ? result("", 1) : result(text);
+		}
+		if (w[0] === "head" && w[1] === "-c") {
+			const text = phone.text.get(w[3]);
+			return text === undefined ? result("", 1) : result(text.slice(0, Number(w[2])));
 		}
 		if (w[0] === "rm" && w[1] === "-f") {
 			phone.text.delete(w[2]);
@@ -339,11 +368,20 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 	 */
 	function connectTo(endpoint) {
 		if (phone.connected.has(endpoint)) return `already connected to ${endpoint}`;
+		if (phone.refusing) return `failed to connect to '${endpoint}': Connection refused`;
 		phone.connected.add(endpoint);
 		if (!transports.has(endpoint)) transports.set(endpoint, String(++nextTransport));
 		return `connected to ${endpoint}`;
 	}
+	/** The TCP connection to the phone dies under the adb server, which keeps its transport and lists it as offline. */
+	function dropConnection(endpoint) {
+		for (const stream of streams.get(endpoint) ?? []) stream.destroy();
+		streams.delete(endpoint);
+		phone.dead.add(endpoint);
+		phone.unlocked.delete(endpoint);
+	}
 	function disconnectFrom(endpoint) {
+		phone.dead.delete(endpoint);
 		for (const stream of streams.get(endpoint) ?? []) stream.destroy();
 		streams.delete(endpoint);
 		phone.connected.delete(endpoint);
@@ -425,7 +463,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		const disconnect = /^host:disconnect:(.+)$/.exec(service);
 		if (disconnect) return { ok: true, value: disconnectFrom(disconnect[1]) };
 		if (service === "host:devices-l") {
-			return { ok: true, value: [...transports].map(([endpoint, id]) => `${endpoint}          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:${id}\n`).join("") };
+			return { ok: true, value: [...transports].map(([endpoint, id]) => `${endpoint}          ${phone.dead.has(endpoint) ? "offline" : "device"} product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:${id}\n`).join("") };
 		}
 		return { ok: false, error: { code: "vendor", vendor: "phone-harness", message: `the adb server does not know ${service}` } };
 	}
@@ -471,7 +509,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		const onEnd = () => (started.ended = true);
 		const given = startPhoned
 			? await startPhoned({ jar, log, transport: options.transport })
-			: stubPhoned({ version: phonedVersion, abi, release, record: (request) => phone.calls.push(request), onEnd });
+			: stubPhoned({ quiet: (request) => (phone.silent.has(index) ? true : (phone.late[request.method] ?? false)), version: phonedVersion, abi, release, record: (request) => phone.calls.push(request), onEnd });
 		const stream = given.stream ?? given;
 		if (given.stream !== undefined) {
 			// A real process: its own pid, exit and kill.
@@ -515,6 +553,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		serverCalls: () => [...serverCalls],
 		/** The shell commands the phone ran, in order. */
 		shells: () => [...ran],
+		dropConnection,
 		/** The phoneds the phone started that have not ended. */
 		running: () => phone.phoned.filter((one) => !one.ended),
 	};

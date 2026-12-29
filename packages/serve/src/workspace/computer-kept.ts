@@ -21,8 +21,9 @@
 // its programs write after it is read back whole by the claim that takes it back. One whose keep lapses is deleted, by
 // the parking runner's own timer or the janitor, with no read-back: those writes are lost, as a runner lost loses an
 // unanswered call's. A claim takes one back only to hold the run's folder the same way (its row's `folder`). An agent's
-// own computer and a paired one outlive every claim already, and are never kept here; a runner lost, a crash or a
-// server's stop still gives a new one.
+// own computer and a paired one outlive every claim already, and are never kept here; a runner lost or a crash still gives
+// a new one. A runner's stop hands the run on (ParkCause "shutdown"): a computer any runner reaches is kept for the next
+// claim, one that dials is handed to it where AGENTRUN_DIAL_HANDOVER is on (dial-handover.ts), and any other goes.
 //
 // While the run is parked, its owner's live view says what it waits for and that the computer is kept, until when, then
 // that it wasn't kept once its time passed (parkedWords, lapsedWords): the viewer's page, as the claim's park closes it
@@ -33,7 +34,8 @@
 // engine (a local provider), or a machine that dials this server, whose socket is in that runner's attach hub. Its row
 // names the runner and its process (`runner`, `incarnation`: the presence incarnation, runner/presence.ts), and while
 // that runner is there under that incarnation and the keep lasts, the claim rule gives the run to that runner alone
-// (store KEPT_PREFIX: no other runner's poll picks it, nothing is claimed and given back). A stop or cancel is exempt:
+// (store KEPT_PREFIX: no other runner's poll picks it, nothing is claimed and given back), parked, or opened again by a
+// message until its first claim. A stop or cancel is exempt:
 // any runner claims the run at once and ends it with no loop, never taking the row (runner.ts claimMore). The run is
 // final then, so its machine has no user: the run's end (run-end-computers.ts) or any janitor's provider sweep deletes it
 // wherever its provider lists it, and the row's runner ends the row at its time or its janitor's pass, reading the
@@ -53,6 +55,7 @@
 import { createHash } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/index.js";
+import type { DialHandover } from "../dial-handover.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** The daemon methods this server may call, as a kept row records them (Kept.methods). */
@@ -63,12 +66,17 @@ export const KEEP_MS = 10 * 60_000;
 /** KEEP_MS in words. */
 export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
+/** How long a computer that dials waits for the run's next claim after its runner stopped (dial-handover.ts): 2 minutes,
+ *  since nothing but that claim may use it, and any runner's janitor ends it then. */
+export const HANDOVER_KEEP_MS = 2 * 60_000;
+
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
  *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
  *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on), nothing to do while held
  *  for its clients (idle-pause.ts), or its runner's shutdown
- *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; a
- *  computer only this runner reaches is never kept for it, computer-for-claim.ts park). */
+ *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; of
+ *  the computers only this runner reaches, one that dials is handed over with its token (dial-handover.ts), where that is
+ *  on, and no other is kept for it, computer-for-claim.ts park). */
 export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "stale" | "workflow" | "delivery" | "idle" | "shutdown";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
@@ -151,12 +159,17 @@ export async function parkedAtCap(settings: Pick<KeptSettings, "get">, runId: st
 }
 
 /** Whether `kept` stays for the run's follow-up although its turn is over: the run parked at its cap on this keep, and a
- *  person then stopped it (a stop is no cancel: a raise continues the run), or its follow-up is queued already. Such a
- *  keep ends at its own time, as any keep does. A read that fails answers false. */
+ *  person then stopped it (a stop is no cancel: a raise continues the run), or its follow-up opened it again already and
+ *  no claim holds it yet (the stop's end may read it so). Such a keep ends at its own time, as any keep does. A read
+ *  that fails answers false. */
 export async function keptForRaise(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
-  if (!run || run.purgedAt != null || run.startedAt !== kept.started || !(run.state === "queued" || (run.state === "stopped" && run.outcome === "stopped"))) return false;
+  if (!run || run.purgedAt != null || run.startedAt !== kept.started || !((run.state === "running" && run.runner === null) || (run.state === "stopped" && run.outcome === "stopped"))) return false;
   return parkedAtCap(settings, runId, kept);
 }
+
+/** One conversation of the run (a sub-agent by its id; none: the main one) that worked on a computer lost since and
+ *  replaced, and was not told: serve's `words` for that loss, which its next call is answered. */
+export type Untold = { readonly conversation?: string; readonly words: string };
 
 /** A computer kept at a park: its provider (by id), its kind, its ref, the claim epoch its labels carry (a later claim
  *  reads its mount back under that epoch), and the time it is kept until (ms). `until` is on the store's clock (the
@@ -192,10 +205,18 @@ export type Kept = {
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
   readonly incarnation?: string;
+  /** A computer that dials, let go by its runner's shutdown for the run's next runner (dial-handover.ts): the runner and
+   *  the process its token names now. It pins the run to no runner: the claim that takes the row moves the token to its
+   *  own runner in the same transaction. Absent: not handed over. An earlier build reads the row without it, so its
+   *  compare fails and it takes nothing. */
+  readonly from?: KeptHolder;
   /** The start of the run that kept it (its row's started_at, computer-for-claim.ts ClaimIdentity): a claim takes it
    *  back only for that run, never for a run made again under its id once that one was deleted. Absent (a row from
    *  before runs' computers carried it): no claim takes it back; it ends at its time. */
   readonly started?: number;
+  /** Who is still to be told that the computer before this one was lost: the claim that takes it back tells each. An
+   *  earlier build takes nothing of a row that has it, as with `from`: its claim starts a new computer and says so. */
+  readonly untold?: readonly Untold[];
   /** The epoch of the claim taking it back (takeKept): that claim is reaching it, or could not write what came of that.
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
@@ -261,7 +282,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, from, started, untold, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -271,14 +292,19 @@ export function keptOf(value: unknown): Kept | undefined {
   // Its runner and incarnation together, or neither.
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
+  const holder = from as { runner?: unknown; incarnation?: unknown } | null | undefined;
+  if (holder !== undefined && (typeof holder !== "object" || holder === null || typeof holder.runner !== "string" || typeof holder.incarnation !== "string" || runner !== undefined)) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
+  if (untold !== undefined && !(Array.isArray(untold) && untold.every((one) => typeof one?.words === "string" && (one.conversation === undefined || typeof one.conversation === "string")))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
 }
+
+const untoldOf = (untold: readonly Untold[]): readonly Untold[] => untold.map(({ conversation, words }) => ({ ...(conversation === undefined ? {} : { conversation }), words }));
 
 /** The row as written: its fields in one order, so a compare-and-set reads the same text. Marked ending or ended, it
  *  is no claim's take any more. */
@@ -291,6 +317,8 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.daemon === undefined ? {} : { daemon: kept.daemon }),
   ...(kept.methods === undefined ? {} : { methods: kept.methods }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
+  ...(kept.from === undefined ? {} : { from: { runner: kept.from.runner, incarnation: kept.from.incarnation } }),
+  ...(kept.untold === undefined ? {} : { untold: untoldOf(kept.untold) }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
 });
@@ -434,6 +462,15 @@ export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId:
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
 }
 
+/** takeKept for a computer its runner handed over (Kept.from): the row marked taking and the machine's token moved to
+ *  the claiming runner, both or neither (MintedTokens.move). The row as marked, naming that runner; undefined when either had
+ *  changed. */
+export async function takeHandedOver(handover: Pick<DialHandover, "holder" | "take">, runId: string, kept: Kept, claim: Claim): Promise<Kept | undefined> {
+  if (kept.from === undefined) return undefined;
+  const taking = rowOf(keptEvents.take({ ...kept, from: handover.holder }, claim.epoch));
+  return (await handover.take({ key: keptKeyOf(runId), was: rowOf(kept), value: taking, machine: kept.name, from: kept.from }, claim)) ? taking : undefined;
+}
+
 /** The claim that marked `taking` (takeKept) was cut before it reached its machine: the mark taken off, only while the
  *  row still reads so, so the run's next claim takes the machine back. Under `claim` (the store's fence): a claim that
  *  lost the run leaves the row marked, since the next claim may have read it so and gone on on a new machine, and the old
@@ -477,8 +514,9 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
 
 /** Ends a kept computer at its time: its row marked ending, only while it still reads `kept`, or `kept` marked taking by
  *  a claim (one that is reaching it, or could not write what came of that: its time is over all the same, and the claim
- *  never uses it once the mark is gone, keptTaken), then `end` (its delete), then the row marked ended. A claim that took
- *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
+ *  never uses it once the mark is gone, keptTaken), whatever a later build wrote on it that this one can't read, then
+ *  `end` (its delete), then the row marked ended. A row that reads ended by now is done, and a claim that took it since
+ *  (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
  *  words. With `claim` (a claim letting the computer go before its time) every mark of the row as ending is made under
@@ -493,7 +531,7 @@ export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">,
     if (untouched) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
-    if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
+    if (JSON.stringify(was) !== JSON.stringify(ending) && !(!now?.ended && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending, claim)))) return false;
   }
   await end();
   return settings.replaceIf(key, ending, rowOf(kept, "ended"));
@@ -578,8 +616,9 @@ export async function sweepKept(deps: {
   /** The runner this sweep runs in (its name and presence incarnation): the rows pinned to it are its own to end. */
   readonly self?: KeptHolder;
   /** Removes run `runId`'s Archil mount credentials of the row's claim epoch and earlier, by their names: asked after
-   *  the delete of a row whose computer held the run's folder on Archil, within the same bound. No claim removes that
-   *  credential once the janitor ends the row (a stop takes no row; a resume that starts no computer never reads it).
+   *  the delete of a row whose computer held the run's folder on Archil, one that failed too, within a bound of its
+   *  own. No claim removes that credential once the janitor ends the row (a stop takes no row; a resume that starts no
+   *  computer never reads it).
    *  One that throws leaves the row ending, for the next pass. Handed a signal aborted once that bound passes, cutting its
    *  calls to Archil. */
   readonly revokeMount?: KeptMountRevoke;
@@ -623,12 +662,17 @@ export async function sweepKept(deps: {
         failed.push(`${kept.name} of run ${runId}: this server can't reach ${kept.provider} to end it`);
         continue;
       }
-      const cut = new AbortController();
-      const proven = async (): Promise<void> => {
-        if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
-        if (kept.folder === "archil") await deps.revokeMount?.(runId, kept, cut.signal);
-      };
-      const deleted = await endKept(deps.settings, runId, kept, () => bounded(deps.deleteMs ?? KEPT_DELETE_MS, proven()).finally(() => cut.abort(new Error("the janitor's bound on the delete passed"))));
+      const deleteMs = deps.deleteMs ?? KEPT_DELETE_MS;
+      const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
+        () => bounded(deleteMs, (async () => {
+          if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
+        })()),
+        async () => {
+          if (kept.folder !== "archil") return;
+          const cut = new AbortController();
+          await bounded(deleteMs, Promise.resolve(deps.revokeMount?.(runId, kept, cut.signal))).finally(() => cut.abort(new Error("the janitor's bound on the remove passed")));
+        },
+      ));
       if (deleted) ended.push(kept.name);
       if (deleted && over && (await deps.settings.removeIf(row.key, rowOf(kept, "ended")))) await deps.settings.remove(capKeepKeyOf(runId));
     } catch (error) {
@@ -646,6 +690,19 @@ export async function deleteKept(provider: Pick<ComputerProvider, "release">, ke
   const released = await provider.release({ id: kept.id, name: kept.name }, "delete");
   if (!released.ok && released.error.code !== "not_found" && released.error.code !== "gone") throw new Error(released.error.message);
   return released.ok;
+}
+
+/** A kept computer's delete, then its mount credential's remove. The credential ends with the keep, whether or not the
+ *  delete worked: the row reads ending by now, so no claim takes the computer back. Throws the delete's failure first, so
+ *  the row stays ending for the next pass. */
+export async function endedOrRevoked(end: () => Promise<void>, revoke: () => Promise<void>): Promise<void> {
+  const [failed] = await end().then(() => [], (error: unknown) => [{ error }]);
+  try {
+    await revoke();
+  } catch (error) {
+    if (!failed) throw error;
+  }
+  if (failed) throw failed.error;
 }
 
 /** `work`, or its timeout in words after `ms`, or `signal`'s abort, whichever is first: a delete that hangs is left to

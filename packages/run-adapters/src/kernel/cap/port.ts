@@ -260,7 +260,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
     const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
-    const within = room ? { room } : {};
+    const within = { ...(room ? { room } : {}), ...(request.spentAtMost ? { spentAtMost: true as const } : {}) };
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
@@ -333,7 +333,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           const whole = park && options.keyGrows && !request.outputShare && !request.side && !request.unanswered && !turn?.raiseUnavailable ? priced(sized) : undefined;
           if (whole?.asked === undefined || spentUsd === null || heldUsd === null) return undefined;
           const wholeUsd = whole.cost(whole.asked);
-          const capOf = (needsUsd: number) => (room ? allowanceRefusal(capUsd, spentUsd, heldUsd, room, needsUsd) : roomRefusal(capUsd, spentUsd, heldUsd, needsUsd));
+          const capOf = (needsUsd: number) => (room ? allowanceRefusal(capUsd, spentUsd, heldUsd, room, needsUsd) : roomRefusal(capUsd, spentUsd, heldUsd, needsUsd, request.spentAtMost));
           const keyWhole = key ? priced(keyRequest) : undefined;
           const keyNeeds = key && keyWhole?.asked !== undefined ? keyWhole.cost(keyWhole.asked) : undefined;
           const keyLeft = key ? key.capUsd - key.spentUsd - key.heldUsd : 0;

@@ -12,7 +12,7 @@ import { closeSync, constants, mkdirSync, openSync, writeFileSync } from "node:f
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { isObject, partsOf, startRunLine, textOf, unseen } from "./run-line.mjs";
+import { isObject, partsOf, startRunLine, TEXT_ONLY, textOf, unseen } from "./run-line.mjs";
 
 /** What the pinned release says of itself, held to by the TUI when it attaches. */
 export const MUSE_SPEAKS = Object.freeze({
@@ -24,7 +24,7 @@ export const MUSE_SPEAKS = Object.freeze({
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun muse";
 export const NO_SHELL = "agentrun: a command typed here is not run: ask the run to run it in its sandbox";
-export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+export { TEXT_ONLY };
 
 /** Muse's own provider that has no model and no sign-in: what the TUI is told the session is on. */
 export const PROVIDER = "echo";

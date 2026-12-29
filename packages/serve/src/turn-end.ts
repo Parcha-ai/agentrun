@@ -17,5 +17,4 @@ export const MESSAGE_END = "adapter.message_end";
  *  PRICED_LATE entry). */
 export type TurnEndData = { key: string; message?: string; status: "completed" | "interrupted" | "failed"; answer?: number | null; error?: string; cost?: "booked" | "pending" };
 
-/** API tag on the assistant messages the CLI bridge writes. The turn end is stored separately from the message's stop reason. */
-export const ADAPTER_API = "agentrun-adapter";
+export { ADAPTER_API } from "./message-api.js";

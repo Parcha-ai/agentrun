@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryId, type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { BROWSER_HAND_BACK } from "./browser-commands.js";
 import { answersQuestion, holdsQuestion, waitingHandoverId } from "./runner/wait-cause.js";
+import { LateReads, ReadLater } from "./late-reads.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { HELD_WAITS, KINDS } from "./runner/journal-kinds.js";
 import type { RunRow, Store } from "./store/index.js";
@@ -46,6 +47,8 @@ export type WaitsDeps = {
   timeline: (runId: string) => Promise<readonly { id: string; kind: string; agent_label?: string | null }[] | undefined>;
   /** The agent's name for a notice: its id when it has none. */
   agentName: (agentId: string) => Promise<string>;
+  /** Whether the server's own wake of an ended run is to come (run-wake-view.ts goesOn). Absent: this server wakes no run. */
+  goesOn?: (run: { readonly run_id: string; readonly agent_id: string; readonly status: string }) => Promise<boolean>;
   /** Who hears of a wait (the outbound webhook, Slack), each with whether it would hear one now (`hears`: set and on, and
    *  for Slack its run.needs_input event on). Read at each wait, so one set while the server runs is heard from the next
    *  pass; a wait is told only to those that hear it then. */
@@ -111,7 +114,7 @@ function note(held: Held, entry: EntryRecord): void {
 
 /** Do not publish a partial history. The next page may already contain the answer. */
 async function probe(store: WaitsDeps["store"], row: RunRow, held: Held, now: number): Promise<"more" | "open" | "resolved" | "legacy"> {
-  const journal = store.readJournal(row.id, { light: true, keep: 64 });
+  const journal = store.readJournal(row.id, { light: true, keep: 64, withoutState: true });
   try {
     if (held.from === 0 && !(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))) return "legacy";
     const page = await journal.scanEntries({
@@ -143,10 +146,12 @@ export class Waits {
    *  moved since is not read again, and a new wait comes with a new claim, so a new epoch. */
   private readonly read = new Map<string, string>();
   private readonly held = new Map<string, Held>();
+  private readonly late: LateReads;
   private readonly now: () => number;
 
   constructor(private readonly deps: WaitsDeps) {
     this.now = deps.now ?? Date.now;
+    this.late = new LateReads(deps.unread, this.now);
   }
 
   /** The subscribers that would hear a wait now. */
@@ -164,9 +169,13 @@ export class Waits {
     const seen = `${row.state}\n${row.epoch}\n${row.runner ?? ""}\n${row.summary ?? ""}`;
     // An audit's shadow run waits on no one (runner/audit.ts AUDIT_PARKED): the park it ends at once is no one's to answer.
     if (this.read.get(row.id) === seen || this.deps.shadow(row.id) || this.hearing().length === 0) return true;
-    const view = await this.deps.view(row.id);
+    const got = await this.late.of(row.id, async () => {
+      const view = await this.deps.view(row.id);
+      return { view, rows: view?.status === "input_required" ? ((await this.deps.timeline(row.id)) ?? []) : [] };
+    }).catch((error: unknown) => { if (error instanceof ReadLater) return undefined; throw error; });
+    if (got === undefined) return false;
+    const { view, rows } = got;
     if (view?.status !== "input_required") return (this.read.set(row.id, seen), true);
-    const rows = (await this.deps.timeline(row.id)) ?? [];
     const card = (view.pending as { kind?: unknown } | null | undefined)?.kind;
     // A stop asked for and not yet taken reads stopped (store-view's stopAsked) before its row ends: it is told once the
     // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
@@ -183,7 +192,7 @@ export class Waits {
     // A turn the run's model login stopped says why, as the read does (end-evidence.ts loginStopOf).
     const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
     const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }) } as NonNullable<RunNotice["pending"]>);
-    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
+    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(row.endedAt !== null && (await this.deps.goesOn?.({ run_id: row.id, agent_id: row.agentId, status: "input_required" })) ? { goes_on: true as const } : {}), ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     this.read.set(row.id, seen);
     return true;
@@ -244,5 +253,6 @@ export class Waits {
   forget(runId: string): void {
     this.read.delete(runId);
     this.held.delete(runId);
+    this.late.forget(runId);
   }
 }

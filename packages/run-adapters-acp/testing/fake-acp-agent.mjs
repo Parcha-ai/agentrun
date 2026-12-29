@@ -27,6 +27,7 @@
 //   nativeLog: a file each native call that runs appends its title to;
 //   countFile: a file each event (new, load, prompt, cancel, mcp, permission) is appended to, one JSON line;
 //   systemPrompt: advertise sessionCapabilities.systemPrompt;
+//   dieInit: killed a moment after its answer to initialize, before any session;
 //   ignoreCancel: log session/cancel and go on as if it never came (an agent that keeps spending);
 //   keepMcpOnCancel: on session/cancel, answer the prompt `cancelled` at once and leave an MCP call in flight open;
 //   announce: with style "cursor", "late" (the default): an MCP call as Cursor 2026.11.13 announces it, a tool_call
@@ -48,10 +49,12 @@
 //   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
 //   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
 //   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
-//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
-//   and its status said, with the start of a refusal's words; the step's turn goes on;)
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); or {headers, body}: that request as
+//   it is, to FAKE_MODEL_URL with FAKE_MODEL_KEY; its answer read whole and dropped, and its status said, with the start
+//   of a refusal's words, or that it broke off; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
+//   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
 //   writeAuth: at session/new and session/load, write $HOME/.config/cursor/auth.json holding the sha256 of the
 //              CURSOR_API_KEY it was handed (a credential derived from the key, as Cursor writes one); authFile: that
 //              file's path in HOME instead. A write that fails (the path is a folder) is said on stderr and the session
@@ -60,7 +63,9 @@
 //         elsewhere would: "key" the CURSOR_API_KEY as is, "base64" it in base64, "token" a JWT-shaped token (made
 //         here, no real one). For the key walk's red: a leak its guard must see;
 //   failNew: at session/new, print these words on stderr and exit 1 (Cursor's own refusals, the team admin's switch);
-//   hangNew: at session/new, write a state file and never answer (a start an outside halt cuts);
+//   hangNew: at session/new, write a state file and never answer (a start an outside halt cuts); hangStarts: the
+//            same at session/new and session/load, in the starts numbered so alone (counted in `countFile`);
+//            hangLoads: and there at session/load alone;
 //   keepsName: keep, with a session, the name the client gave its MCP server at session/new, and after session/load
 //              name and title our calls under that name, whatever name the load gave it (its MCP connection is the
 //              load's), as Cursor 2026.11.13 does: after a restart it titled `ar7e621c-web_fetch: web_fetch` though
@@ -72,13 +77,15 @@
 //   tally: a file the takes of a `retitled` native step are counted in: a step {native, title, retitled: [t2, t3, ...]}
 //          asks with its title the first time and with the next of `retitled` each time it is taken again (the last
 //          one repeats), its input's command that title, as Cursor writes a new command after a restart.
-//   auth: {methods, home, key, leak}: initialize lists the sign-in methods `methods` (ids); session/new and
+//   auth: {methods, home, key, leak, hangStarts}: `hangStarts`: `authenticate` is not answered in the starts numbered so.
+//         initialize lists the sign-in methods `methods` (ids); session/new and
 //         session/load are refused (authRequired) until `authenticate` takes one. `home` {method, env, file}: that
 //         method reads `file` in the folder the variable `env` names, the sign-in a person's own login left there, and
 //         rewrites it as an agent refreshing its token does. `key` {method, env}: that method reads the key in the
 //         variable `env`. `leak`: at session/new, say the token or key it signed in with: "exit" on stderr, then exit 1;
 //         "answer" in the words of the error it answers, alive.
-//   grow: {bytes}: at each save of a session, append `bytes` random bytes to <sessions>/store.db-wal and rewrite a
+//   grow: {bytes, text, over}: at each save of a session, append `bytes` random bytes (`text`: text, which packs small;
+//         `over`: written over the last ones) to <sessions>/store.db-wal and rewrite a
 //         store.db-shm beside it: a store that grows each turn, as Cursor's SQLite WAL does.
 //   holdInit: a file; while it exists, initialize is not answered, so the host can send this process nothing.
 //   plant: {files, start, at, reseal}: files ({path: text}) this process writes into its own working directory, as a
@@ -92,7 +99,7 @@
 // command or a daemon is; said as {type: "spawned", command}; `spawnOwnGroup` starts it in a session of its own,
 // `spawnArgv0` names its first argument, `spawnEnv` ({NAME: value}) adds to the environment it inherits;)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
-// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
+// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1. A step {fail} answers the prompt with an error in those words, the agent alive.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
 // calls a recovery or context note names that its history does not hold, as a resumed model reads its conversation.
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -145,7 +152,7 @@ const save = (session) => {
     // A store that grows by appending, as SQLite's WAL does: `bytes` more at each save, and its shared-memory index
     // rewritten beside it.
     const wal = join(store, "store.db-wal");
-    appendFileSync(wal, randomBytes(config.grow.bytes));
+    (config.grow.over ? writeFileSync : appendFileSync)(wal, config.grow.text ? "word ".repeat(config.grow.bytes / 5) : randomBytes(config.grow.bytes));
     writeFileSync(join(store, "store.db-shm"), randomBytes(32 * 1024));
   }
 };
@@ -343,8 +350,10 @@ async function permitted(client, session, update) {
 
 /** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
  *  and the start of what a refusal said. */
-async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
-  const [url, headers, body] = api === "gemini"
+async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole }) {
+  const [url, headers, body] = whole
+    ? [process.env.FAKE_MODEL_URL, { "x-api-key": process.env.FAKE_MODEL_KEY ?? "", authorization: `Bearer ${process.env.FAKE_MODEL_KEY}`, ...sent }, whole]
+    : api === "gemini"
     ? [
         `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
         { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -360,7 +369,8 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
         { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
       ];
   const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const answer = await response.text();
+  const answer = await response.text().catch(() => undefined);
+  if (answer === undefined) return { status: response.status, broken: true };
   return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
 }
 
@@ -427,7 +437,12 @@ async function takeTurn(client, session, prompt, signal) {
           const cancelled = new Promise((resolve) => (signal.aborted ? resolve("cancelled") : signal.addEventListener("abort", () => resolve("cancelled"), { once: true })));
           answer = await Promise.race([call, cancelled]);
           if (answer === "cancelled") return { stopReason: "cancelled" };
-        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, signal);
+        } else if (s.leaveOpen) {
+          // A call the agent does not wait for: its MCP request stays open while the turn goes on and ends.
+          session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, s.leaveOpen));
+          continue;
+        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, s.dropAfterMs ? AbortSignal.any([signal, AbortSignal.timeout(s.dropAfterMs)]) : signal);
       } catch (error) {
         entry.status = "failed";
         save(session);
@@ -487,6 +502,7 @@ async function takeTurn(client, session, prompt, signal) {
       said({ type: "die" });
       process.kill(process.pid, "SIGKILL");
     }
+    if ("fail" in s) throw RequestError.internalError(undefined, s.fail);
     if ("lastWords" in s) {
       // Its stdout closed first, its last words on stderr `afterMs` later, then exit 1: an agent whose connection ends
       // before its stderr does, as a dying process's pipes can be read in either order.
@@ -494,7 +510,14 @@ async function takeTurn(client, session, prompt, signal) {
       process.stdout.end(() => setTimeout(() => process.stderr.write(`${s.lastWords}\n`, () => process.exit(1)), s.afterMs ?? 300));
       await new Promise(() => {});
     }
+    if ("sleep" in s) {
+      said({ type: "sleep" });
+      await new Promise((resolve) => setTimeout(resolve, s.sleep));
+      continue;
+    }
     if ("hang" in s) {
+      // {once}: the step hangs the first time it is reached; a turn that takes it again (after a resume) goes past it.
+      if (s.once && tally(step - 1) > 0) continue;
       said({ type: "hang" });
       await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
       return { stopReason: "cancelled" };
@@ -542,6 +565,7 @@ const app = agent({ name: "fake-acp" })
   .onRequest("initialize", async () => {
     while (config.holdInit && existsSync(config.holdInit)) await new Promise((resolve) => setTimeout(resolve, 20));
     plantAt("initialize");
+    if (config.dieInit) setTimeout(() => process.kill(process.pid, "SIGKILL"), 5);
     return {
       protocolVersion: 1,
       agentCapabilities: {
@@ -553,7 +577,8 @@ const app = agent({ name: "fake-acp" })
       authMethods: (config.auth?.methods ?? []).map((id) => ({ id, name: id })),
     };
   })
-  .onRequest("authenticate", ({ params }) => {
+  .onRequest("authenticate", async ({ params }) => {
+    if (config.auth?.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const text = signInWith(params.methodId);
     if (text === undefined) throw RequestError.authRequired({ methodId: params.methodId });
     said({ type: "authenticate", methodId: params.methodId, sha: createHash("sha256").update(text).digest("hex") });
@@ -562,7 +587,7 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/new", async ({ params }) => {
     needsSignIn();
-    if (config.hangNew) {
+    if (config.hangNew || (config.hangStarts?.includes(startNo) && !config.hangLoads)) {
       // A file of its own state first, as an agent writes on its way up.
       mkdirSync(join(home, ".fake-acp"), { recursive: true });
       writeFileSync(join(home, ".fake-acp", "starting"), "1");
@@ -589,7 +614,12 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/load", async ({ params, client }) => {
     needsSignIn();
+    if (config.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const file = join(store, `${params.sessionId}.json`);
+    if (loads && config.loadUnknown && !existsSync(file)) {
+      said({ type: "load", sessionId: params.sessionId, unknown: true });
+      return {};
+    }
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
     startPlanted(params.cwd);

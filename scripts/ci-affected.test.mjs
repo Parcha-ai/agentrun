@@ -100,7 +100,7 @@ test('on Postgres a pull request runs the picked files that open the store, and 
   const of = (changed, files) => affectedPg({ changed, files: new Set(files) }, every);
   assert.deepEqual(of(['packages/serve/src/server.ts'], [every[1], 'packages/serve/test/other.test.mjs']), [every[1]]);
   assert.deepEqual(of(['docs/guide.md'], []), []);
-  for (const path of ['packages/serve/src/store/postgres/migrations/0001.sql', 'packages/serve/src/store/postgres/store.ts', 'packages/serve/test/pg/compose.yaml', 'packages/serve/scripts/test-pg-files.mjs', 'packages/serve/test/store-target.mjs']) {
+  for (const path of ['packages/serve/src/store/postgres/migrations/0001.sql', 'packages/serve/src/store/postgres/store.ts', 'packages/serve/test/pg/compose.yaml', 'packages/serve/scripts/test-pg-files.mjs', 'packages/serve/scripts/test-run.mjs', 'packages/serve/test/store-target.mjs']) {
     assert.deepEqual(of([path], []), every, path);
   }
   assert.deepEqual(affectedPg({ full: 'the diff cannot be read' }, every), every);
@@ -142,7 +142,8 @@ test("this tree's whole-tree tests are listed, and each is a file here", () => {
   const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
   const listed = testAffected.TREE_WIDE?.['test:release'] ?? [];
   for (const file of ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs',
-    'scripts/store-sql-guard.test.mjs', 'scripts/store-stray-files.test.mjs', 'scripts/commit-observers.test.mjs', 'scripts/watch-events-p5.test.mjs', 'scripts/build-workspaces.test.mjs', 'scripts/pi-ranges.test.mjs']) {
+    'scripts/store-sql-guard.test.mjs', 'scripts/store-stray-files.test.mjs', 'scripts/commit-observers.test.mjs', 'scripts/watch-events-p5.test.mjs', 'scripts/build-workspaces.test.mjs', 'scripts/pi-ranges.test.mjs',
+    'scripts/package-allowlist.test.mjs']) {
     assert.ok(listed.includes(file), `${file} reads every tracked file of its kind: TREE_WIDE in scripts/test-affected.mjs runs it for any change`);
   }
   assert.ok((testAffected.TREE_WIDE?.['@parcha/agentrun-serve'] ?? []).includes('test/docker-context.test.mjs'), "docker-context.test.mjs reads what the console imports and other packages' build scripts: TREE_WIDE runs it for any change");

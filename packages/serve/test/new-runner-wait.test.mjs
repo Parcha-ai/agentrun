@@ -9,9 +9,10 @@ import { test } from "node:test";
 import { onPostgres } from "./store-target.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
-const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
+const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS, passedOnKey, wasPassedOn }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
   import("../dist/store/new-runner-wait.js"), import("../dist/dial-runners.js"), import("../dist/runner/presence.js"), import("@parcha/agentrun-computer"), import("../dist/capacity.js"),
 ]);
+const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const OLD = { runner: "old", incarnation: "i-old", refused: null, host: null, port: null, slots: 4, version: "0.1.0-beta.1", knows: null };
 const NEW = { ...OLD, runner: "new", incarnation: "i-new", version: RUNNER_VERSION };
 const DIALS = { kind: "sandbox", provider: "render" };
@@ -129,6 +130,34 @@ test("a follow-up waits; a second message keeps the first moment, and both are t
   assert.deepEqual([claim.from, claim.lost], ["running", undefined]);
   assert.deepEqual((await f.store.commands("run-1", 0)).map((row) => [row.body.content, row.takenAt]), [["one", null], ["two", null]]);
   assert.equal((await f.store.runs.get("run-1")).costUsd, 0.5, "the earlier turn's cost stands");
+});
+
+test("a run opened again whose computer a runner still there keeps gets no wait, and that runner takes it", async (t) => {
+  const f = await fixture(t, { runners: [NEW] });
+  await f.start();
+  const held = await f.claim();
+  const { startedAt } = await f.store.runs.get("run-1");
+  await f.store.release(held, { state: "parked" });
+  await f.store.settings.put(keptKeyOf("run-1"), { provider: "render", kind: "sandbox", id: "s1", name: "s1", epoch: held.epoch, until: T0 + KEEP_MS, started: startedAt, runner: "old", incarnation: "i-old" });
+  await f.there(OLD);
+  await f.store.command("run-1", { kind: "stop" });
+  await f.store.runs.update(await f.claim(), { state: "stopped", outcome: "stopped" });
+  await f.store.runs.reopen("run-1", { kind: "steer", body: { content: "one" } });
+  assert.equal(await f.mark(), undefined, "no wait");
+  assert.equal((await f.store.runs.get("run-1")).backoffUntil, null);
+  assert.equal(await f.claim(), undefined, "another runner leaves it");
+  assert.equal((await f.claim("run-1", "old")).from, "running");
+
+  // Its keeper gone: it waits as any follow-up does.
+  const gone = await fixture(t, { runners: [NEW, OLD] });
+  await gone.start();
+  const first = await gone.claim();
+  await gone.store.release(first, { state: "parked" });
+  await gone.store.settings.put(keptKeyOf("run-1"), { provider: "render", kind: "sandbox", id: "s1", name: "s1", epoch: first.epoch, until: T0 + KEEP_MS, started: (await gone.store.runs.get("run-1")).startedAt, runner: "left", incarnation: "i-left" });
+  await gone.store.command("run-1", { kind: "stop" });
+  await gone.store.runs.update(await gone.claim(), { state: "stopped", outcome: "stopped" });
+  await gone.store.runs.reopen("run-1", { kind: "steer", body: { content: "one" } });
+  assert.equal((await gone.mark()).daemon, DAEMON_VERSION);
 });
 
 test("each wait has its own time: a mark an earlier wait left is not read again", async (t) => {
@@ -261,4 +290,53 @@ test("a waiting run says it waits for a runner, and counts in the backlog", asyn
   assert.equal((await f.store.runners.capacity(60_000)).queued, 1);
   const waiting = await waitingForRunner(f.store, "run-1", 20_000);
   assert.equal(waiting?.for, "runner");
+});
+
+/** Run `run-1` claimed by a runner of this build and passed on in that claim's release. */
+async function passedOn(f) {
+  await f.start();
+  await f.store.release(await f.claim("run-1", "new"), { passOn: true, cut: "drain" });
+}
+/** The mark as another build's runner reads it: the daemon it leaves out is not that runner's own. */
+const forAnother = async (f) => f.store.settings.put(NEW_RUNNER_PREFIX + "run-1", { ...(await f.mark()), besides: "0.0.1" });
+
+test("a run passed on waits for a runner of another daemon, which takes it at once; one of the same daemon only past the wait", async (t) => {
+  const f = await fixture(t, { runners: [NEW] });
+  await passedOn(f);
+  const row = await f.store.runs.get("run-1");
+  assert.deepEqual([row.state, row.runner, row.backoffUntil], ["running", null, T0 + NEW_RUNNER_WAIT_MS]);
+  assert.deepEqual(await f.mark(), { until: T0 + NEW_RUNNER_WAIT_MS, after: 0, besides: DAEMON_VERSION, epoch: row.epoch });
+  f.left();
+  assert.equal(await f.claim("run-1", "new"), undefined, "not to a runner of the same daemon");
+  assert.equal(await wasPassedOn(f.store.settings, "run-1"), true);
+  await forAnother(f);
+  const claim = await f.claim("run-1", "newer");
+  assert.deepEqual([claim.from, claim.turn, claim.lost], ["running", 1, undefined], "its turn goes on");
+  assert.equal(await f.mark(), undefined, "the claim takes the mark with it");
+  assert.equal(await wasPassedOn(f.store.settings, "run-1"), true, "said for the run's life");
+  await f.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await f.store.runs.purge("run-1");
+  assert.equal(await f.store.settings.get(passedOnKey("run-1")), undefined, "gone with its content");
+
+  const g = await fixture(t, { runners: [NEW] });
+  await passedOn(g);
+  g.clock.now += NEW_RUNNER_WAIT_MS - 1;
+  assert.equal(await g.claim("run-1", "new"), undefined);
+  g.clock.now += 1;
+  assert.equal((await g.claim("run-1", "new")).from, "running", "at its end any runner may");
+});
+
+test("a message to a run passed on keeps its one wait; a stop or a cancel lets any runner take it to end it", async (t) => {
+  for (const kind of ["stop", "cancel"]) {
+    const f = await fixture(t, { runners: [NEW, OLD] });
+    await passedOn(f);
+    const { until } = await f.mark();
+    f.clock.now += 5_000;
+    await f.there(NEW, OLD);
+    await f.store.command("run-1", { kind: "steer", body: { content: "more" } });
+    assert.deepEqual([(await f.mark()).until, (await f.store.runs.get("run-1")).backoffUntil], [until, until]);
+    assert.equal(await f.claim("run-1", "new"), undefined);
+    await f.store.command("run-1", { kind });
+    assert.equal((await f.claim("run-1", "new")).from, "running", kind);
+  }
 });

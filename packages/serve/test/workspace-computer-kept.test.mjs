@@ -22,7 +22,7 @@ import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
-import { computerLapsedWords, endKept, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { capKeepKeyOf, capKeepOf, computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
@@ -195,7 +195,7 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
   }
   const mountControl = archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {};
   const account = vendor(root, groups, machine, { parks });
-  const providers = Object.fromEntries(["docker", "e2b", "agent37", "phone-harness", "daytona"].map((id) => [id, () => account.provider]));
+  const providers = Object.fromEntries(["docker", "e2b", "agent37", "phone-harness", "daytona", "render"].map((id) => [id, () => account.provider]));
   const mounts = { revoked: 0, inherited: 0, steps: [] };
   // Whose run-1 is (computer-for-claim.ts ClaimIdentity): this server's id, as its run end and janitor read it, and the
   // run row's start.
@@ -787,7 +787,7 @@ test("a claim of a run whose kept box is still being paused says it is getting i
 test("a claim of a box still being paused past the wait spends none of the turn's tries: it goes on on a new box, and the janitor deletes the old one once it can", async t => {
   const { account, one, claim, kept, janitor } = await pausingBox(t, { parkedMs: 200 });
   const next = await claim(5);
-  assert.deepEqual(next.replaced, { kind: "sandbox", folderKept: true }, "the agent is told its sandbox is new");
+  assert.deepEqual(next.replaced, { kind: "sandbox", folder: "archil" }, "the agent is told its sandbox is new");
   assert.equal(account.named("create").length, 2);
   assert.equal(account.records.get(kept.id).status, "pausing", "left as it is");
   assert.deepEqual(account.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1, "the new box forces the old one's hold on the folder off");
@@ -865,7 +865,7 @@ test("a claim that lost the run while it waited for the box leaves the row marke
   assert.equal(row.taking, 5, "never put back as kept");
   account.endPause(kept.id);
   await claim(9);
-  assert.equal(account.named("resume").length, 0, "the old box never runs again");
+  assert.deepEqual(account.calls.filter(([name, id]) => ["resume", "delete"].includes(name) && id === kept.id).map(([name]) => name), ["resume", "delete"], "the old box ran again only to let its folder go, and was deleted");
 });
 
 test("an idle pause that outlasts its request counts as parked, and the next message's claim waits for it and takes the same box", async t => {
@@ -1251,6 +1251,49 @@ test("Mode 2, a claim that began a kept desktop's end and died before its delete
   assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"]);
 });
 
+for (const [how, release, said] of [
+  ["fails", async () => ({ ok: false, error: { code: "vendor", message: "the vendor is down" } }), /the vendor is down/],
+  ["never answers", () => new Promise(() => {}), /did not answer within 0\.05 s/],
+])
+  test(`Mode 2, a kept desktop past its time whose delete ${how}: its mount credential is removed all the same, and the row is left ending until a pass deletes it`, async () => {
+    const archil = mountUsers();
+    const one = await server({ mode: 2, archil });
+    await (await one.claim(3)).park();
+    const real = one.account.provider.release;
+    one.clock.now = T0 + KEEP_MS - 1;
+    one.account.provider.release = release;
+    await one.janitor({ deleteMs: 50 });
+    assert.ok(nicknames(archil).includes("agentrun:run-1:3"), "within its time the run may still wake: its credential stands");
+    one.clock.now = T0 + KEEP_MS;
+    const first = await one.janitor({ deleteMs: 50 });
+    assert.deepEqual(first.ended, []);
+    assert.match(first.failed.join("\n"), said);
+    assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"], "the credential removed, the machine still there");
+    assert.equal((await readKept(one.store.settings, "run-1"))?.ending, true, "left ending: no resume takes it");
+    one.account.provider.release = real;
+    assert.deepEqual((await one.janitor()).ended, ["c1"]);
+    assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true);
+  });
+
+test("Mode 2, the parking runner's own timer whose delete fails removes the mount credential all the same, and leaves the row ending", async (t) => {
+  const one = await server({ mode: 2 });
+  const logged = [];
+  const first = await one.claim(3, { log: (line) => void logged.push(line) });
+  one.account.provider.release = async () => ({ ok: false, error: { code: "vendor", message: "the vendor is down" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    assert.equal(await first.park("approval"), true, "kept");
+    assert.equal(one.mounts.revoked, 0, "kept with its credential");
+    t.mock.timers.tick(KEEP_MS);
+  } finally {
+    t.mock.timers.reset();
+  }
+  for (let turn = 0; turn < 10; turn += 1) await new Promise((done) => setImmediate(done));
+  assert.equal(one.mounts.revoked, 1);
+  assert.equal((await readKept(one.store.settings, "run-1"))?.ending, true);
+  assert.equal(logged.filter((line) => line.includes("the vendor is down")).length, 1, logged.join("\n"));
+});
+
 test("Mode 2, the janitor's pass whose mount remove Archil refuses: the kept desktop is deleted, the row left ending and said, and the next pass removes it", async () => {
   let refuse = true;
   const archil = archilControlFetch({
@@ -1527,7 +1570,7 @@ test("a desktop resumed after 10 minutes is a new one: the kept one let go, said
   const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) });
   assert.deepEqual(creates(one.account), ["c1", "c2"], "a new desktop");
   assert.deepEqual(deletes(one.account), ["c1"], "the kept one let go before it");
-  assert.deepEqual(resumed.replaced, { kind: "desktop", folderKept: false, lapsed: true });
+  assert.deepEqual(resumed.replaced, { kind: "desktop", lapsed: true });
   assert.equal(computerReadyWords(said[0]), "The desktop is ready: Linux (amd64), from E2B. The time to keep the desktop has expired. It's a new desktop: the one before is gone, with what was on it.");
   assert.equal(said.length, 1, "said once");
   await resumed.release();
@@ -1566,8 +1609,8 @@ test("a run made again under run-1's id (another start) never takes the kept des
 });
 
 test("the park's hold words and the timeout words name the kind and the 10 minutes", () => {
-  assert.equal(computerKeptWords("desktop"), "The desktop is kept for 10 minutes while you decide.");
-  assert.equal(computerKeptWords("phone"), "The phone is kept for 10 minutes while you decide.");
+  assert.equal(computerKeptWords("desktop"), "The desktop is kept for up to 10 minutes while the run waits.");
+  assert.equal(computerKeptWords("phone"), "The phone is kept for up to 10 minutes while the run waits.");
   assert.equal(KEEP_MS, 600_000);
 });
 
@@ -1634,7 +1677,7 @@ test("a server's restart during the keep: the janitor's pass finds the kept desk
 
   const said = [];
   const late = await one.claim(7, { hadComputer: async () => true, onConnected: (words) => void said.push(words) });
-  assert.deepEqual(late.replaced, { kind: "desktop", folderKept: false, lapsed: true });
+  assert.deepEqual(late.replaced, { kind: "desktop", lapsed: true });
   assert.match(computerReadyWords(said[0]), /The time to keep the desktop has expired\. It's a new desktop/);
   await late.release();
 });
@@ -1766,7 +1809,7 @@ test("a sandbox resumed after 10 minutes is a new one: the kept one let go, said
   const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) });
   assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
   assert.deepEqual(deletes(one.account), ["c1"], "the kept one let go before it");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lapsed: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", lapsed: true });
   assert.equal(resumed.fresh, true, "a new one, this claim's own start");
   assert.equal(said.length, 1, "said once");
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. The time to keep the sandbox has expired. It's a new sandbox: the one before is gone, with what was on it.");
@@ -1787,7 +1830,7 @@ test("a server's restart during a sandbox's keep: the janitor leaves it within 1
 });
 
 test("a sandbox's park hold words and timeout words", () => {
-  assert.equal(computerKeptWords("sandbox"), "The sandbox is kept for 10 minutes while you decide.");
+  assert.equal(computerKeptWords("sandbox"), "The sandbox is kept for up to 10 minutes while the run waits.");
   assert.equal(computerLapsedWords("sandbox"), "The sandbox wasn't kept: 10 minutes passed.");
   assert.equal(keptExpiredWords("sandbox"), "The time to keep the sandbox has expired.", "where the park's cause isn't known: no length");
 });
@@ -1838,6 +1881,208 @@ test("a pinned box isn't moved at its runner's shutdown: a Docker sandbox, on th
   const resumed = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
   assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
   await resumed.release();
+});
+
+// A sandbox that dials, handed over at its runner's shutdown (dial-handover.ts). The account is a vendor's whose machines
+// dial: one is reached only by the runner that holds it (`on`), once it has dialed there (`dialsAfter` tries of connect).
+const DIALS = { setting: { kind: "sandbox", provider: "render" }, groups: ["exec", "files", "processes"], keys: { RENDER_API_KEY: "fake-test-key", RENDER_WORKSPACE_ID: "tea-fake" } };
+const FAST = { withinMs: 1_500, pausesMs: [5], deleteAgainMs: 50 };
+async function dialingServer(options = {}) {
+  const one = await server({ ...DIALS, mode: 2, workspace: archilWorkspace(new FakeArchilDisk(), RUN_ROOT), ...options });
+  const line = { on: "runner-a", dialsAfter: 0, bootedMsAgo: 3_600_000, tries: 0, letGo: [] };
+  const connect = one.account.provider.connect;
+  const connectFrom = (runner) => async (ref) => {
+    if (one.account.computers.has(ref.id) && (line.on !== runner || (line.tries += 1) <= line.dialsAfter)) return { ok: false, error: { code: "unreachable", message: `${ref.id} is not dialed in here` } };
+    const connected = await connect(ref);
+    if (!connected.ok) return connected;
+    const client = connected.value.client;
+    // The machine's clock and its first program's start, in ticks, as the age read asks for them.
+    // A push into a new one is taken as landed (syncedServer).
+    const call = async (method, params, opts) => {
+      if (method.startsWith("tar.push.")) return { ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} };
+      if (method === "exec.run" && params.argv?.[2]?.includes("/proc/1/stat")) return { ok: true, value: { exitCode: 0, stdout: Buffer.from(`0 ${line.bootedMsAgo / 10}\n`).toString("base64"), stderr: "" } };
+      return client.call(method, params, opts);
+    };
+    return { ok: true, value: { ...connected.value, client: Object.assign(Object.create(client), { call }) } };
+  };
+  // One runner's part, over the test's one store: `take` is the store's transaction (dial-handover.test.mjs), its token
+  // half here `line.on`.
+  const partOf = (holder) => ({
+    holder,
+    letGo: (machine) => void line.letGo.push([holder.runner, machine]),
+    take: async (move, claim) => {
+      if (move.from.runner !== line.on || !(await one.store.settings.replaceIf(move.key, move.was, move.value, claim))) return false;
+      line.on = holder.runner;
+      return true;
+    },
+  });
+  const claim = (epoch, holder, extra = {}, { off = false } = {}) => {
+    one.account.provider.connect = connectFrom(holder.runner);
+    // A machine a claim makes dials the runner that made it.
+    const create = one.account.provider.create.bind(one.account.provider);
+    return one.claim(epoch, { reconnect: FAST, ...(off ? {} : { dialHandover: partOf(holder) }), ...extra }, { holder }).finally(() => (one.account.provider.create = create));
+  };
+  const create = one.account.provider.create;
+  let by = "runner-a";
+  one.account.provider.create = async (...args) => ((line.on = by), (line.dialsAfter = 0), create(...args));
+  return { ...one, line, claimOn: (epoch, holder, extra, how) => ((by = holder.runner), claim(epoch, holder, extra, how)) };
+}
+
+test("a sandbox that dials is handed over at its runner's shutdown: the next runner takes the same one, with what runs on it, once it dials there, and the run's end lets it go", async () => {
+  const one = await dialingServer();
+  const first = await one.claimOn(3, RUNNER_A);
+  one.account.computers.get("c1").running = ["postgres"];
+  one.clock.now = T0 + 30_000;
+  assert.equal(await first.park("shutdown"), true);
+  assert.deepEqual(one.line.letGo, [["runner-a", "c1"]]);
+  assert.deepEqual(deletes(one.account), []);
+  const row = await readKept(one.store.settings, "run-1");
+  assert.deepEqual([row.id, row.runner, row.from, row.until], ["c1", undefined, RUNNER_A, T0 + 30_000 + HANDOVER_KEEP_MS]);
+
+  one.clock.now = T0 + 40_000;
+  Object.assign(one.line, { tries: 0, dialsAfter: 3 });
+  const said = [];
+  const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true, onConnected: (words) => void said.push(words) });
+  assert.ok(one.line.tries > 3, "it waited for the machine's own redial");
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.deepEqual([next.replaced, next.keeps], [undefined, "sandbox"]);
+  assert.deepEqual(one.account.computers.get("c1").running, ["postgres"]);
+  assert.match(computerReadyWords(said[0]), /It's the same sandbox/);
+  assert.equal(await one.store.settings.get(keptKeyOf("run-1")), undefined, "its row is gone");
+  // The old claim's late release reaches nothing.
+  await first.release();
+  assert.deepEqual(deletes(one.account), []);
+  one.clock.now = T0 + 90_000;
+  await next.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.deepEqual((await intervalsOf(one)).map((at) => [at.providerId, at.startedAt, at.endedAt]), [["c1", T0, T0 + 90_000]], "one interval over both runners, ended once");
+});
+
+test("handed over twice, by the runner that took it too", async () => {
+  const one = await dialingServer();
+  assert.equal(await (await one.claimOn(3, RUNNER_A)).park("shutdown"), true);
+  assert.equal(await (await one.claimOn(5, RUNNER_B, { hadComputer: async () => true })).park("shutdown"), true);
+  assert.deepEqual((await readKept(one.store.settings, "run-1")).from, RUNNER_B);
+  const last = await one.claimOn(7, RUNNER_A, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), deletes(one.account), last.replaced], [["c1"], [], undefined]);
+  await last.release();
+});
+
+for (const [what, spoil] of [
+  ["never dials there", (line) => void (line.dialsAfter = Infinity)],
+  ["started again meanwhile", (line) => void (line.bootedMsAgo = 1_000)],
+]) {
+  test(`a handed-over sandbox that ${what} is let go once, and the run goes on on a new one, said so`, async () => {
+    const one = await dialingServer();
+    assert.equal(await (await one.claimOn(3, RUNNER_A)).park("shutdown"), true);
+    one.clock.now = T0 + 20_000;
+    one.line.tries = 0;
+    spoil(one.line);
+    const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true });
+    assert.deepEqual([creates(one.account), deletes(one.account)], [["c1", "c2"], ["c1"]]);
+    assert.ok(next.replaced, "the model is told it is a new one");
+    assert.equal((await readKept(one.store.settings, "run-1")).ended, true, "its row says it ended");
+    await next.release();
+    assert.deepEqual(deletes(one.account), ["c1", "c2"]);
+    assert.ok((await intervalsOf(one)).every((at) => at.endedAt !== null), "both ended");
+  });
+}
+
+test("a handed-over sandbox nobody claims is ended after 2 minutes by any runner's janitor, not before", async () => {
+  const one = await dialingServer();
+  assert.equal(await (await one.claimOn(3, RUNNER_A)).park("shutdown"), true);
+  one.clock.now = T0 + HANDOVER_KEEP_MS - 1;
+  assert.deepEqual((await one.janitor({ self: RUNNER_B })).ended, []);
+  one.clock.now = T0 + HANDOVER_KEEP_MS;
+  assert.deepEqual(await one.janitor({ self: RUNNER_B }), { ended: ["c1"], failed: [] });
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.deepEqual((await intervalsOf(one)).map((at) => at.endedAt), [T0 + HANDOVER_KEEP_MS]);
+});
+
+// One record per computer over two runners: each books its own part, and nothing twice.
+for (const moved of [true, false]) {
+  test(`a handed-over sandbox's time is booked once: ${moved ? "each runner books its own part" : "a hand-over that fails leaves what was booked, and the new one's time has its own record"}`, async () => {
+    const one = await dialingServer();
+    const { ledger, admits, settles } = ledgerOf();
+    const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_RENDER: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_RENDER: "0.000002" };
+    const [a, b] = [ticker(), ticker()];
+    const records = async () => (await intervalsOf(one)).map((row) => [row.providerId, row.startedAt, row.endedAt, row.bookedMs]);
+    const first = await one.claimOn(3, RUNNER_A, { spec: SIZED, compute: { ledger, env, every: a.every } });
+    one.clock.now = T0 + 300_000;
+    await a.tick();
+    assert.deepEqual(await records(), [["c1", T0, null, 300_000]], "before");
+    one.clock.now = T0 + 330_000;
+    assert.equal(await first.park("shutdown"), true);
+    assert.deepEqual(await records(), [["c1", T0, null, 330_000]], "at the stop: booked up to it, still open");
+    const atStop = bookings(admits);
+    assert.deepEqual(atStop, [["vcpu", 0.006], ["memory", 0.0024], ["vcpu", 0.0006], ["memory", 0.00024]]);
+
+    one.clock.now = T0 + 350_000;
+    // The old runner's tick, late: its meter stopped with the hand-over.
+    await a.tick();
+    Object.assign(one.line, { tries: 0, dialsAfter: moved ? 2 : Infinity });
+    const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true, spec: SIZED, compute: { ledger, env, every: b.every } });
+    assert.deepEqual(bookings(admits), atStop, "the take itself books nothing");
+    assert.deepEqual(await records(), moved ? [["c1", T0, null, 330_000]] : [["c1", T0, T0 + 350_000, 330_000], ["c2", T0 + 350_000, null, 0]]);
+
+    one.clock.now = T0 + 400_000;
+    await next.release();
+    await b.settle();
+    // The next runner's own 50 s, on c1's record or on the new one's.
+    assert.deepEqual(bookings(admits), [...atStop, ["vcpu", 0.001], ["memory", 0.0004]]);
+    assert.deepEqual(await records(), moved ? [["c1", T0, T0 + 400_000, 380_000]] : [["c1", T0, T0 + 350_000, 330_000], ["c2", T0 + 350_000, T0 + 400_000, 50_000]]);
+    const holds = admits.filter((one) => one.hold).map((one) => one.id);
+    assert.ok(holds.every((id) => settles.some(([settled, usd, back]) => settled === id && usd === 0 && back)), "every hold given back");
+  });
+}
+
+test("a sandbox whose folder did not reach the disk at the stop is not handed over: it goes as before", async () => {
+  const disk = new FakeArchilDisk();
+  const one = await dialingServer({ workspace: archilWorkspace(disk, RUN_ROOT) });
+  const first = await one.claimOn(3, RUNNER_A);
+  one.account.computer.plant.file("/workspace/late.log", "x");
+  const put = disk.putObject;
+  disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  assert.equal((await first.finalSync.sync()).ok, false);
+  disk.putObject = put;
+  assert.equal(await first.park("shutdown"), false);
+  assert.deepEqual([deletes(one.account), one.line.letGo], [["c1"], []]);
+  assert.equal((await readKept(one.store.settings, "run-1"))?.from, undefined);
+});
+
+test("a next runner without the switch never drives a handed-over sandbox: it lets it go and makes its own", async () => {
+  const one = await dialingServer();
+  assert.equal(await (await one.claimOn(3, RUNNER_A)).park("shutdown"), true);
+  const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true }, { off: true });
+  assert.deepEqual([creates(one.account), deletes(one.account)], [["c1", "c2"], ["c1"]]);
+  assert.ok(next.replaced);
+  await next.release();
+});
+
+test("without the switch a sandbox that dials goes at its runner's shutdown, as at the run's end", async () => {
+  const one = await dialingServer();
+  const first = await one.claimOn(3, RUNNER_A, {}, { off: true });
+  assert.equal(await first.park("shutdown"), false);
+  assert.deepEqual([deletes(one.account), one.line.letGo], [["c1"], []]);
+  assert.equal(await one.store.settings.get(keptKeyOf("run-1")), undefined);
+});
+
+test("a claim cut while it waits for a handed-over sandbox leaves it to the run's next claim", async () => {
+  const one = await dialingServer();
+  assert.equal(await (await one.claimOn(3, RUNNER_A)).park("shutdown"), true);
+  Object.assign(one.line, { tries: 0, dialsAfter: Infinity });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(new Error("the runner stops")), 100);
+  await assert.rejects(one.claimOn(5, RUNNER_B, { hadComputer: async () => true, signal: stop.signal }));
+  assert.deepEqual(deletes(one.account), []);
+  const row = await readKept(one.store.settings, "run-1");
+  assert.deepEqual([row.from, row.taking], [RUNNER_B, undefined], "its mark is off, and the row names the runner whose the token is now");
+  assert.deepEqual(one.line.letGo.at(-1), ["runner-b", "c1"]);
+  Object.assign(one.line, { tries: 0, dialsAfter: 1 });
+  const next = await one.claimOn(6, RUNNER_A, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), next.replaced], [["c1"], undefined]);
+  await next.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
 });
 
 test("a box kept at a shutdown is driven by the newest claim alone: the shutting claim's connection closes at the keep and its late release lets nothing go, and a claim the run moved past before its take-back never attaches it", async () => {
@@ -2006,7 +2251,7 @@ test("a Docker sandbox's park names the runner that claimed it and its incarnati
   const said = [];
   const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B });
   assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", lost: true });
   assert.equal(said.length, 1, "said once");
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: the runner that kept it is gone. It's a new sandbox: the one before is gone, with what was on it.");
   await resumed.release();
@@ -2026,7 +2271,7 @@ test("a resume whose clock read fails before it takes a kept row pinned to anoth
     const said = [];
     const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B }, runners);
     one.store.sealedKeys.clock = clock;
-    assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false }, `neither lost nor elsewhere: ${JSON.stringify(resumed.replaced)}`);
+    assert.deepEqual(resumed.replaced, { kind: "sandbox" }, `neither lost nor elsewhere: ${JSON.stringify(resumed.replaced)}`);
     assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.");
     await resumed.release();
   }
@@ -2055,7 +2300,7 @@ test("a park never writes over a kept row pinned to another runner still there: 
 
   // runner-a there: runner-b gave its row back marked ending, said so, and its park leaves the row so.
   const there = await reclaimed(refusing);
-  assert.deepEqual(there.resumed.replaced, { kind: "sandbox", folderKept: false, elsewhere: true });
+  assert.deepEqual(there.resumed.replaced, { kind: "sandbox", elsewhere: true });
   assert.equal(computerReadyWords(there.said[0]), "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: another runner kept it and couldn't take the run, so that runner ends it. It's a new sandbox; nothing on the one before comes with it.");
   assert.equal(JSON.stringify(await there.one.store.settings.get(key)), JSON.stringify({ ...there.written, ending: true }), "runner-a's row given back, marked ending");
   assert.equal(await there.resumed.park("approval"), false, "runner-b's park keeps nothing");
@@ -2075,7 +2320,7 @@ test("a park never writes over a kept row pinned to another runner still there: 
 
   // runner-a gone: its row (left as its park wrote it) is replaced by runner-b's park, as before.
   const gone = await reclaimed({ live: async () => [] });
-  assert.deepEqual(gone.resumed.replaced, { kind: "sandbox", folderKept: false, lost: true }, "lost with its runner, said so");
+  assert.deepEqual(gone.resumed.replaced, { kind: "sandbox", lost: true }, "lost with its runner, said so");
   assert.equal(JSON.stringify(await gone.one.store.settings.get(key)), JSON.stringify({ ...gone.written, ending: true }), "runner-a gone: its row back all the same, marked ending, for any janitor to end");
   await gone.one.store.settings.put(key, gone.written);
   assert.equal(await gone.resumed.park("approval"), true, "runner-b's park keeps its sandbox");
@@ -2094,7 +2339,7 @@ test("a park never writes over a kept row marked ending, though the runner it na
   one.account.computers.delete("c1");
   one.clock.now = T0 + 60_000;
   const resumed = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B }, { live: async () => [] });
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", lost: true });
   assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify({ ...written, ending: true }), "runner-a's row back, marked ending");
   assert.equal(await resumed.park("approval"), false, "runner-b's park keeps nothing over the ending row");
   assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify({ ...written, ending: true }), "the ending row stands: the only record of runner-a's machine");
@@ -2118,7 +2363,7 @@ test("a claim that can't reach a kept machine pinned to another runner puts its 
   const said = [];
   const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B }, { live: async () => [] });
   one.account.computers.set("c1", onA);
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true }, "said lost, as the read said");
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", lost: true }, "said lost, as the read said");
   assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify({ ...written, ending: true }), "the row back, marked ending, though the read said its runner was gone");
   // runner-a was there all along: its end at its time finds its row and ends its machine.
   const ended = [];
@@ -2183,7 +2428,7 @@ test("a claim that can't reach a kept machine pinned to another runner tries its
   restore();
   one.account.computers.set("c1", onA);
   assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify({ ...written, ending: true }), "the give-back, tried again, put the row back marked ending");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, elsewhere: true }, "said that runner ends it, its row there to end");
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", elsewhere: true }, "said that runner ends it, its row there to end");
   const ended = [];
   assert.equal(await endKept(one.store.settings, "run-1", atPark, async () => void ended.push(atPark.id)), true, "runner-a's end at its time finds its row");
   assert.deepEqual(ended, ["c1"]);
@@ -2204,7 +2449,7 @@ test("a give-back the store never takes leaves the row marked taking, never gone
   restore();
   one.account.computers.set("c1", onA);
   assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify({ ...written, taking: 5 }), "the row is there, marked taking by the claim at epoch 5");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false }, "its give-back never landed: no word of who ends it");
+  assert.deepEqual(resumed.replaced, { kind: "sandbox" }, "its give-back never landed: no word of who ends it");
   const ended = [];
   assert.equal(await endKept(one.store.settings, "run-1", atPark, async () => void ended.push(atPark.id)), true, "runner-a's end at its time ends a row marked taking");
   assert.deepEqual(ended, ["c1"]);
@@ -2598,6 +2843,46 @@ test("a keeper's end at its time finishes its row marked ending by another claim
   assert.equal((await readKept(over.settings, "run-1")).id, "c2", "that row stands");
 });
 
+// A runner of a later build may have kept it, with more on the row than this build reads.
+test("a kept computer whose row holds a field this build does not know is still ended at its time, by its keeper's end and by the janitor's pass", async () => {
+  const key = keptKeyOf("run-1");
+  const kept = { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A };
+  const atItsTime = {
+    keeper: (store, ended) => endKept(store.settings, "run-1", kept, async () => void ended.push("c1")),
+    janitor: async (store, ended) => {
+      const providerOf = async () => ({ release: async (ref) => (ended.push(ref.id), { ok: true, value: undefined }) });
+      return (await sweepKept({ settings: store.settings, runs: { get: async () => ({ state: "awaiting_input" }) }, now: kept.until, providerOf })).ended.length === 1;
+    },
+  };
+  for (const [who, end] of Object.entries(atItsTime)) {
+    const store = memoryStore();
+    await store.settings.put(key, { ...kept, fromALaterBuild: [1] });
+    const ended = [];
+    assert.equal(await end(store, ended), true, who);
+    assert.deepEqual(ended, ["c1"], `${who}: its machine deleted`);
+    assert.equal(JSON.stringify(await store.settings.get(key)), JSON.stringify({ ...kept, ended: true }), `${who}: its row reads ended`);
+  }
+});
+
+test("a kept computer whose row reads ended by now is not deleted a second time by its keeper's end", async () => {
+  const key = keptKeyOf("run-1");
+  const kept = { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A };
+  for (const row of [{ ...kept, ended: true }, { ...kept, fromALaterBuild: [1], ended: true }]) {
+    const store = memoryStore();
+    await store.settings.put(key, row);
+    const deleted = [];
+    assert.equal(await endKept(store.settings, "run-1", kept, async () => void deleted.push("c1")), false);
+    assert.deepEqual(deleted, []);
+    assert.equal(JSON.stringify(await store.settings.get(key)), JSON.stringify(row), "its row stands as it was");
+  }
+  // One left ending is deleted again, whatever a later build wrote on it.
+  const store = memoryStore();
+  await store.settings.put(key, { ...kept, fromALaterBuild: [1], ending: true });
+  const deleted = [];
+  assert.equal(await endKept(store.settings, "run-1", kept, async () => void deleted.push("c1")), true);
+  assert.deepEqual(deleted, ["c1"]);
+});
+
 // A keep row written ahead of the park's timeline line (keepRow), for a park that never followed (the line's commit
 // refused: a lost claim), goes at the claim's release with its machine, only while it reads as written.
 test("a keep row written for a park that never followed is taken off at the claim's release, with its machine; a row changed since is left", async () => {
@@ -2657,7 +2942,7 @@ test("a kept Docker sandbox its provider refuses to attach again (its proxy made
   const ready = computerReadyWords(said[0]);
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: it couldn't be taken back. It's a new sandbox: the one before is gone, with what was on it.");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, refused: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", refused: true });
   assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "its delete at the launch marked its row ended");
   await resumed.release();
@@ -2682,7 +2967,7 @@ test("a kept Docker sandbox whose runner is gone and whose take-back its provide
   const ready = computerReadyWords(said[0]);
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: the runner that kept it is gone. It's a new sandbox: the one before is gone, with what was on it.");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true, refused: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", lost: true, refused: true });
   assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "the launch's delete marked its row ended: nothing is left for a janitor");
   await resumed.release();
@@ -2704,7 +2989,7 @@ test("a kept Docker sandbox whose runner is still there and whose take-back its 
   const ready = computerReadyWords(said[0]);
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: another runner kept it and couldn't take the run, so that runner ends it. It's a new sandbox; nothing on the one before comes with it.");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, elsewhere: true, refused: true });
+  assert.deepEqual(resumed.replaced, { kind: "sandbox", elsewhere: true, refused: true });
   await resumed.release();
 });
 
@@ -2869,7 +3154,7 @@ function cutting(one) {
   one.account.provider.attach = (...asked) => (link.refuses ? Promise.resolve(link.refuses) : attach(...asked));
   return Object.assign(link, { cut: (up) => { link.turn += 1; link.up = up; } });
 }
-const QUICK = { withinMs: 200, pausesMs: [10], sayMs: 20, pingMs: 20 };
+const QUICK = { withinMs: 200, pausesMs: [10], sayMs: 20, pingMs: 20, deleteAgainMs: 60_000 };
 
 test("a synced folder's final sync over a connection that died meanwhile connects again to the same computer and lands, also for a run that was stopped; then the computer goes", async () => {
   for (const stopped of [false, true]) {
@@ -3206,7 +3491,7 @@ const intervalsOf = (one) => one.store.computerIntervals.forRun("run-1");
 test("a run's desktop has an interval: opened at its create by the provider's id, the create's asks null where it asked none; kept at the park; ended when the keep's end deletes it", async () => {
   const one = await server();
   const first = await one.claim(3);
-  const opened = { runId: "run-1", provider: "e2b", providerId: "c1", kind: "desktop", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: T0 };
+  const opened = { runId: "run-1", provider: "e2b", providerId: "c1", kind: "desktop", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: T0, connectedAt: T0 };
   assert.deepEqual(await intervalsOf(one), [{ ...opened, kept: false, endedAt: null, bookedMs: 0 }]);
   one.clock.now = T0 + 30_000;
   assert.equal(await first.park(), true);
@@ -3216,12 +3501,26 @@ test("a run's desktop has an interval: opened at its create by the provider's id
   assert.deepEqual(await intervalsOf(one), [{ ...opened, kept: true, endedAt: T0 + 30_000 + KEEP_MS, bookedMs: 0 }], "ended when its delete answered ok");
 });
 
+test("the seconds a kept computer's delete runs it again for its folder open no interval and no hold: the same one ends later, and nothing more is booked", async () => {
+  const one = await server();
+  await (await one.claim(3)).park();
+  const [parked] = await intervalsOf(one);
+  one.clock.now = T0 + KEEP_MS;
+  const release = one.account.provider.release;
+  one.account.provider.release = async (...args) => {
+    one.clock.now += 20_000;
+    return release.apply(one.account.provider, args);
+  };
+  assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
+  assert.deepEqual(await intervalsOf(one), [{ ...parked, endedAt: T0 + KEEP_MS + 20_000 }]);
+});
+
 test("a run's sandbox released at its end is ended at that moment; a release whose delete fails leaves it open, never a guessed end", async () => {
   const one = await server(SANDBOX);
   const first = await one.claim(3, { spec: () => ({ ...SPEC(), cpus: 2, memoryMb: 4096 }) });
   one.clock.now = T0 + 90_000;
   await first.release();
-  assert.deepEqual(await intervalsOf(one), [{ runId: "run-1", provider: "docker", providerId: "c1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0, kept: false, endedAt: T0 + 90_000, bookedMs: 0 }]);
+  assert.deepEqual(await intervalsOf(one), [{ runId: "run-1", provider: "docker", providerId: "c1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0, connectedAt: T0, kept: false, endedAt: T0 + 90_000, bookedMs: 0 }]);
 
   const two = await server(SANDBOX);
   const held = await two.claim(3);
@@ -3269,7 +3568,7 @@ test("an interval that can't be written never fails the claim: it is said on the
   const held = await one.claim(3, { log: (line) => void said.push(line) });
   assert.equal(held.computer.kind, "desktop");
   assert.equal(await held.park(), true, "its park keeps it as before");
-  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
+  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1's first connection was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
 });
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first
@@ -3648,7 +3947,7 @@ test("a follow-up whose take-back a stopped run's end beat (the end marked the k
   const resumed = await reaching.claim;
   assert.deepEqual(creates(one.account), ["c1", "c2"], "the take-back found the row ending: a new sandbox");
   assert.deepEqual(deletes(one.account), ["c1"], "the kept one let go at the follow-up's launch, an earlier claim's");
-  assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false }, `replaced, not lapsed: ${JSON.stringify(resumed.replaced)}`);
+  assert.deepEqual(resumed.replaced, { kind: "sandbox" }, `replaced, not lapsed: ${JSON.stringify(resumed.replaced)}`);
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.");
   await resumed.release();
 });
@@ -3711,7 +4010,7 @@ test("a sandbox whose claim this runner lost, claimed next by another runner or 
     const again = await one.claim(2, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder });
     assert.deepEqual(creates(one.account), ["c1", "c2"], `${who}: a new sandbox`);
     assert.deepEqual(deletes(one.account), ["c1"], `${who}: the lost one deleted before it`);
-    assert.deepEqual(again.replaced, { kind: "sandbox", folderKept: false }, who);
+    assert.deepEqual(again.replaced, { kind: "sandbox" }, who);
     assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker. It's a new sandbox: the one before is gone, with what was on it.", who);
     assert.notEqual((await intervalOf(one, "c1"))?.endedAt, null, `${who}: the lost one's interval ended`);
     await again.release();
@@ -3906,7 +4205,7 @@ for (const [what, given] of [
     const logged = [];
     const next = await claim(5, { log: (line) => void logged.push(line) });
     assert.match(logged.join("\n"), /could not be taken back.*does not match this provider/);
-    assert.deepEqual(next.replaced, { kind: "sandbox", folderKept: true, refused: true });
+    assert.deepEqual(next.replaced, { kind: "sandbox", folder: "archil", refused: true });
     assert.equal(account.named("create").length, 2);
     assert.equal(account.records.get(kept.id).status, "deleted");
   });
@@ -3923,7 +4222,9 @@ async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", fea
   if (features) one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features } });
   assert.equal(await first.park(cause), true, "kept");
   await first.release();
-  const stop = async (epoch = 5, restore = true) => {
+  // `self` and `runners`: the runner the end runs in, and who is there, as a runner's own end reads them. `before`: what
+  // lands between the end's commit and its computers' end.
+  const stop = async (epoch = 5, restore = true, { self, runners, before } = {}) => {
     one.store.runs.take("run-1", epoch);
     one.store.runs.end("run-1");
     one.store.runs.set("run-1", "stopped");
@@ -3934,15 +4235,16 @@ async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", fea
     one.store.agents.revision = async () => ({ body: { computer: setting } });
     const { launch } = one.store.runs;
     one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
-    await runEndComputers({ store: one.store, computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
+    await before?.();
+    await runEndComputers({ store: runners ? { ...one.store, runners } : one.store, ...(self ? { self: () => self } : {}), computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
       ...(archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {}) })({ runId: "run-1", epoch, startedAt: STARTED });
     // Only the run's end reads them here: the claims and sweeps after it read the store as before.
     if (restore) one.store.runs.launch = launch;
     return logged;
   };
-  /** A follow-up queues the run again. */
+  /** A follow-up opens the run again: running, with no runner until its next claim. */
   const followUp = async () => {
-    one.store.runs.set("run-1", "queued");
+    one.store.runs.set("run-1", "running");
     delete (await one.store.runs.get("run-1")).outcome;
   };
   return { ...one, stop, followUp };
@@ -4018,6 +4320,37 @@ test("a run purged after a stop at the cap has its sandbox deleted and its mount
   (await one.store.runs.get("run-1")).purgedAt = T0;
   await soonTrue(() => nicknames(archil).length === 2);
   assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const [where, keeper, gone] of [["this runner", RUNNER_A, ["c1"]], ["another runner still there", RUNNER_B, []]]) {
+  test(`a run purged after a stop at the cap, its sandbox kept by ${where}: the end's pass ${gone.length ? "deletes it, with no janitor pass" : "leaves it to that runner"}`, async () => {
+    const one = await stoppedAtPark("cap");
+    const row = { ...(await readKept(one.store.settings, "run-1")), ...keeper };
+    await one.store.settings.put(keptKeyOf("run-1"), row);
+    await one.store.settings.put(capKeepKeyOf("run-1"), capKeepOf(row));
+    let reads = 0;
+    const runners = { live: async () => (reads += 1, [RUNNER_A, RUNNER_B].map((one) => ({ ...one, refused: null }))) };
+    const run = () => one.store.runs.get("run-1");
+    await one.stop(5, true, { self: RUNNER_A, runners });
+    assert.deepEqual(deletes(one.account), []);
+    (await run()).purgedAt = T0;
+    await soonTrue(() => (gone.length ? deletes(one.account).length > 0 : reads > 0));
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(deletes(one.account), gone);
+    if (!gone.length) assert.deepEqual(await one.store.settings.get(keptKeyOf("run-1")), row, "its row stays that runner's");
+  });
+}
+
+test("a follow-up that opens the run before its stop's end reaches its computers finds the same sandbox", async () => {
+  const one = await stoppedAtPark("cap");
+  const row = await readKept(one.store.settings, "run-1");
+  await one.stop(5, true, { before: () => one.followUp() });
+  assert.deepEqual(deletes(one.account), []);
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), row);
+  assert.deepEqual((await one.janitor()).ended, [], "nor by the janitor's kept pass before its claim");
+  const resumed = await one.claim(7, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), resumed.replaced], [["c1"], undefined]);
+  await resumed.release();
 });
 
 test("a computer end that throws in the watch after a stop is logged, and nothing is thrown", async () => {

@@ -7,7 +7,16 @@ from Cloud's own public answers, so it says what Cloud said on the date it names
 
 ## Sign in
 
-Create an account in the [console](https://console.agentrun.ai/), then connect the CLI with a device code:
+Create an account in the [console](https://console.agentrun.ai/). If you don't have the `agentrun` command yet, install
+it alone, with no server (macOS or Linux):
+
+```sh
+curl -fsSL https://agentrun.ai/install | sh -s -- --no-start
+export PATH="$HOME/.agentrun/bin:$PATH"   # for this terminal; a new one has it already
+```
+
+It needs no Node.js and no sudo: it writes to `~/.agentrun` and adds one `PATH` line to your shell's startup file.
+Then connect the CLI with a device code:
 
 ```sh
 agentrun login --to cloud
@@ -116,7 +125,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 199 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 203 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -149,11 +158,11 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `harness-keys`: list
 - `home`: write
 - `learning`: corrections, cost, replay, reset, retire, workflow-revisions, write-corrections
-- `local`: create-pairing, delete-composio-subscription, delete-computer, delete-workspace-archil, disconnect-git-hub, get-mcp-server-composio-id, get-model-gateway, get-prices, get-secret-grants, get-workspace-archil, list-composio-events, list-computer-choices, receive-hook-composio, rotate-composio-secret, test-computer, test-workspace-archil
+- `local`: create-pairing, delete-composio-subscription, delete-computer, delete-workspace-archil, disconnect-git-hub, get-mcp-server-composio-id, get-model-gateway, get-prices, get-secret-grants, get-workspace-archil, list-composio-events, list-computer-choices, receive-hook-composio, register-push-device, rotate-composio-secret, test-computer, test-workspace-archil, unregister-push-device
 - `mcp-servers`: oauth-client, private-hosts, refresh
 - `Observations`: get-observations
 - `rollouts`: list
-- `runs`: computer-call, computer-release, create-inline-run, create-run-computer-viewer, hand-back-run-computer, learning-diff, rollouts, start-held, take-over-run-computer
+- `runs`: changes, computer-call, computer-release, create-inline-run, create-run-computer-viewer, hand-back-run-computer, learning-diff, recordings, rollouts, start-held, take-over-run-computer
 - `sdk-runs`: complete, events, get, start
 - `slack`: deliveries, get, redeliver, test
 - `stats`
@@ -209,7 +218,8 @@ agentrun runs start "$AGENT" --body '{"input": {"companies": [{"name": "Acme"}, 
 
 One run carries the whole job, so its spend cap, timeline and cancel cover every item. A map takes at most 10,000
 items. With `onItemFailure: "collect"`, a failed item lands in `failed` (`null` in its slot of `findings`) and the
-others still finish. The workflow language reference (`agentrun skill read`) has the details.
+others still finish. The [workflow language reference](../packages/dsl/skills/author/references/language.md) has the
+details.
 
 **Separate runs.** To fan out over agents of their own, start one run per input and give the combining agent the
 results as a file. `agentrun team run` does it in one command, each line of a JSONL file one run's `input` (a JSON
@@ -243,7 +253,8 @@ input's hash>` too, the reducer's run `team-results:<the results' hash>`. A line
 `--retry-failed` gives each such line one new, paid run, and prints how many before it starts any. `--json` prints the
 batch for a script: each line's run and status, the results file and the reducer's run.
 
-Without the CLI, the same steps as a script (it hands a failed run to the reducer, as `collect` does):
+Without `team run`, the same steps as a script (it hands a failed run to the reducer, as `collect` does). Besides
+`agentrun`, it needs `jq` and `shasum`:
 
 ```sh
 #!/bin/sh

@@ -58,7 +58,7 @@ type tcpMD5SigOpt struct {
 	prefixlen uint8
 	keylen    uint16
 	ifindex   int32
-	key       [tcpMD5SigMaxKeyLen]byte
+	key       md5Key
 }
 
 // setMD5 sets a socket's TCP_MD5SIG_EXT: a variable so a test can answer as a kernel without CONFIG_TCP_MD5SIG does.
@@ -67,16 +67,21 @@ var setMD5 = func(fd int, opt unsafe.Pointer, size uintptr) syscall.Errno {
 	return e
 }
 
-// requireSignature makes socket `fd` require a TCP-MD5 signature from every IPv4 peer, under a random key nobody holds:
-// the kernel drops every segment that reaches it unsigned or signed under another key.
-func requireSignature(fd int) error {
-	opt := tcpMD5SigOpt{flags: tcpMD5SigFlagPrefix, prefixlen: 0, keylen: tcpMD5SigMaxKeyLen}
+// md5Key is a TCP-MD5 key.
+type md5Key [tcpMD5SigMaxKeyLen]byte
+
+func (k *md5Key) fill() error {
+	_, err := rand.Read(k[:])
+	return err
+}
+
+// sign makes socket `fd` sign what it sends any IPv4 peer under the key, and require the same of the peer: the kernel
+// drops every segment that reaches it unsigned or signed under another key.
+func (k *md5Key) sign(fd int) error {
+	opt := tcpMD5SigOpt{flags: tcpMD5SigFlagPrefix, prefixlen: 0, keylen: tcpMD5SigMaxKeyLen, key: *k}
 	*(*uint16)(unsafe.Pointer(&opt.addr[0])) = syscall.AF_INET
-	if _, err := rand.Read(opt.key[:]); err != nil {
-		return err
-	}
 	e := setMD5(fd, unsafe.Pointer(&opt), unsafe.Sizeof(opt))
-	opt.key = [tcpMD5SigMaxKeyLen]byte{}
+	opt.key = md5Key{}
 	if e != 0 {
 		return e
 	}
@@ -84,14 +89,21 @@ func requireSignature(fd int) error {
 }
 
 // paneListener makes one of a pane's listeners: TCP on 127.0.0.1 at a port the kernel picks, held to the loopback
-// device, taking a connection from no peer, listening, non-blocking and close-on-exec. It answers the descriptor and
-// its port.
-func paneListener() (int, int, error) {
+// device, taking a connection only from a peer that signs with `key` (none: a random key dropped at once, so from no
+// peer), listening, non-blocking and close-on-exec. It answers the descriptor and its port.
+func paneListener(key *md5Key) (int, int, error) {
+	if key == nil {
+		key = new(md5Key)
+		if err := key.fill(); err != nil {
+			return -1, 0, err
+		}
+		defer func() { *key = md5Key{} }()
+	}
 	fd, err := loopbackSocket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return -1, 0, err
 	}
-	if err := requireSignature(fd); err != nil {
+	if err := key.sign(fd); err != nil {
 		syscall.Close(fd)
 		return -1, 0, fmt.Errorf("TCP_MD5SIG_EXT: %s", errnoName(err))
 	}
@@ -114,7 +126,7 @@ func paneListener() (int, int, error) {
 
 // listenGate answers why this host can't make a pane's listeners, or nil where it can: it makes one, as the pane will.
 func listenGate() error {
-	fd, _, err := paneListener()
+	fd, _, err := paneListener(nil)
 	if err != nil {
 		return fmt.Errorf("a listener no peer connects to: %w", err)
 	}
@@ -127,7 +139,7 @@ func listenGate() error {
 func paneListeners(n int) ([]int, string, error) {
 	var fds, ports []int
 	for range n {
-		fd, port, err := paneListener()
+		fd, port, err := paneListener(nil)
 		if err != nil {
 			for _, made := range fds {
 				syscall.Close(made)

@@ -67,7 +67,7 @@ test("a stop before the first token, on a gateway the host's configuration says 
 test("a stop before the first token on LiteLLM has its input counted at the gateway", async (t) => {
   const { ended, counted } = await stoppedAfter(t, 150, { gateway: "litellm", counting: true });
   assert.equal(counted.length, 1);
-  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, input: { input: 12_500, cacheRead: 0 }, seenOnly: true });
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, input: { input: 12_500, cacheRead: 0 }, inputCounted: true, seenOnly: true });
 });
 
 test("a count slower than the stop's deadline keeps the bound, and the stop is booked inside the host's wait for it", async (t) => {

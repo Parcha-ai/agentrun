@@ -427,3 +427,21 @@ test("a capped pi run refused for room with no stop pauses at its cap: its cost 
   const asWritten = meterOf(entries);
   assert.deepEqual([asWritten.usage.usd, asWritten.usage.requests, asWritten.requests], [first, 1, 1], "the ask alone: the refused request was never sent");
 });
+
+test("a capped pi run whose runner dies mid-request, when what the cap held for the cut request leaves no room for another, pauses at its cap on the next runner: the request is not sent again", { timeout: 120_000 }, async (t) => {
+  // $1.70 holds one request's worst case (16,384 output tokens at $100 a million, $1.64), and leaves less than another's least.
+  const { api, crashRunner } = await serve(t, { faux: OUTPUT_PRICED, runnerTiming: { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 } });
+  const dir = mkdtempSync(join(tmpdir(), "cap-crash-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const signal = join(dir, "signal");
+  assert.equal((await api("POST", "/agents", agent("crashed", { tool_settings: NO_WEB }))).status, 201);
+  const runId = (await api("POST", "/agents/crashed/runs", { input: { content: `Take your time, and mark ${signal} as you start.` }, max_cost_usd: 1.7 })).body.run_id;
+  await until(() => existsSync(signal), "the first request is in flight", 30_000);
+  await crashRunner();
+  rmSync(signal);
+  await follow(api, runId, ["input_required", "completed", "failed", "cancelled"], { deadlineMs: 55_000 });
+  const run = await view(api, runId);
+  assert.deepEqual(pausedState(run), PAUSED, JSON.stringify(run));
+  assert.match(run.pending.said, /^Not sent: .* Raise the cap to at least \$1\.\d\d to continue\.$/);
+  assert.equal(existsSync(signal), false, "the request is not sent again");
+});

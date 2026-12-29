@@ -6,15 +6,20 @@
 // - On joining, a client is sent the conversation so far, read from the journal's transcript (the session's record of
 //   what the CLI wrote), as the Agent SDK's messages. No drive needs to run for that.
 // - Then each message a drive's CLI emits goes to every client: each turn's user message (whoever sent it), the model's
-//   blocks, tool results, and each turn's result. Never a stream event (a TUI draws a block only once it ends, as it
-//   does with a local loop) and never a system message (it names the runner's folders and config).
+//   blocks, tool results, and each turn's result. Never a system message (it names the runner's folders and config).
+// - The text of an answer still being written goes ahead of it in pieces (`live`), to the clients that were there when
+//   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
-//   client's id. Its `interrupt` is the host's stop of the run's turn. Every other control request is refused in words.
+//   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
+//   background command, where the door has one. `get_context_usage` and `list_models` are answered
+//   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
+import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
+import { NO_SUCH_COMMAND } from '@parcha/agentrun-kernel/kernel';
 
 export type Frame = Record<string, unknown>;
 
@@ -29,10 +34,14 @@ export interface AttachDoor {
   /** A client's turn: queue `text` as the run's next message under `id`. Resolves once queued; a rejection is the
    *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). A rejection marked
    *  `mayHaveReached: true` is a failure after which the turn may still have reached the run: a stop sent while the
-   *  door held it goes to it as to a taken one. */
-  submit(text: string, id: string): Promise<void>;
+   *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
+   *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. */
+  submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
   interrupt(): Promise<void>;
+  /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
+   *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
+  stopTask?(id: string): Promise<void>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -50,7 +59,16 @@ export interface AttachTap {
   turnStarted(): void;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
+  /** Words of the harness's own for the person (a summary that failed): every client is sent them as a notice. */
+  said(words: string): void;
+  /** What the run's program says fills the context, or the last it said: a client's `get_context_usage`. */
+  context?: (() => Promise<unknown>) | undefined;
 }
+
+/** The one `_meta` key of an MCP answer of ours that a client is sent: an edit's hunks (HostTool `hunks`), which the
+ *  CLI never shows its model. It hands them on live in the message's `tool_use_result`, and writes them into the
+ *  transcript line's `mcpMeta`. */
+export const EDIT_HUNKS_META = 'agentrun/editHunks';
 
 /** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
  *  under it, live and in the history; else the hub makes one. */
@@ -73,7 +91,12 @@ const SHOWN = new Set(['user', 'assistant', 'result']);
 
 export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
+const CONTEXT_LATER = "agentrun: the run has nothing to count right now. Ask again after its next answer";
+const MODEL_KEPT = 'agentrun: this run keeps the model it was started with. For another one, start another run';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
+export const COMPACT_REFUSED = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
+export const MCP_REFUSED = "agentrun: the run's tools are set on its agent, so /mcp does nothing here. Nothing was sent";
+export const AGENTS_REFUSED = 'agentrun: /agents does nothing here. Nothing was sent';
 
 /** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
 export interface AttachSource {
@@ -84,6 +107,8 @@ export interface AttachSource {
   /** The session already holds a submission, or a transcript line, with this id: a client's repeated id is replaced, so
    *  no turn is sent under an id another client already has for another message. */
   used(id: string): boolean;
+  /** The run's model, the one entry of a client's model list. */
+  model?: string;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -100,22 +125,38 @@ export const NOTE = 'note:';
 export const RUNNER_ID = /^agentrun:(?!input$|command:)/;
 const fromRunner = (submission: string | undefined): boolean => submission !== undefined && (submission === NOTE || RUNNER_ID.test(submission));
 
-/** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) as a client is shown it: a
- *  notice from agentrun, never a prompt the person typed. */
-function notice(uuid: unknown, content: unknown, sessionId: unknown): Frame {
+/** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) or words of the harness's own
+ *  (AttachTap.said) as a client is shown it: a notice from agentrun, never a prompt the person typed. */
+function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'info' | 'notice' = 'info'): Frame {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => ((block as { type?: unknown; text?: unknown })?.type === 'text' ? String((block as { text?: unknown }).text) : '')).join('\n') : '';
-  return { type: 'system', subtype: 'informational', level: 'info', content: text, uuid, session_id: sessionId };
+  return { type: 'system', subtype: 'informational', level, content: text, uuid, session_id: sessionId };
 }
 
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
  *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
 const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
 
+const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
+const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
+
+/** A user line whose one tool_result carries our stop text (resume.ts resultLine): in the terminal's own form for an
+ *  interrupted call, so a client joining later draws it as "Interrupted" rather than an error. The line itself stays. */
+function interruptedCall(message: unknown): { message: Frame; tool_result_meta: Frame[] } | undefined {
+  const inner = message as { content?: unknown } | undefined;
+  if (!Array.isArray(inner?.content) || inner.content.length !== 1) return undefined;
+  const [block] = inner.content as Frame[];
+  if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return undefined;
+  const body = block.content;
+  const text = typeof body === 'string' ? body : Array.isArray(body) && body.length === 1 && (body[0] as Frame)?.type === 'text' ? (body[0] as Frame).text : undefined;
+  if (!STOPPED_RESULT.has(text)) return undefined;
+  return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
+}
+
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
   if (l.isSidechain === true || l.isMeta === true) return undefined;
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
@@ -123,30 +164,66 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, (l.message as { content?: unknown }).content, l.sessionId);
+  const content = withoutHostNotes((l.message as { content?: unknown }).content);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
+  const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
+  // As the CLI says it live. Nothing else of `mcpMeta` goes to a client.
+  const hunks = l.mcpMeta?._meta?.[EDIT_HUNKS_META];
+  const result = hunks === undefined ? l.toolUseResult : { content: l.toolUseResult, _meta: { [EDIT_HUNKS_META]: hunks } };
   return {
     type: l.type,
-    message: l.message,
+    message: stopped ? stopped.message : l.type === 'user' ? { ...l.message, content } : l.message,
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
-    ...(l.toolUseResult === undefined ? {} : { tool_use_result: l.toolUseResult }),
+    ...(result === undefined ? {} : { tool_use_result: result }),
+    ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };
+}
+
+/** What a history says in place of a text too long for it. */
+const omitted = (size: number): string => `[${size} characters, not shown again here: read them in the console]`;
+
+const wireBytes = (message: Frame): number => Buffer.byteLength(JSON.stringify(message)) + 1;
+
+/** `value` with each string past HISTORY_RESULT_MAX, in its lists and objects too, as its size. */
+function shortValue(value: unknown): unknown {
+  if (typeof value === 'string') return value.length > HISTORY_RESULT_MAX ? omitted(value.length) : value;
+  if (Array.isArray(value)) return value.map(shortValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, shortValue(one)]));
+  return value;
+}
+
+/** Where a block of a message holds its text. */
+const TEXT_FIELD = new Map<unknown, string>([['text', 'text'], ['thinking', 'thinking'], ['tool_use', 'input']]);
+
+/** A message that alone is past HISTORY_MAX, its long texts as their size: it, and what came before it, can be sent. */
+function shortLarge(message: Frame): Frame {
+  const inner = message.message as { content?: unknown } | undefined;
+  const content = Array.isArray(inner?.content)
+    ? (inner.content as Frame[]).map((block) => {
+        const field = TEXT_FIELD.get(block?.type);
+        return field ? { ...block, [field]: shortValue(block[field]) } : block;
+      })
+    : shortValue(inner?.content);
+  return { ...message, message: { ...inner, content } };
 }
 
 /** `message` as a history holds it: each tool result past HISTORY_RESULT_MAX as its size, with the CLI's own copy of it. */
 function shortResults(message: Frame): Frame {
   const inner = message.message as { content?: unknown } | undefined;
   if (message.type !== 'user' || !Array.isArray(inner?.content)) return message;
-  let cut = JSON.stringify(message.tool_use_result ?? null).length > HISTORY_RESULT_MAX;
+  // An edit's hunks are held to their own bound where they are made: here the result's content alone is measured.
+  const own = message.tool_use_result as { content?: unknown; _meta?: Frame } | undefined;
+  let cut = JSON.stringify((own?._meta?.[EDIT_HUNKS_META] ? own.content : own) ?? null).length > HISTORY_RESULT_MAX;
   const content = (inner.content as Frame[]).map((block) => {
     const size = block?.type === 'tool_result' ? JSON.stringify(block.content ?? '').length : 0;
     if (size <= HISTORY_RESULT_MAX) return block;
     cut = true;
-    return { ...block, content: `[${size} characters, not shown again here: read them in the console]` };
+    return { ...block, content: omitted(size) };
   });
   if (!cut) return message;
-  const { tool_use_result: _own, ...rest } = message;
+  const { tool_use_result: _result, ...rest } = message;
   return { ...rest, message: { ...inner, content } };
 }
 
@@ -178,6 +255,31 @@ function textOf(content: unknown): string {
     .join('\n');
 }
 
+/** The words that answer a terminal command the run does not carry out, or undefined for a message. Only the whole text
+ *  counts, the space around it cut: `/mcp`, `/agents`, `/compact`, or `/compact` with words on its line. */
+function commandRefusal(text: string): string | undefined {
+  const whole = text.trim();
+  if (whole === '/mcp') return MCP_REFUSED;
+  if (whole === '/agents') return AGENTS_REFUSED;
+  return /^\/compact(?: .+)?$/.test(whole) ? COMPACT_REFUSED : undefined;
+}
+
+const plain = (from: unknown, keys: string[]) => Object.fromEntries(keys.map((key) => [key, (from as Record<string, unknown>)[key]] as const).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value)));
+/** How full the context is, by kind, for a client's `/context`. Made of these fields alone, never the program's object:
+ *  that one also names files, tools and servers, and a later program's may name more. */
+function fullness(usage: unknown, model: string | undefined) {
+  const { categories, gridRows } = usage as { categories: unknown[]; gridRows: unknown[][] };
+  const sums = plain(usage, ['totalTokens', 'maxTokens', 'rawMaxTokens', 'percentage', 'autoCompactThreshold', 'isAutoCompactEnabled']);
+  if (typeof sums.totalTokens !== 'number' || typeof sums.maxTokens !== 'number') throw new Error('not a count');
+  return {
+    ...sums,
+    model,
+    categories: categories.map((row) => plain(row, ['id', 'name', 'tokens', 'color', 'kind', 'isDeferred'])),
+    gridRows: gridRows.map((row) => row.map((square) => plain(square, ['color', 'isFilled', 'categoryName', 'tokens', 'percentage', 'squareFullness']))),
+    memoryFiles: [], mcpTools: [], agents: [], apiUsage: null,
+  };
+}
+
 /** A refusal in words for the client, whole: the host redacts the frame, and a cut made before that could leave part of a
  *  held value it would no longer find. */
 const said = (error: unknown): string => {
@@ -186,6 +288,7 @@ const said = (error: unknown): string => {
 };
 
 export class ClaudeAttachHub implements AttachTap {
+  context?: (() => Promise<unknown>) | undefined;
   /** Clients sent their history, to whom each live message goes. */
   private readonly live = new Set<AttachClient>();
   /** Clients whose history is being read: the frames for them meanwhile are kept, and sent after it, a message only if the
@@ -200,8 +303,15 @@ export class ClaudeAttachHub implements AttachTap {
   /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
    *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
   private last: 'none' | 'turn' | 'result' = 'none';
+  /** The answer the model is writing now, and the clients that were here when it began: one that joins in its middle is
+   *  sent it whole once it ends. */
+  private writing: { readonly id: string; readonly clients: readonly AttachClient[] } | undefined;
   /** The session id of the last message sent live. */
   private sessionId: unknown;
+  /** The ids its clients know each message sent to the CLI by, under the uuid it was sent with, until the CLI takes it. */
+  private readonly sent = new Map<unknown, unknown[]>();
+  /** Those of the messages the CLI took since its last answer: the next one names them, so that a TUI draws them there. */
+  private taken: unknown[] = [];
   /** The background commands and the sub-agents at work now, as the terminal's list of tasks is filled (always sent, an
    *  empty list too). */
   private commands: Frame[] = [];
@@ -218,10 +328,25 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   message(message: Frame, submission?: string, carried: readonly string[] = []): void {
-    const shown = liveMessage(message, submission);
+    // The CLI stamps its own ids on a turn's first answer alone, and says by this frame when it takes each message.
+    if (message.type === 'command_lifecycle') {
+      if (message.state === 'started') this.taken.push(...(this.sent.get(message.command_uuid) ?? []));
+      if (message.state === 'started' || message.state === 'cancelled') this.sent.delete(message.command_uuid);
+      return;
+    }
+    if (message.type === 'stream_event') return this.streamed(message);
+    let shown = liveMessage(message, submission);
     if (!shown) return;
+    if (shown.type === 'user' && submission !== undefined && !fromRunner(submission)) this.sent.set(message.uuid, [...new Set([shown.uuid, ...carried.filter((id) => UUID.test(id))])]);
+    if (shown.type === 'assistant') {
+      const { user_message_uuid: _own, user_message_uuids: _all, ...rest } = shown;
+      shown = this.taken.length > 0 ? { ...rest, user_message_uuid: this.taken.at(-1), user_message_uuids: this.taken } : rest;
+      this.taken = [];
+    }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
+    // Of an answer a stop or a refusal cut, nothing more is sent.
+    if (shown.type === 'result') this.writing = undefined;
     this.sessionId = shown.session_id;
     // Prompts a stop left unread are sent again, in one message: it takes their place for a client that joins later, as in
     // the history. The clients here drew them the first time.
@@ -240,6 +365,16 @@ export class ClaudeAttachHub implements AttachTap {
     if (drawn) return;
     for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  /** One event of the main thread's answer as the model writes it: its text goes on as a piece. No thinking and no call's
+   *  input: a client is sent those whole. */
+  private streamed(message: Frame): void {
+    if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return;
+    const event = message.event as { type?: unknown; index?: unknown; message?: { id?: unknown }; delta?: { type?: unknown; text?: unknown } } | undefined;
+    if (event?.type === 'message_start') this.writing = typeof event.message?.id === 'string' ? { id: event.message.id, clients: [...this.live] } : undefined;
+    if (!this.writing || event?.type !== 'content_block_delta' || event.delta?.type !== 'text_delta') return;
+    for (const client of this.writing.clients) if (this.live.has(client)) this.deliver(client, { live: { id: this.writing.id, at: event.index, text: event.delta.text } });
   }
 
   /** The run's background commands now: each list replaces the last, for every client and for each that joins later. */
@@ -264,6 +399,16 @@ export class ClaudeAttachHub implements AttachTap {
     this.last = 'turn';
   }
 
+  /** A late tool result looks like a new turn to the terminal. Restore rest only if no new turn has started. */
+  callsStopped(lines: readonly TranscriptLine[]): void {
+    const rested = this.last === 'result' || (this.last === 'none' && !this.source.open());
+    for (const line of lines) {
+      const message = lineMessage(line, () => undefined);
+      if (message) this.message(message);
+    }
+    if (rested) this.turnEnded();
+  }
+
   /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again, a turn that
    *  failed before its first message) get one of their own, as the CLI ends a turn: a TUI waits for one. It carries no
    *  error text of the host's. */
@@ -275,6 +420,12 @@ export class ClaudeAttachHub implements AttachTap {
     }
     if (this.last !== 'turn') return;
     this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
+  }
+
+  said(words: string): void {
+    const message = notice(randomUUID(), words, this.sessionId, 'notice');
+    for (const kept of this.joining.values()) kept.push({ message });
+    for (const client of this.live) this.deliver(client, { message });
   }
 
   private take(id: unknown): void {
@@ -360,9 +511,15 @@ export class ClaudeAttachHub implements AttachTap {
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined).map(shortResults);
       let bytes = 0;
       let from = messages.length;
-      while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
+      while (from > 0) {
+        const at = from - 1;
+        if (wireBytes(messages[at]) > HISTORY_MAX) messages[at] = shortLarge(messages[at]);
+        if ((bytes += wireBytes(messages[at])) > HISTORY_MAX) break;
+        from = at;
+      }
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
-      return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
+      // `again`: a second sending of a turn is taken (the door's submit).
+      return { frame: { history: messages.slice(from), open, again: true, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return { frame: { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" }, had: new Set() };
@@ -383,11 +540,15 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'user') {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
+        const refusal = commandRefusal(text);
+        if (refusal !== undefined) throw new Error(refusal);
         const given = event.uuid;
-        const id = typeof given === 'string' && UUID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
+        // A second sending keeps its id: the door answers for it.
+        const again = frame.again === true && typeof given === 'string' && UUID.test(given);
+        const id = typeof given === 'string' && UUID.test(given) && (again || (!this.wire.has(given) && !this.source.used(given))) ? given : randomUUID();
         // Taken before the door answers: another client's turn under the same id gets one of its own.
         this.take(id);
-        await door.submit(text, id);
+        await (again ? door.submit(text, id, undefined, true) : door.submit(text, id));
         done();
         return true;
       } catch (error) {
@@ -398,12 +559,26 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'control_request') {
       const requestId = event.request_id;
       if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return false;
-      const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
-      const reply = (error?: string) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
-      if (subtype === 'stop_task') return (reply(STOP_TASK_REFUSED), done(), false);
-      if (subtype !== 'interrupt') return (reply(NOT_OFFERED), done(), false);
+      const request = event.request as { subtype?: unknown; detail?: unknown } | undefined;
+      const subtype = request?.subtype;
+      const reply = (error?: string, response?: unknown) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId, ...(response === undefined ? {} : { response }) } : { subtype: 'error', request_id: requestId, error } } });
+      // With a `detail` it is `/memory`'s: refused, as the program's list names no memory file (the run reads CLAUDE.md itself).
+      if (subtype === 'get_context_usage' && request?.detail === undefined) {
+        // Not waited for: the client's next request (a stop) goes at once.
+        void (this.context?.() ?? Promise.reject(new Error('no program to ask')))
+          .then((usage) => reply(undefined, fullness(usage, this.source.model)), () => reply(CONTEXT_LATER))
+          .catch(() => reply(NOT_OFFERED)).then(done);
+        return false;
+      }
+      if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
+      if (subtype === 'set_model') return (reply(MODEL_KEPT), done(), false);
+      if (subtype === 'stop_task' && !door.stopTask) return (reply(STOP_TASK_REFUSED), done(), false);
+      if (subtype !== 'interrupt' && subtype !== 'stop_task') return (reply(NOT_OFFERED), done(), false);
+      const task = (request as { task_id?: unknown }).task_id;
+      // A command's id is a number; a sub-agent's, in the same list, is not.
+      if (subtype === 'stop_task' && !(typeof task === 'string' && /^[1-9][0-9]{0,8}$/.test(task))) return (reply(NO_SUCH_COMMAND), done(), false);
       try {
-        await door.interrupt();
+        await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
         reply();
         done();
       } catch (error) {

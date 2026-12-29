@@ -133,7 +133,7 @@ for (const when of ["before", "after"]) {
       },
       async release(claim, options) {
         trace.push("release");
-        await base.release(claim, options);
+        return base.release(claim, options);
       },
     };
     const { createLoop, loops } = fauxLoops({ turns: 0 });

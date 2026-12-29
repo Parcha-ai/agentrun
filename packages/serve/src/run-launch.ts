@@ -25,6 +25,7 @@ import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.j
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
@@ -86,6 +87,9 @@ export interface RunLaunch {
   readonly model?: { readonly provider: string; readonly modelId: string };
   readonly effort?: string;
   readonly maxCostUsd?: number;
+  /** What its host says of the run for a server that keeps it going (going-on.ts; RunCreate `goal`). `hostKey`: its model
+   *  key is the host's, made for its own gateway, so another model may be asked on it. */
+  readonly goal?: GoalOnLaunch;
   /** The run's budgets as its start named them (run-limits.ts), which add up to `maxCostUsd`; absent for a run started
    *  without them. A raise's are on its command row (limitsNowOf). */
   readonly limits?: RunLimits;
@@ -110,6 +114,11 @@ export interface RunLaunch {
   /** The run left its host's model login for a model key (model-access-move.ts): the message that moved it, the turn it
    *  came after (a `completed_turn`) and when. Written with that message, in `model_access`'s place, and kept for good. */
   readonly modelAccessMoved?: ModelAccessMoved;
+  /** On a run started on a ChatGPT login its host supplies, once it moved to a model key: every move between the two, and
+   *  what a move back needs. Beside `modelAccess` while it is on the login, `modelAccessMoved` while on a key. */
+  readonly modelAccessMoves?: ModelAccessMoves;
+  /** Each move of the run to another version of its agent (run-revision-move.ts), oldest first. */
+  readonly revisionMoves?: readonly RevisionMoved[];
   /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
    *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
    *  server's. */
@@ -378,9 +387,12 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
+    ...(launch.goal ? { goal: { ...(launch.goal.hostKey ? { host_key: true } : {}), ...(launch.goal.byHost ? { by_host: true } : {}) } } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
+    ...(launch.modelAccessMoves ? { model_access_moves: modelAccessMovesBody(launch.modelAccessMoves) } : {}),
+    ...(launch.revisionMoves ? { revision_moves: revisionMovesBody(launch.revisionMoves) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
@@ -495,6 +507,11 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   // none, the run would go on a key in its host's login's place.
   const modelAccess = keptModelAccessOf(stored.model_access);
   if (stored.model_access !== undefined && !modelAccess) return undefined;
+  const modelAccessMoves = readModelAccessMoves(stored.model_access_moves);
+  if (stored.model_access_moves !== undefined && !modelAccessMoves) return undefined;
+  // Unread, a harness would go on with the instructions and tools of the version the run left.
+  const revisionMoves = readRevisionMoves(stored.revision_moves);
+  if (stored.revision_moves !== undefined && !revisionMoves) return undefined;
   return {
     input: stored.input,
     ...(turnRates && { turnRates }),
@@ -517,9 +534,12 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    ...goalOnLaunch(stored.goal),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
     ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),
+    ...(modelAccessMoves ? { modelAccessMoves } : {}),
+    ...(revisionMoves ? { revisionMoves } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
@@ -567,6 +587,60 @@ export interface ModelAccessMoved {
 export const modelAccessMovedBody = (moved: ModelAccessMoved): Json => ({ message_id: moved.messageId, after_turn: moved.afterTurn, at: moved.at });
 const readModelAccessMoved = (value: unknown): ModelAccessMoved | undefined =>
   isObject(value) && typeof value.message_id === "string" && typeof value.after_turn === "string" && typeof value.at === "number" ? { messageId: value.message_id, afterTurn: value.after_turn, at: value.at } : undefined;
+
+/** A run's moves between a ChatGPT login its host supplies and a model key, as its launch keeps them. */
+export interface ModelAccessMoves {
+  /** The login it last left: a move back is to this connection, at this generation or a later one. */
+  readonly login: ModelAccess;
+  /** Its model on the login, and on the key it last moved to: what each payer's turns were asked of. */
+  readonly loginModel: { readonly provider: string; readonly modelId: string };
+  readonly keyModel: { readonly provider: string; readonly modelId: string };
+  /** Each move, oldest first. */
+  readonly moves: readonly (ModelAccessMoved & { readonly to: "model_key" | "host_login" })[];
+}
+/** `kept` as a launch body keeps it. */
+export const modelAccessMovesBody = (kept: ModelAccessMoves): Json => ({
+  login: modelAccessBody(kept.login), login_model: { ...kept.loginModel }, key_model: { ...kept.keyModel }, moves: kept.moves.map((one) => ({ to: one.to, ...modelAccessMovedBody(one) })),
+});
+/** The moves a launch body keeps (modelAccessMovesBody), or undefined where it is not them. */
+export function readModelAccessMoves(value: unknown): ModelAccessMoves | undefined {
+  if (!isObject(value) || !Array.isArray(value.moves)) return undefined;
+  const modelAt = (model: unknown) => (isObject(model) && typeof model.provider === "string" && typeof model.modelId === "string" ? { provider: model.provider, modelId: model.modelId } : undefined);
+  const [login, loginModel, keyModel] = [keptModelAccessOf(value.login), modelAt(value.login_model), modelAt(value.key_model)];
+  const moves = value.moves.flatMap((one) => {
+    const moved = readModelAccessMoved(one);
+    const to = (one as { to?: unknown } | null)?.to;
+    return moved && (to === "model_key" || to === "host_login") ? [{ ...moved, to: to as "model_key" | "host_login" }] : [];
+  });
+  return login && loginModel && keyModel && moves.length === value.moves.length ? { login, loginModel, keyModel, moves } : undefined;
+}
+/** A run's move to another version of its agent, as its launch keeps it: the message that moved it, the turn it came after
+ *  (a `completed_turn`) and when. `anew`: that version tells its agent something else (its instructions, its tools). */
+export interface RevisionMoved extends ModelAccessMoved {
+  readonly from: string;
+  readonly to: string;
+  readonly anew: boolean;
+}
+/** `moves` as a launch body keeps them. */
+export const revisionMovesBody = (moves: readonly RevisionMoved[]): Json[] => moves.map((one) => ({ from: one.from, to: one.to, ...modelAccessMovedBody(one), anew: one.anew }));
+/** The moves a launch body keeps (revisionMovesBody), or undefined where it is not them. */
+export function readRevisionMoves(value: unknown): readonly RevisionMoved[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const moves = value.flatMap((one) => {
+    const moved = readModelAccessMoved(one);
+    const { from, to, anew } = (one ?? {}) as { from?: unknown; to?: unknown; anew?: unknown };
+    return moved && typeof from === "string" && typeof to === "string" && typeof anew === "boolean" ? [{ ...moved, from, to, anew }] : [];
+  });
+  return moves.length === value.length ? moves : undefined;
+}
+/** The message that last changed what the run's agent is told (a move's `anew`), or undefined: the name of the conversation
+ *  a harness that keeps a thread's first instructions and tools goes on in (SessionSpec.conversation). */
+export const conversationOf = (launch: Pick<RunLaunch, "revisionMoves">): string | undefined => launch.revisionMoves?.findLast((one) => one.anew)?.messageId;
+
+/** The provider of the login a launch body's run was started on, whichever payer it is on now: what a claim of it must
+ *  know. A run on a ChatGPT login that moved to a key keeps it; one on a Claude login is on a key like any other. */
+export const loginProviderOf = (body: unknown): ModelAccess["provider"] | undefined =>
+  isObject(body) ? (keptModelAccessOf(body.model_access) ?? readModelAccessMoves(body.model_access_moves)?.login)?.provider : undefined;
 
 /** A launch's tool quotas as it keeps them (launchBody), else undefined (none kept), or null for ones that can't be read
  *  (a corrupt row, another version's): read as none, the run would call its tools unheld. Checked for shape alone: their

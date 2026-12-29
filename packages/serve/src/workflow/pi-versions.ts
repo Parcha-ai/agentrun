@@ -1,9 +1,9 @@
 // What the workflow code and the runner hold pi-durable to about a tool result, a failed Session and a wait, in one place
-// (pi-durable 1.5).
+// (pi-durable 1.12.0).
 //
-// A tool result's blocks are its `output` (pi 1.1 read `content`). A storage error fails the Session, and its later
-// calls reject with `SessionFailed` whose cause is that error. A wait (a submission's, Harness.waitForTask) is handed a
-// signal that never aborts (durableWait).
+// A tool result's blocks are its `output`. A storage error fails the Session, and its later calls reject with
+// `SessionFailed` whose cause is that error. A wait (a submission's, Harness.waitForTask) is handed a signal that never
+// aborts (durableWait).
 import { type Context, withAbortSignal, withoutAbortSignal } from "@earendil-works/chord/context";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
@@ -24,21 +24,11 @@ export function storageError(error: unknown): unknown {
  * abort, as pi-durable's own wait rejects. The wait itself runs on `context` with its signal swapped for one that never
  * aborts.
  *
- * pi-durable (1.5.0, and 1.5.2 unchanged) makes a submission's or a task's waiter while the Session's line reads its
- * record (harness/util.js Waiters.add, from harness/submissions.js wait and harness/scheduler.js waitForTask), and hands
- * it back only when the line delivers that read, after every commit before it is published. Until then the waiter is
- * held by pi-durable alone, and it rejects there in two ways:
- * - registered after its context's signal aborted, it is a promise rejected at once;
- * - when the Session closes (a storage error fails it), every waiter rejects (Waiters.rejectAll), and a waiter whose
- *   context has no signal has no handler; the failed Session's line then never hands it back.
- * Either way Node reports a rejection nothing handles: the runner process exits on it (runner/main.ts lastResort), its
- * claims left to lapse, and a runner beside the server takes the server down with it. A runner's close or a lost claim
- * while a resumed loop opens its session is the first; a commit failing under a runner that lost its claim the second.
- *
- * So the wait gets a signal of its own that never aborts: Waiters.add never sees an abort, and it handles every waiter it
- * makes (its listener detach). The caller's signal is watched here: an abort answers with its reason, a wait asked once
- * it has aborted is never started, and the wait's later outcome is handled and dropped (its waiter settles when its
- * submission or task does, or when its Session closes).
+ * In pi-durable 1.12.0, `harness/submissions.js` (`wait`) and `harness/scheduler.js` (`waitForTask`) still register
+ * their waiter through `harness/util.js` (`Waiters.add`) while the Session's line reads the record, before handing the
+ * promise back. However, `Waiters.add` now attaches `waiter.promise.catch(() => {})` before returning or storing the
+ * waiter, so an already-aborted signal or a Session close (`Waiters.rejectAll`) no longer produces an unhandled
+ * rejection while the line holds it. Kept in place until callers are migrated off this wrapper in a follow-up.
  */
 export function durableWait<T>(wait: (context: Context) => Promise<T>, context: Context): Promise<T> {
   const signal = context.abortSignal;

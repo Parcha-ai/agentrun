@@ -24,15 +24,20 @@ import { held, heldOrThrow } from "../runner/held.js";
 import { type EmailMode, emailModeOf, emailSendOf, type HostVerdict } from "../learning-judge.js";
 import { stopRun } from "../paid-calls.js";
 import { EMAIL_ANSWER_MAX_CHARS, emailError, emailText } from "./answer.js";
-import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, RELAYED_NO_MAILBOX, RELAYED_SEND_DESCRIPTION, SEND_CAP, type ServerKind } from "./names.js";
+import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, RELAYED_NO_MAILBOX, RELAYED_SEND_DESCRIPTION, SEND_CAP, type ServerKind, WORKSPACE_NO_MAILBOX } from "./names.js";
 import { addressKey, checkMailActive, composed, foundOf, type ImapSession, inThread, involves, MailError, type MailHead, type MailMessage, neverSentTo, READ_BYTES, readOf, SEARCH_BYTES, SENT_HEADER, smtpSend, TOOL_SOCKET_TIMEOUT_MS, withImap } from "./mail.js";
 
-type MailHost = Pick<ToolHost, "store" | "sealKey" | "toolSettings" | "startedBy" | "now" | "emailFake"> & { hold?: (values: string[]) => void };
+type MailHost = Pick<ToolHost, "store" | "sealKey" | "toolSettings" | "startedBy" | "now" | "emailFake"> & { readonly where: Pick<ToolHost["where"], "ref">; hold?: (values: string[]) => void };
 
 const opens = (host: MailHost): boolean => host.store !== undefined && (host.sealKey !== undefined || held() !== undefined);
 
+/** Whether the run may not use the server's account: it is the operator's, so a run in a workspace (runner/github-app.ts,
+ *  the same for the GitHub App) or one the store does not hold opens none. A template eval's fake mailbox is its own. */
+const withheld = async (host: MailHost): Promise<boolean> => !host.emailFake && (await host.store!.runs.workspace(host.where.ref.id)) !== null;
+
 /** Read at each operation so a change in settings takes effect on the next call. */
 async function accountOf(host: MailHost) {
+  if (await withheld(host)) throw new MailError("missing", WORKSPACE_NO_MAILBOX);
   const account = await openAccount(host.store!, host.sealKey!);
   if (account) host.hold?.([account.password]);
   return account;
@@ -424,6 +429,8 @@ export async function sendAsks(args: Record<string, unknown>, ctx: AskContext): 
 
 /** Only the run's earlier recipients come from its gate. The account and the trigger's thread stay on the runner. */
 export async function emailChecks(host: MailHost, args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined> {
+  // The send itself is refused in its own words.
+  if (await withheld(host)) return undefined;
   const outside = await outsideWords(host, args);
   const fresh = await newWords(host, args, previous);
   return [outside, fresh].filter(Boolean).join("; ") || undefined;
@@ -681,6 +688,7 @@ function emailFailure(name: string, error: unknown) {
 export async function emailKind(host: MailHost): Promise<ServerKind | undefined> {
   if (host.emailFake) return host.emailFake.kind;
   if (!host.sealKey) return heldOrThrow(EMAIL_FILE).emailKind();
+  if (await withheld(host)) return undefined;
   const kept = await keptAccount(host.store!, host.sealKey);
   return kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined;
 }

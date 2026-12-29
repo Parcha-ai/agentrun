@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
@@ -24,7 +25,7 @@ const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
 
 /** One process's adapter on the fake SDK, reading the day from `clock.now`, with what it sent: each user message the CLI
  *  consumed, and each launch's system prompt by the CLI's snapshot rule. */
-async function processOn(t, clock, sessionsDir, zone) {
+async function processOn(t, clock, sessionsDir, zone, extra = {}) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const users = [];
@@ -37,10 +38,25 @@ async function processOn(t, clock, sessionsDir, zone) {
     standIn: { command: process.execPath },
     now: () => clock.now,
     ...(zone ? { zone } : {}),
-    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) }),
+    ...extra,
+    sdk: extra.sdk ?? fakeSdk({ remoteModel: true, mirrorLagMs: 10, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) }),
   });
   return { adapter, users, systems };
 }
+
+const client = () => {
+  const frames = [];
+  return { frames, send: (frame) => frames.push(frame) };
+};
+const door = () => ({ submit: async () => {}, interrupt: async () => {} });
+async function attachClient(session) {
+  const one = client();
+  session.attach(one, door());
+  for (let i = 0; i < 100 && !one.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(one.frames.length > 0, 'the joined terminal received its history');
+  return one;
+}
+const userTexts = (messages) => messages.filter((m) => m?.type === 'user' && typeof m.message?.content === 'string').map((m) => m.message.content);
 
 async function turns(proc, store, texts) {
   const session = await proc.adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
@@ -101,4 +117,104 @@ test('in America/Los_Angeles the day changes at local midnight, not at UTC midni
   const morning = await processOn(t, clock, dir, zone);
   await turns(morning, store, ['third', 'fourth']);
   assert.deepEqual(morning.users, ['Today is Friday 13 November 2026 (America/Los_Angeles).\n\nthird', 'fourth'], 'the first message of the new local day carries its line once');
+});
+
+test('a joined terminal sees the new day\'s message without the date line, live and in history', async (t) => {
+  const store = memorySessionStore();
+  const dir = mkdtempSync(join(ROOT, 'attach-'));
+  const clock = { now: new Date('2026-11-11T09:00:00Z') };
+  const proc = await processOn(t, clock, dir, undefined, { attach: true });
+  const session = await proc.adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+
+  await session.send('first');
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  const live = await attachClient(session);
+  clock.now = new Date('2026-11-12T00:00:05Z');
+  await session.send('second');
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  assert.deepEqual(userTexts(live.frames.slice(1).map((f) => f.message)), ['second'], 'live terminal gets the message without the date line');
+  const later = await attachClient(session);
+  assert.deepEqual(userTexts(later.frames[0].history), ['first', 'second'], 'a terminal joining afterwards reads both messages as typed');
+  assert.deepEqual(proc.users, ['first', 'Today is Thursday 12 November 2026 (UTC).\n\nsecond'], 'the model still gets the date line once');
+});
+
+test('a steered message on a new day is shown without the date line, live and in history', async (t) => {
+  const store = memorySessionStore();
+  const dir = mkdtempSync(join(ROOT, 'steer-'));
+  const clock = { now: new Date('2026-11-11T09:00:00Z') };
+  let inside;
+  let release;
+  const started = new Promise((resolve) => (inside = resolve));
+  const released = new Promise((resolve) => (release = resolve));
+  const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => { inside(); await released; return { text: 'waited' }; } };
+  const users = [];
+  const sdk = fakeSdk({ mirrorLagMs: 10, script: (text) => (text.endsWith('go') ? 'call wait {}' : undefined), reply: ({ steers }) => steers.at(-1) ?? 'no steer', onMessage: (m) => users.push(m.text) });
+  const proc = await processOn(t, clock, dir, undefined, { attach: true, sdk });
+  const steerSpec = { ...spec, key: 'step:dated-steer', tools: [wait] };
+  const session = await proc.adapter.open(steerSpec, { store, writer: await store.open(steerSpec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+
+  await session.send('go');
+  await started;
+
+  const live = await attachClient(session);
+  clock.now = new Date('2026-11-12T00:00:05Z');
+  await session.steer('check the totals', 'steer-1');
+  release();
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  assert.deepEqual(userTexts(live.frames.slice(1).map((f) => f.message)), ['check the totals'], 'live terminal gets the steered message without the date line');
+  const later = await attachClient(session);
+  assert.deepEqual(userTexts(later.frames[0].history), ['go', 'check the totals'], 'a terminal joining afterwards reads both messages as typed');
+  assert.deepEqual(users, ['go', 'Today is Thursday 12 November 2026 (UTC).\n\ncheck the totals'], 'the model still gets the date line once');
+});
+
+test('a message the person begins with "Today is ... (UTC)." on the first day is shown whole', async (t) => {
+  const store = memorySessionStore();
+  const dir = mkdtempSync(join(ROOT, 'own-'));
+  const clock = { now: new Date('2026-11-11T09:00:00Z') };
+  const proc = await processOn(t, clock, dir, undefined, { attach: true });
+  const session = await proc.adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+
+  const live = await attachClient(session);
+  const typed = 'Today is Wednesday 11 November 2026 (UTC).\n\nhello';
+  await session.send(typed);
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  assert.deepEqual(userTexts(live.frames.slice(1).map((f) => f.message)), [typed], 'live terminal shows the person\'s own sentence whole');
+  const later = await attachClient(session);
+  assert.deepEqual(userTexts(later.frames[0].history), [typed], 'a terminal joining afterwards reads the person\'s own sentence whole');
+  assert.deepEqual(proc.users, [typed]);
+});
+
+test('a server\'s note on the new day\'s message: the model gets the note, the day and the words; a joined terminal sees the words', async (t) => {
+  const store = memorySessionStore();
+  const dir = mkdtempSync(join(ROOT, 'note-'));
+  const clock = { now: new Date('2026-11-11T09:00:00Z') };
+  const proc = await processOn(t, clock, dir, undefined, { attach: true });
+  let due = [];
+  const hostNotes = { due: () => due, told: async (said) => void (due = due.filter((one) => !said.includes(one))) };
+  const session = await proc.adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {}, hostNotes });
+  t.after(() => session.close());
+
+  await session.send('first');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const live = await attachClient(session);
+  clock.now = new Date('2026-11-12T00:00:05Z');
+  due = ['AgentRun server note: your computer was replaced.'];
+  await session.send('second');
+  assert.equal((await session.turnEnd()).status, 'completed');
+
+  const lines = journalRecords(foldSession(spec.key, await store.read(spec.key)), 'claude').map((record) => record.data).filter((line) => line?.type === 'user');
+  assert.deepEqual(lines.at(-1).message.content, [
+    { type: 'text', text: '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>' },
+    { type: 'text', text: 'Today is Thursday 12 November 2026 (UTC).\n\nsecond' },
+  ], 'the model has the note, the day and the words');
+  assert.deepEqual(userTexts(live.frames.slice(1).map((f) => f.message)), ['second'], 'live');
+  const later = await attachClient(session);
+  assert.deepEqual(userTexts(later.frames[0].history), ['first', 'second'], 'joining afterwards');
 });

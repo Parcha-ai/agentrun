@@ -6,11 +6,11 @@ type Line = { at?: string; depth: number; text: string };
 
 const clock = (row: TimelineEvent) => row.timestamp.slice(11, 19);
 const statusOf = (call: Call): string =>
-  !call.result ? "running" : call.result.tool_status === "success" ? "ok" : (call.result.tool_status === null && call.result.refused !== true) || call.result.tool_result_size_bytes === null ? "interrupted" : "failed";
+  !call.result ? "running" : call.result.tool_status === "success" ? "ok" : call.result.interrupted === true || (call.result.tool_status === null && call.result.refused !== true) || call.result.tool_result_size_bytes === null ? "interrupted" : "failed";
 
 function rowText(row: TimelineEvent): string {
   const summary = row.summary ?? row.kind;
-  return row.kind === "text_block" ? `Agent: ${summary}` : row.kind === "final_answer" ? `Answer: ${summary}` : summary;
+  return row.kind === "text_block" ? `Agent: ${summary}` : row.kind === "final_answer" ? `${row.interrupted === true ? "Answer (stopped)" : "Answer"}: ${summary}` : summary;
 }
 
 /** How the text names a file path a call gave: the host's own name for it (`TimelineOptions.path`). */

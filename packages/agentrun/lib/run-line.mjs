@@ -5,11 +5,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 
+/** Said to a TUI that sends a picture or a file: a run takes a terminal's words alone. */
+export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+
 /** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
  *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
- *  (U+202A-202E, U+2066-2069), zero-width spaces and joiners (U+200B-200D) and the byte-order mark (U+FEFF). */
+ *  (U+202A-202E, U+2066-2069), zero-width space (U+200B) and the byte-order mark (U+FEFF). The joiners U+200C and
+ *  U+200D stay so joined emoji and Persian words draw whole in message, thinking and tool text. */
 // eslint-disable-next-line no-control-regex, no-misleading-character-class
-const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+/** Joiners kept in conversation text (CONTROLS) but cut from names, ids, refusals and one-line command output
+ *  (pane.mjs panePrintable): two identifiers or refusals that differ only by a joiner would look the same. */
+const JOINERS = /[\u200c\u200d]/g;
 
 /** `value` with every string in it (a key or a value, at any depth) cut of its control characters, newline and tab kept.
  *  pi's components write a message's text to the terminal as it is, so a model's `ESC [2J` would clear the person's
@@ -20,6 +27,9 @@ export function inert(value) {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [inert(key), inert(item)]));
   return value;
 }
+
+/** A name, id, refusal or one-line output made inert with the joiners U+200C and U+200D cut too. */
+export const inertPlain = (value) => inert(String(value ?? "")).replace(JOINERS, "");
 
 /** The close codes after which the run is dialed again: the connection lost, the server going away or restarting. Any
  *  other (the run's end, a refusal) is final. */
@@ -97,8 +107,8 @@ export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 2
     if (away) note("agentrun: connected to the run again");
     clearTimeout(lost);
     lost = undefined;
-    if (typeof frame.error === "string" && !started) return settleFirst.reject(new Error(frame.error));
-    if (typeof frame.error === "string") note(frame.error);
+    if (typeof frame.error === "string" && !started) return settleFirst.reject(new Error(inertPlain(frame.error)));
+    if (typeof frame.error === "string") note(inertPlain(frame.error));
     else onHistory(frame);
     started = true;
     paused = false;
@@ -156,9 +166,10 @@ export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 2
       if (paused) {
         // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: tried again when asked.
         const waits = now.cap;
-        if (waits !== atCap || !waits) note(waits ? `agentrun: the run ${waits}` : error.message);
+        const fallback = inertPlain(error.message);
+        if (waits !== atCap || !waits) note(waits ? `agentrun: the run ${waits}` : fallback);
         atCap = waits;
-        back(waits ? `agentrun: the run ${waits}` : error.message);
+        back(waits ? `agentrun: the run ${waits}` : fallback);
         return { asked: await untilWoken() };
       }
       if (now.paused) return { asked: await pausedHere() };
@@ -197,8 +208,9 @@ export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 2
         continue;
       }
       if (!started || !REDIAL.has(code)) {
-        settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
-        return endWith({ code, reason });
+        const plain = inertPlain(reason);
+        settleFirst.reject(new Error(plain || `agentrun: the run's attach closed (${code})`));
+        return endWith({ code, reason: plain });
       }
       const timer = (lost ??= setTimeout(async () => {
         const now = await state().catch(() => ({}));
@@ -223,7 +235,7 @@ export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 2
       socket.send(JSON.stringify({ event, ack }));
     });
     acks.delete(ack);
-    return answer.error ? answer.error.message || "agentrun: the run refused the message" : undefined;
+    return answer.error ? inertPlain(answer.error.message) || "agentrun: the run refused the message" : undefined;
   };
 
   const close = () => {

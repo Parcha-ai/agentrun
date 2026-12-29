@@ -39,7 +39,8 @@ export function moveFinish(state: Finish, event: FinishEvent): Finish | undefine
   const readingOrFinishing = phase.kind === "reading" || (phase.kind === "settling" && phase.result.kind !== "never-sent");
   switch (event.kind) {
     case "send":
-      if (phase.kind === "admitted") return { ...state, phase: { kind: "reading", read: { sentAt: event.at } } };
+      // Sent again before any answer was taken: it is timed from its last send.
+      if (phase.kind === "admitted" || (phase.kind === "reading" && !phase.read.reply)) return { ...state, phase: { kind: "reading", read: { sentAt: event.at } } };
       return;
     case "headers":
       if (phase.kind === "reading" && !phase.read.reply) return { ...state, phase: { kind: "reading", read: { ...phase.read, reply: event.reply } } };

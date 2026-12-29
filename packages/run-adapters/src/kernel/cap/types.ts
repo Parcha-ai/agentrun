@@ -134,6 +134,8 @@ export interface Admission {
  *  the least the step needs, and the least cap that sends it (the figure its words name). */
 export interface RefusalFigures {
   readonly spentUsd: number;
+  /** `spentUsd` counts a request booked at the most it can have cost: the words say "at most". */
+  readonly spentAtMost?: true;
   readonly heldUsd?: number;
   readonly needsUsd: number;
   readonly leastCapUsd: number;

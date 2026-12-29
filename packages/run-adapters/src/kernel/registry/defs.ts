@@ -23,9 +23,15 @@ export type ToolDef = {
   readonly parameters: object;
   /** A call the kernel may run again after a crash (it changes nothing). */
   readonly replaySafe: boolean;
+  readonly lineOffset?: true;
   /** A shell tool: held to bash's setting; a watcher runs unasked under ask. */
   readonly shell?: { readonly family: "bash"; readonly watcher: boolean };
 };
+
+/** The parameters of every tool whose long output keeps its end (bash's: its last lines, then where the whole is saved). */
+const END_KEPT = new WeakSet<object>();
+/** Whether a result of the tool with these `parameters` is cut at its start, so its end stays. */
+export const keepsEnd = (parameters: object): boolean => END_KEPT.has(parameters);
 
 const READ_WORDS = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 /** read's sentence on a computer: it opens an image anywhere in the computer. */
@@ -69,6 +75,8 @@ const EDIT_PARAMETERS = {
   required: ["path", "edits"],
 };
 const BASH_WORDS = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
+/** Said only on a computer, which ends what a command leaves running when the command ends. */
+const BASH_LEFT_RUNNING_SENTENCE = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
 
 /** bash's timeout, said: the default and this run's ceiling, and, where background processes run, where longer work goes. */
 export function bashTimeoutWords(maxExecS: number, background: boolean): { sentence: string; parameter: string } {
@@ -150,7 +158,7 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
 export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean }): readonly ToolDef[] {
   const { maxExecS, shell } = options;
   const defs: ToolDef[] = [
-    host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true),
+    { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
@@ -165,7 +173,8 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
     },
     required: ["command"],
   };
-  defs.push(host("bash", "shell", `${BASH_WORDS}${words.sentence}`, bashParameters, false));
+  END_KEPT.add(bashParameters);
+  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
   if (shell === "local") return defs;
   for (const tool of BACKGROUND_DEFS) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
   return defs;

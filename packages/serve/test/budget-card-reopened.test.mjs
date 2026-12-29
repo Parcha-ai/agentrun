@@ -31,10 +31,13 @@ const until = async (done, what) => {
 };
 
 /** One run of a $5 cap whose every answered request costs $4.98, so the request after it has no room. No runner is up
- *  but the one `up` starts: `holdPause` makes it wait before it records a pause; `asItParks` runs as it lets go a claim parked at the cap. */
-async function setup(t) {
+ *  but the one `up` starts: `holdPause` makes it wait before it records a pause; `asItParks` runs as it lets go a claim parked at the cap;
+ *  `raiseLate` holds a raise it takes until a pause is recorded, at most a second: "handed" (left out of the claim's first read),
+ *  "read" or "written" (held before or after it reads the run's state); `parksAtRaise` parks the run as it has recorded one, its
+ *  follow-up unsent, and ends the runner. */
+async function setup(t, gatewayOptions = {}) {
   await serverStore();
-  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 166_000, output: 2 } });
+  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 166_000, output: 2 }, ...gatewayOptions });
   t.after(() => gateway.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "30,100" },
     ["AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
@@ -42,8 +45,8 @@ async function setup(t) {
   const { api, store } = server;
 
   let current;
-  const up = async ({ holdPause = false, asItParks, timing } = {}) => {
-    let release, pausing = false, ran;
+  const up = async ({ holdPause = false, asItParks, raiseLate, parksAtRaise = false, timing } = {}) => {
+    let release, pausing = false, paused = false, late = false, ran;
     const held = new Promise((resolve) => (release = resolve));
     const watchRunnerStore = (opened) => {
       if (asItParks) {
@@ -53,23 +56,47 @@ async function setup(t) {
           return letGo(claim, options);
         };
       }
-      if (!holdPause) return;
+      if (raiseLate === "handed") {
+        const commands = opened.commands.bind(opened);
+        opened.commands = async (...args) => {
+          const rows = await commands(...args);
+          if (late || !rows.some((row) => row.kind === "raise")) return rows;
+          late = true;
+          return rows.filter((row) => row.kind !== "raise");
+        };
+      }
+      const pauseIn = async () => { for (let tries = 0; tries < 50 && !paused; tries++) await new Promise((resolve) => setTimeout(resolve, 20)); };
       const journal = opened.journal.bind(opened);
       opened.journal = (...claim) => new Proxy(journal(...claim), {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
           if (typeof value !== "function") return value;
-          if (prop !== "commit") return value.bind(target);
+          if (prop !== "commit") return (...args) => {
+            if (late || !["read", "written"].includes(raiseLate) || !/ (land)?raise /i.test(new Error().stack)) return value.apply(target, args);
+            late = true;
+            if (raiseLate === "read") return pauseIn().then(() => value.apply(target, args));
+            return value.apply(target, args).then(async (read) => (await pauseIn(), read));
+          };
           return async (...args) => {
-            if (JSON.stringify(args[0]).includes('"agentrun.budget"')) (pausing = true, await held);
-            return value.apply(target, args);
+            const text = JSON.stringify(args[0]);
+            const pause = text.includes('"agentrun.budget"');
+            if (pause && holdPause) (pausing = true, await held);
+            const committed = await value.apply(target, args);
+            paused ||= pause;
+            if (parksAtRaise && text.includes('"agentrun.raise"')) {
+              await opened.release(claim[0], { state: "parked", messagesWait: true });
+              late = true;
+              runner.kill();
+              await held;
+            }
+            return committed;
           };
         },
       });
     };
     const close = await startInProcessRunner(server.data, { faux: undefined, watchRunnerStore, ...(timing ? { runnerTiming: timing } : {}) });
     let closed;
-    const runner = { release, pausing: () => pausing, kill: close.kill, down: () => (closed ??= (release(), close())) };
+    const runner = { release, pausing: () => pausing, late: () => late, kill: close.kill, down: () => (closed ??= (release(), close())) };
     t.after(runner.down);
     current = runner;
     return runner;
@@ -195,6 +222,59 @@ test("a raise before the reopened run is claimed is taken: one turn, the message
   assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 0);
   const raises = (await at.store.commands(at.runId, 0)).filter((row) => row.kind === "raise");
   assert.ok(raises.length > 0 && raises.every((row) => row.takenAt !== null && !row.refused), JSON.stringify(raises));
+});
+
+for (const raiseLate of ["handed", "read", "written"]) {
+  test(`one raise sent before the reopened run is claimed is taken before its request is judged, ${raiseLate} late`, { timeout: 200_000 }, async (t) => {
+    const at = await setup(t);
+    await at.paused();
+    await at.stop();
+    await at.running().down();
+    assert.equal((await at.send("after stop")).status, 202);
+    assert.equal((await at.raise(30)).resumed, false);
+
+    const runner = await at.up({ raiseLate });
+    await at.completed();
+    assert.equal(runner.late(), true, "the raise was held");
+    assert.equal(at.posts().length, 2);
+    assert.deepEqual(at.asked(), ["Remember heron.", "first ask", "after stop"], "the person's words alone");
+    assert.deepEqual(await at.budgetRows(), ["paused"], "no pause at the old cap");
+    assert.deepEqual((await at.store.commands(at.runId, 0)).filter((row) => row.kind === "raise").map((row) => [row.takenAt !== null, row.refused]), [[true, null]]);
+  });
+}
+
+for (const raiseLate of ["read", "written"]) {
+  test(`a raise of a run at work is taken before its next request is judged, ${raiseLate} late`, { timeout: 200_000 }, async (t) => {
+    // Its first answer spends the cap and calls a tool, so the turn asks again; the answer waits for the raise.
+    let raised;
+    const at = await setup(t, {
+      call: (request) => (JSON.stringify(request.body).includes("no_such_tool") ? undefined : { name: "no_such_tool", input: {} }),
+      wait: () => (raised ??= (async () => {
+        assert.equal((await at.raise(30)).resumed, false);
+        await until(() => runner.late(), "a raise under way");
+      })()),
+    });
+    const runner = await at.up({ raiseLate });
+    await at.completed();
+    assert.equal(at.posts().length, 2);
+    assert.deepEqual(at.asked(), ["Remember heron."]);
+    assert.deepEqual(await at.budgetRows(), []);
+  });
+}
+
+test("a raise whose follow-up was never sent, then a higher one: the paused message is answered, once", { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  const first = await at.paused({ parksAtRaise: true });
+  assert.equal((await at.raise(30)).resumed, true);
+  await until(() => first.late(), "the raise recorded");
+  assert.equal(await at.state(), "parked");
+  await at.raise(31);
+
+  await at.up();
+  await at.completed();
+  assert.equal(at.posts().length, 2);
+  assert.equal(count(at.asked(), "first ask"), 1);
+  assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 1);
 });
 
 test("an earlier raise's words are not sent again when a later pause is stopped and the run sent a message", { timeout: 200_000 }, async (t) => {

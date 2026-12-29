@@ -28,6 +28,7 @@ export const ENTRIES = {
   cli: "launcher/agentrun-serve runs it",
   "runner/bin": "the runner on its own: `agentrun-serve -- node dist/runner/bin.js --data D`",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
+  "census-cut-worker": "serveFile",
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
@@ -36,6 +37,7 @@ export const ENTRIES = {
   "learn/dry-run-worker": "serveFile",
   "mcp-listing-worker": "serveFile",
   "pattern-worker": "serveFile",
+  "row-cut-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/renew-keeper-worker": "serveFile",
   "runner/run-child": "serveFile",

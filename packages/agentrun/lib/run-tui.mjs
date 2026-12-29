@@ -6,12 +6,12 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { attachOf, closedWords, refusal } from "./claude.mjs";
-import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
+import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
+import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, REFUSED, refusedMessages, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
-import { inert } from "./run-line.mjs";
+import { inertPlain } from "./run-line.mjs";
 
 /** How long the TUI has to connect to its helper, and to exit once its connection has ended: past either it is a TUI with
  *  no run behind it, and is ended. */
@@ -27,7 +27,7 @@ export const tuiEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k
 const NOWHERE = "http://127.0.0.1:9";
 export const NO_NETWORK = Object.freeze({ ...Object.fromEntries(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].flatMap((name) => [[name, NOWHERE], [name.toLowerCase(), NOWHERE]])), NO_PROXY: "", no_proxy: "" });
 
-export const TUI_OPTIONS = Object.freeze({ agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" } });
+export const TUI_OPTIONS = Object.freeze({ agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" } });
 
 /** The guard's lines (tui-guard.mjs), one JSON object each, handed to `on` as they come. */
 function linesOf(stream, on) {
@@ -71,24 +71,18 @@ export async function runTui(tui, { values, env, io, cli }) {
     if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
     throw error;
   }
+  const { capLine, sent } = await joinRun({ cli, target, io, env, name: tui.name, values, cap });
   let runId = values.run;
-  if (runId !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
   let agent;
   let model;
-  let made = false;
-  if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: tui.name, harness: tui.harness, label: tui.label, variable: tui.variable }));
-  const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
+  let ownRun;
+  let starting;
+  if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: tui.name, harness: tui.harness, label: tui.label, variable: tui.variable }));
   const path = attachPath(target, runId, tui.name);
-  // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's: once,
-  // whichever way that happens, and a later call waits on the same cancel.
-  let cancelled;
-  const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-  const ownRun = made ? (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) })) : undefined;
-  const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
   let over;
   const waitRefusal = (status) => status !== 404 && refusal(status);
   try {
-    await paneUp({ cli, target, io, runId, path, name: tui.name, label: `${tui.label} session`, flags, refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: tui.name, label: `${tui.label} session`, flags, refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
   } catch (error) {
     await ownRun?.("its terminal never attached");
     throw error;
@@ -101,9 +95,10 @@ export async function runTui(tui, { values, env, io, cli }) {
   const readNow = () => readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]));
   const state = async () => {
     const read = await readNow();
-    return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inert(String(tool ?? ""))).slice(0, 100)) };
+    return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inertPlain(tool)).slice(0, 100)) };
   };
-  // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too.
+  // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too,
+  // unless its path there is too long for one (socketIn in pin.mjs).
   // Not under a temp folder: a TUI reads the settings of a project it finds in any folder above its own, and in a shared
   // one another user of this machine could leave some.
   const cache = cacheOf(env);
@@ -207,17 +202,17 @@ export async function runTui(tui, { values, env, io, cli }) {
     if (status || runEnded) ended = { status };
   }
   if (ended) {
-    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, runId, flags)}\n`);
+    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, back)}\n`);
     return 0;
   }
   if (closed) {
-    io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
+    io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
     return 1;
   }
   if (helper.line.paused || helper.line.away?.startsWith("the run ")) {
     io.stderr.write(`${say}: ${helper.line.paused ? `run ${runId} stays paused; a message wakes it` : helper.line.away.replace("the run", `run ${runId}`)}. To attach again: ${back}\n`);
     return 0;
   }
-  io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${flags} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+  io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
   return code === 0 ? 0 : 1;
 }

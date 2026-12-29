@@ -27,7 +27,7 @@ import { runRevision } from "../default-tools.js";
 import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailure, inspectWorkflow, type LoadImage, type Workflow, type WorkflowDeps } from "@parcha/agentrun-dsl";
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
@@ -140,7 +140,7 @@ export interface WorkflowProvider {
   /** The route as the run's GenAI trace names it (adapter-run-spec.ts traceOfRoute). Absent: read from the fields above. */
   readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
-  readonly refused?: (credential: string) => Promise<void>;
+  readonly refused?: ModelProxyOptions["credentialRefused"];
   /** The server's own key the route sends (model-route.ts ModelRoute.provider.key): what its provider says of it, the
    *  claim's proxy tells the runner (WorkflowSpecDeps.keyHeardFor). */
   readonly key?: string;
@@ -881,7 +881,7 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
  *  stop cut short is booked only once its proxy sees the provider's side end, which can be after its node ended, and the
  *  run's end waits for it (bookingsSettled), as the pi adapter's loop does. */
 function deferredHooks() {
-  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; cutRequest?(text: string): string } | undefined;
+  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; cutRequest?(text: string): string; spentUsd?(): number | null } | undefined;
   let loop: WorkflowHostHooks | undefined;
   let unbooked = 0;
   const bookedAll: (() => void)[] = [];
@@ -903,6 +903,8 @@ function deferredHooks() {
       responded: (ids: never, ticket?: never) => (port ?? missing()).responded?.(ids, ticket) ?? Promise.resolve(),
       note: (model: never, request?: never) => (port ?? missing()).note?.(model, request),
       noteReturned: (note: never) => (port ?? missing()).noteReturned?.(note),
+      outputMost: (model: never, of: never) => (port ?? missing()).outputMost?.(model, of),
+      spentUsd: (): number | null => (port ?? missing()).spentUsd?.() ?? null,
       // A booking with no cut throws, and the proxy refuses the request unsent: a model node's body never leaves uncut.
       cutRequest: (text: string): string => {
         const cut = (port ?? missing()).cutRequest;
@@ -967,7 +969,7 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     // limit holds and sends at most the tool's own maximum, even on a small run.
     const ceiling = model.outputCeiling ?? 0;
     const defaultMaxTokens = input.maxTokens === undefined && ceiling > LLM_MAX_TOKENS && raisedWindowModel(model.id)?.vendor === "particle" ? LLM_MAX_TOKENS : undefined;
-    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? Math.max(LLM_DEFAULT_OUTPUT, ceiling);
+    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? (ceiling || LLM_DEFAULT_OUTPUT);
     const usd = requestPrice(pricingOf(model.price), bound)(output);
     return { usd, name: `the ${model.id} answer`, basis: `${model.id}'s worst price for ${bound} input and ${output} output tokens`, llm: { price: model.price, ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }) } };
   }

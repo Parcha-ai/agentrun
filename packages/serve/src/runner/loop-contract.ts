@@ -10,6 +10,7 @@ import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 import type { FailureCause } from "./failure-cause.js";
+import type { ServerWake } from "../store/store.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
@@ -139,21 +140,24 @@ export type LoopEnd =
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
    *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
    *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
-   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). `uncut`: told to stop before its
+   *  session opened, and the turn left open could not be cut, so no end was written over it: handed back under the budget
+   *  of a Session that closed itself, and past it the run ends stopped on its row alone (runner.ts selfClosed). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string; readonly uncut?: true }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
    *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
-   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true };
+   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). `forMessage`: parked for a
+   *  message, so one left untaken is tried again after a pause (store release `forMessage`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true; readonly forMessage?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
-   *  row, whose end says so, in main's words). */
-  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true }
+   *  row, whose end says so, in main's words; `byHost`: the run's host stopped it, no person, which its end keeps). */
+  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true; readonly byHost?: true }
   /** The runner could not renew before the claim ran out (or was fenced): the loop must write nothing more. */
   | { readonly kind: "claim-lost" }
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */
@@ -257,6 +261,13 @@ export function endedBy(cancel: boolean | undefined): string {
  *  stop leaves a run: a message reopens it) or 'cancelled' (over for good). */
 export function stopEnd(cancel: boolean | undefined): { readonly state: "stopped"; readonly summary: string; readonly outcome: "stopped" | "cancelled" } {
   return { state: "stopped", summary: endedBy(cancel), outcome: cancel ? "cancelled" : "stopped" };
+}
+
+/** Whether `end` is a person's stop (stopEnd), not another end that stands as stopped and waits for a message (a turn its
+ *  harness interrupted on its own, a model login or key at its limit). */
+export function stoppedByPerson(end: { readonly state: string; readonly summary?: string; readonly outcome?: string }): boolean {
+  const stop = stopEnd(false);
+  return end.state === stop.state && end.outcome === stop.outcome && end.summary === stop.summary;
 }
 
 /** The refusal a denied call's model reads: serve's own words for a call a person denied (refusal-words.ts refusedText,
@@ -376,14 +387,25 @@ export interface LoopDeps {
    *  or at once when there were none: a resumed ask with no answer row waits for it before it parks again, so an
    *  approve already on its way is never raced. Never rejects. */
   delivered?: Promise<void>;
+  /** Reads the run's untaken stop or cancel now and hands it to stop(), before a claim opens again a turn an earlier claim
+   *  left open: the claim's first delivery runs beside the loop, so it may come after that turn has started. Answers whether
+   *  the loop is told to stop (in a run's own process stop() may still be on its way); rejects when the store did not
+   *  answer, in a few bounded tries. Absent: nothing to read. */
+  stopFirst?: () => Promise<boolean>;
   /** Hands the run's command rows the runner has not handed on yet to command() now, not at its next poll (up to its
    *  command poll away), and resolves once each call returned: a turn that ends asks it before the run may end, so a
    *  message sent while the turn worked is answered, never refused by the run's end. Absent: nothing to hand on. */
   deliverNow?: () => Promise<void>;
+  /** Closes the run to messages its end would refuse (Store.closeToMessages), once its last turn is over. False: one waits, which the
+   *  loop takes first (deliverNow). `wake`: the wake the server sets on the run in the same write, or takes away. Never rejects. Absent: nothing to close. */
+  closeToMessages?: (wake?: ServerWake) => Promise<boolean>;
   /** Writes command row `commandId` refused in `reason`'s words, under this claim, as the runner writes a refusal its loop
    *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
    *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */
   refuse?: (commandId: number, reason: string) => Promise<void>;
+  /** Writes command row `commandId` taken, under this claim, as `refuse` does: for a message a turn before this claim
+   *  has had, which this claim sends nothing of, so no commit of its loop's takes the row. */
+  take?: (commandId: number) => Promise<void>;
   /** Where the loop reports what its run shows before it is stored (a running tool, a partial answer), as it changes: a
    *  reader of the newest held state (`undefined` once there is nothing held), called once per tick by the runner's live
    *  ticker (runner/live-ticker.ts), never on every change, so a change costs the same however long the answer has grown.
@@ -403,6 +425,10 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Hands the run back for a runner of another build, never failed: told when the server serves its dialing computer
+   *  another daemon than this runner's (ComputerForClaimDeps.passOn). A stop or cancel already sent ends the run first.
+   *  False, with nothing done, for a run a runner of this build passed on before: its computer's refusal then stands. */
+  passOn?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
    *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended

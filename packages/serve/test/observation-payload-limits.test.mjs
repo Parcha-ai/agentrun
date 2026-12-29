@@ -56,7 +56,10 @@ const exactJSONBytes = (size) => {
 
 for (const encoding of ["identity", "gzip"]) {
   test(`OTLP accepts 100 valid wide usage records above the control-message limit (${encoding})`, async (t) => {
-    const s = await opened(t), body = payload(100), raw = Buffer.from(JSON.stringify(body));
+    const s = await opened(t);
+    // One clock, held, for the request and its replay: `count` belongs to one minute and starts at 0 in the next.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const body = payload(100), raw = Buffer.from(JSON.stringify(body));
     assert.ok(raw.length > CONTROL_BYTES && raw.length < OTLP_BYTES, `the valid batch is ${raw.length} bytes`);
     const before = await s.stored();
     const reply = await s.send(encoding === "gzip" ? gzipSync(raw) : raw, { encoding });

@@ -30,6 +30,9 @@ export type ComputerErrorCode =
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 
+/** How many lines nobody asked for, and how many bytes of them (client.ts). */
+export type UnaskedSent = { readonly lines: number; readonly bytes: number };
+
 export interface ComputerError {
 	code: ComputerErrorCode;
 	message: string;
@@ -44,6 +47,14 @@ export interface ComputerError {
 	 */
 	readonly goneReason?: "provider_deleted" | "not_connected";
 	/**
+	 * With code gone: the connection was ended here because the computer sent lines nobody asked for, past UNASKED_LINES or
+	 * UNASKED_BYTES (client.ts). A caller connects to it again once at most, and makes no computer in its place.
+	 */
+	readonly unasked?: true;
+	/** The lines nobody asked for that the connection brought before it ended, when it brought any: with code gone, and on
+	 *  what a connect says of a daemon that ended so before its hello. */
+	readonly unaskedSent?: UnaskedSent;
+	/**
 	 * What a connect or an attach that failed read of the machine, for a caller that decides whether to wait for it, give
 	 * it up, or leave it alone (never read from the words). failed: its vendor says it failed. stopped: it is there and
 	 * does not run, and nothing here starts it again. paused: it is there with its memory, and an attach runs it again.
@@ -51,6 +62,12 @@ export interface ComputerError {
 	 * folder do not match, or another claim holds it: never this caller's to delete.
 	 */
 	readonly standing?: "failed" | "stopped" | "paused" | "starting" | "other";
+	/**
+	 * How the way to a computer its vendor says runs turned a connect away. connection: nothing took the connection.
+	 * device: it was taken, and no device showed on it. locked: the device did not open. For a log line, and for a caller
+	 * that may ask for a new way (ComputerProvider.renewLine).
+	 */
+	readonly refusal?: "connection" | "device" | "locked";
 	/**
 	 * With code refused: the provider's machines dial in to this server, and it can't take their dial, so no machine was
 	 * made or billed. `relay`: the runner runs in a process of its own and relays no machine's socket; `public_url`: the
@@ -82,11 +99,27 @@ export interface ComputerError {
 	 * caller tells it from capacity by this, never by the words.
 	 */
 	readonly rateLimited?: true;
+	/**
+	 * A sink's answer to a file (SyncSink.put, putStream): its check ran out of a time it had whole, so the same bytes
+	 * would again. The sync does not send the file again until it changes.
+	 */
+	readonly untilChanged?: true;
+	/**
+	 * A sync whose every failure is a file refused `untilChanged`: `paths`, those files, relative to the folder. All else
+	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
+	 * two paths may be one file.
+	 */
+	readonly unsaved?: { readonly paths: readonly string[]; readonly found?: true; readonly links?: true };
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
+/** Whether the connection `error` ended had brought a line nobody asked for. */
+export const broughtUnasked = (error: ComputerError): boolean => error.unasked === true || error.unaskedSent !== undefined;
+/** `failed`, a connect's own words for the end `error`, with the lines nobody asked for that the connection had brought. */
+export const withBrought = (failed: Result<never>, error: ComputerError): Result<never> =>
+	failed.ok || error.unaskedSent === undefined ? failed : { ok: false, error: { ...failed.error, unaskedSent: error.unaskedSent } };
 export const fail = (code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: { code, message } });
 /** A failure the vendor answered with: code vendor, the vendor named by its provider's id. */
 export const vendorFail = (vendor: string, message: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor, message } });
@@ -105,6 +138,8 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+		...(code === "gone" && error.code === "gone" && error.unasked === true ? { unasked: true as const } : {}),
+		...(error.unaskedSent !== undefined ? { unaskedSent: error.unaskedSent } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),
@@ -113,8 +148,15 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(error.left === true ? { left: true as const } : {}),
 		...(error.parking === true ? { parking: true as const } : {}),
 		...(error.standing !== undefined ? { standing: error.standing } : {}),
+		...(error.refusal !== undefined ? { refusal: error.refusal } : {}),
 	},
 });
 
 /** `failed`, a refused create, marked as the provider's refusal of the spec itself (ComputerError.spec). */
 export const specRefused = <T>(failed: Result<T>): Result<T> => (failed.ok || failed.error.code !== "refused" ? failed : { ok: false, error: { ...failed.error, spec: true } });
+
+/** What syncingClient says beside a call's own answer (its value's `note`): the files of the folder not saved, or none. */
+export const noteOf = (value: unknown): string | undefined => {
+	const note = (value as { note?: unknown } | null | undefined)?.note;
+	return typeof note === "string" && note !== "" ? note : undefined;
+};

@@ -7,7 +7,7 @@
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
-import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf } from "../../runner.js";
+import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf, countsAtMost } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
@@ -164,8 +164,9 @@ export interface RunTools {
    *  the admission's `fitUsd` says what was held, and the caller sends no more than that buys. */
   admit(request: { readonly id: string; readonly ledgerId?: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly pendingEstimate?: true; readonly pendingReceiptKey?: string; readonly ref?: string; readonly under?: string; readonly within?: readonly string[]; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
-   *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
-  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null>;
+   *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. `unstated`
+   *  (at null): it finished and its result states no price: counted at $0, its cost unknown (ModelUsage.unstated). */
+  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly unstated?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null>;
   spentUsd(): number | null;
   /** What its steps under way hold. `flying`: the figure the requests still in flight count at together, given their
    *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
@@ -186,7 +187,7 @@ export const TOOL_SESSION = "paid-tools";
 export function overCapOf(records: readonly SessionRecord[], othersUsd: number, capUsd: number): string | undefined {
   const read = sessionSpendOf(records);
   if (read.spentUsd === null) return undefined;
-  return overCapEnd(othersUsd + read.spentUsd, capUsd);
+  return overCapEnd(othersUsd + read.spentUsd, capUsd, countsAtMost(records));
 }
 
 export function runCap(options: RunCapOptions): RunCap {
@@ -543,17 +544,17 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
           rating?.pendingTickets?.set(id, { ledgerId: step.reservation, turn: step.ticket.turn, heldUsd: step.heldUsd, key: receipt.key });
         }
       },
-      async settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null> {
+      async settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly unstated?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null> {
         const step = open.get(id);
         if (!step) throw new Error(`no ${what} ${id} is under way on this claim`);
         // A settle asked while one is writing is that one: the step is booked once.
         if (step.settling) return step.settling;
         step.settled = true;
-        const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.trackOverage ? { trackOverage: true as const } : {}), ...(options?.awaitingCharge ? { awaitingCharge: options.awaitingCharge } : {}), ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
+        const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.unstated && usd === null ? { unstated: true as const } : {}), ...(options?.trackOverage ? { trackOverage: true as const } : {}), ...(options?.awaitingCharge ? { awaitingCharge: options.awaitingCharge } : {}), ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
           open.delete(id);
           rating?.pendingTickets?.delete(id);
           forget(step.key);
-          return usd ?? step.heldUsd;
+          return usd ?? (options?.unstated ? 0 : step.heldUsd);
         });
         step.settling = settling;
         // A write that failed leaves the step open, and says so: the caller may settle it again.

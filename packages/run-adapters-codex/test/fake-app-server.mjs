@@ -17,7 +17,8 @@
  *   blocks), `function_call_output` after, and `task_complete`;
  * - `turn/steer` adds a user message to the running turn
  *   (`FAKE_CODEX_STEER=reject` refuses every steer, as Codex does once a
- *   turn has ended);
+ *   turn has ended; `FAKE_CODEX_STEER=late` records none before the turn's
+ *   end on an error, as Codex does with one taken as its request fails);
  * - `thread/inject_items` appends `response_item` lines;
  * - closing stdin mid-turn writes `turn_aborted`, kills the running command
  *   and exits (its VM, or Codex's own shutdown, would take it).
@@ -35,6 +36,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
+ * with `FAKE_CODEX_SAYS_QUIET=1` those three (`idle`, `left open`, `busy ...`) write a line that is no JSON on stdout once
+ * they have said all they say before they wait: a reader of stdout that has that line has everything sent before it;
  * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
  * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
@@ -56,7 +59,9 @@
  * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
  * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
- * Codex 0.164's is ("Incomplete response returned, reason: ...").
+ * Codex 0.164's is ("Incomplete response returned, reason: ..."), and one that
+ * ends `response.failed` ends the turn on a code Codex 0.180 never retries
+ * (`invalid_prompt`), in the error's words, and is retried on any other.
  *
  * For the sandbox tier's tests (docs/workspaces.md §11.4 A6) it also plays
  * the parts of Codex the harness relies on there:
@@ -90,6 +95,11 @@
  *   drive answered it (Codex's rollout writer is asynchronous);
  *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
  *   drive's answer or not (a rollout writer behind a slow disk);
+ * - `together <JSON list of {tool, args, after, line}>` makes one answer's
+ *   calls, each asked `after` ms after the one before it, their lines written
+ *   together (`line: false`: that one's never). `at` asks a call that many ms
+ *   after the answer instead, `asked: false` never, and `raw` is its line's
+ *   arguments as they stand;
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -106,6 +116,9 @@
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
  *   one JSON line with when it came and this process's pid
  *   (`{ at, pid, frame }`).
+ * - `FAKE_CODEX_TELL_MS` says everything on stdout that many ms late, in its
+ *   order, as on a busy machine; `FAKE_CODEX_WORDS=own` gives a message an id of
+ *   its own, not the provider's, and `=untold` never tells of the model's words;
  * - `die`: once the turn has started and its user message is in the rollout,
  *   app-server SIGKILLs itself, as a kill or the kernel's OOM kill ends it.
  */
@@ -133,10 +146,14 @@ if (!home || process.argv[2] !== 'app-server') {
 const typeMs = Number(process.env.FAKE_CODEX_TYPE_MS ?? 2);
 const thinkMs = Number(process.env.FAKE_CODEX_THINK_MS ?? 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+const tellMs = Number(process.env.FAKE_CODEX_TELL_MS ?? 0);
+const put = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+const send = (m) => void (tellMs ? setTimeout(put, tellMs, m) : put(m));
 // After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
 let unsubscribed = false;
 const notify = (method, params) => void (unsubscribed || send({ method, params }));
+/** All said before a wait (`FAKE_CODEX_SAYS_QUIET`): stdout is read in order, so who reads this has read what came before. */
+const saidAll = () => void (process.env.FAKE_CODEX_SAYS_QUIET && process.stdout.write('stand-in: all said\n'));
 const methodLog = process.env.FAKE_CODEX_LOG;
 const frameLog = process.env.FAKE_CODEX_FRAMES;
 // `FAKE_CODEX_PID`: a file this process writes its pid to, the latest app-server's.
@@ -282,10 +299,14 @@ async function modelTurn(turnId) {
     const execs = [];
     let completed = false;
     let incomplete;
+    let failed;
     // The answer's text, told as it comes (Codex's item/agentMessage/delta), its item started at the first piece.
-    const itemId = `msg_${randomUUID().slice(0, 8)}`;
+    // The provider's own id for it, as Codex keeps it, or one of the stand-in's (`FAKE_CODEX_WORDS=own`).
+    let itemId = `msg_${randomUUID().slice(0, 8)}`;
     let started = false;
-    const piece = (delta) => {
+    const piece = (delta, id) => {
+      if (process.env.FAKE_CODEX_WORDS === 'untold') return;
+      if (!started && id && process.env.FAKE_CODEX_WORDS !== 'own') itemId = id;
       if (!started) notify('item/started', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text: '' } });
       started = true;
       if (delta) notify('item/agentMessage/delta', { threadId: thread.id, turnId, itemId, delta });
@@ -303,20 +324,26 @@ async function modelTurn(turnId) {
         const event = JSON.parse(data);
         if (event.type === 'response.output_text.delta') {
           text += event.delta ?? '';
-          piece(event.delta ?? '');
+          piece(event.delta ?? '', event.item_id);
         } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') calls.push(event.item);
+        else if (event.type === 'response.output_item.done' && event.item?.type === 'reasoning') write('response_item', { type: 'reasoning', summary: event.item.summary ?? [], encrypted_content: event.item.encrypted_content });
         else if (event.type === 'response.output_item.done' && event.item?.type === 'custom_tool_call' && event.item.name === 'exec') execs.push(event.item);
         else if (event.type === 'response.completed') {
           completed = true;
           break read;
+        } else if (event.type === 'response.failed') {
+          const { code, message } = event.response?.error ?? {};
+          if (code === 'invalid_prompt') throw new Error(message ?? 'Invalid request.');
+          failed = message ?? 'response.failed event received';
+          break read;
         } else if (event.type === 'response.incomplete') incomplete = event.response?.incomplete_details?.reason ?? 'unknown';
       }
     }
-    if (incomplete) {
+    if (incomplete || failed !== undefined) {
       // As Codex 0.164 does: an incomplete response is a stream error ("Incomplete response returned, reason: ..."), retried
       // after a backoff up to its stream retries; a turn/interrupt meanwhile ends the turn there, interrupted. The answer's
       // item never completes: no line of it is written.
-      const message = `Incomplete response returned, reason: ${incomplete}`;
+      const message = failed ?? `Incomplete response returned, reason: ${incomplete}`;
       if (retries >= STREAM_RETRIES) throw new Error(message);
       retries++;
       notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: true });
@@ -325,6 +352,8 @@ async function modelTurn(turnId) {
       continue;
     }
     if (!completed) throw new Error('the model stream was cut');
+    // As Codex does, the words an answer said before its calls are a message of their own, whole before a call runs.
+    if (started && (calls.length || execs.length)) notify('item/completed', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text } });
     if (calls.length) {
       // Every call the answer made is on the rollout as it streamed in; then each runs, in the model's order, its output
       // written as it ends (a later call that blocks leaves the earlier ones' outputs written).
@@ -412,7 +441,10 @@ async function say(turnId, text) {
 
 function userMessage(turnId, clientId, text) {
   write('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
-  write('event_msg', { type: 'item_completed', thread_id: thread.id, turn_id: turnId, item: { type: 'UserMessage', id: randomUUID(), ...(clientId ? { client_id: clientId } : {}), content: [{ type: 'text', text }] } });
+  const id = randomUUID();
+  write('event_msg', { type: 'item_completed', thread_id: thread.id, turn_id: turnId, item: { type: 'UserMessage', id, ...(clientId ? { client_id: clientId } : {}), content: [{ type: 'text', text }] } });
+  // As Codex says it, once the turn takes the message.
+  for (const method of ['item/started', 'item/completed']) notify(method, { threadId: thread.id, turnId, item: { type: 'userMessage', id, ...(clientId ? { clientId } : {}), content: [{ type: 'text', text }] } });
 }
 
 /** `FAKE_CODEX_SCRIPT`: a file holding a JSON list of what the "model" does in each turn, in order across processes (the count is kept beside it), in place of the turn's text (a DSL node's text is its state). */
@@ -428,10 +460,10 @@ async function runTurn(turnId, clientId, text) {
   ensureMeta();
   write('event_msg', { type: 'task_started', turn_id: turnId });
   if (process.env.FAKE_CODEX_RECORD_MS) await sleep(Number(process.env.FAKE_CODEX_RECORD_MS));
-  userMessage(turnId, clientId, text);
+  if (text !== undefined) userMessage(turnId, clientId, text);
   notify('turn/started', { threadId: thread.id, turn: { id: turnId, status: 'inProgress', items: [] } });
   let last;
-  const trimmed = (scripted() ?? text).trim().replace(/^\[Environment\][^\n]*\n\n/, '');
+  const trimmed = (scripted() ?? text ?? '').trim().replace(/^\[Environment\][^\n]*\n\n/, '');
   const noise = /^noise\s+([\s\S]+)$/.exec(trimmed);
   if (noise) process.stdout.write(`${noise[1]}\n`);
   const escalate = /^escalate\s+([\s\S]+)$/.exec(trimmed);
@@ -440,6 +472,7 @@ async function runTurn(turnId, clientId, text) {
   const patch = /^patch\s+(\S+)\s+([\s\S]*)$/.exec(trimmed);
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
+  const together = /^together\s+(\[[\s\S]*\])$/.exec(trimmed);
   const lag = process.env.FAKE_CODEX_LAG === '1';
   const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
   /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
@@ -600,6 +633,7 @@ async function runTurn(turnId, clientId, text) {
       }
     }
     const deaf = /\sdeaf$/.test(trimmed);
+    saidAll();
     while (deaf || !active?.interrupted) await sleep(20);
     write('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' });
     active = undefined;
@@ -612,6 +646,7 @@ async function runTurn(turnId, clientId, text) {
     const id = `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const item = { type: 'commandExecution', id, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     if (trimmed === 'busy item') notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) {
       if (trimmed === 'busy lines') write('event_msg', { type: 'background_event', message: 'still working' });
       await sleep(50);
@@ -623,6 +658,7 @@ async function runTurn(turnId, clientId, text) {
     // A turn that ends with a command's item started and never completed: its end never reached the harness.
     const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) await sleep(50);
     last = 'Done.';
     await say(turnId, last);
@@ -630,6 +666,25 @@ async function runTurn(turnId, clientId, text) {
     // A turn whose model answers nothing: its one request (with a remote model) is made, and nothing it says is shown.
     if (process.env.FAKE_CODEX_MODEL === 'remote') await stream(trimmed, () => {});
     last = '';
+  } else if (together) {
+    // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
+    // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
+    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
+    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); });
+    const answers = [];
+    for (const one of calls) {
+      const ask = () => request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args });
+      if (one.asked === false) answers.push({});
+      else if (one.at !== undefined) answers.push(sleep(one.at).then(ask));
+      else {
+        await sleep(one.after ?? 0);
+        answers.push(ask());
+      }
+    }
+    for (const [at, result] of (await Promise.all(answers)).entries()) write('response_item', { type: 'function_call_output', call_id: calls[at].callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
+    last = 'All answered.';
+    await sleep(thinkMs);
+    await say(turnId, last);
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);
@@ -669,6 +724,11 @@ async function runTurn(turnId, clientId, text) {
   write('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: last });
   active = undefined;
   notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed', error: null, items: [] } });
+}
+
+function turnErrorMessage(err) {
+  const cause = err.cause?.code ?? err.cause?.message;
+  return cause == null ? err.message : `${err.message}: ${cause}`;
 }
 
 async function handle(m) {
@@ -753,24 +813,30 @@ async function handle(m) {
       // As Codex does with a message it cannot read (a lone surrogate's escape): nothing answered, nothing said.
       if (process.env.FAKE_CODEX_DEAF_START === '1') return;
       const turnId = randomUUID();
-      const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
-      active = { id: turnId, steers: [] };
+      // A turn with no input asks the model with the thread as it stands.
+      const text = p.input?.length ? p.input.map((i) => i.text ?? '').join('\n') : undefined;
+      active = { id: turnId, steers: [], late: [] };
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       return void runTurn(turnId, p.clientUserMessageId, text).catch((err) => {
         // As Codex ends a turn on an error it won't retry (a 4xx from its provider): the error, then the turn, failed.
-        process.stderr.write(`turn failed: ${err.message}\n`);
-        notify('error', { threadId: thread.id, turnId, error: { message: err.message }, willRetry: false });
-        write('event_msg', { type: 'error', message: err.message });
+        const message = turnErrorMessage(err);
+        process.stderr.write(`turn failed: ${message}\n`);
+        notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: false });
+        write('event_msg', { type: 'error', message });
+        for (const [id, text] of active?.late ?? []) userMessage(turnId, id, text);
         write('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: null });
         active = undefined;
-        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message: err.message }, items: [] } });
+        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message }, items: [] } });
       });
     }
     case 'turn/steer': {
       if (!active || p.expectedTurnId !== active.id || process.env.FAKE_CODEX_STEER === 'reject') return fail(-32600, 'no active turn to steer');
       const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
-      userMessage(active.id, p.clientUserMessageId, text);
-      active.steers.push(text);
+      if (process.env.FAKE_CODEX_STEER === 'late') active.late.push([p.clientUserMessageId, text]);
+      else {
+        userMessage(active.id, p.clientUserMessageId, text);
+        active.steers.push(text);
+      }
       return reply({ turnId: active.id });
     }
     case 'turn/interrupt': {

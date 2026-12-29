@@ -1191,6 +1191,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,
@@ -3446,6 +3452,47 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "register-push-device"
+    ],
+    "operationId": "registerPushDevice",
+    "method": "PUT",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "platform",
+        "type": "string",
+        "enum": [
+          "ios",
+          "android"
+        ],
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "token",
+        "type": "string",
+        "required": true,
+        "description": "The device's Expo push token."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Register a phone to be told when a run asks a question"
+  },
+  {
+    "command": [
+      "local",
       "restore-suggestion"
     ],
     "operationId": "restoreSuggestion",
@@ -3569,6 +3616,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Test the Archil account key at its region's control plane"
+  },
+  {
+    "command": [
+      "local",
+      "unregister-push-device"
+    ],
+    "operationId": "unregisterPushDevice",
+    "method": "DELETE",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Stop pushing to a phone"
   },
   {
     "command": [
@@ -3924,6 +3993,28 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "changes"
+    ],
+    "operationId": "getRunChanges",
+    "method": "GET",
+    "path": "/runs/{run_id}/changes",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "What a run changed in files, step by step"
+  },
+  {
+    "command": [
+      "runs",
       "computer-call"
     ],
     "operationId": "callRunComputer",
@@ -3978,6 +4069,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,
@@ -4159,7 +4256,7 @@ export const COMMANDS = [
         "name": "onepassword_token",
         "type": "string",
         "required": false,
-        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token."
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token."
       },
       {
         "name": "workflow_first",
@@ -4670,7 +4767,7 @@ export const COMMANDS = [
       {
         "name": "content",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {
@@ -4727,10 +4824,22 @@ export const COMMANDS = [
         "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written."
       },
       {
+        "name": "revision",
+        "type": "string",
+        "required": false,
+        "description": "The version of its agent the run goes on with, by id (GET /agents/{agent_id}/revisions): the run, its conversation, its folder, its spend and its cap stay, and from this message's turn on its model, instructions, tools and skills are that version's. Taken only from the launch hook's host (403 otherwise), with or without `trigger_firing`, and only for a run that has completed (412 `precondition_failed`, `details.reason` `mode_not_expected`, otherwise). The version the run is on already changes nothing. With `revision`, `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none. A `model_key` left out is kept. A run that began without learning stays without it; on a version that does not learn, its own learning ends. The run's cap is never the version's: a run without one stays without, and what the turn may spend is what is left of the run's own."
+      },
+      {
+        "name": "effort",
+        "type": "string",
+        "required": false,
+        "description": "Only beside `revision`: the reasoning effort the run goes on at, as RunCreate `effort` takes it. Absent: the version's own."
+      },
+      {
         "name": "onepassword_token",
         "type": "string",
         "required": false,
-        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended."
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; an empty one (`\"\"`) leaves the run with no token from that claim on (`capabilities.features.empty_run_secrets`), taken whatever runner is there, and the run is then as one started without a token: a self-hosted server reads its 1Password references with the server's own; a message without the field keeps the token the run holds, which is none once the run ended."
       }
     ],
     "hasBody": true,
@@ -4861,6 +4970,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": true,
     "summary": "One file's raw bytes"
+  },
+  {
+    "command": [
+      "runs",
+      "recordings"
+    ],
+    "operationId": "listRunRecordings",
+    "method": "GET",
+    "path": "/runs/{run_id}/recordings",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A run's computer, by kind, and the videos recorded of it"
   },
   {
     "command": [
@@ -5074,7 +5205,7 @@ export const COMMANDS = [
         "name": "onepassword_token",
         "type": "string",
         "required": false,
-        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token."
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token."
       },
       {
         "name": "workflow_first",
@@ -5187,6 +5318,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "by_host",
+        "type": "boolean",
+        "required": false,
+        "description": "`true`: the run's host stops it by its own decision, no person. The run stops as it does for a person, and its goal stays, for a server that keeps runs going. Absent or `false`: a person's stop, which ends the goal. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
       }
     ],
     "headers": [
@@ -6212,6 +6349,16 @@ export const COMMANDS = [
         "type": "string",
         "required": true,
         "description": "Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key."
+      },
+      {
+        "name": "reason",
+        "type": "string",
+        "enum": [
+          "failed",
+          "cancelled"
+        ],
+        "required": false,
+        "description": "What ended the host's job: `failed`, the default, or `cancelled`, which is no failure of the trigger's."
       }
     ],
     "hasBody": true,

@@ -10,6 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { approvalCardDigest } from "../dist/approval-card.js";
+import { computeMeter, ComputeRefused, teeMeter } from "../dist/compute-cost.js";
+import { logRecordOf } from "../dist/otel/logs.js";
+import { heldMcpGate } from "../dist/runner/held-mcp-gate.js";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
@@ -149,7 +154,6 @@ test("a run's process cannot read or write the runner's own rows of its run", as
 
 // The runner's check of a held call (held-mcp-gate.ts) over a store that holds the run's commands, its journal's asks and
 // the server's settings: each approval path the run's own gate passes, and nothing more.
-const { heldMcpGate } = await import("../dist/runner/held-mcp-gate.js");
 
 /** A store with `commands` and `asks` (the run's root's ask entries), and a settings table. */
 function storeWith({ commands = [], asks = [], settings = {} } = {}) {
@@ -178,7 +182,6 @@ const asWords = (check) => async (call) => {
 };
 const gateOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }, epoch = 1, workflows) => heldMcpGate({ store, workflows, claim: { runId: "run-own", epoch }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
 const checkOf = (store, toolSettings, epoch) => asWords(gateOf(store, toolSettings, epoch));
-const { approvalCardDigest } = await import("../dist/approval-card.js");
 /** A person's approve of call `approval`, as the server writes it: with the digest of the card it showed (`ask`'s tool
  *  and arguments), or none given none. */
 const approve = (approval, ask) => ({ kind: "approve", body: { approval, ...(ask ? { card: approvalCardDigest(ask.tool, ask.args) } : {}) } });
@@ -352,10 +355,6 @@ test("the runner accepts loop positions and numbered retry and poll keys", async
   }
 });
 
-const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
-
-const { logRecordOf } = await import("../dist/otel/logs.js");
-
 function reclaimEvents(t) {
   const events = [];
   t.mock.method(process.stderr, "write", chunk => {
@@ -460,7 +459,6 @@ test("a refused ledger transition emits nothing and a failed log cannot change t
 
 // The claim's computers' time, metered by the runner (compute-cost.ts) on the ledger the run's process hands with its ask
 // for a computer (run-child-host.ts heldComputeLedger), behind the runner's own (runner-ledger.ts).
-const { computeMeter, ComputeRefused, teeMeter } = await import("../dist/compute-cost.js");
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000005" };
 const FIGURES = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
 

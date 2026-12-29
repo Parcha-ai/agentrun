@@ -94,7 +94,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // or the run's release (its loop's finally, a cancel or a throw included) drops it, and a sweep drops one whose hold
   // ended without either.
   const paired = hub && beside ? (await import("../dial-relay.js")).pairedRelayOn({ store, hub, runner: beside.runner, incarnation: beside.incarnation, log: runnerLog }) : undefined;
-  const computers = runnerComputers(store, runs, seal.key, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(paired ? { pairedRelay: paired.paired } : {}), ...(dial ? { dial } : {}), ...(serverFacts ? { serverFacts } : {}) });
+  const computers = runnerComputers(store, runs, seal.key, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(paired ? { pairedRelay: paired.paired } : {}), ...(dial ? { dial } : {}), ...(serverFacts ? { serverFacts } : {}), runner: beside?.runner ?? runnerName() });
   // `mcpLoopback`: the server beside it is a local install (Serve.localInstall), so its runs may reach an MCP server on
   // loopback; a runner in its own process does only as its own environment says (main.ts runnerLoopback). `mcpOwn`: that server's own addresses (Serve.own), whose ports a run's
   // loopback read never goes to. A run's log lines (a sweep that failed) go to
@@ -167,20 +167,22 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
     // The server's anonymous counts (telemetry.ts) hear a run's end: its state alone, never which run or agent.
     if (event.type === "ended") onRunEnded?.(event.status);
   };
-  // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts).
+  // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts), as the
+  // runner below, whose incarnation is read once it started.
   const { runEndComputers } = await import("../workspace/run-end-computers.js");
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
   // And a workflow run's own folder under this machine's temporary folder (runner/workflow-temp.ts).
   const { removingWorkflowTemp } = await import("./workflow-temp.js");
-  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
+  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key, self: () => (runner.incarnation ? { runner: name, incarnation: runner.incarnation } : undefined) })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's. Its claims hold
   // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
+  const { endCheckApart } = await import("../workspace/checks-apart.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  const runner = startRunner({ store, name, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), ...(isolation ? { runsAs: isolation.kind } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, sealKey: seal.key, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), ...(isolation ? { runsAs: isolation.kind } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -197,6 +199,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // read every 250 ms, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
   const ender = startMemoryEnder({
     read: memoryOf,
+    before: endCheckApart,
     runs: () => runner.endable(),
     write: (line) => (onLine ? onLine(line, null) : outLine(line, null)),
     runner: name,

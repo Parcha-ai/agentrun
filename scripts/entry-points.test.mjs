@@ -33,6 +33,7 @@ const reviewed = new Map([
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],
+  ['packages/serve/scripts/test-run-output.mjs', "a preload: reads argv[1] only to tell a test file's own process from one that test started; it never decides whether this module is the command"],
   ['packages/serve/test/native-fixtures/cli.mjs', 'reads argv[1] only to label the native CLI fixture and select its canned protocol; it never decides whether this module is the command'],
   ['packages/serve/test/native-fixtures/feedback-cli.mjs', 'reads argv[1] only to label the native CLI fixture and select its canned protocol; it never decides whether this module is the command'],
   ['packages/import/test/index-once.test.mjs', 'its `node -e` child reads argv[1] as the path of the dist to import; it never decides whether this module is the command'],

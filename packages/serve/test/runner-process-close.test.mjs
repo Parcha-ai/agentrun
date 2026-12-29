@@ -61,7 +61,7 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
     async flush() { note("flush"); await base.flush(); },
     async release(claim, patch) {
       note(`release ${patch?.cut ?? patch?.state ?? "give back"}`);
-      await base.release(claim, patch);
+      return base.release(claim, patch);
     },
   };
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });

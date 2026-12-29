@@ -1021,8 +1021,10 @@ class ArchilWorkspace implements Workspace {
     // reads back with no source: the runner pushed this folder into it (synced-folder.ts).
     await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount("", ""), check);
     // The computer syncs the mount after each changing call (the attach contract), and a synced folder's client lands
-    // the delta here before each answers: nothing more to make durable here.
-    return attachedWorkspace(this, computer, { synced: async () => true });
+    // the delta here before each answers: nothing more to make durable here. Only a synced folder's commands may answer
+    // before their end is seen: the run syncs it once more before its end or park is written. A mount has no such sync.
+    const { runId, log } = this.#tell;
+    return attachedWorkspace(this, computer, { synced: async () => true, ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 
   /** The folder as a synced folder's runner keeps it (synced-folder.ts): its files and directories through the file

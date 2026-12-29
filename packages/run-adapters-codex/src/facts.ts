@@ -15,11 +15,15 @@ export { RAN_UNLISTED, withDefaultsAsBefore } from "./catalog.js";
  *  policy, read without loading the adapter. */
 export { excludedName, SHELL_ENVIRONMENT_POLICY } from "./config.js";
 
+/** The jail's flags for a Codex whose network is held (CodexProvider.egress), for a host that asks its jail first. */
+export { CODEX_PANE_FLAGS } from "./host/egress.js";
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
   wire: "openai-responses",
-  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`).
+  // A message that comes mid-turn steers it: Codex has it once the tool calls in flight return (`turn/steer`). One that
+  // comes while an answer streams stops that answer, and Codex asks again; the host's own words wait for its end.
   steer: true,
   // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
   // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
@@ -58,6 +62,10 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   nativeTools: Object.freeze({ web_search: "web_search", shell: "bash" }),
   // A run's MCP tool reaches Codex as `mcp_<server>__<tool>` (adapter.ts codexToolName): the host's is `mcp__<server>__<tool>`.
   hostName: (given: string) => given.replace(/^mcp_(?!_)/, "mcp__"),
+  // Codex's own words, at the start of its turn's error, for a model service that failed at every try (a 500, an answer
+  // that broke off) or had no room for the model (measured on the pinned Codex, model-not-answering.test.mjs; the last is
+  // in the program). A refusal with its status in its words is not one.
+  modelNotAnswering: (error: string) => /^(?:codex: )?(?:We[’']re currently experiencing high demand, which may cause temporary errors\.|stream disconnected before completion: |Selected model is at capacity\. Please try a different model\.)/.test(error.trim()),
   // Its first request's own input before the agent's prompt, from a Codex run's billing (versions.ts).
   baseInputTokens: CODEX_BASE_INPUT_TOKENS,
   policy: (options) => codexPolicy({ model: options.model, tools: options.tools, ...(options.webSearch === "live" ? { webSearch: "live" as const } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}) }),

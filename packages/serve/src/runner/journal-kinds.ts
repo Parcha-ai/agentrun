@@ -137,6 +137,10 @@ export const KINDS = {
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
    *  computerTurnedOff. Neither a call nor a message, and never on the Timeline. */
   computerOff: "agentrun.computer.off",
+  /** A person stopped a background command of the run's (`key`: which, background.ts BackgroundEnd; `ranMs`), written on
+   *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
+   *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
+  backgroundStopped: "agentrun.background.stopped",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
@@ -164,6 +168,10 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
+  /** What the server made of a turn that ended with no wake set, for a run it keeps going (going-on.ts GoingOnData):
+   *  written on the root before the run closes, so a later claim asks no reader again. Neither a call nor a message, and
+   *  never on the Timeline. */
+  goingOn: "agentrun.going_on",
   /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
    *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
    *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
@@ -307,6 +315,9 @@ export interface ChildData extends Omit<ChildEvent, "type"> {
 
 export interface CallStartData {
   readonly callId: string;
+  /** The program's main request whose answer holds this call, by its turn in the run's booking: the calls of one request
+   *  are one round. Absent where the loop saw no such request, and on a sub-agent's call. */
+  readonly request?: number;
   /** A checked SDK workflow callback's owning learned_workflow invocation. */
   readonly parentCallId?: string;
   readonly tool: string;
@@ -393,6 +404,15 @@ export interface TurnRecordData {
   /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
    *  login): what the run's read serves as `plan_limit`. */
   readonly planLimit?: PlanLimit;
+  /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
+   *  `endsRead`), as keys. */
+  readonly endsRead?: readonly string[];
+  /** The gateway's refusal of the run's model key that this turn ended on, as the run's end keeps it (EndData.modelKeySpent):
+   *  here too, for a claim that finds this end and no end of the run. */
+  readonly keySpent?: { readonly said: string; readonly at: string };
+  /** The run's usage could not be read afresh while this turn, which did not complete, ran: the run pauses at its end.
+   *  Here too, for a claim that finds this end and no pause. */
+  readonly usageStale?: true;
 }
 
 /** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */
@@ -400,6 +420,8 @@ export const planLimitNowOf = (entries: readonly { readonly kind?: string; reado
   (entries.findLast((entry) => entry.kind === KINDS.turnEnd && (entry.data as TurnRecordData | undefined)?.planLimit !== undefined)?.data as TurnRecordData | undefined)?.planLimit;
 
 export interface MessageData {
+  /** The command that delivered a person message after the previous turn. */
+  readonly commandId?: number;
   readonly role: MessageRole;
   readonly text: string;
   /** Who wrote a message the person did not type (a trigger's): the steer row's body.origin. */
@@ -569,6 +591,9 @@ export interface EndData {
   /** A stopped end that waits on the run's model key: the gateway refused it for a spent budget or a block, in these
    *  words, at this time. The run reads `pending` kind model_key_spent until a message continues it. */
   readonly modelKeySpent?: { readonly said: string; readonly at: string };
+  /** On a stopped end: the messages the run took that no answered request held (loop/unanswered.ts), by their command
+   *  rows' ids or their client's own. A cancel, this end's or one after it, names them (store nameUnanswered). */
+  readonly unanswered?: readonly (number | string)[];
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
@@ -583,6 +608,8 @@ export interface EndData {
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
+  /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
+  readonly byHost?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;
@@ -595,7 +622,8 @@ export interface EndData {
   /** A completed workflow run's output: the value at its workflow's output path (readWorkflowRun's `output`, null when it
    *  has none), kept at its end as main's server kept it on the run (runs.ts workflowEnd), and served as result.output. */
   readonly output?: unknown;
-  /** An escalated workflow run's review (outcome escalated): why it waits for a person, as its escalate node said it. */
+  /** Why the run waits for a person (outcome escalated; a failed end keeps one too), as a workflow's escalate node said it,
+   *  or an agentic run's output schema (landed.ts x-landed, kind `not_landed`). */
   readonly review?: EndReview;
 }
 
@@ -608,7 +636,7 @@ export interface JobEndData {
   readonly endedAt: number;
 }
 
-/** An escalated workflow run's review as its end keeps it: the escalation's kind, the escalate node's label (else the node
+/** An escalated run's review as its end keeps it. A workflow's: the escalation's kind, the escalate node's label (else the node
  *  it escalated at), and its summary (else the run's). Served as the run's `review`, `at` its end. */
 export interface EndReview {
   readonly kind: string | null;

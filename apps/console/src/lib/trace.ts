@@ -2,7 +2,7 @@
 // run's requests and calls add up to, and the same broken down by tool and by model. Every figure here is a sum, a share
 // or a rank of what the server sent; a figure the trace does not carry stays unknown (null), never 0.
 import { matchesFilter } from "./filter";
-import { capDollars } from "./format";
+import { capDollars, roundedUp } from "./format";
 import type { Run, RunTrace, RunUsage, TimelineRow, TraceSpan, UsageLine } from "./v2";
 
 export type SpanKind = "all" | "model" | "tool" | "failed";
@@ -297,6 +297,9 @@ export function ordered(spans: readonly TraceSpan[], sort: SpanSort, now: number
 /** A span's dollars to the ten-thousandth, as a person who tunes a run reads them: "$0", "<$0.0001", "$0.0884", "$1.25". */
 export const usd = (n: number) => (n === 0 ? "$0" : n < 0.0001 ? "<$0.0001" : n < 1 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`);
 
+/** A cost that is a ceiling, in words: "at most $0.0313", rounded up to the places `usd` shows. */
+export const usdAtMost = (n: number) => `at most ${usd(roundedUp(n, n < 1 ? 4 : 2))}`;
+
 /** Where the run's known cost went: each model's requests, then what was charged under its calls, the largest first.
  *  Null when nothing in the trace has a known cost; a total of $0 when everything it knows the cost of was free. */
 export function costSplit(spans: readonly TraceSpan[]): { parts: { name: string; kind: TraceSpan["kind"]; usd: number }[]; total: number } | null {
@@ -344,7 +347,7 @@ export function meterWords(line: Pick<UsageLine, "meter" | "provider">): string 
 /** A cost from the run's booking in words, never $0 for what is not known: "$0.0120", "at most $0.0120" (a bound),
  *  "Unknown, $0.0040 known" (some of it known), "Unknown". */
 export function bookedWords(cost: Pick<NonNullable<RunUsage["total"]>, "usd" | "so_far_usd" | "upper_bound">): string {
-  if (cost.usd !== null) return cost.upper_bound ? `at most ${usd(cost.usd)}` : usd(cost.usd);
+  if (cost.usd !== null) return cost.upper_bound ? usdAtMost(cost.usd) : usd(cost.usd);
   return cost.so_far_usd !== undefined ? `Unknown, ${usd(cost.so_far_usd)} known` : "Unknown";
 }
 
@@ -407,7 +410,7 @@ export function redoOf(usage: Pick<RunUsage, "lines" | "infra_usd" | "total"> | 
   return { usd, bound, lines: cut.length, of: lines.length, share: usd !== null && !bound && total !== null && total > 0 && usage.total?.upper_bound !== true ? Math.min(1, usd / total) : null };
 }
 /** A run's repeated requests' cost in words: "$0.0312", "at most $0.0312" (a ceiling), "Unknown". */
-export const redoWords = (redo: Pick<Redo, "usd" | "bound">) => (redo.usd === null ? "Unknown" : `${redo.bound ? "at most " : ""}${usd(redo.usd)}`);
+export const redoWords = (redo: Pick<Redo, "usd" | "bound">) => (redo.usd === null ? "Unknown" : redo.bound ? usdAtMost(redo.usd) : usd(redo.usd));
 
 /** The trace span each of a run's tool calls is, by its call row's id on the Timeline: `t:<conversation>:<call id>`, and
  *  `#2`, `#3` after it for the same id called again in one conversation. A call's id alone does not name it: two

@@ -10,7 +10,7 @@ import { Duplex } from "node:stream";
 import { test } from "node:test";
 
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { bookedIn, carriedLedger, inToolCall, paidLedger, withinCarried } = await import("../dist/paid-calls.js");
+const { bookedIn, callExecution, carriedLedger, inToolCall, paidLedger, withinCarried } = await import("../dist/paid-calls.js");
 
 /** A socket pair whose chunks arrive from `scope`, made here at the module's top, outside any store. */
 const scope = new AsyncResource("socket-pair");
@@ -204,6 +204,18 @@ test("a callback the runner makes while it serves a tool call's call runs in tha
   };
   const answer = await bookedIn({ call: "toolu_7" }, () => recording.run("toolu_7's row", () => child.call("workspace", "attach", [client])));
   assert.deepEqual(answer, { inToolCall: true, call: "toolu_7", recording: "toolu_7's row" });
+  close();
+});
+
+test("the runner knows the steps of one tool call from those of another that has the same id", async () => {
+  const { runner, child, close } = channels();
+  runner.expose("step", async () => callExecution());
+  const one = () => bookedIn({ call: "call_0" }, async () => [await child.call("step", "take", []), await child.call("step", "take", [])]);
+  const [first, second] = [await one(), await one()];
+  assert.equal(typeof first[0], "string");
+  assert.equal(first[0], first[1]);
+  assert.equal(second[0], second[1]);
+  assert.notEqual(first[0], second[0]);
   close();
 });
 

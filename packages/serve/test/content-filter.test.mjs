@@ -24,7 +24,7 @@ async function failedRun(api, name, body, content) {
   await follow(api, started.body.run_id, ["failed"], { deadlineMs: 50_000 });
   const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
   const rows = (await api("GET", `/runs/${started.body.run_id}/timeline`)).body.rows ?? [];
-  return { run, errors: rows.filter((r) => r.kind === "error").map((r) => r.text) };
+  return { run, errors: rows.filter((r) => r.kind === "error").map((r) => r.text), reasons: rows.filter((r) => r.kind === "error").map((r) => r.reason) };
 }
 
 const SAID = { responses: "Response incomplete: content_filter", completions: "Provider finish_reason: content_filter", anthropic: "The model refused to complete the request" };
@@ -94,8 +94,10 @@ test("pi: a guard: a failed answer with any other code stays run_failed, in its 
 for (const harness of ["claude-agent", "codex"]) {
   test(`${harness}: a turn the harness ended on the provider's content filter fails the run moderated, in plain words`, { timeout: 60_000 }, async (t) => {
     const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
-    const { run } = await failedRun(api, `filtered-${harness}`, { harness, instructions: `Fail with: ${FILTERED}` }, "What is 2 plus 2?");
+    const { run, reasons } = await failedRun(api, `filtered-${harness}`, { harness, instructions: `Fail with: ${FILTERED}` }, "What is 2 plus 2?");
     assert.deepEqual([run.status, run.error?.code, run.error?.message, run.error?.retryable], ["failed", "moderated", WORDS, false], JSON.stringify(run.error));
+    // The run's error is moderated, with no class: its timeline row says none either, never a harness's failure.
+    assert.deepEqual([run.error?.details?.reason, reasons], [undefined, [undefined]], JSON.stringify(run.error));
   });
 }
 

@@ -63,9 +63,10 @@ export function responsesCall(res, body, call, usage, stream) {
 /** A Messages answer that is one tool_use block: `call.name` with `call.input`. */
 export function messagesCall(res, body, call, usage, stream) {
   const counts = messagesCounts(usage);
-  // A call may name its id: the CLI answers each id once, so a second call in a run needs its own.
+  // A call may name its id: the CLI answers each id once, so a second call in a run needs its own. Its message's id goes
+  // with it: the CLI takes answers of one id for one message.
   const block = { type: "tool_use", id: call.id ?? "toolu_faux_1", name: call.name, input: call.input ?? {} };
-  const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [block], stop_reason: "tool_use", stop_sequence: null, usage: counts };
+  const message = { id: call.id ? `msg_${call.id}` : "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [block], stop_reason: "tool_use", stop_sequence: null, usage: counts };
   if (!stream) return json(res, message);
   sse(res, [
     { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { ...counts, output_tokens: 1 } } },
@@ -92,4 +93,21 @@ export function gemini(res, body, text, usage, stream) {
   const answer = { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: usage.input, candidatesTokenCount: usage.output, totalTokenCount: usage.input + usage.output }, modelVersion: body?.model ?? "faux" };
   if (!stream) return json(res, answer);
   sse(res, [answer]);
+}
+
+/** A streamed answer that began and never ends: its first words, on a connection the test or the client closes. */
+export function begun(res, body, text, route) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const events = route === "messages"
+    ? [
+        { type: "message_start", message: { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+      ]
+    : [
+        { type: "response.created", response: { id: "resp_faux_1", object: "response", status: "in_progress", model: body?.model, output: [], usage: null } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_faux_1", role: "assistant", status: "in_progress", content: [] } },
+        { type: "response.output_text.delta", item_id: "msg_faux_1", output_index: 0, content_index: 0, delta: text },
+      ];
+  for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }

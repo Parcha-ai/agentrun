@@ -5,8 +5,10 @@
 import { reportedTurns } from "@parcha/agentrun-kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { type MessageOrigin, originOf } from "../timeline/index.js";
-import type { ConversationId, ConversationRecord, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
+import type { ConversationId, ConversationRecord, EntryId, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { inReflect, reflectRanges } from "./end-of-run.js";
+import { commandRequest } from "./loop.js";
 import { type CallEndData, type CallStartData, KINDS, type MessageData, type MessageRole, type SessionKeyData } from "./journal-kinds.js";
 // Reads only (JournalReads): a run's live journal (journal(claim)) and the server's read-only view (store.readJournal) both
 // satisfy it, so the same reader runs over either. A full Journal is assignable, so the runner's callers are unchanged.
@@ -45,7 +47,7 @@ export interface JournalRecords {
 }
 
 const PAGE = 500;
-/** pi's kinds, as pi 1.5 writes them. */
+/** pi's kinds, as pi-durable 1.12.0 writes them. */
 const PI = { tool: "pi.tool", user: "pi.user", assistant: "pi.assistant" } as const;
 /** The diagnostic code pi's recovery puts on the result of a call it interrupted (not run again). */
 const INTERRUPTED = "interrupted";
@@ -66,6 +68,28 @@ export async function journalRecords(journal: JournalReads, context: Context): P
   const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
   const submissions = await journalSubmissions(journal, context);
   return { entries, tasks, submissions, ...(journal.keep !== undefined ? { keep: journal.keep } : {}) };
+}
+
+/** The request each message's entry came under, by the entry's id: pi's from its submission, a CLI's from the entry itself. One
+ *  taken again after a lost runner, or put back by a stop, is the same request. */
+export function requestsOf({ entries, submissions }: Pick<JournalRecords, "entries" | "submissions">): Map<number, string> {
+  const requests = new Map<number, string>();
+  for (const item of submissions ?? []) if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
+  for (const entry of entries) {
+    if (entry.kind !== KINDS.message) continue;
+    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
+    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
+    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
+  }
+  for (const [id, request] of requests) requests.set(id, request.replace(/(:again)+$/, ""));
+  return requests;
+}
+
+/** The entries whose words are the run's host's own: the messages that came under one of `host`, request ids, and with
+ *  `input` the run's first (wake-rows.ts GoalAside). */
+export function hostsEntries(records: Parameters<typeof requestsOf>[0], { host, input }: { readonly host: readonly string[]; readonly input: boolean }): Set<number> {
+  const first = input ? records.entries.find(({ kind }) => kind === "pi.user" || kind === KINDS.input || kind === KINDS.message) : undefined;
+  return new Set([...(first ? [Number(first.id)] : []), ...(host.length ? [...requestsOf(records)].flatMap(([entry, request]) => (host.includes(request) ? [entry] : [])) : [])]);
 }
 
 /** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts
@@ -120,6 +144,20 @@ export async function newestRootEntryOf(journal: JournalReads, kinds: readonly s
     if (found !== undefined || page.next === undefined) return found;
     cursor = page.next;
   }
+}
+
+/** The id of the newest entry of the run's root, 0 when it has none. */
+export async function newestRootEntryId(journal: JournalReads, context: Context): Promise<number> {
+  if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return 0;
+  const { items } = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "descending" }, 1, undefined, context);
+  return items[0] ? entryNumber(items[0]) : 0;
+}
+
+/** The entries of the run's root after entry `id`, oldest first; undefined when they are more than one page. */
+export async function rootEntriesSince(journal: JournalReads, id: number, context: Context): Promise<readonly EntryRecord[] | undefined> {
+  if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return [];
+  const page = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending", minEntryId: (id + 1) as unknown as EntryId }, PAGE, undefined, context);
+  return page.next === undefined ? page.items : undefined;
 }
 
 const entryNumber = (entry: EntryRecord): number => Number(entry.id);

@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -97,6 +97,8 @@ export type LaunchedComputer = {
   readonly lazy?: LazySandbox;
   /** Whether its connection is cut and being made again (computer-for-claim.ts lostAware). */
   readonly cut?: () => boolean;
+  /** Whether it is gone for good (computer-for-claim.ts lostAware). */
+  readonly lost?: () => boolean;
   release(): Promise<void>;
 };
 
@@ -409,16 +411,20 @@ export type StartedComputer = {
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
   readonly sync?: () => Promise<Result<void>>;
-  /** A synced folder's final sync, made once, before the run's end or park is written (runner/final-sync.ts, the spec's
-   *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
-   *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
-  readonly final?: () => Promise<Result<void>>;
+  /** The folder's final sync, made before the run's end or park is written (runner/final-sync.ts, the spec's
+   *  beforeRelease, under the live claim). A synced folder's delta: made once, its answer the same to every caller, and the
+   *  release makes none after it and says nothing of it (its caller said what it answered). An Archil mount's own save, at
+   *  the run's end alone (`how.last`). Absent: neither. */
+  readonly final?: (how?: SyncHow) => Promise<Result<void>>;
   /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
    *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
   readonly copy?: () => Promise<Result<void>>;
   /** Its caller gave the last `copy`, or `final`, up: a `sync` not answered yet, or asked before it answers, fails from
    *  now (finalGuarded). */
   readonly copyLeft?: () => void;
+  /** Answers once no command answered early has its end or its sync open (synced-folder.ts earlyAnswers): waited for
+   *  before `copy` and `final` by a run's end or park. */
+  readonly open?: () => Promise<void>;
   /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
   readonly moves?: () => number;
 };
@@ -440,8 +446,11 @@ export type ResolvedComputer = {
    *  `lazy`: a sandbox not taken back from the park is made at the run's first call of it (ClaimSide.launch's `lazy`),
    *  its folder's steps then, in the same words; until it is made, its sync and release do nothing. `metaOnDisk`: the
    *  disk runs commands (a Mode 2 region with serverless exec), so an Archil mount's release records the folder's modes
-   *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal }): Promise<StartedComputer>;
+   *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before.
+   *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
+   *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
+   *  one that did not land. */
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -709,7 +718,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -810,8 +819,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const open = openStep(told.runId, "computer.folder");
         try {
           const at = stepNow();
-          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
-          mark("computer.folder", at, { vendor: entry.id });
+          let pushed: PushFigures | undefined;
+          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
           if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
@@ -847,7 +857,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // Not made yet (a lazy sandbox): its folder is neither recorded nor synced, and nothing of it is let go.
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
       // One that can't hold the folder lets the computer go.
-      let sync: ((asked?: SyncAsked) => Promise<Result<void>>) | undefined;
+      let sync: ((asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>) | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
         if (!launched.lazy) {
@@ -860,14 +870,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
         const synced = syncOf(held, mark, told.runId);
-        sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
+        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
       // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
       const guarded = sync ? finalGuarded(sync) : undefined;
-      sync = guarded?.sync;
+      const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
+      sync = early?.sync ?? guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
-      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal);
+      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early);
       if (typeof computer === "string") {
         await launched.release();
         throw unavailable(`${entry.label} could not start a ${kind} computer: ${computer}`);
@@ -880,9 +891,21 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // (recordMetaOnDisk): a listing through the computer pays a round trip to Archil per entry. A park that keeps
         // the computer still lists through it, since the computer holds the folder.
         const record = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own));
+        // Its last save at the run's end, made before the end is written, so one that failed is said on the run as a
+        // synced folder's is; once more where it failed, unless nobody waits for it any more (copyLeft): the release's
+        // own save comes next then. A park makes none: the computer it keeps holds the folder, and one let go is saved
+        // by its release (archilRelease). A save answers once and tells nothing of how far it is, so it counts as moving
+        // until then.
+        const saved = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : archilSync(launched.own ?? own)());
+        let last: Promise<Result<void>> | undefined;
+        let left = false;
+        let looks = 0;
         return {
           computer,
           sync: record,
+          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved()))) : last ?? { ok: true, value: undefined }),
+          copyLeft: () => void (left = true),
+          moves: () => (looks += 1),
           async release() {
             if (metaOnDisk) {
               const made = !(await unmade());
@@ -909,19 +932,24 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         final: guarded.final,
         copy: guarded.copy,
         copyLeft: guarded.left,
+        ...(early ? { open: early.open } : {}),
         moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
-          // One still on its way is waited for, while its computer answers: a connection that is cut has the final sync's
-          // bound to come back in, never a call's longer wait.
-          const final = guarded.final();
-          let synced = await within(final, [], FINAL_SYNC_MS);
-          while (synced === undefined) synced = launched.cut?.() ? { ok: false, error: { code: "timeout", message: "the connection to the computer did not come back in time" } } : await within(final, [], FINAL_SYNC_MS);
+          // Waited for as the hook's copy is (releaseCopy): one that stands still, or never ends, is given up. The tries
+          // it makes of files not saved (ReleaseCopyBounds.last) have one such stand-still in all.
+          const { synced, lateMs } = await releaseCopy(guarded.final(copyBounds?.last?.() ? { last: true, quiet: true } : undefined), () => held.moves ?? 0, () => launched.cut?.() === true, copyBounds);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
-          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
-          // lost. Ids and a code alone.
-          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
-          await launched.release();
+          // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.
+          const code = synced.ok ? undefined : String(synced.error.code);
+          if (code !== undefined) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code, ...(lateMs === undefined ? {} : { deadline_ms: lateMs }) }));
+          const said = code === undefined || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ code, ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
+          try {
+            await launched.release();
+          } finally {
+            if (said) await within(said, [], copyBounds?.sayMs ?? COPY_SAY_MS);
+          }
           if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },
       };
@@ -933,22 +961,25 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
  *  exec, as its agent's setting says them. `sync`: a synced folder's delta, which lands on the disk after every call
  *  that may change the folder, before it answers (syncingClient); the tools, the attached Workspace and the owner's door
  *  share the one client, and each call's recorded time holds its sync. `stopping`: the claim's signal, fired once the run
- *  is stopping, from when ending its programs waits for no sync (its last copy comes after them). */
-function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): RunComputer | string {
+ *  is stopping, from when ending its programs waits for no sync (its last copy comes after them). `early`: a synced
+ *  folder's early answers (synced-folder.ts earlyAnswers), which its calls and its commands tell and ask. */
+function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal, early?: Pick<ReturnType<typeof earlyAnswers>, "behind" | "client">): RunComputer | string {
   // The run's browser tool opens a browser's sessions through its provider.
   if (kind === "browser") return launched.browser ? { kind, browser: launched.browser } : "it gave no CDP connection";
   const { hello } = launched;
   if (!launched.client) return "it gave no computer protocol client";
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
-  const client = recordedClient(sync ? syncingClient(launched.client, sync, stopping) : launched.client);
+  const syncing = (under: ComputerClient): ComputerClient => (sync ? syncingClient(under, sync, stopping) : under);
+  const client = recordedClient(early ? early.client(launched.client, syncing) : syncing(launched.client));
+  const behind = early?.behind;
   if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
-  if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
+  if (kind === "phone") return hello ? { kind, computer: { client, ...(launched.lost ? { lost: launched.lost } : {}) }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   // A sandbox made at the run's first call of it has its id from then: read when asked.
   const computer = launched.lazy ? { get id() { return launched.id; }, client, readBack } : { id: launched.id, client, readBack };
   // A sandbox with no check holds no run's folder: only a computer held with no agent (resolveComputer's noFolder) is
   // one, since resolveComputer refuses every other sandbox that holds none.
-  if (kind === "sandbox") return { kind, computer, ...(check ? { check } : {}), ...(launched.lazy ? { lazy: launched.lazy } : {}) };
-  return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...agent } : "it gave no hello";
+  if (kind === "sandbox") return { kind, computer, ...(check ? { check } : {}), ...(behind ? { behind } : {}), ...(launched.lazy ? { lazy: launched.lazy } : {}) };
+  return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...(behind ? { behind } : {}), ...agent } : "it gave no hello";
 }

@@ -13,7 +13,12 @@ export function memoryIntervals({ fail = false } = {}) {
     rows,
     async opened(row) {
       refuse();
-      if (!rows.has(key(row.provider, row.providerId))) rows.set(key(row.provider, row.providerId), { ...row, kept: false, endedAt: null, bookedMs: 0 });
+      if (!rows.has(key(row.provider, row.providerId))) rows.set(key(row.provider, row.providerId), { ...row, kept: false, endedAt: null, bookedMs: 0, connectedAt: null });
+    },
+    async connected(provider, providerId, at) {
+      refuse();
+      const row = rows.get(key(provider, providerId));
+      if (row && row.connectedAt === null) row.connectedAt = at;
     },
     async booked(provider, providerId, ms) {
       refuse();

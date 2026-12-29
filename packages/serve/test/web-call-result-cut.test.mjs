@@ -22,7 +22,7 @@ const ESCAPED = Array.from({ length: 120 }, (_, i) => `&lt;li&gt;(&lt;a\nhref=&q
 const PAGE = { ok: true, url: URL, status: 200, title: "", text: `<feed>\n  <title>Release notes from vite</title> token ${HELD}\n${ESCAPED}`, chars: 0, links: LINKS, via: "direct", truncated: true, next_offset: 9000, original_chars: 35475 };
 PAGE.chars = PAGE.text.length;
 
-const fetchTool = (name = "web_fetch") => ({ name, description: "", inputSchema: {}, replay: "safe", call: async () => ({ text: webFetchText(PAGE) }) });
+const fetchTool = (name = "web_fetch", page = PAGE) => ({ name, description: "", inputSchema: {}, replay: "safe", call: async () => ({ text: webFetchText(page) }) });
 const context = { callId: "call-6", signal: new AbortController().signal };
 
 test("a web_fetch answer the run's redactor cuts still parses and keeps every link; a held value in its text is still cut", async () => {
@@ -73,7 +73,9 @@ test("a long page behind a redirect keeps its final url and its links through th
 });
 
 test("any other tool's answer is cut as one text, as before", async () => {
-  const { text: stored } = await answersCut(fetchTool("read"), secretRedactor([HELD])).call({}, context);
+  // The page with no line break in its long run: one is a place to cut at, and its line would still parse.
+  const page = { ...PAGE, text: PAGE.text.replace(ESCAPED, ESCAPED.replaceAll("\n", "")) };
+  const { text: stored } = await answersCut(fetchTool("read", page), secretRedactor([HELD])).call({}, context);
   assert.ok(!stored.includes(HELD));
   assert.throws(() => JSON.parse(stored.split("\n")[0]));
 });

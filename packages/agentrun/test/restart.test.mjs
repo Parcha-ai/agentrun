@@ -2,7 +2,8 @@
 // Retry-After until it is back, which takes a minute or more. The CLI's plain requests ride that out when they may be
 // sent again (a GET, or a request with --idempotency-key): by time, up to about two minutes from the first such answer,
 // never under the server's wait. A write with no key is sent once. The CLI runs in a child process on a clock 100 times
-// the wall's (the client's fast-clock-preload.mjs), as does this file, so a 90 s restart takes under a second.
+// the wall's (the client's fast-clock-preload.mjs), as does this file, so a 90 s restart takes under a second. A read
+// the server was too busy for (429 `caller_busy`, 503 `server_busy` or `loop_behind`) is waited out the same way.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -17,6 +18,13 @@ const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 const PRELOAD = new URL("../../client/test/fast-clock-preload.mjs", import.meta.url).href;
 const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key", FAST_CLOCK_SPEED: String(SPEED) };
 const RESTARTING = { error: { code: "unavailable", message: "The server cannot answer right now. Try again shortly.", retryable: true, details: { reason: "server_unavailable" } } };
+// What the server answers a read it is too busy for: nothing was read, with the wait it names for each reason.
+const BUSY = [[429, "caller_busy", 1_000], [503, "server_busy", 1_000], [503, "loop_behind", 10_000]];
+const refusal = (status, reason, waitMs) => [
+  status,
+  { error: { code: status === 429 ? "rate_limited" : "unavailable", message: "Nothing was read: try again shortly.", retryable: true, retry_after_ms: waitMs, ...(reason ? { details: { reason } } : {}) } },
+  { "retry-after": String(waitMs / 1_000) },
+];
 const LIST = { agents: [], next_cursor: null };
 const BODY = JSON.stringify({ input: { content: "What is the answer?" } });
 
@@ -105,6 +113,51 @@ test("any other 503 is still answered at once: agents list sends it once", { tim
   const done = await cli(["agents", "list", "--base-url", server.base]);
   assert.notEqual(done.code, 0);
   assert.equal(server.requests.length, 1);
+});
+
+for (const [status, reason, waitMs] of BUSY) {
+  test(`agents list sends a read turned away as ${status} ${reason} again, never under the server's wait, and prints only the list`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    let left = 3;
+    const server = await restarting(t, 0, () => (left-- > 0 ? refusal(status, reason, waitMs) : [200, LIST]));
+    const done = await cli(["agents", "list", "--base-url", server.base]);
+    assert.equal(done.code, 0, `${server.requests.length} request(s) sent, then: ${done.err}`);
+    assert.deepEqual(JSON.parse(done.out), LIST);
+    assert.equal(done.err, "", "nothing is printed about the waits");
+    assert.equal(server.requests.length, 4, "three refusals, then the list");
+    assert.ok(gaps(server.requests).every((gap) => gap >= waitMs - SLACK), `each try waited the server's ${waitMs} ms: ${gaps(server.requests)}`);
+  });
+}
+
+test("a busy answer that never ends fails agents list with the server's own refusal, about two minutes in", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const busy = refusal(...BUSY[0]);
+  const server = await restarting(t, 0, () => busy);
+  const done = await cli(["agents", "list", "--base-url", server.base]);
+  assert.notEqual(done.code, 0);
+  assert.equal(done.out, "");
+  assert.deepEqual(JSON.parse(done.err), busy[1], "the last refusal is printed, once and whole");
+  const took = server.requests.at(-1).at - server.requests[0].at;
+  assert.ok(took >= 110_000 && took <= 130_000, `it gave up about two minutes in: ${took} ms`);
+});
+
+test("a write with no key answered 429 caller_busy is sent once and fails", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  const server = await restarting(t, 0, () => refusal(...BUSY[0]));
+  const done = await cli(["agents", "create", "--body", "{}", "--base-url", server.base]);
+  assert.notEqual(done.code, 0);
+  assert.match(done.err, /caller_busy/);
+  assert.deepEqual(server.requests.map((r) => [r.method, r.key]), [["POST", undefined]]);
+});
+
+test("a 429 with another reason or none, or a busy reason under another status, is answered at once: agents list sends it once", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  for (const [status, reason] of [[429, "too_many_requests"], [429, undefined], [429, "server_busy"], [429, "loop_behind"], [429, "server_unavailable"], [503, "caller_busy"]]) {
+    const server = await restarting(t, 0, () => refusal(status, reason, 1_000));
+    const done = await cli(["agents", "list", "--base-url", server.base]);
+    assert.notEqual(done.code, 0, `${status} ${reason}`);
+    assert.equal(server.requests.length, 1, `${status} ${reason}`);
+  }
 });
 
 test("a restart wait that ends past the two minutes (the process was suspended) sends nothing more: agents list fails with the 503", { timeout: 60_000 }, async (t) => {

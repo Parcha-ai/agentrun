@@ -31,6 +31,8 @@ import type { HostVerdict } from "../learning-judge.js";
  *  abort and the options of the runner's own deps. */
 export interface ChildInit {
   readonly childIsolation?: "uid" | "process";
+  /** The user this process must not be: its runner's, for a harness that needs a user of its own (harness-own-user.ts). */
+  readonly notUser?: number;
   readonly testModelLoginBaseUrl?: string;
   readonly claim: Claim;
   readonly data: string;
@@ -62,6 +64,8 @@ export interface ChildInit {
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
+  /** The folder the runner laid for this claim's harness (cli-run-spec.ts sweepAtStart), as it decided it. */
+  readonly harnessFolder?: string;
   /** What its runner read of the claim's run at the claim, after its seed was read again (learning-reseed.ts): its launch's
    *  body (not its sealed bytes), its row and its revision, each as the process's own read of it would answer. The
    *  dispatch's launch read, its loop's choice and its spec take them from here (AdapterSpecDeps.claimRead). */
@@ -232,6 +236,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onSandbox === "function" ? { onSandbox: given.onSandbox as HeldComputerAsk["onSandbox"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
+      ...(typeof given.onSandboxLost === "function" ? { onSandboxLost: given.onSandboxLost as HeldComputerAsk["onSandboxLost"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [said(line)]));
@@ -241,6 +246,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
   harnessLogTo((line) => void channel.tryPost("runner", "log", [said(line)]));
   return {
     ...(init.childIsolation ? { childIsolation: init.childIsolation } : {}),
+    ...(init.harnessFolder ? { harnessFolder: init.harnessFolder } : {}),
     env: childJev(runEnv(process.env), init.jev && { ...init.jev, relayed: true,
       async guard(_url, _status, text, { signal }) {
         const verdict = await channel.call("runner", "jevPage", [text.slice(0, GUARD_CHARS), signal]) as Pick<PageAnswers, "wall" | "injection" | "disclosure">;

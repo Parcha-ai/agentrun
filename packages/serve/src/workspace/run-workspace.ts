@@ -4,7 +4,8 @@
 //
 // Mode 2: the run's folder on the claim's Archil disk (archil-claim.ts), at runKey, in the image the server's Archil
 // settings name. The folder is made at the claim when it is not there yet; a folder that can't be made fails the claim
-// in Archil's words, as everything the run does is in it. Its exec spill folder is swept when the run starts (what a
+// in Archil's words, as everything the run does is in it. A disk that is out for a moment is tried again first
+// (archil-again.ts firstWriteAgain). Its exec spill folder is swept when the run starts (what a
 // killed exec, a crash, a failed cleanup or a lost earlier claim left) and again at its end. A cleanup that leaves spill
 // files (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill
 // folder is beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
@@ -17,9 +18,11 @@
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
+import { type FirstWrite, firstWriteAgain } from "./archil-again.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace } from "./local.js";
+import { refuseLinkedFolders } from "./folder-links.js";
 import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
@@ -67,6 +70,8 @@ export type RunWorkspaceOptions = {
      *  write, so a value the claim opens later is cut from then on (held-files.ts). Required: a Mode 2 Workspace opened
      *  without one is refused. */
     readonly redact: Redact;
+    /** How the folder's making is tried again on a disk that is out (default FIRST_WRITE), and the claim's signal. */
+    readonly firstWrite?: FirstWrite;
   }
 );
 
@@ -75,6 +80,9 @@ export interface RunWorkspace {
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
   readonly rootMade?: true;
+  /** Mode 1: the run's folder was on this machine already, as an earlier claim here left it. Absent when this open made it
+   *  (a run's first claim, or a run taken over from a runner on another machine) and in Mode 2. */
+  readonly folderFound?: true;
   /** What the run's end does to its Workspace: Mode 2 sweeps the exec spill folder. Once; later calls do nothing. */
   end(): Promise<void>;
 }
@@ -117,8 +125,9 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // none yet, and its Workspace, its tools and its first turn all open over it. Recursive and private, left as it is when
     // it is already there (a resumed claim).
     const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    return { workspace: localWorkspace(folder), end: async () => {} };
+    await refuseLinkedFolders(options.data, folder);
+    const made = await mkdir(folder, { recursive: true, mode: 0o700 });
+    return { workspace: localWorkspace(folder), ...(made === undefined ? { folderFound: true as const } : {}), end: async () => {} };
   }
   const claim = options.archil;
   if (claim === undefined) throw new TypeError("a Mode 2 run's Workspace is opened with its claim's Archil claim (archilClaim)");
@@ -157,7 +166,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const swept = sweep("start");
   // The run's folder on the disk (its run key), ensured at the claim as Mode 1's is: a fresh run has none yet. One already
   // there (a later claim's, its kept computer perhaps holding it) is left as it is.
-  const made = await workspace.ensureRoot().catch(async (error: WorkspaceError) => {
+  const made = await firstWriteAgain(() => workspace.ensureRoot(), options.firstWrite).catch(async (error: WorkspaceError) => {
     await swept;
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });

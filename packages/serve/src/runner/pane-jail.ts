@@ -93,6 +93,8 @@ export type PaneJailed = {
   /** How many listening sockets the jail makes for it (`--listen`): its binds of 127.0.0.1
    *  are answered with them, and nothing can connect to them. */
   readonly listens?: number;
+  /** More of the jail's flags for it, as they are (its limits). */
+  readonly flags?: readonly string[];
 };
 
 /** The install a CLI's binary is part of: an npm package's vendored binary (`vendor/<target triple>/`) runs files beside
@@ -127,6 +129,7 @@ export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly 
   if (uid !== undefined) args.push("--pane-uid", String(uid));
   if (cli.requireLoopback) args.push("--require-loopback");
   if (cli.listens) args.push("--listen", String(cli.listens));
+  if (cli.flags) args.push(...cli.flags);
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
   for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
   for (const port of new Set(cli.connect)) {
@@ -226,7 +229,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "requireLoopback" | "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "requireLoopback" | "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens" | "flags"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 

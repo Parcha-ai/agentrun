@@ -58,6 +58,8 @@ Killed with SIGKILL before Muse has started, the command can leave its own folde
 | A message sent while a tool waits for approval | It declines that tool, with the message as the reason, as anywhere else in AgentRun. The terminal says so. |
 | Esc before the model has said anything | The turn stops. Muse puts the message back in the input line and hides it above; the run keeps it, and the next attach shows it. |
 | Esc after a message is sent and before its turn starts | There is no turn to stop. Muse says interrupted, and the run may still do that turn, within its cap. |
+| `/exit` or `/quit` while a turn is running | Leaves the terminal, and the turn goes on to its end. |
+| Ctrl+C twice while a turn is running | Stops the turn, then leaves the terminal. About half a minute after the last terminal leaves, the run stops and waits; a new message goes on with it. |
 
 Two lines of Muse's own can mislead. At the start it says the session records no usable model: the run's model is in the
 status line. On leaving it names `muse attach`: use the `agentrun muse --run` line under it.

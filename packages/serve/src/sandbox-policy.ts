@@ -3,9 +3,13 @@ import type { ScriptComputer } from "./workspace/run-tools.js";
 import { POLICY_VERSION, sandboxEvent, type Observation, type Refusal, type RunnerPolicy, type SandboxEvent, type SandboxReport } from "./timeline/sandbox.js";
 export type { ComputerPolicy, SandboxEvent, SandboxReport } from "./timeline/sandbox.js";
 
+/** Whether `computer`, one that does not mount the run's folder, runs commands of its own. */
+export const computerRuns = (computer: ScriptComputer | undefined): boolean =>
+  computer !== undefined && computer.exec !== false && computer.card.groups.some(group => group === "exec" || group === "processes");
+
 export function runnerPolicy(isolation: "uid" | "process" | undefined, shell: RunnerPolicy["shell"], policy: string | undefined, commandEnv: boolean,
   { granted, computer, computerImages }: { granted: boolean; computerImages?: boolean; computer?: ScriptComputer | undefined } = { granted: commandEnv }): RunnerPolicy {
-  const canRun = shell !== "none" || (computer?.exec !== false && computer?.card.groups.some(group => group === "exec" || group === "processes"));
+  const canRun = shell !== "none" || computerRuns(computer);
   return {
     surface: "runner", phase: "claim", layer: "runner", managed_by: "server", evidence: "launch",
     process: isolation ? "child" : "unknown", user: isolation === "uid" ? "separate" : isolation === "process" ? "shared" : "unknown",

@@ -5,6 +5,8 @@
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
 /** Several servers on one Postgres store (shared-store.ts). */
 export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
+/** The phone calls (phone-calls.ts), read by the CLI's start alone: 1 on; unset, empty or 0 off. */
+export const PHONE_CALLS_ENV = "AGENTRUN_PHONE_CALLS";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
@@ -50,6 +52,40 @@ export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
  *  origins (api-only.ts apiOnlyMcpSave; the serve README's API-only section). */
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
 
+/** A run that completed sleeps and is woken: a message_run trigger opens it again, and its agent may set such a trigger on
+ *  its own run (the serve README's section on wakes). On only when every server and every runner of the store is of a
+ *  build that knows it, and off again before any of them goes back to an earlier one: an earlier server takes a wake for
+ *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
+export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
+
+/** Which runs the server keeps going whose turn ended with no wake set (going-on.ts), where AGENTRUN_RUN_WAKES is on:
+ *  `wakes`, those that ever set a wake on themselves; `granted`, every run whose agent has the wake tool. Unset: none. */
+export const RUN_GOES_ON_ENV = "AGENTRUN_RUN_GOES_ON";
+/** The models that may read a turn's end, each `provider/model`, by comma: a run on one of them is read by its own, whoever
+ *  serves it, any other by the first. */
+export const GOAL_READERS_ENV = "AGENTRUN_GOAL_READERS";
+const GOAL_READERS = "anthropic/claude-opus-5-6,openai/gpt-6.3-astra";
+export function runGoesOn(env: NodeJS.ProcessEnv): "wakes" | "granted" | undefined {
+  try {
+    return runWakes(env) ? runGoesOnFrom(env) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** AGENTRUN_RUN_GOES_ON as given, refused in words when it is neither: what the CLI checks at start. */
+export function runGoesOnFrom(env: NodeJS.ProcessEnv = process.env): "wakes" | "granted" | undefined {
+  const given = env[RUN_GOES_ON_ENV]?.trim() ?? "";
+  if (given === "wakes" || given === "granted") return given;
+  if (given === "") return undefined;
+  throw new TypeError(`${RUN_GOES_ON_ENV} is wakes or granted, not ${JSON.stringify(env[RUN_GOES_ON_ENV])}`);
+}
+export const goalReaders = (env: NodeJS.ProcessEnv): readonly string[] => (env[GOAL_READERS_ENV]?.trim() || GOAL_READERS).split(",").map((name) => name.trim()).filter(Boolean);
+
+/** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
+ *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
+ *  it does with this off. */
+export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
@@ -61,6 +97,8 @@ const SWITCHES = {
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
+  [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
+  [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -105,6 +143,25 @@ export function webJevOff(env: NodeJS.ProcessEnv): boolean {
     return switchFrom(WEB_JEV_OFF_ENV, env);
   } catch {
     return true;
+  }
+}
+
+/** Whether runs are woken here (AGENTRUN_RUN_WAKES on). The CLI refuses any other value at start; one met later reads as off. */
+export function runWakes(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a stopping runner hands its dialing computers on (AGENTRUN_DIAL_HANDOVER on). The CLI refuses any other value at
+ *  start; one met later reads as off. */
+export function dialHandover(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(DIAL_HANDOVER_ENV, env);
+  } catch {
+    return false;
   }
 }
 

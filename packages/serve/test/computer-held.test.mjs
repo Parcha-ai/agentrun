@@ -10,6 +10,8 @@
 // and the run read's field as GET /runs/{id} adds it (heldField). The runner's hold is unit-tested on its own for its lapse
 // and for a claim that lost the computer it held.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { capabilities } from "../dist/server.js";
 import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -70,7 +72,7 @@ async function until(check, what) {
   }
 }
 
-async function setup(t, { hold = { minutes: 1 } } = {}) {
+async function setup(t, { hold = { minutes: 1 }, sealKey } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-computer-held-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const runners = [];
@@ -85,7 +87,7 @@ async function setup(t, { hold = { minutes: 1 } } = {}) {
   const body = { input: { content: "Do the task." }, title: "Do the task.", place: { mode: "runner" }, ...(hold ? { hold } : {}) };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body });
   /** A route's answer, or its refusal as { status, code, message }. */
-  const route = (name, body = {}, runId = "run-1") => heldRoute(name, runId, body, server, FAST).then((answer) => ({ answer }), (error) => {
+  const route = (name, body = {}, runId = "run-1") => heldRoute(name, runId, body, server, { ...FAST, sealKey }).then((answer) => ({ answer }), (error) => {
     if (!(error instanceof ApiError)) throw error;
     return { status: error.status, code: error.code, message: error.message };
   });
@@ -97,14 +99,14 @@ async function setup(t, { hold = { minutes: 1 } } = {}) {
    * computer is a desktop on `client` (with the person's hold `personHold`, when given), held for `minutes` when the run
    * was created with a hold.
    */
-  const start = async ({ client = fakeClient(), minutes = 1, personHold, tool, projectCheckpoint } = {}) => {
+  const start = async ({ client = fakeClient(), minutes = 1, personHold, tool, projectCheckpoint, runnerKey = sealKey } = {}) => {
     const looks = [];
     const used = tool ?? { name: "look", replaySafe: true, run: async () => (looks.push(Date.now()), "a grey screen") };
     const spec = piAdapterSpec({ script: [{ call: used.name }, { say: "done" }], tools: { [used.name]: used }, hooks: quiet });
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const computer = { kind: "desktop", client, ...(personHold ? { hold: personHold } : {}) };
-    runners.push(startRunner({ store, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", computer, ...(hold ? { held: { minutes } } : {}), ...(projectCheckpoint ? { projectCheckpoint } : {}) })), name: "runner-a", ...TIMING }));
+    runners.push(startRunner({ store, ...(runnerKey ? { sealKey: runnerKey } : {}), createLoop: createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", computer, ...(hold ? { held: { minutes } } : {}), ...(projectCheckpoint ? { projectCheckpoint } : {}) })), name: "runner-a", ...TIMING }));
     return { client, looks };
   };
   const phases = async () => (await runTimeline(server, "run-1", ctx)).map((one) => one.summary).filter(Boolean);
@@ -939,4 +941,39 @@ test("a capped exec survives a missed process listing and repeated idle periods,
     if (end !== "cut") assert.equal(held.state(), "released");
     if (end === "cap") assert.equal(held.lapse(), "cap");
   }
+});
+
+test("a call that names sealed_as reaches the computer with its params, and its row holds none of them while it waits or after", async (t) => {
+  assert.equal((await capabilities({})).features.sealed_computer_calls, true, "a server that takes the field says so");
+  const { server, route, state, start } = await setup(t, { sealKey: randomBytes(32) });
+  let asked;
+  const answered = new Promise((resolve) => (asked = resolve));
+  let go;
+  const wait = new Promise((resolve) => (go = resolve));
+  const client = fakeClient();
+  const plain = client.call;
+  client.call = async (method, params) => {
+    if (method === "exec.run") (asked(params), await wait);
+    return plain(method, params);
+  };
+  await start({ client });
+  await until(async () => (await state()) === "waiting", "the hold waits for its start");
+  const call = route("callRunComputer", { method: "exec.run", params: { argv: ["sh", "-c", "a made-up line"] }, sealed_as: "file-1/3" });
+  assert.deepEqual(await answered, { argv: ["sh", "-c", "a made-up line"] });
+  const rowNow = async () => JSON.stringify((await server.commands("run-1", 0)).filter((one) => one.kind === "computer_call"));
+  assert.match(await rowNow(), /file-1\/3/, "the row is there while the call runs");
+  assert.doesNotMatch(await rowNow(), /made-up/);
+  go();
+  assert.equal((await call).answer?.ok, true, JSON.stringify(await call));
+  assert.doesNotMatch(await rowNow(), /made-up|sealed/, "settled: its params are gone, sealed or not");
+});
+
+test("a sealed call its runner has no key for is refused in words and never reaches the computer", async (t) => {
+  const { route, state, start } = await setup(t, { sealKey: randomBytes(32) });
+  const { client } = await start({ runnerKey: null });
+  await until(async () => (await state()) === "waiting", "the hold waits for its start");
+  const refused = await route("callRunComputer", { method: "exec.run", params: { argv: ["true"] }, sealed_as: "file-1/3" });
+  assert.deepEqual([refused.status, refused.code], [409, "computer_not_live"], JSON.stringify(refused));
+  assert.match(refused.message, /did not open/);
+  assert.equal(client.calls.some((one) => one.method === "exec.run"), false);
 });

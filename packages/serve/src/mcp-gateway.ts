@@ -30,7 +30,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { checkedAnswer, exactRead, dispatchTarget, falReceiptKey, submissionStore, submitted, type FalEvidence, type Submission } from "./runner/fal-submissions.js";
 import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { AwaitingCharge, McpCallResult, McpTool } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, countedReport, type McpCallResult, type McpTool } from "@parcha/agentrun-kernel";
 import { checkedArguments } from "./tool-quotas.js";
 import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
 import { TOOL_UNMETERED } from "./timeline/index.js";
@@ -39,13 +39,13 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
 import { MCP_ARGS_TOO_DEEP, sendableJson } from "./json-sendable.js";
-import { LEFT_OPEN, paidLedger, paidStep, trackOverage, type PaidBooking } from "./paid-calls.js";
+import { LEFT_OPEN, paidLedger, paidStep, trackOverage, UNSTATED, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
 import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
@@ -92,6 +92,8 @@ export type McpQuote = {
   basis: string;
   unpriceable?: string;
   unpricedJobs?: number;
+  /** Each job with no exact quote: its model and why, for the log. */
+  unquoted?: readonly FalUnpriced[];
   requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
@@ -113,7 +115,7 @@ export type McpQuote = {
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
   args?: Record<string, unknown>;
-  chargeOf(reply: Record<string, unknown> | undefined): number | null;
+  chargeOf(reply: Record<string, unknown> | undefined): JobCharge;
   /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
    *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
    *  in the reply with its `charge`, one left running by its `requestId`, `chargeOf` the entry that later says how it
@@ -121,8 +123,10 @@ export type McpQuote = {
    *  running is admitted pending and its step left open until each of its jobs has a charge. */
   openOf?(reply: Record<string, unknown> | undefined): McpOpenJob[] | undefined;
 };
+/** What a job charged: null, unknown, counted at its hold; UNSTATED, unknown, finished with no price stated: at $0. */
+export type JobCharge = number | null | typeof UNSTATED;
 /** One job of a call whose step is left open (McpQuote.openOf). */
-export type McpOpenJob = { charge: number | null } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): number | null };
+export type McpOpenJob = { charge: JobCharge } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): JobCharge };
 /** A job a server's answer says has ended, by its request id, with the entry that says how (McpMeter.ended). */
 export type McpEnded = { requestId: string; entry: Record<string, unknown> };
 /** A server's keys scoped to the run (fal's submission keys, fal-price.ts falKeys): `refused`, why a call's keys can't
@@ -776,7 +780,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; whole?: true; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; whole?: true; quiet?: true; waitedMs?: number; callId?: string } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -808,7 +812,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const candidate = extra && text ? text + "\n" + extra : extra || text;
       const checked = await guardResult({
         surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
-        runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
+        runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels, callId: outcome.callId,
       }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
       if (checked.action === "withhold") {
         const result = said(checked.text + suffix, true);
@@ -985,7 +989,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     ...(!quote.limits && quote.units !== undefined && quote.listedUsd !== undefined && quote.listedUnit !== undefined
       ? { listedUsd: quote.listedUsd, listedUnit: quote.listedUnit, quotedUnits: quote.units } : {}),
   });
-  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; priced?: true; unsaid?: true; settling?: Promise<boolean> };
+  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (JobCharge | undefined)[]; settled: boolean; priced?: true; unsaid?: true; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
   const closedHere = new Set<string>();
@@ -1004,7 +1008,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settled) return Promise.resolve(true);
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
-    const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
+    const unstated = step.charges.length === 1 && step.charges[0] === UNSTATED;
+    const total = step.charges.some((charge) => charge === null || charge === UNSTATED) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
     // A job held at an estimate (its receipt names its limits) settled at that hold, however its claim ended: its receipt
     // goes with that hold as its ceiling, so a later answer lowers it once, never raises it. One an answer already
     // lowered keeps none.
@@ -1014,7 +1019,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // fal's own answer settled keeps none, whatever the figure.
     const atPrice = total !== null && total > 0 && step.unsaid && step.receipt?.limitUsd === undefined && !shared.has(step);
     const receipt = total === null && step.receipt ? step.receipt : step.receipt && (atEstimate || atPrice) ? { ...step.receipt, ceilingUsd: total! } : undefined;
-    step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
+    step.settling = step.paid.settle(step.id, total, receipt || unstated ? { ...(receipt && { awaitingCharge: receipt }), ...(unstated && { unstated: true as const }) } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
@@ -1046,13 +1051,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             logFalFractionKept(options.run, "mcp", why);
           };
           let judged = false;
-          // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
-          // One with a ceiling alone is a job charged at its price, lowered to what its own claim would have booked.
+          // A receipt naming an estimate's limits is an estimated job's (ReceiptLimits): its billed units priced within
+          // them, or none. One with a ceiling is else a job charged at its price, lowered to what its own claim would have
+          // booked. A report but an estimate's counts at most what its receipt lets it count (countUpToUsd).
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, ceiling, evidence, limits) => {
-            if (limits) return estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why));
-            if (ceiling === undefined) return entry.status === "completed" ? reportedJobCost(entry, unit) : undefined;
-            judged = true;
-            return pricedEntryCost(entry, ceiling, evidence, countKept);
+            if (limits?.limitUsd !== undefined || limits?.unitLimit !== undefined) return estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why));
+            judged = ceiling !== undefined;
+            const usd = ceiling !== undefined ? pricedEntryCost(entry, ceiling, evidence, countKept) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined;
+            return usd === undefined ? undefined : countedReport(usd, limits);
           });
           if (judged) countedKept.add(key);
           else if (!held && !closedHere.has(key) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) countKept("no_evidence");
@@ -1159,8 +1165,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Only this attempt's successful spend can be returned. Once the sender
     // takes over, even a lost reply leaves its approval consumed.
     let unusedApproval: (() => Promise<void>) | undefined;
-    const call = async (unpricedJobs?: number, project?: FalProjection) => {
-      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number; whole?: true } = whole ? { whole: true } : {};
+    const call = async (unquoted: readonly FalUnpriced[] = [], project?: FalProjection) => {
+      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number; whole?: true; callId?: string } = { callId, ...(whole ? { whole: true } : {}) };
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
       const input = keys ? keys.out(tool, leaving) : leaving;
@@ -1186,7 +1192,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const refused = await sending?.();
         went = refused === undefined;
         if (!went) release?.();
-        else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
+        else logUnpricedFal(options.run, "mcp", unquoted);
         return refused;
       }, outcome, keys?.back, args, project, bridge
         ? { bridge, call: callId, left: () => { unusedApproval = undefined; went = true; }, approve: async quote => {
@@ -1275,9 +1281,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const result = await sendFalBatch({
         items: quote.batch, args: leaving, paid: metered, name, by: server, call: callId ?? name, capped: options.capped !== false, fee,
         sent: () => went,
-        send(args, count, project) {
+        send(args, unquoted, project) {
           leaving = args;
-          return call(count, project);
+          return call(unquoted, project);
         },
         async book(id, item, reply) {
           const request = reply?.request_id;
@@ -1294,7 +1300,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const single = quote.openOf && (tool === "submit_job" ||
       (tool === "submit_jobs" && Array.isArray(leaving.requests) && leaving.requests.length === 1));
     const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by,
-      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
+      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(quote.unquoted), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
       if (request) receipt = receiptOf(server, request, quote);

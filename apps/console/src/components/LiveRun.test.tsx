@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LiveRun } from "./LiveRun";
+import { ClientError } from "@/lib/client";
 import { cost } from "@/lib/format";
 import type { Run, TimelinePage } from "@/lib/v2";
 
@@ -640,6 +641,31 @@ describe("LiveRun, a workflow's pause and resume", () => {
     expect(header()).toContain("Working");
     expect(header()).not.toContain("Paused");
   });
+
+  it("a pause refused while the server was starting is said until the run is read well, with no click", async () => {
+    vi.useFakeTimers();
+    let down = false;
+    const v2 = {
+      getRun: async () => { if (down) throw new ClientError(503, "unavailable", "The store is away.", true); return { ...at("working", false), kind: "workflow" } as Run; },
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: () => new Promise<TimelinePage>(() => {}),
+      getRunGraph: async () => ({ ...escalated.body, run: { ...escalated.body.run, status: "working", paused: false, endedAt: null } }),
+      pauseRun: async () => { down = true; throw Object.assign(new ClientError(503, "unavailable", "AgentRun is starting.", true), { details: { reason: "server_unavailable" } }); },
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const alerts = () => [...host.querySelectorAll('[role="alert"]')].map((a) => a.textContent).join(" ");
+    await act(async () => { root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Review" })); });
+    await pass(300);
+    await act(async () => { [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Pause")!.click(); });
+    await pass(300);
+    expect(alerts()).toContain("AgentRun is starting.");
+    down = false;
+    await pass(10_000);
+    expect(alerts()).not.toContain("AgentRun is starting.");
+  });
 });
 
 // A recording starts with its computer's first frames, during a tool round, and is finished a few seconds after the run's
@@ -695,5 +721,167 @@ describe("LiveRun, a run's screen recordings", () => {
     const before = reads;
     await hand(page([{ id: "t1", seq: 1, kind: "tool_result", agent_label: null, summary: "Typed.", text: null, timestamp: "2026-10-30T06:00:04Z", created_at: "2026-10-30T06:00:04Z", tool_name: "computer_act", tool_use_id: "u1", tool_status: "ok", tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null }] as never));
     expect(reads).toBe(before + 1);
+  });
+});
+
+describe("LiveRun, a read that failed while the run is shown", () => {
+  const working = at("working", false);
+  const away = () => new ClientError(503, "unavailable", "The store is away.", true);
+  const row = (seq: number, summary: string): TimelinePage["rows"][number] => ({
+    id: `e${seq}`, seq, kind: "tool_result", summary, text: null, timestamp: "2026-11-04T00:00:00Z", created_at: "2026-11-04T00:00:00Z",
+    agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
+  });
+  const page = (rows: TimelinePage["rows"]): TimelinePage => ({ ...final("working"), state: "working", rows, next_after: rows.length, final: false });
+
+  /** A working run on the page. `s` says how each read answers from then on; `turn` ends the timeline's open long poll
+   *  with a page or a failure. */
+  async function shown(actions: Record<string, unknown> = {}) {
+    vi.useFakeTimers();
+    const s = { run: null as Error | null, timeline: null as Error | null, rows: [row(1, "First step")], runReads: 0, follows: 0 };
+    let settle: { give: (p: TimelinePage) => void; refuse: (e: Error) => void } | undefined;
+    const v2 = {
+      getRun: async () => { s.runReads++; if (s.run) throw s.run; return working; },
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: (_id: string, { after, signal }: { after?: number; signal: AbortSignal }) => {
+        if (after === undefined) { s.follows++; return s.timeline ? Promise.reject(s.timeline) : Promise.resolve(page(s.rows)); }
+        return new Promise<TimelinePage>((give, refuse) => { settle = { give, refuse }; signal.addEventListener("abort", () => refuse(new Error("aborted")), { once: true }); });
+      },
+      ...actions,
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await act(async () => { root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc" })); });
+    await pass(300);
+    const alert = () => host.querySelector('[role="alert"]')?.textContent ?? null;
+    expect(alert()).toBeNull();
+    const turn = async (go: (t: NonNullable<typeof settle>) => void) => { await act(async () => { go(settle!); }); await pass(0); };
+    const click = (label: string) => act(async () => { [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click(); });
+    return { s, host, pass, alert, turn, click };
+  }
+
+  it("the run's read: its error shows, the run is read again by itself, and a good read takes the error away", async () => {
+    const v = await shown();
+    v.s.run = away();
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    expect(v.alert()).toContain("The store is away.");
+    await v.pass(10_000);
+    expect(v.alert(), "still away: still said").toContain("The store is away.");
+    v.s.run = null;
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+    const reads = v.s.runReads;
+    await v.pass(30_000);
+    expect(v.s.runReads, "a page that is well again reads no more than before").toBe(reads);
+  });
+
+  it("the timeline's read: a good read of the run leaves its error, and the timeline is followed again until its rows come", async () => {
+    const v = await shown();
+    v.s.timeline = away();
+    const reads = v.s.runReads;
+    await v.turn((t) => t.refuse(away()));
+    expect(v.alert()).toContain("The store is away.");
+    await v.pass(10_000);
+    expect(v.s.runReads).toBeGreaterThan(reads);
+    expect(v.alert(), "the run reads well, its timeline does not").toContain("The store is away.");
+    v.s.timeline = null;
+    v.s.rows = [row(1, "First step"), row(2, "Written meanwhile")];
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+    expect(v.host.textContent).toContain("Written meanwhile");
+  });
+
+  it("waits as long as the server asks before it reads again", async () => {
+    const v = await shown();
+    v.s.timeline = null;
+    const follows = v.s.follows;
+    await v.turn((t) => t.refuse(Object.assign(away(), { retryAfterMs: 20_000 })));
+    await v.pass(19_000);
+    expect(v.s.follows).toBe(follows);
+    await v.pass(2_000);
+    expect(v.s.follows).toBe(follows + 1);
+    expect(v.alert()).toBeNull();
+  });
+
+  it("an error the server calls final is not tried again", async () => {
+    const v = await shown();
+    const follows = v.s.follows;
+    await v.turn((t) => t.refuse(new ClientError(403, "forbidden", "Not yours to read.", false)));
+    await v.pass(30_000);
+    expect(v.s.follows).toBe(follows);
+    expect(v.alert()).toContain("Not yours to read.");
+  });
+
+  it("a final error on the run's read does not keep its timeline from being followed again", async () => {
+    const v = await shown();
+    v.s.run = new ClientError(403, "forbidden", "Not yours to read.", false);
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.pass(300);
+    expect(v.alert()).toContain("Not yours to read.");
+    const follows = v.s.follows;
+    await v.turn((t) => t.refuse(away()));
+    await v.pass(4_000);
+    expect(v.s.follows).toBe(follows + 1);
+  });
+
+  it("a refused act's error stays through good reads, until the person acts again", async () => {
+    let refuse = true;
+    const v = await shown({ cancel: async () => { if (refuse) throw new ClientError(409, "conflict", "It is ending already.", false); }, stop: async () => { if (refuse) throw new ClientError(409, "conflict", "It is ending already.", false); } });
+    await v.click("Stop");
+    await v.pass(10_000);
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.pass(10_000);
+    expect(v.alert()).toContain("It is ending already.");
+    refuse = false;
+    await v.click("Stop");
+    await v.pass(300);
+    expect(v.alert()).toBeNull();
+  });
+
+  const restarting = () => Object.assign(new ClientError(503, "unavailable", "AgentRun is starting.", true), { details: { reason: "server_unavailable" } });
+
+  it("an act refused while the server was starting is said until a read of the run goes well, with no click", async () => {
+    let stops = 0;
+    const v = await shown({ stop: async () => { stops++; v.s.run = away(); throw restarting(); } });
+    await v.click("Stop");
+    await v.pass(300);
+    expect(v.alert()).toContain("AgentRun is starting.");
+    v.s.run = null;
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+    expect(stops, "nothing is sent again").toBe(1);
+  });
+
+  it("a read begun before the refusal does not take its banner away", async () => {
+    let answer: (() => void) | undefined;
+    let hold = false, down = false;
+    const v = await shown({
+      getRun: () => {
+        if (down) return Promise.reject(away());
+        if (!hold) return Promise.resolve(working);
+        hold = false;
+        return new Promise<Run>((give) => { answer = () => give(working); });
+      },
+      stop: async () => { down = true; throw restarting(); },
+    });
+    hold = true;
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.click("Stop");
+    await act(async () => { answer!(); });
+    await v.pass(300);
+    expect(v.alert()).toContain("AgentRun is starting.");
+    down = false;
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+  });
+
+  it("a 503 that names no restart stays through good reads", async () => {
+    const v = await shown({ stop: async () => { throw away(); } });
+    await v.click("Stop");
+    await v.pass(10_000);
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.pass(10_000);
+    expect(v.alert()).toContain("The store is away.");
   });
 });

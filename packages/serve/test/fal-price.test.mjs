@@ -308,13 +308,13 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
     }
   }
   // Kling v3 pro image-to-video: $0.112 a second with audio off, $0.168 with audio on (the default), $0.196 with voice
-  // control (an element with a voice_id); get_pricing states $0.14, a rate the page names for no setting, so each is
-  // held at the higher of the two: audio off at $0.14.
+  // control (an element with a voice_id); get_pricing states $0.14, a rate the page names for no setting. fal
+  // bills audio off at the page's rate, and each job is priced at the page's.
   const kling3 = "fal-ai/kling-video/v3/pro/image-to-video";
   const start = { start_image_url: "https://m.example/i.png", duration: "5" };
   near(ratio(kling3, "seconds", start), 1.2, "audio on, the default");
   near(ratio(kling3, "seconds", { ...start, generate_audio: true }), 1.2, "audio on");
-  near(ratio(kling3, "seconds", { ...start, generate_audio: false }), 1, "audio off: the page's $0.112 is under get_pricing's $0.14, held at $0.14");
+  near(ratio(kling3, "seconds", { ...start, generate_audio: false }), 0.8, "audio off: the page's $0.112, as fal bills it");
   near(ratio(kling3, "seconds", { ...start, elements: [{ frontal_image_url: "https://m.example/f.png" }] }), 1.2, "an element with no voice");
   near(ratio(kling3, "seconds", { ...start, elements: [{ frontal_image_url: "https://m.example/f.png" }, { voice_id: "v1" }] }), 1.4, "voice control");
   near(ratio(kling3, "seconds", { ...start, generate_audio: true, elements: [{ voice_id: "" }] }), 1.4, "any voice_id named");
@@ -323,12 +323,12 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
   assert.equal(off(kling3, "seconds", { ...start, generate_audio: "true" }), `fal bills ${kling3} per second at a rate its generate_audio sets, and fal's model page names no rate for generate_audio "true"`);
   // Kling v3 pro text-to-video: the pro rates.
   near(ratio("fal-ai/kling-video/v3/pro/text-to-video", "seconds", { prompt: "x", duration: "5" }), 1.2, "pro text-to-video, audio on");
-  near(ratio("fal-ai/kling-video/v3/pro/text-to-video", "seconds", { prompt: "x", duration: "5", generate_audio: false }), 1, "pro text-to-video, audio off at $0.14");
+  near(ratio("fal-ai/kling-video/v3/pro/text-to-video", "seconds", { prompt: "x", duration: "5", generate_audio: false }), 0.8, "pro text-to-video, audio off at $0.112");
   // Kling v3 standard image-to-video and text-to-video: the page states $0.084 audio off, $0.126 on and $0.154 with voice
-  // control, get_pricing $0.14; held at the higher: $0.14, $0.14 and $0.154.
+  // control, get_pricing $0.14. Each job is priced at the page's rate.
   for (const endpoint of ["fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video"]) {
-    near(ratio(endpoint, "seconds", { ...start, prompt: "x" }), 1, `${endpoint} audio on, the default`);
-    near(ratio(endpoint, "seconds", { ...start, prompt: "x", generate_audio: false }), 1, `${endpoint} audio off`);
+    near(ratio(endpoint, "seconds", { ...start, prompt: "x" }), 0.9, `${endpoint} audio on, the default`);
+    near(ratio(endpoint, "seconds", { ...start, prompt: "x", generate_audio: false }), 0.6, `${endpoint} audio off`);
   }
   near(ratio("fal-ai/kling-video/v3/standard/image-to-video", "seconds", { ...start, elements: [{ voice_id: "v1" }] }), 0.154 / 0.14, "standard voice control");
   // sync-lipsync v2: $3 a minute for lipsync-2 (the default, get_pricing's), $5 for lipsync-2-pro.
@@ -392,9 +392,9 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   // 2026-11-23 between 12:25Z and 12:32Z. A variant fal adds later has to be decided here before it can run under a cap.
   // Ideogram v4, the Gemini image previews and Nano Banana 2 from the same catalog search and their pages, read
   // 2026-11-23 13:13Z.
-  const families = ["kling/v4.5-preview/image-to-video", "fal-ai/ideogram/character", "fal-ai/ideogram/v3", "fal-ai/kling-video/v3", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/sync-lipsync/v2", "fal-ai/veo3", "fal-ai/veo3.1", "veed/fabric-1.0", "google/nano-banana-3"];
+  const families = ["kling/v4.5-preview/text-to-video", "kling/v4.5-preview/image-to-video", "kling/v4.5-preview/reference-to-video", "fal-ai/ideogram/character", "fal-ai/ideogram/v3", "fal-ai/kling-video/v3", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/sync-lipsync/v2", "fal-ai/veo3", "fal-ai/veo3.1", "veed/fabric-1.0", "google/nano-banana-3"];
   const bySettings = [
-    "kling/v4.5-preview/image-to-video",
+    "kling/v4.5-preview/text-to-video", "kling/v4.5-preview/image-to-video", "kling/v4.5-preview/reference-to-video",
     "fal-ai/ideogram/v3", "fal-ai/ideogram/v3/edit", "fal-ai/ideogram/v3/remix", "fal-ai/ideogram/v3/reframe", "fal-ai/ideogram/v3/replace-background", "fal-ai/ideogram/v3/generate-transparent",
     "fal-ai/ideogram/character", "fal-ai/ideogram/character/edit", "fal-ai/ideogram/character/remix",
     "fal-ai/nano-banana-pro", "fal-ai/nano-banana-pro/edit", "fal-ai/gemini-3-pro-image-preview", "fal-ai/gemini-3-pro-image-preview/edit",
@@ -447,7 +447,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["google/nano-banana-2.1/fast", "google/nano-banana-2.1"],
   ]) {
     for (const input of [{ prompt: "x" }, undefined]) {
-      assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
+      assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here`, gap: "no_table" }, endpoint);
     }
   }
   // Nano Banana 2.1, Lite and their edits are quoted by their token usage, only in units (fal-google.test.mjs,

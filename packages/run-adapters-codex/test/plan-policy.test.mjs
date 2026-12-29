@@ -49,11 +49,15 @@ test("a system-role message is refused on the plan in words, and the plan's own 
 
 test("on the plan, a 429 past the plan's limit is final, in plain words; a rate limit and any other error go through, and off the plan nothing is final", () => {
   const plan = codexPolicy({ model: 'gpt-6.1-sol', tools: [], plan: true });
-  const final = { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE };
-  for (const code of ['usage_limit_exceeded', 'subscription_sharing_usage_limit_exceeded']) {
-    assert.deepEqual(plan.finalError(429, JSON.stringify({ error: { code, message: 'The usage limit has been reached' } })), final, `${code} as the error's code`);
-    assert.deepEqual(plan.finalError(429, JSON.stringify({ error: { type: code } })), final, `${code} as the error's type`);
+  const final = (limit, more = {}) => ({ message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE, planLimit: { limit, status: 'rejected', ...more } });
+  for (const code of ['usage_limit_exceeded', 'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded']) {
+    assert.deepEqual(plan.finalError(429, JSON.stringify({ error: { code, message: 'The usage limit has been reached' } })), final(code), `${code} as the error's code`);
+    assert.deepEqual(plan.finalError(429, JSON.stringify({ error: { type: code } })), final(code), `${code} as the error's type`);
   }
+  // When it resets, only where the error says so: Unix seconds, and nothing else read as a time.
+  const resets = (resets_at) => plan.finalError(429, JSON.stringify({ error: { type: 'usage_limit_reached', resets_at } }));
+  assert.deepEqual(resets(1_800_000_000), final('usage_limit_reached', { resetsAt: 1_800_000_000_000 }));
+  for (const value of ['soon', '1800000000', -1, 0, 1.5, 1_800_000_000_000, null]) assert.deepEqual(resets(value), final('usage_limit_reached'), JSON.stringify(value));
   assert.equal(plan.finalError(429, JSON.stringify({ error: { code: 'rate_limit_exceeded' } })), undefined, 'a rate limit is waited out and asked again');
   assert.equal(plan.finalError(400, JSON.stringify({ error: { code: 'usage_limit_exceeded' } })), undefined, 'only a 429');
   assert.equal(plan.finalError(429, 'not json'), undefined);

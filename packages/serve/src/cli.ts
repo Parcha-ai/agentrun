@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -724,6 +724,7 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_NO_COST_WORDS=1: a served Timeline row's words say no cost; its usage alone carries it (timeline.ts costWords).
   // AGENTRUN_WEB_JEV_OFF=1: Jev ranks and picks nothing (web-run.ts jevWebOf); read where each run's Web is made, and
   // only checked here.
+  // AGENTRUN_RUN_WAKES=1: a trigger opens a completed run again, and a run may set its own wakes; only checked here.
   // AGENTRUN_API_ONLY_MCP_ORIGINS: the MCP origins its token may save a per_run server at (api-only.ts), read with it alone.
   // AGENTRUN_HANDOFF=1: a new server stands by and takes the Postgres store over as the old one hands it over (handoff.ts);
   // a value or a bound that cannot be read stops here.
@@ -748,6 +749,9 @@ if (process.argv[2] === "eval-template") {
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
+    switchFrom(RUN_WAKES_ENV);
+    runGoesOnFrom();
+    switchFrom(DIAL_HANDOVER_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);
     webResultGuardFrom(process.env);
@@ -775,6 +779,14 @@ if (process.argv[2] === "eval-template") {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
   }
+  // The phone calls (phone-calls.ts): AGENTRUN_PHONE_CALLS=1 makes this server the one that holds a phone provider's key and
+  // calls its vendor for its runners; unset, empty or 0, off; any other value stops here.
+  const phoneValue = process.env[PHONE_CALLS_ENV]?.trim() ?? "";
+  if (!["", "0", "1"].includes(phoneValue)) {
+    console.error(`agentrun-serve: ${PHONE_CALLS_ENV} is 1 (this server makes a phone provider's calls for its runners) or unset; ${JSON.stringify(phoneValue)} is neither`);
+    process.exit(2);
+  }
+  const phoneCalls = phoneValue === "1";
   // The email hook, read as the launch hook is: half set or malformed stops here, in words that never hold the secret.
   let emailHook: LaunchHook | undefined;
   try {
@@ -864,7 +876,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine, logFd: 1,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(phoneCalls ? { phoneCalls } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),

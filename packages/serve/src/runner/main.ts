@@ -19,7 +19,8 @@ import { mkdirSync, statSync, utimesSync, writeFileSync, writeSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type HostedDial, PROVIDERS } from "@parcha/agentrun-computer";
+import { PROVIDERS } from "@parcha/agentrun-computer";
+import type { RunnerDial } from "../dial-handover.js";
 import { type RunnerRelay, startRunnerRelay } from "../dial-relay.js";
 import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
@@ -81,6 +82,7 @@ import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { takeHostPeers } from "./host-peers.js";
+import { endCheckApart } from "../workspace/checks-apart.js";
 import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -207,7 +209,7 @@ export { runEnv };
  *  provider loader in place of the computer package's. Under --faux (the runs' environment names the faux model, as a
  *  --faux server's and a `runner --faux` give it), --faux's computers are beside them, as the server's start check
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
-export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
+export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts" | "runner"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
   computerDepsFrom({ env, store, sealKey, embeddedGrant: embeddedGrantsFrom(operatorEnv), openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
 
@@ -225,7 +227,7 @@ export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv
  *  its launch (harness-loops.ts resolveRunnerLoop), with the data directory, the run environment (runEnv), the store's
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
-export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: HostedDial, paired?: PairedRelay): RunnerParts {
+export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay, name?: string): RunnerParts {
   const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
@@ -234,7 +236,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   // view opened with it. A machine that dials goes to this runner's own hub, through the server's relay (`dial`, its
   // relay's: dial-relay.ts); with none, its provider refuses. A paired computer is brought onto that same hub for the run
   // (`paired`, the relay's); with none, it is refused in words.
-  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), serverFacts: () => runnerFacts(env) }, env);
+  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), ...(name ? { runner: name } : {}), serverFacts: () => runnerFacts(env) }, env);
   const loopback = runnerLoopback(env);
   // The operator's bound on owner-allowed private hosts (mcp-private-hosts.ts), read by every dial this runner and its
   // runs' processes make (they inherit it, runEnv): said at the start when it narrows the owner's list.
@@ -392,9 +394,9 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });
-    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, env, sealKey, undefined, dial, paired));
+    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, env, sealKey, undefined, dial, paired, name));
     // A factory of the store (marked by ofStore) is given the store; a loop factory is used as is.
-    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired) : made;
+    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired, name) : made;
     const createLoop = typeof parts === "function" ? parts : parts.createLoop;
     // The janitor sweeps with the computers the loop composed, never a second composition. Its lines are the runner's
     // warnings, said where the runner says its others (warn: stderr unless a test gives its own).
@@ -418,10 +420,11 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
     // And a workflow run's own folder under this machine's temporary folder (workflow-temp.ts).
-    const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined));
+    const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key, self: () => ({ runner: name, incarnation }) }) : undefined));
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
+      sealKey: seal.key,
       usageEnv: env,
       createLoop,
       name,
@@ -505,10 +508,11 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
 export const FLOOR_HINT_GAP_MS = 1_000;
 
 /** Reads `store`'s runner floor every `everyMs` (Store.schemaState), and again soon after each hint that the store
- *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS): `outdated`
- *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
- *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
- *  only a floor read says to stop. */
+ *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS), then once more
+ *  a gap later: a commit is in SQLite's log, which hints, a moment before other connections can see it, which does not,
+ *  so the first read may come too early. `outdated` settles, once, with the words of why, when it is above `known`, the
+ *  version this runner's build knows, and the reads stop. A read that fails (a busy store, a connection down) is tried
+ *  at the next one: a renew's own failure says so, and only a floor read says to stop. */
 export function watchFloor(
   store: Store, known: number, everyMs: number,
   { warn = runnerWarn, schemaName = "main" }: { warn?: (line: string) => void; schemaName?: string } = {},
@@ -518,15 +522,15 @@ export function watchFloor(
   if (!store.schemaState) return { outdated, stop: () => {} };
   let reading = false;
   let done = false;
-  // When the last read began, and whether a hint came while one was going: that read may have begun before the change.
+  // When the last read began, and how many reads the last hint still asks for (hinted).
   let readAt = 0;
-  let hintedSince = false;
+  let owed = 0;
   let hintTimer: NodeJS.Timeout | undefined;
   const read = async () => {
     if (reading || done) return;
     reading = true;
     readAt = Date.now();
-    hintedSince = false;
+    owed = Math.max(0, owed - 1);
     try {
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
@@ -537,13 +541,16 @@ export function watchFloor(
       // Tried again at the next read.
     } finally {
       reading = false;
-      if (hintedSince) hinted();
+      readOwed();
     }
   };
   const hinted = () => {
-    if (done) return;
-    if (reading) return void (hintedSince = true);
-    if (hintTimer) return;
+    owed = 2;
+    readOwed();
+  };
+  /** The next read a hint asks for, FLOOR_HINT_GAP_MS after the last one began; one that is going asks again at its end. */
+  const readOwed = () => {
+    if (done || reading || hintTimer || owed === 0) return;
     hintTimer = setTimeout(() => {
       hintTimer = undefined;
       void read();
@@ -565,9 +572,9 @@ export function watchFloor(
 const storeFactories = new WeakSet<object>();
 /** A function of the store: startRunnerProcess gives it the store it opens, and its relay's dial and paired computers'
  *  relay where it has a relay. */
-type StoreFactory = (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
+type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => LoopFactory | RunnerParts;
 /** Marks `make` as a function of the store (StoreFactory). */
-export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made): (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made {
+export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made {
   storeFactories.add(make);
   return make;
 }
@@ -860,7 +867,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       runsAs: isolation.kind,
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
-      createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
+      createLoop: ofStore((store, sealKey, dial, paired, name) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired, name)),
       // Each run's own process weighed beside its harness's run, by its young generation (memory-claim.ts runProcessMib).
       processMib: runProcessMib(),
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
@@ -908,6 +915,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   console.log(logLine("runner_oom", { runner: started.runner.name, oom_score_adj: runnerScore ?? "unknown", run_oom_score_adj: runnerScore === undefined ? "unknown" : runOomScore(runnerScore), oom_group: group === undefined ? "unknown" : group ? 1 : 0, oom_kills: kills ?? "unknown", watched: events.length }));
   const ender = startMemoryEnder({
     read: () => containerMemory(),
+    // A big file's check is no run's: it is ended before any run is.
+    before: endCheckApart,
     runs: () => started.runner.endable(),
     write: (line) => outLine(line, null),
     runner: started.runner.name,
