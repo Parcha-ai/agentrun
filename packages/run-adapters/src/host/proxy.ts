@@ -2819,7 +2819,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
     let localCount: number | undefined;
     /** What that count says of the body's sealed reasoning items, where it says. */
-    const tally: SealedTally = {};
+    let tally: SealedTally = {};
+    /** The input bound with none of the session's earlier answers known. */
+    let inputTokensMaxAlone = inputTokensMax;
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2913,6 +2915,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (gone.signal.aborted || res.destroyed) return;
       if (counted !== undefined && inputTokensMax !== undefined && counted < inputTokensMax) {
         inputTokensMax = counted;
+        inputTokensMaxAlone = counted;
         boundBy = "count";
       }
     }
@@ -2922,7 +2925,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
+      const { matchedLess = 0, ...said } = tally;
+      tally = said;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
+        inputTokensMaxAlone = Math.min(inputTokensMax, local + matchedLess);
         inputTokensMax = local;
         boundBy = "local";
       }
@@ -2931,9 +2937,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputSize: InputSize | undefined = route.free || inputTokensMax === undefined ? undefined
       : boundBy === "local" ? { by: "local", n: inputTokensMax } : textInputSize(policy, body, sent, byteBound);
     let inputSizeWithoutNote: InputSize | undefined;
-    /** Its bounds by itself, before an earlier answer lowers its input's: what a run with no such answer is held at. */
-    const alone: RequestAlone | undefined = inputTokensMax === undefined ? undefined
-      : { inputTokensMax, ...(outputTokensLeastAlone === undefined ? {} : { outputTokensLeast: outputTokensLeastAlone }) };
+    /** Its bounds by itself, none lowered by an earlier answer: what a run with no such answer is held at. */
+    const alone: RequestAlone | undefined = inputTokensMaxAlone === undefined ? undefined
+      : { inputTokensMax: inputTokensMaxAlone, ...(outputTokensLeastAlone === undefined ? {} : { outputTokensLeast: outputTokensLeastAlone }) };
     const { billedKey, earlier, lowerBound, afterParts } = earlierMeasurement({
       policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say,
     });

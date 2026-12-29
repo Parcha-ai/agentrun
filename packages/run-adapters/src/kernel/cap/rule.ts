@@ -53,7 +53,7 @@ export function priced(request: ModelCapRequest) {
  *  reaches. */
 function freshNeeds({ alone, cachedInputTokens: _cached, ...request }: ModelCapRequest, needsUsd: number): number | undefined {
   if (alone === undefined) return undefined;
-  const p = priced({ ...request, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }) });
+  const p = priced({ ...request, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }), ...(alone.outputTokensAsked === undefined ? {} : { outputAsked: alone.outputTokensAsked }) });
   const usd = p?.cost(p.least);
   return isFigure(usd) ? Math.max(usd, needsUsd) : undefined;
 }

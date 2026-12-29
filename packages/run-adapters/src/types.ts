@@ -255,10 +255,12 @@ export interface SessionSpec {
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
 /** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
- *  carries the same input is held at. Its input's (its bytes or a count of it), and the least output it may be limited to. */
+ *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+ *  what it asks where that is not what the request itself asks (a share of what the run has left). */
 export interface RequestAlone {
   readonly inputTokensMax: number;
   readonly outputTokensLeast?: number;
+  readonly outputTokensAsked?: number;
 }
 
 export interface ModelRequest {
