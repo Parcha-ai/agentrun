@@ -93,7 +93,7 @@ it; **from the code** means read, not run.
 
 ## Run the check
 
-Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through `pnpm install --frozen-lockfile`. Run these from the repository root without a ring or key. The test supplies its own Jev. On a local test server, `agentrun-serve` also accepts `--faux-jev` together with `--faux`.
+Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through `pnpm install --frozen-lockfile`. Run these from the repository root without a ring or key. The test supplies its own Jev. On a local test server, `agentrun-serve` also accepts `--faux-jev MODULE` together with `--faux MODULE`; a run of this router still needs `TYPESAFE_API_KEY` set there, to any value, which goes to the fake alone.
 
 ```sh
 pnpm run build
