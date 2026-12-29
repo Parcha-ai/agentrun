@@ -588,6 +588,16 @@ test("a label alone gives no right, and with the setting off the label is the ca
   assert.deepEqual((await one.call({ action: "list" }, { run: forged })).workers, []);
   assert.deepEqual(new Map(await teamsOfList()), new Map([[real, { lead: one.lead, name: "a" }], [forged, undefined]]));
   assert.deepEqual((await one.api("GET", `/runs/${one.lead}`)).body.team, { workers: 1 });
+  // Nor does a caller write a start row of its own: a trigger's target takes no team, as it is made or changed.
+  const at = new Date(Date.now() + 3_600_000).toISOString();
+  const target = { kind: "start_run", agent_id: "w1", input: { content: "Hello." } };
+  const claims = { ...target, team: { lead: one.lead, name: "forged" } };
+  const plain = await one.api("POST", "/triggers", { name: "mine", source: { kind: "schedule", at }, target });
+  assert.equal(plain.status, 201, JSON.stringify(plain.body));
+  for (const refused of [await one.api("POST", "/triggers", { name: "claims", source: { kind: "schedule", at }, target: claims }), await one.api("PATCH", `/triggers/${plain.body.id}`, { target: claims })]) {
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.ok(JSON.stringify(refused.body).includes("target.team"), JSON.stringify(refused.body));
+  }
   await one.say(`Tag f.\n${calls([team({ action: "message", to: "lead", content: "c" })])}`, forged);
   await until(async () => (await one.messages(forged)).length >= 2, 30_000, "said");
   await one.is(forged);
@@ -961,6 +971,8 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   await Promise.all([one.is(a), one.is(b)]);
   await one.call({ action: "message", name: "a", content: "One more thing." });
   assert.deepEqual((await read(one.lead)).team, { workers: 2 });
+  // Another team's start row whose text one of the databases can't read as JSON (a NUL, half a character) fails no list.
+  await one.store().triggers.create({ id: startRowId("another-run", "odd"), agentId: "w1", name: "odd", enabled: false, source: { kind: "schedule", at: "2030-01-01T00:00:00.000Z" }, target: { kind: "start_run", agent_id: "w1", input: { content: "a\u0000b\ud800c" }, team: { lead: "another-run", name: "odd" } }, nextAt: null, catchupWindowS: 3600 });
   asked.length = 0;
   const page = await listed();
   assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
