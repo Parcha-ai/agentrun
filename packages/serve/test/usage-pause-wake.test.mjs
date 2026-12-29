@@ -22,6 +22,11 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
 
+const LEASE_MS = 10_000;
+/** What a program's record holds by the time its runner goes mid request, beyond the request itself: the messages its own
+ *  log has (`logged`), and whether its loop places the second one on the record (`places`). */
+const KEPT = { pi: {}, "claude-agent": { logged: [WORDS, SECOND], places: true }, codex: { logged: [WORDS], places: true }, opencode: { logged: [WORDS] } };
+
 /** The journal whose first commit `cuts` names is never written: the runner is lost there (`lose`). */
 const lostAt = (journal, cuts, lose) => {
   let done = false;
@@ -66,6 +71,7 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
   let spent = at === "raised";
   let armed = false;
   let loseFirst;
+  let secondHad = false;
   const startOne = (n) => {
     const store = opened.runners[n];
     const deps = {
@@ -80,11 +86,32 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
         return { spentUsd: spent && llm.seen.length >= before ? 5 : 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
       } } };
     }) : undefined) });
-    const lose = () => (runners[n].kill(), startOne(n + 1));
+    // The lost claim runs out on the store's clock, as time would have it, with nothing written.
+    const lose = () => (runners[n].kill(), (opened.clock.skewMs += LEASE_MS), startOne(n + 1));
     if (n === 0) loseFirst = lose;
     const cuts = (writes) => armed && writes.some((one) => one.value?.kind === "agentrun.end");
-    const createLoop = (one) => loop(lost === "end" && n === 0 ? { ...one, journal: (claim) => lostAt(one.journal(claim), cuts, lose) } : one);
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    const createLoop = (one) => {
+      const made = loop(lost === "end" && n === 0 ? { ...one, journal: (claim) => lostAt(one.journal(claim), cuts, lose) } : one);
+      const command = made.command.bind(made);
+      made.command = async (row) => {
+        const outcome = await command(row);
+        if (n === 0 && row.body?.message_id === "m-2") secondHad = true;
+        return outcome;
+      };
+      return made;
+    };
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+  };
+  /** The woken turn's request is on the record with no booking yet, its message taken, and the second message with the runner. */
+  const underWay = async () => {
+    const { entries } = await journalRecords(server.readJournal(RUN), ctx);
+    const done = new Set(entries.filter((one) => one.kind === "kernel.end").map((one) => one.data.stepId));
+    const { logged = [], places } = KEPT[harness];
+    const has = (words) => entries.some((one) => one.kind === "kernel.start" && done.has(one.data.stepId) && JSON.stringify(one.data.input?.streams ?? {}).includes(words));
+    return entries.findLastIndex((one) => one.kind === "runner.request") > entries.findLastIndex((one) => one.kind === "runner.turn")
+      && (await server.commands(RUN, 0)).some((row) => row.body?.message_id === "m-1" && row.takenAt !== null)
+      && logged.filter((words) => second || words !== SECOND).every(has)
+      && (!second || (secondHad && (!places || done.has("place:m-2#0"))));
   };
   startOne(0);
   llm.go();
@@ -113,7 +140,7 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
     if (second) await sendCommand(server, RUN, { kind: "steer", body: { text: SECOND, message_id: "m-2" } });
     await server.flush?.();
     // The request is on the record as under way before its runner goes.
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await until(underWay, "the request under way on the record");
     loseFirst();
   }
   const end = await until(async () => ((last = await server.runs.get(RUN)), ["ended", "failed", "stopped"].includes(last.state) && last.runner === null && last), () => `the woken run rests: ${JSON.stringify([last?.state, last?.summary, llm.seen.length])}`);
