@@ -10,6 +10,7 @@ import { startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
@@ -17,11 +18,11 @@ const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers. */
-async function hosted(t) {
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"] } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_TEST_TEAM_LOG: log, AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_TEST_TEAM_LOG: log, AGENTRUN_SEAL_KEY: sealKey.toString("base64"), ...env });
   const token = randomBytes(24).toString("hex");
   const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
   const host = { no: undefined, hold: false, taken: [] };
@@ -39,9 +40,9 @@ async function hosted(t) {
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, triggerClock: clock, faux: FAUX_TEAM, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
+  const server = await (up = serve(t, { data, triggerClock: clock, faux, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
   const api = (method, path, body) => server.api(method, path, body, headers);
-  for (const [id, tools, agents] of [["w1", ["ask_person"]], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
+  for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
@@ -194,4 +195,16 @@ test("a start the host took is no run once its team was stopped", { timeout: 200
   const late = await at.take(at.sent(undefined)[0]);
   assert.match(late.body.error?.message ?? "", /its team was stopped|whose team was stopped/, JSON.stringify(late.body));
   assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
+});
+
+test("a worker its host starts and hands its lead's message to has no goal by them; a person's word to it is one", { timeout: 200_000 }, async (t) => {
+  const goals = await teamGoals(t);
+  const at = await hosted(t, { env: goals.env, faux: goals.faux, tools: ["wake", "ask_person"] });
+  const run = await at.worker("a", "Count the jars.");
+  const turns = (n) => until(async () => (await at.tick(), (await goals.ends(at.store, run)) === n), 60_000, `turn ${n} is over`);
+  await turns(1);
+  await at.call({ action: "message", name: "a", content: "Count the lids." });
+  await turns(2);
+  const say = async (content, to) => assert.equal((await at.api("POST", `/runs/${to}/messages`, { content })).status, 202);
+  await goals.check({ store: at.store, run, wrote: ["Count the jars.", "Count the lids."], say });
 });

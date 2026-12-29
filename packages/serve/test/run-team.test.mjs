@@ -14,6 +14,7 @@ import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
+import { teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -155,6 +156,17 @@ test("a worker the server keeps going has not ended: open in the list, its end t
   await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead is told");
   for (let n = 0; n < 2; n++) await one.tick();
   assert.equal((await told()).length, 1);
+});
+
+test("what a lead writes to a worker, its task and a later message, is nobody's goal: no end of it is read and the server sets no wake; a person's word to it is one", { timeout: 240_000 }, async (t) => {
+  const goals = await teamGoals(t);
+  const one = await teamed(t, { env: goals.env, options: { faux: goals.faux } });
+  const run = await one.worker("a", "Count the jars.");
+  const turns = (n) => until(async () => (await one.tick(), (await goals.ends(one.store(), run)) === n), 60_000, `turn ${n} is over`);
+  await turns(1);
+  assert.deepEqual(await one.call({ action: "message", name: "a", content: "Count the lids." }), { sent: "a" });
+  await turns(2);
+  await goals.check({ store: one.store(), run, wrote: ["Count the jars.", "Count the lids."], say: one.say });
 });
 
 test("a worker its lead stopped wakes nobody, one its person stopped does", { timeout: 240_000 }, async (t) => {
