@@ -420,8 +420,12 @@ export interface ClaimComputer {
    *  answered early has its end or its sync open (synced-folder.ts earlyAnswers), at once without one. `moves`: how often either got
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
-   *  something else kept nothing (the final sync's own failure among them, said already). */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
+   *  something else kept nothing (the final sync's own failure among them, said already). `computer`: the id of the
+   *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land. */
+  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined> };
+  /** The id of the kept computer this claim took back, its synced folder pulled whole at the claim's start: a note that a
+   *  copy out of that computer did not land holds no longer (runner/final-sync.ts landedNote). */
+  readonly savedWhole?: string;
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -434,7 +438,8 @@ export interface ClaimComputer {
    *  running and its mount credential left in place, and true is answered; any other is released as `release` does, and
    *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
    *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
-   *  released as `release` does. Idempotent with `release`. */
+   *  released as `release` does, and one whose last sync has not answered is kept: that claim pulls its folder whole.
+   *  Idempotent with `release`. */
   park?(cause: ParkCause): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
@@ -2386,7 +2391,7 @@ export async function computerForClaim(
     return disk && holds ? fencedStore(disk, holds) : disk;
   };
   /** The claim's synced folder, held at the start and again by each new sandbox in place of a lost one. */
-  const folderHeld: HeldFolder = {};
+  const folderHeld: HeldFolder = { cut: new AbortController() };
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
   const paired = deps.attached ? await deps.attached.rows() : [];
@@ -2496,6 +2501,10 @@ export async function computerForClaim(
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   const expiredAt = (record: Kept) => (at: number) => at >= record.until;
   let keptResult: KeptResult = noKeptReason;
+  /** The kept computer this claim took back, by its id. */
+  let takenBack: string | undefined;
+  /** Starts its meter. */
+  let meterTakenBack: (() => Promise<void>) | undefined;
   /** What a park of this claim keeps (ClaimComputer.park): a desktop, a phone or a sandbox it made through its provider, or took
    *  back, with its provider, its connection's close and the claim epoch its labels carry; `pinned`: only this runner can
    *  reach it again (computer-kept.ts pinnedOf), so the park names this claim's holder on its row. `disk`: the Archil disk
@@ -3027,9 +3036,11 @@ export async function computerForClaim(
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
-        // Metered again from here, with what its interval says it was made with: the time it was kept is no claim's.
+        // Metered again once this claim holds its folder (after start), with what its interval says it was made with: the
+        // time it was kept, and the pull that saves its folder again, are no claim's.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
-        if (row) await meter?.start(entry.id, record.id, row);
+        if (row) meterTakenBack = async () => void (await meter?.start(entry.id, record.id, row));
+        takenBack = record.id;
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
@@ -3295,6 +3306,14 @@ export async function computerForClaim(
     await startFailed(error);
     throw error;
   }
+  try {
+    await meterTakenBack?.();
+  } catch (error) {
+    await started.release().catch(() => undefined);
+    await meter?.stopAll().catch(() => undefined);
+    await revoke().catch(() => undefined);
+    throw error;
+  }
   const computer = started.computer;
   // What the agent needs its sandbox to have (computer.needs): asked of the box it started, before anything of the run
   // reaches a model. A box that lacks one, or that could not be asked, is let go and the run ends in words: never a run on
@@ -3394,26 +3413,31 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (deadline?: number, handover?: DialHandover): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       const keeps = closing.available(keepsNow());
       if (!keeps || !settings) return undefined;
       // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
-      // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
-      if (finalTaken && finalTaken.answered !== "ok") return undefined;
+      // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it. A runner's shutdown
+      // keeps one whose sync has not answered: the computer holds what did not land, and the claim that takes it back
+      // pulls the folder whole (pullFolder).
+      const cut = cause === "shutdown" && finalTaken?.answered === "pending";
+      if (finalTaken && finalTaken.answered !== "ok" && !cut) return undefined;
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
-      // (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the computer goes as at the run's end, never
-      // holding the park. An Archil mount's (its modes and links recorded,
+      // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
+      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
       // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
-      if (resolved.folder !== "archil" && started.final && started.sync) {
+      if (cut) {
+        // Nothing to wait for: the final sync had its time.
+      } else if (resolved.folder !== "archil" && started.final && started.sync) {
         lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
         if (lostAtKeep) {
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
-          return undefined;
+          if (cause !== "shutdown" || !lostAtKeep.late) return undefined;
         }
       } else if (started.sync && !(await started.sync()).ok) return undefined;
       try {
@@ -3442,6 +3466,7 @@ export async function computerForClaim(
     ...(held ? { held } : {}),
     ...launchFields(outcome, runComputer),
     ...(keepsKind ? { keeps: keepsKind } : {}),
+    ...(takenBack !== undefined && folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {
       await meter.stopAll();
       await bookOwedTime(false);
@@ -3450,7 +3475,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -3519,13 +3544,15 @@ export async function computerForClaim(
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.
-      const kept = await keepRow(undefined, handover);
+      const kept = await keepRow(undefined, handover, cause);
       const keeps = closing.available(keepsNow());
       // A row an earlier keep of this claim wrote pins it to this runner, which is no use to the next one.
       if (!kept || !keeps || !settings || (handover && !kept.row.from)) {
         await release();
         return false;
       }
+      // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.
+      if (cause === "shutdown") folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
       keeps.computer.keep?.();
       const ref = keeps.computer.ref;
       const row: Kept = kept.row;
@@ -3578,7 +3605,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -3596,5 +3623,6 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep }: { final
     ...(open ? { open: async () => closing.available(open)?.() } : {}),
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
+    computer: async () => computer(),
   };
 }
