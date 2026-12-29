@@ -92,9 +92,9 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
           <ArrowLeft className="size-3.5" aria-hidden />
         </button>
         {ledBy ? <>
-          <a href={`#/runs/${encodeURIComponent(ledBy.run_id)}`} title={ledBy.title} className="-my-1 truncate py-1 hover:text-foreground hover:underline">Team: {ledBy.title}</a>
+          <a href={`#/runs/${encodeURIComponent(ledBy.run_id)}`} title={ledBy.title} className="-my-1 min-w-24 truncate py-1 hover:text-foreground hover:underline">Team: {ledBy.title}</a>
           <span aria-hidden>/</span>
-          <span className="shrink-0 truncate normal-case">{ledBy.name}</span>
+          <span title={ledBy.name} className="min-w-12 truncate normal-case">{ledBy.name}</span>
         </> : <>
           <a href={agentHash(run.agent_id)} className="-my-1 truncate py-1 hover:text-foreground hover:underline">{agentName}</a>
           <span aria-hidden>/</span>

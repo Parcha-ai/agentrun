@@ -227,6 +227,12 @@ describe("the page of a run that leads a team", () => {
     const back = () => [...document.querySelectorAll("a")].find((a) => a.textContent?.startsWith("Team:"));
     await page(t.lead, [t.working], {}, "run-cart-totals");
     expect((await until(back)).getAttribute("href")).toBe("#/runs/lead");
+    // On a narrow screen a long name is cut, and the link keeps its place.
+    expect(back()!.classList).toContain("min-w-24");
+    const name = [...back()!.parentElement!.children].at(-1)!;
+    expect([name.textContent, name.getAttribute("title")]).toEqual(["cart-totals", "cart-totals"]);
+    expect(name.classList).toContain("truncate");
+    expect(name.classList).not.toContain("shrink-0");
     await act(async () => root!.unmount()); document.body.replaceChildren();
     await page(t.lead, [t.working], { getRun: async (id: string) => { if (id === "lead") throw new ClientError(404, "not_found", "No such run"); return t.working; } }, "run-cart-totals");
     await until(() => tab("Timeline"));
