@@ -42,6 +42,8 @@ test("the mount group: one case per mount kind, the Archil contract's four, and 
 			["mount.archil-token", "full", ["mount:archil", "exec"]],
 			["mount.archil-isolated-durable", "full", ["mount:archil", "exec", "files"]],
 			["mount.archil-loop-tool-edit", "full", ["mount:archil", "exec", "files"]],
+			["mount.archil-folder-requests", "full", ["mount:archil", "exec", "files"]],
+			["mount.archil-ordinary-work", "full", ["mount:archil", "exec", "files"]],
 			["mount.sync-durable", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-push", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-delete", "full", ["mount:sync", "exec", "files"]],
@@ -137,6 +139,24 @@ test("mount.archil-loop-tool-edit: a file the loop wrote through the file API be
 	assert.match(refused.results[0].reason, /Permission denied/);
 });
 
+test("mount.archil-folder-requests: a tool's requests to the mount itself are refused by the computer, and the folder is saved after them; one that is taken fails it", async () => {
+	const ids = ["mount.archil-folder-requests"];
+	const report = await run({ mount: ["archil"] }, { ids });
+	assert.equal(report.results[0].status, "pass", report.results[0].reason);
+	const taken = await run({ mount: ["archil"], requestsTaken: true }, { ids });
+	assert.equal(taken.results[0].status, "fail");
+	assert.match(taken.results[0].reason, /0x40000002.* met.*taken/s);
+});
+
+test("mount.archil-ordinary-work: git, npm and SQLite each say their work in the folder is whole; one that does not fails it", async () => {
+	const ids = ["mount.archil-ordinary-work"];
+	const report = await run({ mount: ["archil"] }, { ids });
+	assert.equal(report.results[0].status, "pass", report.results[0].reason);
+	const broken = await run({ mount: ["archil"], databaseBroken: true }, { ids });
+	assert.equal(broken.results[0].status, "fail");
+	assert.match(broken.results[0].reason, /malformed/);
+});
+
 test("mount.archil-token asks exec.run for no more output than a reply line holds, and passes a fake daemon that refuses more, as computerd does", async () => {
 	// Review (#1994, P2) and the Daytona live run: it asked for 4 MiB, over MAX_OUTPUT_BYTES, and failed before checking.
 	const report = await run({ mount: ["archil"] }, { ids: ["mount.archil-token"] });
@@ -230,7 +250,7 @@ test("the CLI passes a provider module's mountFor to the run: --only mount runs 
 	const report = JSON.parse(text);
 	assert.deepEqual(
 		statuses(report),
-		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
+		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.archil-folder-requests": "skip", "mount.archil-ordinary-work": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
 		JSON.stringify(reasons(report)),
 	);
 	assert.equal(code, 3, "a run of the mount group alone leaves Core out: partial");
