@@ -237,6 +237,43 @@ const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', 
 
 const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
 
+test('file_suggestions is answered with what the door lists, as the terminal takes it; without that function it is refused as before; a list that fails is an empty one', async () => {
+  const hub = hubOn();
+  const [one, bare, failing] = [client(), client(), client()];
+  const asked = [];
+  const found = { suggestions: [{ path: 'src/' }, { path: 'src/alpha.ts' }], cwd: '/workspace' };
+  const listed = hub.join(one, { ...door(), files: async (query) => (asked.push(query), found) });
+  const without = hub.join(bare, door());
+  const broken = hub.join(failing, { ...door(), files: () => { throw new Error('the list broke in /srv/runs'); } });
+  await tick();
+  asks(listed, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(listed, 'r2', { subtype: 'file_suggestions', query: 7 });
+  asks(without, 'r3', { subtype: 'file_suggestions', query: 'al' });
+  asks(broken, 'r4', { subtype: 'file_suggestions', query: 'al' });
+  await tick();
+  assert.deepEqual(asked, ['al', '']);
+  assert.deepEqual(responses(one), ['r1', 'r2'].map((id) => ({ subtype: 'success', request_id: id, response: found })));
+  assert.deepEqual(responses(bare), [refused('r3')]);
+  assert.deepEqual(responses(failing), [{ subtype: 'success', request_id: 'r4', response: { suggestions: [] } }]);
+});
+
+test('a slow list of files holds back none of the client\'s next requests: a stop goes at once, and the list is answered when it comes', async () => {
+  const hub = hubOn();
+  const one = client();
+  let list;
+  const open = { ...door(), files: () => new Promise((resolve) => (list = resolve)) };
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(attached, 'r2', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'r2' }]);
+  list({ suggestions: [], cwd: '/workspace' });
+  await tick();
+  assert.deepEqual(responses(one).map((r) => r.request_id), ['r2', 'r1']);
+});
+
 const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
 const FULL = {
   model: 'the-run-s-model', categories: [{ id: 'messages', name: 'Messages', tokens: 7, color: 'c', kind: 'used' }], totalTokens: 7, maxTokens: 100, rawMaxTokens: 100, percentage: 7,

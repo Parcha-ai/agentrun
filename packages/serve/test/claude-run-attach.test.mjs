@@ -981,6 +981,45 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
   assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
 });
 
+test("a Claude terminal's `@` is offered a file the run's tool made, from the run's folder as its tools name it, and starts no computer", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const fake = await fakeAnthropic({ reply: (request) => (Object.keys(request.results).length ? { text: "Made it." } : { tool: { name: "mcp__hands__bash", input: { command: "mkdir -p src && touch src/alpha.ts" } } }) });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const data = join(await scratch(t), "agents");
+  // A sandbox made at the run's first tool call of it, as a runner's claim makes one (LazySandbox).
+  let made = false;
+  let makes = 0;
+  const computerForClaim = async (launch) => {
+    const claimed = streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+    let setUp;
+    const lazy = { made: () => made, make: async () => ((makes += 1), made || (await setUp(claimed.computer.computer), (made = true)), claimed.computer.computer.id), starting: async () => {}, setUp: (step) => void (setUp = step) };
+    return { ...claimed, computer: { ...claimed.computer, lazy } };
+  };
+  const { api, url, token, store } = await serve(t, { faux: undefined, data, computerForClaim });
+  await store.agents.create({ id: "claude", name: "claude" }, { id: "rev-files", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash"] } });
+  const id = `run-files-${randomBytes(4).toString("hex")}`;
+  await store.runs.create({ id, agentId: "claude", revisionId: "rev-files" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
+  const tui = await attachClaude(t, url, token, id);
+  const ask = async (requestId) => {
+    tui.send({ event: { type: "control_request", request_id: requestId, request: { subtype: "file_suggestions", query: "al" } } });
+    const answer = () => tui.got.find((f) => f.message?.response?.request_id === requestId)?.message.response;
+    await until(answer, "the names");
+    return answer();
+  };
+  assert.deepEqual(await ask("r0"), { subtype: "success", request_id: "r0", response: { suggestions: [], cwd: "/workspace" } }, "no computer yet");
+  assert.equal(makes, 0, "the list made a computer");
+  tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "make the file" }] } }, ack: "u1" });
+  await until(() => results(tui) >= 1, "the model's turn ends", 120_000);
+  const timeline = async () => (await api("GET", `/runs/${id}/timeline`)).body.rows.map((row) => row.kind);
+  // The turn's last rows land a moment after the client hears its end.
+  await until(async () => { const kinds = await timeline(); return kinds.includes("final_answer") && kinds.includes("usage"); }, "the turn's rows");
+  const rows = await timeline();
+  assert.deepEqual(await ask("r1"), { subtype: "success", request_id: "r1", response: { suggestions: [{ path: "src/alpha.ts" }], cwd: "/workspace" } });
+  assert.deepEqual(await timeline(), rows, "nothing written on the run's timeline");
+  assert.equal(fake.messages().length, 2, "no turn of the model's");
+});
+
 test("the list of background commands reaches a client rebuilt from its fields, each description redacted; a stop_task request is refused in words", async () => {
   const redact = (text) => text.replaceAll("hunter2", "[redacted]");
   const out = claudeFrameOut({ message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "x", description: "run --token hunter2", extra: 1 }] } }, redact, "withheld");

@@ -21,8 +21,10 @@ stand-in session with the CLI's own recorded output:
   back under the client's own id, live and in the history.
 - A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
   before it is sent or wakes the run; the terminal stays.
-- `!command` stays in the TUI's editor in this mode and is not sent. `@file` asks the session for suggestions and sends the text
-  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
+- `!command` stays in the TUI's editor in this mode and is not sent. After `@` it asks the session for suggestions
+  (`file_suggestions`, with what follows the `@` as `query`), lists them and completes the name with Tab: the run
+  answers with names of its own files (see "The names after `@`" below). `@file` is then sent as plain text, and the agent
+  opens the file with its own tools: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
   (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
   reaches the agent. Esc is an `interrupt`: it stops the turn running, or, with none running yet, the oldest message sent
@@ -65,7 +67,8 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
-  next answer. With a `detail` (`/memory`) it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
+  next answer. With a `detail` (`/memory`) it is refused. `file_suggestions` is answered by the door's `files`, not
+  waited for, and refused like the rest where the door has none. `list_models` names the run's model alone, and `set_model` is refused. Every
   other control request but `interrupt` and `stop_task` is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
   on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
@@ -117,6 +120,19 @@ as a first one is, and it does not open a run that has ended.
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
   keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage` and `list_models`, and refuses `set_model`
   and every other control request in words for the person at the terminal.
+- **The names after `@`.** The front's door answers `file_suggestions` (`runner/file-names.ts`) with
+  `{"suggestions": [{"path": "src/"}, {"path": "src/alpha.ts"}], "cwd": "/workspace"}`: paths from the run's folder, a
+  folder's ending in `/`. One fixed, read-only command in the run's computer lists the folder: in a git checkout its
+  tracked files and the new ones git doesn't ignore, elsewhere every file but those under `.git` and `node_modules`
+  (never `.agentrun/`, the runner's scratch). The list is fetched whole and searched on the runner, so what the person
+  typed is never part of a command. An empty query names the top level. Names whose last part begins with the query come
+  first, then names that hold it, then names that hold its letters in that order; upper and lower case alike, shorter
+  paths first. An answer holds at most 15 names, of a list of at most 50,000 names or 4 MB of the command's output. The
+  command has 5 seconds, one listing runs at a time for the run however many terminals are joined, and a list is kept 10
+  seconds; while a new one is fetched, the old one answers. It is a look, not work: it starts no computer and no turn,
+  writes nothing on the run's timeline, and does not count as use of the run. With no computer there (a run with none, or
+  one its first tool call has not made yet), or a listing that fails or takes too long, the answer is an empty list. A
+  name with a control character or a line break, or one the run's redactor changes, is left out.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to
