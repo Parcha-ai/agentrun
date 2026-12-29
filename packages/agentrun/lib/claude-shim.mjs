@@ -178,7 +178,9 @@ function backgroundLine(name, input) {
   const command = typeof input.id === "string" && /^\d+$/.test(input.id) ? `background command ${input.id}` : "the background command";
   switch (name) {
     case "bash_output": return `Read the output of ${command}`;
-    case "bash_input": return `Send input to ${command}`;
+    case "bash_input":
+      if (input.close !== true) return `Send input to ${command}`;
+      return input.text ? `Send input to ${command}, then close its input` : `Close input to ${command}`;
     case "bash_signal": return `Send ${["TERM", "INT", "KILL"].includes(input.signal) ? input.signal : "a signal"} to ${command}`;
     case "bash_list": return "List background commands";
   }

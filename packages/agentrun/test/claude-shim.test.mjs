@@ -302,6 +302,14 @@ for (const [name, input, text] of [
   assert.deepEqual(showCommand(new Map(), name, input), { type: "text", text });
 });
 
+test("closing input without writing only shows the close", () => {
+  assert.deepEqual(showCommand(new Map(), "bash_input", { id: "12", text: "", close: true }), { type: "text", text: "Close input to background command 12" });
+});
+
+test("writing and closing input shows both actions without the text", () => {
+  assert.deepEqual(showCommand(new Map(), "bash_input", { id: "12", text: "last line", close: true }), { type: "text", text: "Send input to background command 12, then close its input" });
+});
+
 test("display of an edit: the run's hunks make the TUI's own edit result; without them, or for another tool, the result is as it came", () => {
   const hunks = [{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" kept", "-a", "+b"] }];
   const tools = new Map();
