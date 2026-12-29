@@ -780,8 +780,8 @@ export function withoutLoopbackAddresses(text: string): string {
 }
 
 /** `text`, a run's error, with no loopback address in it: Codex's `url:` tail goes (tried at the last "url:" only), so
- *  does Claude Code's advice that names one (LOOPBACK_ADVICE), and
- *  any other address alone becomes "a local address" (withoutLoopbackAddresses). */
+ *  does Claude Code's advice that names one (LOOPBACK_ADVICE), and any other address alone becomes "a local address"
+ *  (withoutLoopbackAddresses). */
 export function withoutLoopback(text: string): string {
   let at = -1;
   for (const found of text.matchAll(/url:/gi)) at = found.index;
