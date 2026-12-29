@@ -13,6 +13,8 @@
 // reader of the launch from then on, a runner of an earlier build among them, reads a run on a key, and none can ask for
 // the login again. What the login's turns used stays on their own journal entries (`billing: "plan"`), at zero.
 //
+// A run on an OpenCode Go login takes the first move alone: no route here takes a key for its plan's models.
+//
 // A run on a Claude login moves to a key once and stays there. One on a ChatGPT login goes back by the message that moves
 // it to a sign-in (its own connection, at the generation it left or a later one), and may move again: its launch keeps
 // `model_access_moves`, each move and the login it left. The model stays the same through every move.
@@ -114,6 +116,7 @@ export async function keyMoveOf(
   const own = launch.model!;
   const refuse = (why: string) => invalid([issue(MODEL_ACCESS_CODES.moveModel, `Not moved: the run stays on ${own.modelId}, and ${why}`, "not_an_option", "model_key")]);
   const { provider } = launch.modelAccess;
+  if (provider === "opencode") throw refuse("no route here takes a key for an OpenCode Go plan's model.");
   // A ChatGPT login's agent names a plan's model, which no key pays for: on a key it is OpenAI's model of the same id, as
   // an agent that names that one is routed here.
   const keyed = provider === "chatgpt" ? ({ ...revision, body: { ...revision.body, model: `${OPENAI_MODELS}/${own.modelId}` } } as Revision) : revision;

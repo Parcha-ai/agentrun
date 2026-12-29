@@ -1855,10 +1855,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  // On its host's ChatGPT login its model is the one its agent names, read from that name alone (planModelNamed): this
+  // On its host's ChatGPT or OpenCode Go login its model is the one its agent names, read from that name alone (planModelNamed): this
   // server's keys, gateway and own ChatGPT sign-in choose none for it.
   const modelAccess = modelAccessOf(body.model_access);
-  const model = modelRefused || internal ? undefined : modelAccess?.provider === "chatgpt" ? planModelNamed(rbody.model) : await deps.modelOf(entry, revision, pane);
+  const model = modelRefused || internal ? undefined : modelAccess && modelAccess.provider !== "claude" ? planModelNamed(modelAccess.provider, rbody.model) : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
@@ -1912,7 +1912,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
   // rest; here what the run became, before anything is written. On a Claude login its model is pinned to Anthropic's own
   // Claude model, one the gateway names included, so no request of it is ever routed to the gateway (provider.ts
-  // providerFor); on a ChatGPT login it is the plan's model its agent names.
+  // providerFor); on a ChatGPT or OpenCode Go login it is the plan's model its agent names.
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
     const accessIssues = modelAccessRunIssues({ provider: modelAccess.provider, kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);

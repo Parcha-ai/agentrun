@@ -3,7 +3,7 @@
 // OpenCode holds the proxy's address and its session key alone. What Go's requests carry and how its limits are read is
 // the adapter's (harness-opencode/host/go.ts).
 //
-// Nothing in this server puts a reader on an environment yet (withGoPlan), so no run takes this route.
+// Only a run on an OpenCode Go login its host supplies carries a reader (model-access.ts, runner/cli-run-spec.ts).
 import type { PlanReader } from "./chatgpt-plan.js";
 
 /** The provider a Go model is named under (`opencode-go/<model-id>`), as OpenCode names it. A run on a key of OpenCode's
@@ -44,15 +44,16 @@ export function goLimits(modelId: string): { contextWindow?: number; maxOutputTo
 
 /** What a run reads of the person's plan: the key, asked at each request; what to do once Go answers 401 to one; and the
  *  words its turn ends in where Go refuses a request for the plan or the model (none: the adapter's own). The shape a
- *  host's ChatGPT login has (chatgpt-plan.ts PlanReader). `testBaseUrl`: a test's Go, in GO_BASE's place. */
-export type GoPlan = Pick<PlanReader, "token" | "refused"> & { readonly hostLogin?: Pick<NonNullable<PlanReader["hostLogin"]>, "testBaseUrl"> & Partial<Pick<NonNullable<PlanReader["hostLogin"]>, "planRefused">> };
+ *  host's ChatGPT login has (chatgpt-plan.ts PlanReader). `egress`: the jail OpenCode's network is held in, where it is.
+ *  `testBaseUrl`: a test's Go, in GO_BASE's place. */
+export type GoPlan = Pick<PlanReader, "token" | "refused"> & { readonly hostLogin?: Pick<NonNullable<PlanReader["hostLogin"]>, "testBaseUrl" | "egress"> & Partial<Pick<NonNullable<PlanReader["hostLogin"]>, "planRefused">> };
 
 /** Where an environment object carries the reader: a symbol, so no spawn and no JSON of it carries it. */
 const GO = Symbol.for("agentrun.opencode-go");
 /** `env`'s Go reader, if it has one. */
 export const goPlanOf = (env: NodeJS.ProcessEnv): GoPlan | undefined => (env as { [GO]?: GoPlan })[GO];
-/** `env` carrying `plan`, in place: an enumerable symbol property, so an object spread of it keeps it. */
-export function withGoPlan<E extends NodeJS.ProcessEnv>(env: E, plan: GoPlan): E {
-  Object.defineProperty(env, GO, { value: plan, enumerable: true, configurable: true, writable: true });
+/** `env` carrying `plan` (none: as it is), in place: an enumerable symbol property, so an object spread of it keeps it. */
+export function withGoPlan<E extends NodeJS.ProcessEnv>(env: E, plan: GoPlan | undefined): E {
+  if (plan) Object.defineProperty(env, GO, { value: plan, enumerable: true, configurable: true, writable: true });
   return env;
 }

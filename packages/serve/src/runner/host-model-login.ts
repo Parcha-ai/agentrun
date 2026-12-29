@@ -19,14 +19,16 @@
 // the new token refused before the model answered on it ends the turn.
 //
 // A Claude login's token goes to the claude-agent CLI, which sends it itself. A ChatGPT login's (hostPlanOf) stays here:
-// the run's model proxy reads it for each request it sends OpenAI, and Codex holds the proxy's session key alone.
+// the run's model proxy reads it for each request it sends OpenAI, and Codex holds the proxy's session key alone. So does
+// an OpenCode Go login's key, for OpenCode. That key lasts until its person cancels it, so its host says when it ends, at
+// most HOST_KEY_MAX_MS off, and one with a later end is refused.
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import type { PlanRefusal } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable } from "@parcha/agentrun-kernel/host";
 import type { PlanReader } from "../chatgpt-plan.js";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { holdSecret } from "../secrets.js";
-import { MODEL_LOGIN_FAILURES, type ModelAccess } from "../model-access.js";
+import { type HostLoginProvider, MODEL_LOGIN_FAILURES, type ModelAccess } from "../model-access.js";
 import { fingerprintShaped, newWorkerKeys, publicKeyShaped, tokenFingerprint, type WorkerKeys } from "../model-login-envelope.js";
 import { type AskStore, type ModelLoginAnswer, modelLoginOf } from "../learning-judge.js";
 import { logLine } from "../print.js";
@@ -34,6 +36,10 @@ import { ClaimRefused } from "./loop-contract.js";
 
 /** A token is asked for again once it has this little left, and an answer that comes with this little left fails. */
 export const HOST_LOGIN_MARGIN_MS = 60_000;
+
+/** The furthest off a login's expiry may be, for a provider whose login is a long-lived key: a host lets no run hold one it
+ *  gives a longer life, or none. A provider with none here hands out tokens that end by themselves. */
+export const HOST_KEY_MAX_MS: Readonly<Partial<Record<HostLoginProvider, number>>> = { opencode: 90 * 24 * 60 * 60_000 };
 
 /** A token as the CLI is handed it: printable ASCII with no space, long enough for the redactor to cut, short enough to be
  *  a token. */
@@ -58,7 +64,8 @@ export class HostModelLoginRefused extends ClaimRefused {
 function planRefused(refusal: PlanRefusal): HostModelLoginRefused {
   if (refusal.why === "forbidden") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.forbidden, "the model's provider refused its request (HTTP 403): the login may not make it, or its plan does not include the model; the answer does not say which");
   if (refusal.why === "model_unavailable") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.modelUnavailable, `the model's provider has no such model for it (HTTP ${refusal.status ?? 404})`);
-  const { limit, resetsAt } = refusal.limit;
+  const { limit, resetsAt, paidFrom } = refusal.limit;
+  if (paidFrom === "balance") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.planLimit, "the plan stopped paying: an answer was paid from the person's own balance, and nothing more is asked on it");
   return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.planLimit, `a limit of its plan is reached${limit === undefined ? "" : ` (${limit})`}${resetsAt === undefined ? "" : `, which resets at ${new Date(resetsAt).toISOString()}`}`);
 }
 
@@ -132,6 +139,8 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
     if (refusedOnes.has(fingerprint)) return refuse(MODEL_LOGIN_FAILURES.tokenRefused, "its host answered with the very token the model's provider refused");
     const expiresAt = Date.parse(login.expires_at);
     if (!Number.isFinite(expiresAt) || expiresAt - now() <= HOST_LOGIN_MARGIN_MS) return refuse(MODEL_LOGIN_FAILURES.expired, "its host's answer has expired, or expires within a minute");
+    const most = HOST_KEY_MAX_MS[access.provider];
+    if (most !== undefined && expiresAt - now() > most) return refuse(MODEL_LOGIN_FAILURES.expiryTooFar, `its host's answer expires more than ${most / 86_400_000} days from now, longer than a run may hold such a login`);
     if (released) return refuse(MODEL_LOGIN_FAILURES.unanswered, "its claim was let go before the answer came");
     // Asked once after the refusal: the next ask, if any, names no refused token unless another is refused.
     if (refusedLast === after) refusedLast = undefined;
@@ -162,16 +171,16 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
   };
 }
 
-/** A claim's ChatGPT `login` as its run's plan reader (chatgpt-plan.ts), for its one model `modelId`: the run's model proxy
- *  asks it for a token at each request, as it asks this server's own sign-in on a run without one. A token near its end is
- *  asked for again (token); one OpenAI answered 401 to is one new ask, whose token that same request goes again on; and a
- *  second 401 ends the turn. So does a refusal for the plan or the model (a limit reached, a 403, no such model), which
+/** A claim's ChatGPT or OpenCode Go `login` as its run's plan reader (chatgpt-plan.ts; opencode-go.ts GoPlan), for its one
+ *  model `modelId`: the run's model proxy asks it for a token at each request, as it asks this server's own ChatGPT sign-in
+ *  on a run without one. A token near its end is asked for again (token); one the plan's vendor answered 401 to is one new
+ *  ask, whose token that same request goes again on; and a second 401 ends the turn. So does a refusal for the plan or the model (a limit reached, a 403, no such model), which
  *  no new token mends: the host is not asked for one. Every refusal ends the turn in its typed words (CredentialUnavailable endsTurn), and is this
  *  claim's last: a request still on its way is refused in the same words, and the host is asked nothing more. A login is
  *  bound to one turn's claim, so the run's next message asks afresh. */
 export function hostPlanOf(login: HostModelLogin, modelId: string): PlanReader {
   let ended: CredentialUnavailable | undefined;
-  /** Tokens OpenAI refused, told to the login once each: two requests out on one token are one refusal. */
+  /** Tokens the vendor refused, told to the login once each: two requests out on one token are one refusal. */
   const told = new Set<string>();
   const endedIn = (error: unknown): never => {
     if (error instanceof HostModelLoginRefused) ended ??= new CredentialUnavailable(error.message, { endsTurn: true });

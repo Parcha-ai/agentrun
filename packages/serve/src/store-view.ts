@@ -977,11 +977,12 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // the unpriced with none, and said, so neither reads as a figure with no reason.
   const endCut = run.endCuts ? { cut_at_end: run.endCuts } : undefined;
   // A request billed to a person's plan costs no dollars, however it ended (the kernel's turnCostOf): every reader counts it
-  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on the
-  // login's harness was on Claude Code's login (claude-login.ts), any other on the ChatGPT sign-in. Read with its model
+  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on an
+  // OpenCode Go login its host supplies, on that plan; else one on the login's harness, on Claude Code's login
+  // (claude-login.ts), and any other, on the ChatGPT sign-in. Read with its model
   // requests (bookedSpend "model"): a request booked twice is one, as it is one request.
   const plan = run.model.plan.requests ? run.model.plan : undefined;
-  const on = run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
+  const on = run.view.modelLogin === "opencode" ? "opencode_go" : run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
   // Beside its figure: while it is unknown, what is known so far; at $0 with every model request on a free model (and no
   // decision of its own), that it is free.
   const soFar = counted ?? (imported || decisions?.requests ? undefined : freeOf(run.rows, usd));
