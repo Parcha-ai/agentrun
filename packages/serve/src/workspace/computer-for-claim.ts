@@ -67,7 +67,7 @@ import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, O
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
+import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
@@ -1265,8 +1265,9 @@ async function providerLaunch(
   let healed = false;
   // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
   let machineRetried = false;
-  // A phone that gave no picture (screenShown) is given back and one other asked for, once.
-  let screenRetried = false;
+  // A phone that gave no picture (screenShown) is given back and one other asked for, where it was the start's first
+  // (computersMade). That other one is the last: whatever it fails of is the start's failure, so a third is never made.
+  let screenRetried = false, computersMade = 0;
   // The second sandbox, asked for beside a first that never started: from when, and how long the first was waited for.
   let second: { readonly at: number; readonly waitedMs: number } | undefined;
   // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a run
@@ -1413,6 +1414,7 @@ async function providerLaunch(
       givingBack = back;
       lastFailure = error;
       if (error.unstarted !== undefined) void letGoStarting(provider, error.unstarted, { runId: claim.runId, entry, pauseMs: retry.clearPauseMs ?? CLEAR_PAUSE_MS, forMs: retry.letGoMs ?? LET_GO_MS, log });
+      if (screenRetried) throw refusal(error);
       // Never a third computer: the second's failure is the start's.
       if (second !== undefined) {
         log(logLine("second_computer", { run: claim.runId, provider: entry, first_waited_ms: second.waitedMs, second_took_ms: Date.now() - second.at, up: "none", code: error.code }));
@@ -1458,6 +1460,7 @@ async function providerLaunch(
     }
     const ref = { id: created.value.id, name: created.value.name };
     const made = Date.now();
+    computersMade++;
     // Its tripwire watched from here, before the connect: one that fails fast deletes it under the connect.
     const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, stop) : undefined;
     // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
@@ -1477,7 +1480,7 @@ async function providerLaunch(
       // A tripwire that failed is its refusal, never a provider not reached: no try again.
       if (refused) throw refused;
       lastFailure = connected.error;
-      if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
+      if (!screenRetried && (await again(connected.error, async () => (released ? "nothing" : "kept")))) continue;
       throw failed(connected.error);
     }
     let connection: ComputerConnection | undefined = connected.value;
@@ -1499,13 +1502,13 @@ async function providerLaunch(
       // One other phone, a request of its own, under the first create's deadline: only once the vendor itself says that
       // the first is gone (vendorGone) and lists no other of this claim's, so two are never up for one start.
       const screenRoom = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
-      if (!screenRetried && gone.released && (await vendorGone(provider, ref, look!.pauseMs, screenRoom, signal)) && (await cleared(screenRoom)) === "nothing" && !aborted() && screenRoom(0) >= 0) {
+      if (computersMade === 1 && gone.released && (await vendorGone(provider, ref, look!.pauseMs, screenRoom, signal)) && (await cleared(screenRoom)) === "nothing" && !aborted() && screenRoom(0) >= 0) {
         screenRetried = true;
         log(`run ${claim.runId}: ${entry}'s phone, try ${times + 1}, gave no picture and is gone; trying once more on a new one`);
         continue;
       }
       if (aborted()) throw refusal({ code: "aborted", message: "the run was stopped before its computer started" });
-      throw ownWords(NO_SCREEN_WORDS);
+      throw ownWords(gone.released ? NO_SCREEN_WORDS : NO_SCREEN_LEFT_WORDS);
     }
     await writes.connected(entry, ref.id);
     return { ...providerComputer(provider, ref, connection, ended, tripwire, attaches, created.value.attached), releasedOlder, startedFrom: creating.image };

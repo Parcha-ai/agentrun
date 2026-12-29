@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { closedForGood, diedForGood, storeFailedForGood, storeRefused } from "../dist/runner/run-death.js";
 
 const { errorOfRow } = await import("../dist/run-failure.js");
-const { NO_SCREEN_WORDS, startRefusedEnd } = await import("../dist/computer-capacity.js");
+const { NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd } = await import("../dist/computer-capacity.js");
 
 const { lostTooOftenWords } = await import("../dist/runner/runner.js");
 
@@ -58,5 +58,6 @@ test("a start refused for a phone that gave no picture is retryable, since anoth
   const black = served(NO_SCREEN_WORDS);
   assert.deepEqual([black.code, black.retryable, black.details], ["computer_unavailable", true, { reason: "start_refused" }]);
   assert.match(black.message, /Start again for another one$/);
+  assert.equal(served(NO_SCREEN_LEFT_WORDS).retryable, false, "one its vendor did not end may still be up");
   assert.equal(served("its key was refused").retryable, false);
 });
