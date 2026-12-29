@@ -35,7 +35,7 @@ import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
-import { serverWakeOf } from "../run-wakes.js";
+import { goalWakeOf, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
@@ -877,8 +877,9 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
  *  wrote them, as a runner's own loop keeps them (every read that shows one cuts it as it is served, and the run's
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
- *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
+ *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. `goesOn`: the
+ *  server keeps the run going, so an end may carry a wake of it (goalWakeOf); any other is dropped, the end written. */
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>, goesOn = false) {
   let staged: unknown;
   /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
    *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
@@ -905,7 +906,9 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // Cut by the runner's redactor and the run's carried cut both, off the event loop when it is large; the fenced
         // journal writes it as it comes (markCarriedCut). A cut refused (RunCutUnserved) is the stage's failure: nothing of
         // it is written, and the next commit fails with it.
-        const given = args[0];
+        const { wake: asked, ...rest } = args[0] as { readonly wake?: unknown };
+        const wake = asked === undefined ? undefined : goalWakeOf(asked, journal.runId, goesOn);
+        const given = wake ? { ...rest, wake } : rest;
         const patch = given as { run?: { state?: unknown }; also?: unknown } | undefined;
         if (patch?.run !== undefined || patch?.also !== undefined) ending = isFinalRunState(patch.run?.state);
         const run = carried();
@@ -2984,7 +2987,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit()));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit(), runGoesOn(deps.env) !== undefined));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {

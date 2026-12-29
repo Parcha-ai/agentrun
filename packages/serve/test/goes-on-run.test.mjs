@@ -97,11 +97,11 @@ test("a stop while the reader reads is obeyed at once: the run ends stopped, wit
   assert.deepEqual([(await answers(run)).length, closes.filter(({ wake }) => wake?.set).length], [0, 0]);
 });
 
-test("a turn with no answer ends failed as it does today, unread, and its close sets the wake that opens it", async (t) => {
-  const { api, asked, closes, start, answers } = await server(t, { answer: "done", reason: "x" });
+test("a turn with no answer ends failed as it does today, unread, and its end sets the wake that opens it", async (t) => {
+  const { api, asked, start, answers } = await server(t, { answer: "done", reason: "x" });
   const run = await start("keeper", { more: "\nSay nothing." });
   await follow(api, run, ["failed"], { deadlineMs: 60_000 });
-  assert.deepEqual([asked().length, (await answers(run))[0].answer, closes.at(-1).wake.set.opens], [0, "unanswered", true]);
+  assert.deepEqual([asked().length, (await answers(run))[0].answer, (await api("GET", `/runs/${run}`)).body.goes_on], [0, "unanswered", true]);
 });
 
 test("a run a trigger started has no goal, so its end is as it always was; a person who writes in it later gives it theirs alone", async (t) => {

@@ -122,7 +122,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, goesOn, drive, slow } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, goesOn, drive, slow, closing } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -178,7 +178,13 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
       escape = r.escape;
       atBuild = r.ledger?.models("learned_workflow");
       return {
-        adapter: { ...harness.adapter, open: async (...args) => (session = await harness.adapter.open(...args)) },
+        adapter: { ...harness.adapter, open: async (...args) => {
+          session = await harness.adapter.open(...args);
+          // `closing`: awaited as the session closes, after its last turn is over and before the run's end is written.
+          const close = session.close.bind(session);
+          if (closing) session.close = async (...how) => (await closing({ server, escape }), close(...how));
+          return session;
+        } },
         ...(attached ? { attached: { held: () => true, used: () => {}, idle: () => false, ...attached } } : {}),
         ...(goesOn ? { goesOn } : {}),
         facts: claudeFacts,
@@ -552,14 +558,13 @@ test("an interrupted turn nobody stopped, after one a person did in the same cla
   const hung = [0, 1].map((n) => new Promise((resolve) => (hangs[n] = resolve)));
   let done = false;
   let at;
-  const closes = [];
+  let store;
   const out = await run(t, [{ hang: () => hangs.shift()() }], {
     once: false, // each turn hangs, not the first alone
     goesOn,
     attached: { held: () => !done, used: () => {} },
-    slow: { close: (wake) => closes.push(wake) },
     drive: async ({ server, dir, escape, interrupt }) => {
-      at = dir;
+      [store, at] = [server, dir];
       await hung[0];
       await escape();
       await interrupt();
@@ -572,9 +577,35 @@ test("an interrupted turn nobody stopped, after one a person did in the same cla
   assert.equal(out.state, "stopped");
   const entries = await journalOf(at, "run-1");
   assert.deepEqual(entries.filter(({ kind }) => kind === "agentrun.going_on").map(({ data }) => data.answer), ["esc", "unanswered"]);
-  // The stop took a standing wake away; the last turn's end set one, and no later close takes that away.
-  assert.deepEqual(closes.filter(Boolean).map((wake) => Object.keys(wake)[0]), ["clear", "set"]);
+  const [{ epoch }, row] = [await store.runs.get("run-1"), await store.triggers.get(goalRowId("run-1"))];
+  assert.deepEqual([row.enabled, row.target.wake.opens], [true, epoch], "the last turn's end set one");
 });
+
+for (const [what, press, state] of [
+  ["Esc", async ({ escape }) => escape(), "stopped"],
+  ["Stop", async ({ server }) => server.command("run-1", { kind: "stop" }), "stopped"],
+  ["cancel", async ({ server }) => server.command("run-1", { kind: "cancel" }), "stopped"],
+  ["nothing", async () => {}, "stopped"],
+]) {
+  test(`${what} between the last word of a turn that broke off and the run's end: that end ${what === "nothing" ? "sets the wake" : "sets none"}`, { timeout: 120_000 }, async (t) => {
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    let store;
+    let pressed = 0;
+    const out = await run(t, [{ hang: () => hang() }], {
+      goesOn,
+      attached: { held: () => false },
+      closing: async (at) => { if (pressed++ === 0) await press(at); },
+      drive: async ({ server, interrupt }) => {
+        store = server;
+        await hung;
+        await interrupt();
+      },
+    });
+    assert.deepEqual([out.state, pressed > 0], [state, true]);
+    assert.equal((await store.triggers.get(goalRowId("run-1")))?.enabled ?? false, what === "nothing");
+  });
+}
 
 test("a run whose end no reader may read asks the model nothing for it, and its wake comes all the same", { timeout: 120_000 }, async (t) => {
   let left;

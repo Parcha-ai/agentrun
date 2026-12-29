@@ -9,7 +9,7 @@ import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const LEASE = { leaseMs: 30_000 };
 const target = (reason = "The report is not written yet.") => wakeTarget("run-1", { by: "run", goal: true, reason });
-const set = (nextAt = T0 + 5_000, more = {}) => ({ wake: { set: { target: target(), nextAt, ...more } } });
+const set = (nextAt = T0 + 5_000) => ({ wake: { set: { target: target(), nextAt } } });
 const clear = { wake: { clear: true } };
 const once = (text) => ({ kind: "steer", body: { text, reopens: false } });
 
@@ -100,24 +100,22 @@ test("a runner lost between the wake and the run's end: the next claim's same wa
   assert.equal((await store.triggers.firing(row.id, "k-1")).status, "due");
 });
 
-for (const [what, wake] of [["is open", set()], ["was open as the turn failed", set(T0 + 5_000, { opens: true })]]) {
-  test(`a close whose answer was lost is asked again and changes nothing: the goal ${what}, one wake, due or not`, async (t) => {
-    const { store, clock, claim, rows } = await claimed(t);
-    assert.equal(await store.closeToMessages(claim, wake), true);
-    const [first] = await rows();
-    const marks = async () => (await store.commands("run-1", 0)).length;
-    const closed = await marks();
-    clock.now += 1_000;
-    assert.equal(await store.closeToMessages(claim, wake), true);
-    const same = ({ updatedAt: _, ...row }) => row;
-    assert.deepEqual((await rows()).map(same), [same(first)]);
-    assert.equal(await marks(), closed);
-    await fire(store, first);
-    assert.equal(await store.closeToMessages(claim, wake), true);
-    assert.deepEqual((await rows()).map(({ enabled, nextAt }) => [enabled, nextAt]), [[false, null]]);
-    assert.deepEqual((await store.triggers.firings(first.id)).map(({ status }) => status), ["due"]);
-  });
-}
+test("a close whose answer was lost is asked again and changes nothing: one wake, due or not", async (t) => {
+  const { store, clock, claim, rows } = await claimed(t);
+  assert.equal(await store.closeToMessages(claim, set()), true);
+  const [first] = await rows();
+  const marks = async () => (await store.commands("run-1", 0)).length;
+  const closed = await marks();
+  clock.now += 1_000;
+  assert.equal(await store.closeToMessages(claim, set()), true);
+  const same = ({ updatedAt: _, ...row }) => row;
+  assert.deepEqual((await rows()).map(same), [same(first)]);
+  assert.equal(await marks(), closed);
+  await fire(store, first);
+  assert.equal(await store.closeToMessages(claim, set()), true);
+  assert.deepEqual((await rows()).map(({ enabled, nextAt }) => [enabled, nextAt]), [[false, null]]);
+  assert.deepEqual((await store.triggers.firings(first.id)).map(({ status }) => status), ["due"]);
+});
 
 for (const [what, wake] of [["moved", set(T0 + 300_000)], ["taken away", clear]]) {
   test(`a wake that is due while a turn works ends as the wake is ${what}`, async (t) => {
@@ -172,13 +170,6 @@ test("a run archived, or of an archived agent, closes with no wake", async (t) =
   assert.deepEqual(await rows(), []);
 });
 
-test("a message that waits as a turn fails, which that end refuses, holds up no wake", async (t) => {
-  const { store, claim, rows } = await claimed(t);
-  await store.command("run-1", once("too late"));
-  assert.equal(await store.closeToMessages(claim, set(T0 + 5_000, { opens: true })), true);
-  assert.equal((await rows())[0].target.wake.opens, claim.epoch);
-});
-
 test("the server's wake keeps when a person last stopped the run as it slept, however often it is set again", async (t) => {
   const { store, claim, rows } = await claimed(t);
   await store.closeToMessages(claim, set());
@@ -190,12 +181,4 @@ test("the server's wake keeps when a person last stopped the run as it slept, ho
     const [row] = await rows();
     assert.equal(row.target.wake.stopped, T0 + 2_000);
   }
-});
-
-test("the wake of a turn that failed or broke off names that turn, whose end it may open; a later one that ended well names none", async (t) => {
-  const { store, claim, rows } = await claimed(t);
-  await store.closeToMessages(claim, set(T0 + 5_000, { opens: true }));
-  assert.equal((await rows())[0].target.wake.opens, claim.epoch);
-  await store.closeToMessages(claim, set(T0 + 60_000));
-  assert.equal((await rows())[0].target.wake.opens, undefined);
 });

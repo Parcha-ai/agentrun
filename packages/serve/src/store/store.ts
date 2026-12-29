@@ -48,10 +48,12 @@ export function stopHolds(commands: readonly { readonly kind: string; readonly r
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
+/** The wake the server sets on a run whose goal is still open. */
+export type GoalWake = { readonly target: ReturnType<typeof import("../run-wakes.js").wakeTarget>; readonly nextAt: number };
 /** What a run's close does with the wake the server sets on it (closeToMessages `wake`): the one row, set or moved, or
- *  taken away (goal-row.ts). `nextAt`: ms, the same for the same answer, whichever claim writes it. `opens`: this turn ends the
- *  run failed, or stopped by itself, and the wake may open it at that end. `stays`: taken away alone, the run left open. */
-export type ServerWake = { readonly set: { readonly target: ReturnType<typeof import("../run-wakes.js").wakeTarget>; readonly nextAt: number; readonly opens?: true } } | { readonly clear: true; readonly stays?: true };
+ *  taken away (goal-row.ts). `nextAt`: ms, the same for the same answer, whichever claim writes it. `stays`: taken away
+ *  alone, the run left open. */
+export type ServerWake = { readonly set: GoalWake } | { readonly clear: true; readonly stays?: true };
 /** How the server's message for a wake opens, the run's own and the server's (Wake.goal): the first sentences of run-wakes.ts
  *  WAKE_WORDS and GOAL_OPENS, which a run's process can't import here. */
 export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
@@ -869,6 +871,9 @@ export interface Staged {
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
   readonly take?: readonly StagedTake[];
+  /** With `run`, a final patch: the wake that opens this end again, written once everything else of the commit has settled
+   *  the run, and only where it still stands failed or stopped by itself (goal-row.ts writeEndWake). */
+  readonly wake?: GoalWake;
 }
 
 /** A run's journal: pi-durable's Storage for the one run, every commit fenced by the claim, and stage() for what its next
@@ -2879,7 +2884,7 @@ export interface Store {
   /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
    *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
    *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). `wake`: settled in the same
-   *  write, on a run closed before too; one that `opens` a failed end closes as `now` does, since that end refuses what waits, and one that `stays` closes nothing.
+   *  write, on a run closed before too; one that `stays` closes nothing.
    *  Fenced on a lost claim. */
   closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;

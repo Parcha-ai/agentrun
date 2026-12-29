@@ -7,13 +7,13 @@
 // it as a person's. An earlier server sends `target.input`, which holds the server's sentence and no reason.
 import type { Json } from "./validate.js";
 import type { GoalShown, GoalWords } from "./going-on.js";
-import type { ServerWake } from "./store/store.js";
+import type { GoalWake, ServerWake } from "./store/store.js";
 
 /** validate.ts's, which the store can't import: it reaches the model table, and that the store. */
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** What the server keeps of a wake, beside what every trigger has. */
-export type Wake = { readonly by: "run"; readonly reason: string; /** Set by the server, because the run's goal is still open (going-on.ts): `reason` is then the server's, never the run's. */ readonly goal?: true; /** With `goal`: it tells the run to ask its person. */ readonly asks?: true; /** With `goal`: when a person last stopped the run as it slept, ms: no journal entry says so (Triggers.stoppedAsleep). */ readonly stopped?: number; /** With `goal`: the epoch of the turn that failed or broke off as it was set, whose end alone it opens the run at (store/goal-row.ts). */ readonly opens?: number; /** The last time it may wake the run, RFC 3339; none when the run named none. */ readonly until?: string };
+export type Wake = { readonly by: "run"; readonly reason: string; /** Set by the server, because the run's goal is still open (going-on.ts): `reason` is then the server's, never the run's. */ readonly goal?: true; /** With `goal`: it tells the run to ask its person. */ readonly asks?: true; /** With `goal`: when a person last stopped the run as it slept, ms: no journal entry says so (Triggers.stoppedAsleep). */ readonly stopped?: number; /** With `goal`: the epoch of the run at the failed or broken-off end it was written with, the one end it opens (store/goal-row.ts). */ readonly opens?: number; /** The last time it may wake the run, RFC 3339; none when the run named none. */ readonly until?: string };
 
 /** The most wakes one run has set at once: those due together are one message, and as many notes of
  *  WAKE_REASON_MAX fit in WAKE_MESSAGE_MAX whole, with their wakes' ids. */
@@ -39,16 +39,26 @@ export function wakeOf(target: unknown): Wake | undefined {
 /** Whether `wake`, a goal's, opens a run at the end `run` has: the failed or broken-off turn it was set at, no other, and
  *  never a cancelled run. */
 export const opensEnd = (wake: Wake | undefined, run: { readonly state: string; readonly outcome: string | null; readonly epoch: number }): boolean =>
-  wake?.goal === true && wake.opens === run.epoch && (run.state === "failed" || (run.state === "stopped" && run.outcome === "stopped"));
-/** What `value`, sent by the process of run `runId`, says of the run's server-set wake, or undefined: the time, the reason and whether it
- *  opens a failed end alone are taken from it, and only where the server keeps that run going (`may`). */
+  wake?.goal === true && wake.opens === run.epoch && endOpens(run);
+/** Whether `run` stands at an end that a goal's wake may open: failed, or stopped and not cancelled. */
+export const endOpens = (run: { readonly state: string; readonly outcome: string | null }): boolean =>
+  run.state === "failed" || (run.state === "stopped" && run.outcome === "stopped");
+/** The furthest ahead a run's process may have the server's wake set: past its longest wait (going-on.ts GOAL_GAPS_MS). */
+export const GOAL_WAKE_AHEAD_MS = 3_600_000;
+/** What `value`, sent by the process of run `runId`, says of the run's server-set wake, or undefined: the time (GOAL_WAKE_AHEAD_MS from
+ *  now at the latest) and the reason alone are taken from it, and only where the server keeps that run going (`may`). */
 export function serverWakeOf(value: unknown, runId: string, may: boolean): ServerWake | undefined {
   if (!may || !isObject(value)) return undefined;
   if (value.clear === true) return { clear: true, ...(value.stays === true ? { stays: true as const } : {}) };
-  const set = isObject(value.set) ? value.set : undefined;
-  const wake = set && wakeOf(set.target);
-  if (!set || !wake?.goal || typeof set.nextAt !== "number" || !Number.isSafeInteger(set.nextAt)) return undefined;
-  return { set: { target: goalTarget(runId, wake.reason.slice(0, WAKE_REASON_MAX), wake.asks === true), nextAt: set.nextAt, ...(set.opens === true ? { opens: true as const } : {}) } };
+  const set = goalWakeOf(value.set, runId, may);
+  return set && { set };
+}
+/** serverWakeOf of a wake to set alone, as an end carries it (Staged.wake). */
+export function goalWakeOf(set: unknown, runId: string, may: boolean): GoalWake | undefined {
+  const wake = may && isObject(set) ? wakeOf(set.target) : undefined;
+  const at = (set as { nextAt?: unknown } | undefined)?.nextAt;
+  if (!wake?.goal || typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) return undefined;
+  return { target: goalTarget(runId, wake.reason.slice(0, WAKE_REASON_MAX), wake.asks === true), nextAt: Math.min(at, Date.now() + GOAL_WAKE_AHEAD_MS) };
 }
 /** The target of the wake the server sets on run `runId`. */
 export const goalTarget = (runId: string, reason: string, asks: boolean) => wakeTarget(runId, { by: "run", goal: true, reason, ...(asks ? { asks: true as const } : {}) });

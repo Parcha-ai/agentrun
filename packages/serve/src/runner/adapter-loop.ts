@@ -157,7 +157,7 @@ import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMone
 import { answerHad, escaped, everWoke, goalOf, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goesOnAfter, type GoingOnData, keptOf, nextOf } from "../going-on.js";
 import { goalTarget } from "../run-wakes.js";
 import { goalRowId } from "../store/goal-row.js";
-import type { ServerWake } from "../store/store.js";
+import type { GoalWake, ServerWake } from "../store/store.js";
 import { inputOf, READER_LOOK_MS, type Reading, readEnd } from "./goal-reader.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
@@ -1237,6 +1237,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Set once the claim's last turn has ended and nothing more is sent: a message after it waits for the run's end, as one
    *  during the end-of-run turn does. */
   let turnsOver = false;
+  /** The wake that the end of a turn that failed or broke off carries (Staged.wake). */
+  let endWake: GoalWake | undefined;
   /** Set, synchronously, once the claim has decided to park on its question (no wait in the claim holds, or the wait
    *  lapsed): from here to the park's seal (its host's release can take a while), a person's message is left untaken for
    *  the resume. Placed now, it would start a turn the seal then cuts, its row taken and the run parked with nothing to
@@ -2017,7 +2019,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (pressedNow() || answer.answer === "done" || answer.answer === "person") return clear;
     const reason = answer.reason ?? (answer.answer === "unanswered" ? GOAL_UNANSWERED : GOAL_UNREAD);
     if (answer.told || typeof next === "string") return { ...clear, tell: answer.answer === "unread" ? GOAL_UNCHECKED : `${GOAL_WAITS}${answer.reason ? ` Still open: ${answer.reason}` : ""}` };
-    return { wake: { set: { target: goalTarget(runId, reason, answer.asks === true), nextAt: answer.at + next.afterMs, ...(answer.answer === "unanswered" ? { opens: true as const } : {}) } } };
+    return { wake: { set: { target: goalTarget(runId, reason, answer.asks === true), nextAt: answer.at + next.afterMs } } };
   };
 
   /** The turn under way, and the one a client stopped (Esc). */
@@ -4834,7 +4836,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A park still to come (idle, a fal job) leaves it open. Bounded: a message the loop cannot take holds no end.
             // One the session took while the reader read is the next turn too: its row is taken, so the close would not see it.
             let waits = mayGoOn && (afterTurn.length > 0 || steeredIn.length > 0);
-            const wake = mayGoOn ? going?.wake : noWake();
+            // A turn with no answer ends the run failed: that end carries its wake, as an outage's does (below).
+            const carried = silent && going && "set" in going.wake ? going.wake.set : undefined;
+            const wake = carried ? undefined : mayGoOn ? going?.wake : noWake();
             closed = !cut && !holdIdle && !falDelivery.outstanding;
             for (let tries = 0; closed && deps.closeToMessages && tries < CLOSE_TRIES && !waits && !(await deps.closeToMessages(wake)); tries++) {
               if (deps.deliverNow) {
@@ -4855,15 +4859,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : going?.tell ? { state: "ended", outcome: "escalated", review: { kind: GOAL_OPEN, node: null, reason: going.tell } } : { state: "ended" };
             noAnswerAtCap = noRoom && !blankCut;
+            endWake = carried;
           }
           break;
         }
         // A turn that failed on an outage, or broke off by itself, in a run the server keeps going (going-on.ts goesOnAfter):
-        // it ends as it always did, and its close sets the wake that opens the run again. Any other end but a reached goal's
+        // it ends as it always did, and that end carries the wake that opens the run again. Any other end but a reached goal's
         // (the cap, an Esc, a refusal) is the person's to go on from: its close takes away a wake that still stands.
         if (specNow?.goesOn && !loopStop.snapshot.reason && !deps.signal.aborted && deps.closeToMessages) {
           const wake = outage && goesOnAfter(outage) ? (await goOn(claim.runId, undefined))?.wake : closed || holdIdle || parkOn !== undefined || data.state === "ended" ? undefined : noWake();
-          if (wake && !loopStop.snapshot.reason && !deps.signal.aborted) await deps.closeToMessages(wake);
+          if (wake && "set" in wake) endWake = wake.set;
+          else if (wake && !loopStop.snapshot.reason && !deps.signal.aborted) await deps.closeToMessages(wake);
         }
         // Nothing to do while held for its clients: no end is written, and the run parks until a message. With a fal job's
         // output still due it parks to collect it instead, as below.
@@ -5799,7 +5805,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
-    const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
+    const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(endWake && late?.kind !== "command" && !pressedNow() ? { wake: endWake } : {}), ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);
     try {

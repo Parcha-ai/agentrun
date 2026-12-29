@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { goalRowId } from "../dist/store/goal-row.js";
 import { Fenced } from "../dist/store/index.js";
+import { until } from "./live-support.mjs";
 import { follow, scratch } from "./support.mjs";
 import { server } from "./goes-on-support.mjs";
 
@@ -20,22 +21,52 @@ for (const [id, what, words, goes] of [
   ["filtered", "a refusal ends the run for good", "Provider finish_reason: content_filter", false],
 ]) {
   test(`a turn that failed: ${what}`, async (t) => {
-    const { api, asked, closes, start, answers } = await server(t, { answer: "not_yet", reason: "x" }, { inProcess: true });
+    const { api, store, asked, start, answers } = await server(t, { answer: "not_yet", reason: "x" }, { inProcess: true });
     const run = await start(id, { more: `\nFail with ${words}` });
     await follow(api, run, ["failed"], { deadlineMs: 60_000 });
-    const { set } = closes.at(-1)?.wake ?? {};
-    assert.deepEqual([(await answers(run)).map(({ answer }) => answer), set?.target.run_id === run && set.opens === true], [goes ? ["unanswered"] : [], goes]);
+    const { goes_on } = (await api("GET", `/runs/${run}`)).body;
+    assert.deepEqual([(await answers(run)).map(({ answer }) => answer), goes_on, (await store.triggers.get(goalRowId(run)))?.enabled], goes ? [["unanswered"], true, true] : [[], undefined, undefined]);
     assert.equal(asked().length, 0, "no reader is asked of a failed turn");
   });
 }
 
-test("claude-agent: a turn that broke off with no stop on the record ends as it does today, and its close sets the wake that opens it", async (t) => {
-  const { api, asked, closes, start, answers } = await server(t, { answer: "done", reason: "x" });
+/** Until run `run`'s end is written: a turn that broke off reads as over a moment before. */
+const over = (store, run) => until(async () => (await store.runs.get(run)).endedAt !== null, "the run's end", 60_000);
+
+test("claude-agent: a turn that broke off with no stop on the record ends as it does today, and its end sets the wake that opens it", async (t) => {
+  const { api, store, asked, start, answers } = await server(t, { answer: "done", reason: "x" });
   const run = await start("keeper", { harness: "claude-agent", more: "\nEnd interrupted." });
-  await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
-  assert.deepEqual([asked().length, (await answers(run)).map(({ answer }) => answer), closes.at(-1)?.wake.set.opens], [0, ["unanswered"], true]);
-  assert.equal((await api("GET", `/runs/${run}`)).body.error ?? null, null);
+  await over(store, run);
+  const { status, error, goes_on } = (await api("GET", `/runs/${run}`)).body;
+  assert.deepEqual([status, error ?? null, goes_on], ["input_required", null, true]);
+  assert.deepEqual([asked().length, (await answers(run)).map(({ answer }) => answer)], [0, ["unanswered"]]);
 });
+
+// The whole way, from the turn's own end to the next turn.
+for (const [what, harness, more, status] of [
+  ["failed on an outage", undefined, "Fail with 503 the service is overloaded", "failed"],
+  ["failed on an outage", "codex", "Fail with unexpected status 503 Service Unavailable: the service is overloaded", "failed"],
+  ["failed on an outage", "claude-agent", "Fail with API Error: 503 the service is overloaded", "failed"],
+  ["gave no answer", undefined, "Say nothing.", "failed"],
+  ["gave no answer", "codex", "Say nothing.", "failed"],
+  ["gave no answer", "claude-agent", "Say nothing.", "failed"],
+  ["broke off", "claude-agent", "End interrupted.", "input_required"],
+  ["broke off", "codex", "End interrupted.", "input_required"],
+]) {
+  test(`${harness ?? "pi"}: a turn that ${what}: the run reads that it goes on, and its wake opens it again`, { timeout: 150_000 }, async (t) => {
+    const { api, store, start, answers } = await server(t, { answer: "not_yet", reason: "x" }, { inProcess: !harness });
+    const run = await start("keeper", { harness, more: `\n${more}` });
+    await over(store, run);
+    const { status: ended, goes_on, wake } = (await api("GET", `/runs/${run}`)).body;
+    assert.deepEqual([ended, goes_on, wake?.trigger_id], [status, true, goalRowId(run)]);
+    const [firing] = await until(async () => {
+      const firings = await store.triggers.firings(goalRowId(run));
+      return firings.length > 0 && firings.at(-1).status !== "due" && [firings.at(-1)];
+    }, "its wake's time", 60_000);
+    assert.deepEqual([firing.status, firing.reason], ["sent", null]);
+    await until(async () => (await answers(run)).length > 1, "the next turn, over in its turn", 60_000);
+  });
+}
 
 /** A wake of the server's from an earlier end of `run`, half an hour off. */
 const standing = (store, run, agentId) => {
@@ -53,6 +84,7 @@ for (const [id, what, harness, more, ends] of [
     await standing(store, run, id);
     writeFileSync(go, "");
     await follow(api, run, ends, { deadlineMs: 60_000 });
+    await over(store, run);
     assert.deepEqual([asked().length, (await store.triggers.get(goalRowId(run))).enabled], [0, false]);
     assert.equal((await api("GET", `/runs/${run}`)).body.goes_on, undefined);
   });
@@ -93,6 +125,7 @@ test("a runner lost between the reader's answer and the close: the next claim ta
   const [{ at }, ...more] = await made.answers(run);
   assert.equal(more.length, 0);
   assert.equal(made.closes.at(-1).wake.set.nextAt, at, "the wake's time is the answer's, not the later claim's");
+  await until(async () => (await made.answers(run)).length > 1, "the next turn, over in its turn", 60_000);
 });
 
 test("a store that fails the close that sets the wake is asked again: the run does not end without it", async (t) => {

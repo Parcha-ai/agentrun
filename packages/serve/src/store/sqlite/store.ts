@@ -4567,21 +4567,19 @@ class SqliteStore implements Store, LeaseStore {
   async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now, wake }: { readonly now?: true; readonly wake?: ServerWake } = {}): Promise<boolean> {
     const { runId, epoch } = claim;
     return this.#db.transaction(async (tx) => {
-      if (wake) await holdGoalRow(tx, runId);
+      if (wake) await holdGoalRow(tx, tx.dialect, runId);
       await lockCommandsOf(tx, runId);
       await this.#holdRun(tx, runId);
       const at = this.#now();
       const fence = claimFence(claim, storeNow(tx.dialect, () => at));
       if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(runId, epoch);
       if (wake && "clear" in wake && wake.stays) {
-        await writeGoalRow(tx, runId, epoch, wake, at);
+        await writeGoalRow(tx, runId, wake, at);
         return true;
       }
       const closed = await isClosing(tx, runId);
-      // A failed end refuses what waits: its wake is set all the same.
-      const fails = wake !== undefined && "set" in wake && wake.set.opens === true;
-      if (!closed && !now && !fails && (await messageWaits(tx, runId))) return false;
-      if (wake) await writeGoalRow(tx, runId, epoch, wake, at);
+      if (!closed && !now && (await messageWaits(tx, runId))) return false;
+      if (wake) await writeGoalRow(tx, runId, wake, at);
       if (!closed) await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, ?, ?, ?, ?)", runId, CLOSING, json({ epoch }), at, at);
       return true;
     });
