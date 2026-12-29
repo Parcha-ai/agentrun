@@ -953,8 +953,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // charge the gateway states ($0 included), else at $0, as the gateway bills the run's key for it and this line is no
   // second charge. An unpriced job on the gateway, at a charge above $0 it states (a gateway states 0 for a model it
   // can't price: no price), else unknown with its receipt: the cost or units its result states are booked into it once
-  // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway).
-  const takenAt = (result: { cost?: number }): number | null => {
+  // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway). A job the
+  // gateway says an amount above 0 for, beside its $0 (amountSaid), is unknown the same way, priced here or not: its cost
+  // comes with its result and counts up to that amount.
+  const amountSaid = (result: { countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): boolean => typeof result.countUpTo === "number" && result.countUpTo > 0;
+  const takenAt = (result: { cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): number | null => {
+    if (amountSaid(result)) return null;
     const stated = deps.route === "direct" ? undefined : result.cost;
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
     return unpriced ? stated || null : stated ?? settleUsd;
@@ -979,7 +983,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           // One the gateway limits, to its hold or to an amount: its report counts at most that.
           const limitUsd = result.countUpTo === FAL_COUNT_AT_HOLD ? heldAtUsd : result.countUpTo;
           const upTo = limitUsd === undefined ? {} : { countUpToUsd: limitUsd };
-          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(estimatedLength, unitUsd), ...upTo };
+          // An amount takes the place of an estimate's own limits, which would leave a cost above the estimate unread.
+          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(amountSaid(result) ? undefined : estimatedLength, unitUsd), ...upTo };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
           // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
@@ -1058,8 +1063,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (step !== undefined) {
     const pending: FalAnswer = { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
     // This submit's own job, unpriced here and stated no charge by the gateway (takenAt: unknown): its receipt is the one
-    // a completed result with no price evidence books at $0 (receiptUnpriced). Not an estimated job, whose limits price it.
-    if (unpriced && charge === null && !estimatedLength) UNPRICED_SUBMITS.add(pending);
+    // a completed result with no price evidence books at $0 (receiptUnpriced), as is one the gateway says an amount for.
+    // Not any other estimated job, whose limits price it.
+    if (charge === null && (amountSaid(submitted) || (unpriced && !estimatedLength))) UNPRICED_SUBMITS.add(pending);
     return pending;
   }
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its

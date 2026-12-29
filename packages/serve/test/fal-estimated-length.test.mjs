@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { FAL_COST_HEADER, FAL_COUNT_LIMIT_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, submittedUnpriced } from "../dist/fal-gateway.js";
 
 const { falMeter } = await import("../dist/fal-price.js");
 const H3 = "minimax/h3-max/lip-sync/image-to-video";
@@ -165,6 +167,55 @@ for (const [what, audio, booked, onKey] of JOBS) {
       near(book.admits[0].holdUsd, HOLD, "the cap's hold is the same either way");
       assert.equal(book.settles.length, 1, "booked once");
       near(book.settles[0], expected, "booked");
+    });
+  }
+}
+
+// A gateway that charges nothing at submit and names an amount (FAL_COUNT_LIMIT_HEADER) knows the job's cost later: the
+// job counts at its result's cost up to that amount, whether its price was read here or estimated. "hold" and an amount
+// of 0 leave it at $0.
+const capOver = async (store) => (await runCap({ sessions: store, capUsd: () => 200, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION)));
+const limited = (said) => ({ [FAL_COST_HEADER]: "0", [FAL_COUNT_LIMIT_HEADER]: said });
+for (const [what, audio] of JOBS) {
+  for (const [said, cost, counted] of [["1.5", 12, 1.5], ["1.5", 0.4, 0.4], ["190", 180, 180], ["1.5", undefined, 0], ["0.000000", 12, 0], ["hold", 12, 0]]) {
+    test(`the gateway charges $0 and says ${said}, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
+      const store = memorySessionStore();
+      const paid = await capOver(store);
+      const base = baseOf();
+      const answers = onGateway(base, limited(said));
+      const result = `GET ${base}/fal-requests/${APP}/requests/${REQ}`;
+      answers[result] = json({ detail: "upstream down" }, 500);
+      const routes = fake(answers);
+      await falTool({ paid }, audio, { base, fetch: routes.fetch });
+      near(paid.spentUsd(), Number(said) > 0 ? HOLD : 0, "until its result is read");
+      answers[result] = json(cost === undefined ? { seed: 7 } : { usage: { cost } });
+      const next = await capOver(store);
+      const deps = { base, fetch: routes.fetch, key: () => "sk-run-key-estimated", wait: async () => {}, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-estimated-"))), models: [H3], lengths: NO_RULES, guard };
+      for (const call of ["collect-1", "collect-2"]) await bookedIn({ call, paid: next }, () => falJob({ model: H3, request_id: REQ }, deps));
+      near(next.spentUsd(), counted, "the next claim");
+      near((await capOver(store)).spentUsd(), counted, "a third one");
+    });
+  }
+}
+
+for (const [what, audio] of JOBS) {
+  for (const [cost, counted] of [[12, 1.5], [undefined, 0]]) {
+    test(`a durable media step the gateway says 1.5 for, an audio ${what}: a result that costs ${as$(cost ?? null)} counts at ${as$(counted)}`, async () => {
+      const store = memorySessionStore();
+      const step = "a".repeat(64);
+      const base = baseOf();
+      const answers = onGateway(base, limited("1.5"));
+      answers[`POST ${base}/fal-submit/${H3}?media_step=${step}`] = answers[`POST ${base}/fal-submit/${H3}`];
+      answers[`GET ${base}/fal-requests/${APP}/requests/${REQ}`] = json(cost === undefined ? { seed: 7 } : { usage: { cost } });
+      const routes = fake(answers);
+      const paid = await capOver(store);
+      const sent = await falTool({ paid }, audio, { base, fetch: routes.fetch, submitOnly: { step } });
+      assert.equal(sent.usd, null, JSON.stringify(sent));
+      assert.equal(submittedUnpriced(sent), true, "its receipt may book a result that states no cost at $0");
+      near(paid.spentUsd(), HOLD, "until its result is read");
+      const next = await capOver(store);
+      await bookedIn({ call: "media", paid: next }, () => falJob({ model: H3, request_id: REQ }, { base, fetch: routes.fetch, key: () => "sk-run-key-estimated", wait: async () => {}, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-estimated-"))), models: [H3], lengths: NO_RULES, guard, receiptStep: step, receiptUnpriced: true }));
+      near(next.spentUsd(), counted, "the claim that collects it");
     });
   }
 }
