@@ -443,6 +443,7 @@ export class PiScreen {
   pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
+    else this.clearStreaming(false);
     if (mode === "completed" && this.queued) {
       const queued = this.queued;
       this.queued = undefined;
@@ -512,16 +513,61 @@ export class PiScreen {
     return component;
   }
 
-  /** One frame of the run's, already inert: a history draws the screen anew, a live message is drawn on top of the
-   *  history this connection drew. */
+  /** One frame of the run's, already inert: a history draws the screen anew, a live message or piece is drawn on top of
+   *  the history this connection drew. */
   frame(frame) {
     if (Array.isArray(frame.history) || typeof frame.error === "string") return this.history(frame);
-    if (this.synced && frame.message && typeof frame.message === "object") this.event(frame.message);
+    if (!this.synced) return;
+    if (frame.live && typeof frame.live === "object") return this.live(frame.live);
+    if (frame.message && typeof frame.message === "object") this.event(frame.message);
+  }
+
+  /** Removes the streaming assistant component when one is on screen. */
+  clearStreaming(render = true) {
+    const streaming = this.streaming;
+    this.streaming = undefined;
+    if (!streaming?.component) return;
+    this.chat.removeChild(streaming.component);
+    if (render) this.ui.requestRender();
+  }
+
+  /** One piece of an assistant answer being written (`{ live: { id, at, text } }` or `{ live: { id, clear: true } }`),
+   *  drawn in place with pi's AssistantMessageComponent and replaced when `message_end` arrives. */
+  live(piece) {
+    if (typeof piece.id !== "string") return;
+    if (piece.clear === true) {
+      if (this.streaming?.id === piece.id) this.clearStreaming();
+      return;
+    }
+    if (!Number.isSafeInteger(piece.at) || typeof piece.text !== "string" || !piece.text) return;
+    let removed = false;
+    if (this.streaming && this.streaming.id !== piece.id) {
+      removed = Boolean(this.streaming.component);
+      this.clearStreaming(false);
+    }
+    if (!this.streaming) this.streaming = { id: piece.id, blocks: new Map(), component: undefined, shown: "" };
+    const { blocks } = this.streaming;
+    blocks.set(piece.at, (blocks.get(piece.at) ?? "") + piece.text);
+    const content = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, text]) => ({ type: "text", text }));
+    const shown = content.map((part) => part.text.trim()).filter(Boolean).join("\0");
+    if (!shown || shown === this.streaming.shown) {
+      if (removed) this.ui.requestRender();
+      return;
+    }
+    this.streaming.shown = shown;
+    const message = { role: "assistant", content, stopReason: "stop" };
+    if (!this.streaming.component) {
+      this.streaming.component = new P.AssistantMessageComponent(undefined, false, this.md);
+      this.chat.addChild(this.streaming.component);
+    }
+    this.streaming.component.updateContent(message, true);
+    this.ui.requestRender();
   }
 
   /** The chat drawn anew from the run's history, as pi's interactive mode draws a session it opens. A history the run
    *  could not read is said so, never drawn as an empty conversation. */
   history(frame) {
+    this.streaming = undefined;
     this.chat.clear();
     this.pending.clear();
     this.tools.clear();
@@ -568,7 +614,14 @@ export class PiScreen {
         return;
       }
       case "assistant": {
-        this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
+        const streaming = this.streaming;
+        this.streaming = undefined;
+        if (streaming?.component && this.chat.children.at(-1) === streaming.component) {
+          streaming.component.updateContent(message, false);
+        } else {
+          if (streaming?.component) this.chat.removeChild(streaming.component);
+          this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
+        }
         const reply = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim();
         if (reply) this.lastAnswer = reply;
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
@@ -597,6 +650,7 @@ export class PiScreen {
         return this.drawStatus();
       case "agent_settled":
         this.working = false;
+        this.clearStreaming(false);
         // A call the stopped turn left with no result is said stopped, as pi says it.
         if (event.aborted === true) for (const tool of this.tools.values()) tool.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
         this.tools.clear();
