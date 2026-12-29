@@ -345,13 +345,14 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
  * Throws in words where the computer is gone or the claim's signal cut it.
  */
 export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal): Promise<{ readonly folder: FolderSync; readonly whole: boolean }> {
-  const held: [string, "file" | "dir"][] = [];
+  const held: [string, "file" | "dir", number][] = [];
   for await (const entry of store.entries()) {
-    held.push([entry.path, entry.type]);
+    held.push([entry.path, entry.type, entry.size]);
     if (held.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
   const folder = new FolderSync(fetchTallied(client), store);
-  folder.adopt(held);
+  // One that can't be read is not known, so it is written only by a sync that leaves nothing out (adopt).
+  folder.adopt(held, await store.readMeta(signal).then((meta) => meta ?? { modes: {}, links: {} }, () => undefined));
   const pulled = await folder.sync(signal ? { signal } : {});
   if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
   return { folder, whole: pulled.ok };
@@ -736,8 +737,13 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
 
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
- *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. */
-export type LostCopy = { readonly code: string; readonly late?: true };
+ *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
+ *  a cap, all of it that fits saved: how many of its entries are not. */
+export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number };
+
+/** Why `failed`, a copy's answer, did not land (LostCopy). */
+export const lostOf = (failed: { readonly code: string; readonly unsaved?: { readonly leftEntries?: number } }): LostCopy =>
+  ({ code: String(failed.code), ...(failed.code === "limit" && failed.unsaved?.leftEntries !== undefined ? { left: failed.unsaved.leftEntries } : {}) });
 
 /** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
  *  that makes no last copy of its own and still holds the claim says it on the run. */
@@ -756,7 +762,7 @@ export async function lostWithin(sync: () => Promise<Result<void>>, ms: number):
     timer.unref?.();
   });
   try {
-    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" })), late]);
+    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : lostOf(synced.error)), () => ({ code: "failed" })), late]);
   } finally {
     clearTimeout(timer);
   }

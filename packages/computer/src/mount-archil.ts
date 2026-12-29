@@ -534,7 +534,9 @@ function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullabl
 	const { path, to } = params as { path?: string; to?: string };
 	const at = posix.normalize((method === "files.move" ? to : path) ?? "").replace(/\/+$/, "");
 	const rel = at.startsWith(`${WORKSPACE}/`) ? at.slice(WORKSPACE.length + 1) : undefined;
-	if (rel !== undefined && unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`))) return true;
+	if (rel !== undefined && (unsaved.left?.(rel) || unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`)))) return true;
+	// A folder over a cap: any other path in it is saved.
+	if (rel !== undefined && unsaved.left !== undefined && unsaved.links !== true) return false;
 	return unsaved.found === true && (rel === undefined || unsaved.links === true);
 }
 

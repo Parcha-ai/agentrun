@@ -1000,3 +1000,128 @@ test("deletes go many at once: a folder's files, then its directories, the deepe
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: false } });
 	assert.equal(sink.ended.at(-1), "remove a/b/f7");
 });
+
+/** A computer whose folder is `state.entries` (paged by a thousand) and whose files read as `state.body`, and a sink that
+ *  keeps what it was given. A tar finds its files gone, so they are read one by one. */
+function overCap(entries) {
+	const state = { entries, body: () => "x", reads: [], tars: [] };
+	const client = {
+		async call(method, params) {
+			const { entries: all } = state;
+			if (method === "files.list") {
+				const from = params.after === undefined ? (params.offset ?? 0) : all.findIndex((one) => one.path === params.after) + 1;
+				return { ok: true, value: { entries: all.slice(from, from + 1000), truncated: from + 1000 < all.length } };
+			}
+			if (method === "files.read") {
+				state.reads.push(params.path.slice("/workspace/".length));
+				const data = Buffer.from(state.body(params.path));
+				return { ok: true, value: { data: data.toString("base64"), size: data.length, eof: true } };
+			}
+			if (method.startsWith("tar.")) {
+				state.tars.push(params.path);
+				return { ok: false, error: { code: "not_found", message: method } };
+			}
+			return { ok: false, error: { code: "unsupported", message: method } };
+		},
+		close() {},
+	};
+	const sink = fakeSink();
+	return { state, sink, sync: new FolderSync(client, sink) };
+}
+const many = (at, n, size = 1) => [dir(at), ...Array.from({ length: n }, (_, i) => file(`${at}/f${String(i).padStart(6, "0")}`, size))];
+const sorted = (entries) => entries.sort((a, b) => (a.path < b.path ? -1 : 1));
+const written = (sink, method = "put") => sink.calls.filter(([one]) => one === method).map(([, path]) => path);
+
+test("a folder over the entry cap for one subfolder: a new file beside it is saved, the subfolder is not, and the answer names it by its folder and its numbers", async () => {
+	const { state, sink, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([...many("deps", SYNC_MAX_ENTRIES + 1), file("report.md")]);
+	const synced = await sync.sync();
+	assert.deepEqual(written(sink), ["report.md"]);
+	assert.equal(synced.ok, false);
+	assert.equal(synced.error.code, "limit");
+	assert.equal(synced.error.message, `the run's folder holds ${SYNC_MAX_ENTRIES + 3} entries, more than ${SYNC_MAX_ENTRIES}, the most a synced folder holds, so this is not saved: deps/ (${SYNC_MAX_ENTRIES + 2} entries, less than 1 MiB). The rest is saved. Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy`);
+	assert.deepEqual([synced.error.unsaved.left("report.md"), synced.error.unsaved.left("deps"), synced.error.unsaved.left("deps/f000001")], [false, true, true]);
+	assert.doesNotMatch(synced.error.message, /f0000/, "no file's name");
+	assert.deepEqual(state.tars, [], "nothing of it is read");
+});
+
+test("over the entry cap: a file saved before and changed since is saved anew, there and in the folder left out; one deleted since stays in the saved copy until the folder is under the cap", async () => {
+	const { state, sink, sync } = overCap(sorted([...many("deps", 5), file("a.txt"), file("b.txt")]));
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([...many("deps", SYNC_MAX_ENTRIES).map((one) => (one.path.endsWith("/f000002") ? { ...one, mtimeMs: 9 } : one)), { ...file("a.txt"), mtimeMs: 9 }]);
+	assert.equal((await sync.sync()).error.code, "limit");
+	assert.deepEqual(written(sink).sort(), ["a.txt", "deps/f000002"]);
+	assert.deepEqual(written(sink, "remove"), [], "b.txt is kept");
+	state.entries = sorted([...many("deps", 5), { ...file("a.txt"), mtimeMs: 9 }]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(written(sink, "remove"), ["b.txt"]);
+});
+
+test("a project whose dependencies are over the cap: the project's own files are saved, its dependencies are left whole, and it is never read as one tar", async () => {
+	const { state, sink, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([dir("app"), file("app/package.json"), ...many("app/src", 40), ...many("app/deps", 30_000)]);
+	const synced = await sync.sync();
+	assert.deepEqual(written(sink).filter((path) => !path.startsWith("app/src/")), ["app/package.json"]);
+	assert.equal(written(sink).length, 41);
+	assert.match(synced.error.message, /not saved: app\/deps\/ \(30001 entries, less than 1 MiB\)\. /);
+	assert.ok(!state.tars.includes("/workspace/app"), `${state.tars}`);
+});
+
+test("many folders over the cap together: the smaller ones are saved while there is room, and what the sink holds never passes the cap, over several syncs", async () => {
+	const { state, sink, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([...many("a", 4_000), ...many("b", 6_000), ...many("c", 7_000), ...many("d", 9_000)]);
+	assert.match((await sync.sync()).error.message, /not saved: d\/ \(9001 entries, /);
+	const held = () => new Set(written(sink)).size;
+	assert.equal(held(), 17_000);
+	state.entries = sorted([...state.entries, ...many("e", 2_900), ...many("g", 500)]);
+	const again = await sync.sync();
+	assert.match(again.error.message, /not saved: d\/ .*, e\/ \(2901 entries, /);
+	assert.equal(held(), 17_500);
+	assert.ok(held() <= SYNC_MAX_ENTRIES);
+});
+
+test("over the byte cap: the same, by size; a saved file grown past what is left keeps its saved version", async () => {
+	const { state, sink, sync } = overCap([file("log.txt", 10), file("old.txt", 10)]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([{ ...file("log.txt", SYNC_MAX_BYTES), mtimeMs: 9 }, { ...file("old.txt", 1), mtimeMs: 9 }, file("new.txt", 1), dir("video"), file("video/a", SYNC_MAX_BYTES)]);
+	const synced = await sync.sync();
+	assert.deepEqual(written(sink).sort(), ["new.txt", "old.txt"]);
+	assert.equal(synced.error.code, "limit");
+	assert.match(synced.error.message, /^the run's folder holds \d+ bytes, more than \d+, the most a synced folder holds, so this is not saved: /);
+	assert.match(synced.error.message, /1 file at the top of the folder \(2\.0 GiB\)/);
+	assert.match(synced.error.message, /video\//);
+	assert.doesNotMatch(synced.error.message, /log\.txt|video\/a/);
+});
+
+test("over the byte cap after adopt: what the sink holds counts with the size it was given, so the sink never passes the cap", async () => {
+	const { state, sink, sync } = overCap([file("old.txt", 3), file("small.txt", 2), file("new.txt", 10), dir("video"), file("video/a", SYNC_MAX_BYTES)].sort((a, b) => (a.path < b.path ? -1 : 1)));
+	state.entries = sorted(state.entries);
+	sync.adopt([["gone.bin", "file", SYNC_MAX_BYTES - 5], ["old.txt", "file", 3]]);
+	const synced = await sync.sync();
+	assert.equal(synced.error.code, "limit");
+	assert.deepEqual(written(sink).sort(), ["old.txt", "small.txt"], "2 bytes of room: the 10 new ones wait");
+	assert.match(synced.error.message, /1 file at the top of the folder/);
+});
+
+test("over the cap after adopt with the sink's modes and links: a new script and a new link are recorded, and what stays out or is gone keeps what the sink had", async () => {
+	const link = (path, target) => ({ path: `/workspace/${path}`, type: "symlink", size: 0, mtimeMs: 1, mode: 0o777, target });
+	const { state, sink, sync } = overCap([]);
+	state.entries = sorted([{ ...file("run.sh", 1), mode: 0o755 }, link("latest", "run.sh"), file("old.sh", 1), dir("deps"), ...many("deps", 20_001)]);
+	sync.adopt([["old.sh", "file", 1], ["gone.sh", "file", 1], ["plain", "file", 1]], { modes: { "gone.sh": 0o700, "old.sh": 0o755 }, links: { was: "gone.sh" } });
+	assert.equal((await sync.sync()).error.code, "limit");
+	const metas = sink.calls.filter(([op]) => op === "meta").map((call) => call[1]);
+	assert.deepEqual(metas.at(-1), { modes: { "gone.sh": 0o700, "run.sh": 0o755 }, links: { latest: "run.sh", was: "gone.sh" } });
+});
+
+test("past the most a sync lists, it fails and writes nothing, never held whole", async () => {
+	const page = { entries: Array.from({ length: 1000 }, (_, i) => file(`f${i}`)), truncated: true };
+	const client = listing(() => page);
+	const sink = fakeSink();
+	const sync = new FolderSync(client, sink);
+	assert.equal((await sync.sync()).error.code, "limit");
+	assert.deepEqual(sink.calls, []);
+	assert.ok(client.calls.length <= 103, `${client.calls.length} pages asked for`);
+});
