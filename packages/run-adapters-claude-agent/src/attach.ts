@@ -160,20 +160,23 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 
+const timestampOf = (value: unknown): { timestamp: string } | Record<string, never> => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? { timestamp: value } : {});
+
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; timestamp?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
   if (l.isSidechain === true || l.isMeta === true) return undefined;
+  const at = timestampOf(l.timestamp);
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
-    if (fromRunner(submissionOf(queued.source_uuid))) return notice(queued.source_uuid, queued.prompt, l.sessionId);
-    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
+    if (fromRunner(submissionOf(queued.source_uuid))) return { ...notice(queued.source_uuid, queued.prompt, l.sessionId), ...at };
+    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null, ...at };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
   const content = withoutHostNotes((l.message as { content?: unknown }).content);
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return { ...notice(l.uuid, content, l.sessionId), ...at };
   const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
   // As the CLI says it live. Nothing else of `mcpMeta` goes to a client.
   const hunks = l.mcpMeta?._meta?.[EDIT_HUNKS_META];
@@ -184,6 +187,7 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
+    ...at,
     ...(result === undefined ? {} : { tool_use_result: result }),
     ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };

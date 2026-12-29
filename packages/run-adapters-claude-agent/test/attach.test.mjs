@@ -389,7 +389,7 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
   await tick();
   assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
-  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'timestamp', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
 test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
@@ -1440,4 +1440,26 @@ test('a history\'s bound on a result is its content\'s: hunks within their own b
   assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
   assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
   assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
+});
+
+test('lineMessage passes a valid timestamp on for every kind of line it shows, and omits one that is missing or not a date', () => {
+  const at = '2026-12-22T17:48:07.415Z';
+  const fromRunner = (id) => (id === 'runner-u' || id === 'runner-q' ? 'runner:1' : undefined);
+  const kinds = [
+    ['user', { type: 'user', uuid: 'u-1', sessionId: 's', timestamp: at, message: { role: 'user', content: 'hello' } }],
+    ['assistant', { type: 'assistant', uuid: 'a-1', sessionId: 's', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }],
+    ['tool_result', { ...resultLine(ASKED, CALL, { text: 'ok', isError: false }), timestamp: at }],
+    ['queued_command', { type: 'attachment', uuid: 'att-1', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'q-1', prompt: 'wait' } }],
+    ['runner user notice', { type: 'user', uuid: 'runner-u', sessionId: 's', timestamp: at, message: { role: 'user', content: 'note' } }],
+    ['runner queued notice', { type: 'attachment', uuid: 'att-2', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'runner-q', prompt: 'note' } }],
+  ];
+  for (const [label, line] of kinds) {
+    const shown = lineMessage(line, fromRunner);
+    assert.equal(shown?.timestamp, at, label);
+    for (const bad of [undefined, null, '', 'not-a-date', 1797961687415]) {
+      const without = bad === undefined ? (({ timestamp: _t, ...rest }) => rest)(line) : { ...line, timestamp: bad };
+      const plain = lineMessage(without, fromRunner);
+      assert.equal('timestamp' in plain, false, `${label} with ${String(bad)}`);
+    }
+  }
 });
