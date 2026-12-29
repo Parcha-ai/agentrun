@@ -2776,7 +2776,8 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -3385,7 +3386,8 @@ run: nothing is written into a saved definition. `GET /capabilities` marks each 
 server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
 books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
 nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
-(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+(`"tool_settings": {"web_search": {"permission": "deny"}}`; a template package says it in its `tool_policy`,
+`web_search: deny`); one the run can't be given (a provider picked `off`, or
 picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
 work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
 tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in
@@ -5503,14 +5505,15 @@ turned off is not missed. A wake on a pull request whose `until` passes with no 
 as `at`.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
-check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
 
-**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent writes its question as the
-last words of the turn, and the run sleeps. A person's message is the answer. The run doesn't read `input_required`
-meanwhile, and no `run.needs_input` is sent. With no wake set the run waits on its question, and so it does when the model
-asks and sets its first wake in one answer. Approvals, budgets and hand-overs hold a run with or without a wake.
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent puts its question once
+where the person reads (the thread or mail it writes to them in, else the last words of its turn), and the run sleeps. A
+person's message is the answer. The run doesn't read `input_required` meanwhile, and no `run.needs_input` is sent. With
+no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
+Approvals, budgets and hand-overs hold a run with or without a wake.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -5532,6 +5535,12 @@ For whoever runs the server:
   the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
   judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
   look. `GET /v2/openapi.json` has both shapes.
+- **Connections in a workspace** (a calendar, a mailbox) need a launch hook too, whose host hears of their events. The
+  server asks the host whether the run may wait for the event it names (kind `connection`), and the host sends each one to
+  `POST /v2/runs/{run_id}/wake-events`: its name, its time and its id, no more. The run is told these and reads the rest
+  itself. Events that come within a minute are one turn; once three turns in a row were begun by such events alone, those
+  within 15 minutes are, until a person writes or an hour passes without one. Such a wake names its last day, 30 days
+  ahead at most, and the run is told when it comes. An older server turns such a wake off.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
@@ -7471,6 +7480,35 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
   bytes, never opens them and never hands them to a run: a run's token comes from the hook above.
 
+#### A run on an edited agent
+
+A run stays on the version of its agent it was started on. The hook's host can let it go on with another
+(`features.messages.revision`): a message with `revision`, the version's id, to a run that has completed.
+
+```sh
+curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+  -H "content-type: application/json" -H "idempotency-key: $KEY" \
+  -d '{"content": "Go on.", "revision": "<revision id>"}'
+```
+
+- **What stays, what changes.** The run keeps its id, conversation, folder, spend and cap. From this message's turn on it
+  has the version's model, instructions, tools and skills. `effort` beside it picks the reasoning effort; without it the
+  version's own holds. The cap is never the version's: a run without one stays without.
+- **What the agent is told.** Where its instructions or tools changed, its instructions say so, and that it reads its
+  notes before it goes on. On Pi and Claude Code the conversation goes on; Codex starts a new one, given the conversation
+  so far as a note.
+- **Who and when.** A server token that names no person (403 otherwise), between two turns: any other run is 412
+  `mode_not_expected`. With `trigger_firing` it is that firing's message, and a wake that finds its run at work is 409
+  `run_working` and comes again after that turn.
+- **Credentials.** `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none.
+  A `model_key` left out is kept.
+- **Learning.** A run that began without it stays without it, whatever the version says. On a version that does not learn,
+  a run's learning ends, unless its start asked for it.
+- **What is refused.** Before anything is written, with a `details.reason`: `revision_unknown` (422), and as 409
+  `revision_harness`, `revision_computer`, `revision_repo`, `revision_run_kind` and `revision_run_state`. The API
+  reference says when each is given. A run on its host's model login stays on its version.
+- **Afterwards.** `GET /runs/{id}` has the new `revision` and `agent_version`, and `revision_moves` lists each move.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
@@ -7754,11 +7792,12 @@ harness this server does not run yet saves with a warning on `definition.harness
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
 ([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
 
-An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent`, `codex` and `opencode` directly. A verified install at
 the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
 even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
 harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
-See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md), and, for a server that fetches nothing,
+[OpenCode on an API-only server](#opencode-on-an-api-only-server).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.180.0`) from npm into `<data>/harnesses/claude-agent`
@@ -7863,6 +7902,34 @@ and never carries a run's.
 `definition.harness` and `capabilities.harnesses` are this server's, outside the `agentrun.v2/0` contract:
 `GET /v2/openapi.json` marks each `x-agentrun-serve: "harness/1"`, beside the other properties it adds (`model/1`,
 `serve/1`), and lists them in `info.x-agentrun-serve.fields`.
+
+### OpenCode on an API-only server
+
+An API-only server (`AGENTRUN_API_ONLY`) runs `opencode` only when both hold, and refuses it otherwise:
+
+1. Its image holds OpenCode, sealed. The public image does not hold a sealed one. Build your own from a checkout with
+   `--build-arg AGENTRUN_BAKE_HARNESSES=opencode` (a comma list: `codex,opencode`), or add it to the public image:
+
+   ```dockerfile
+   FROM ghcr.io/parcha-ai/agentrun-server:<version>
+   USER root
+   RUN --mount=type=cache,target=/root/.npm \
+       node /opt/agentrun/packages/serve/scripts/bake-harnesses.mjs /opt/harnesses opencode
+   USER node
+   ```
+
+   It adds about 205 MiB to the image (80 MB compressed). The cache mount keeps npm's download cache out of it.
+2. `AGENTRUN_SERVE_HARNESSES` names it. The list is the whole offer, so name every harness the server offers:
+   `AGENTRUN_SERVE_HARNESSES=pi,codex,opencode`.
+
+A runner started apart from its server (`--no-runner`) learns from the store that its server is API-only, and holds
+OpenCode to the same two rules by its own image and its own list. Give it the same image and the same list. Set
+`AGENTRUN_API_ONLY=1` on it too: by that alone a runner knows not to fetch Claude Code or Codex.
+
+Nothing is fetched at run time: the build lays OpenCode from the lock the server ships, every package by sha512, and each
+claim checks it against its seal. The server never uses the `opencode-ai` beside it, or `OPENCODE_BIN`, there. OpenCode also
+needs a user of its own for each run, as the image gives by default (not `AGENTRUN_RUN_USER=same`). On any other server, an
+image that holds OpenCode runs that one, and an image that holds none runs the one beside the server.
 
 ### Email hook
 

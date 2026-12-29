@@ -79,6 +79,9 @@ A computer with the `ui` group also says its screen and its features:
 ## Requests, replies and order
 
 - Requests run at once. Replies may come in any order: a caller matches each by its `id`.
+- A computer sends replies alone, one to each request. A caller may end a connection that brings more than 1,000 lines
+  that answer no request, or 4 MiB of them: an empty line, one that is not JSON, one with no `id` or an unknown one, a
+  second reply to one request. The late reply to a request the caller cancelled is not one of them.
 - A caller sends only the params the schema gives: each method's params object is closed
   (`additionalProperties: false`), a map such as `exec.run`'s `env` holds strings only, and a number is a whole number
   (`integer`) except an `input.actions` scroll's `dx` and `dy` in pixels and a pinch's `scale`.

@@ -76,6 +76,48 @@ function cliOf(env, seen) {
   }, { beside });
 }
 
+for (const [args, expected, helpArgs] of [
+  [["claude", "--taks", "hi"], "agentrun claude has no flag --taks. Did you mean --task? agentrun claude --help lists its flags."],
+  [["claude", "--modell", "x", "--task", "hi"], "agentrun claude has no flag --modell. agentrun claude --help lists its flags."],
+  [["claude", "--task"], "agentrun claude: --task needs a value."],
+  [["runs", "message", "r1", "--content", "- first point"], 'agentrun runs message: --content needs a value. One that begins with a dash is written --content="-...".'],
+  [["runs", "wait", "--time=5"], "agentrun runs wait has no flag --time. Did you mean --timeout? agentrun runs wait --help lists its flags."],
+  [["api", "--he"], "agentrun api has no flag --he. agentrun api --help lists its flags."],
+  ...["claude", "pi", "grok", "muse"].map((name) => [
+    [name, "hello"],
+    `agentrun ${name} takes no arguments. For a first message, use --task "...".`,
+  ]),
+  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2.', ["runs", "get"]],
+  // An unquoted header: its value arrives as words of its own, and none of them is said again.
+  [["api", "GET", "/runs", "--header", "X-Sample:", "first", "second"], "Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word"],
+  [["login", "sample"], "agentrun login takes no arguments, given 1.", ["login"]],
+  [["login", "--share", "https://example.test", "--", "first", "second"], "agentrun login takes no arguments, given 2.", ["login"]],
+]) {
+  test(`usage error before any request: ${args.join(" ")}`, async (t) => {
+    const { env } = scratch();
+    const { base, connections } = await dropping(t);
+    const target = { ...env, AGENTRUN_BASE_URL: base };
+    const help = helpArgs ? (await run(target, [...helpArgs, "--help"])).out + "\n" : "";
+    const { code, out, err } = await run(target, args);
+    assert.equal(connections(), 0);
+    assert.equal(code, 2);
+    assert.equal(out, "");
+    assert.equal(err, `${help}${expected}\n`);
+  });
+}
+
+test("codex forwards words and flags after -- and accepts short and negated help", async () => {
+  const { runLocal } = await import("../lib/cli.mjs");
+  const { LOCAL } = await import("../lib/local.mjs");
+  const entry = LOCAL.find((item) => item.command[0] === "codex");
+  const run = ({ args, values }) => {
+    assert.deepEqual(args, ["resume", "--last"]);
+    assert.equal(values.help, false);
+    return 0;
+  };
+  assert.equal(await runLocal({ ...entry, run }, ["codex", "-h", "--no-help", "--", "resume", "--last"], {}, process), 0);
+});
+
 test("API commands identify the CLI and preserve an explicit User-Agent", async (t) => {
   const { env } = scratch(t);
   const { base, requests } = await listener(t);

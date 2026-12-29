@@ -577,6 +577,11 @@ export interface TurnReopen {
 }
 export class TurnConflict extends Error {}
 
+/** A run's move to another version of its agent, written with the message that opens it again (runs.reopen `revision`). */
+export type RevisionChange = { readonly from: string; readonly to: string };
+/** The run is no longer on the version its move was made from (runs.reopen `revision`): nothing was written. */
+export class RevisionMovedOn extends Error {}
+
 /** The admission write did not run. Its claim held, but the checked journal prefix moved. */
 export class JournalPositionChanged extends Error {
   constructor(readonly nextSeq: number) { super("The journal changed during admission."); }
@@ -1756,8 +1761,9 @@ export interface Runs {
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
-   *  writes nothing. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
+   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2916,6 +2922,10 @@ export interface Store {
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
+  /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
+   *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
+   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). Fenced on a lost claim. */
+  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;

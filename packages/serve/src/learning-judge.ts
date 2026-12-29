@@ -106,7 +106,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", message_check: "allow", model_login: "envelope" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -139,6 +139,10 @@ export type GithubTokenQuestion = { readonly kind: "github_token"; readonly agen
  *  whether pull request `number` of `repository` is run `run_id`'s own. `branch_code`: what the name of its branch has to hold
  *  (wake-pull-request.ts branchCode). */
 export type PullRequestQuestion = { readonly kind: "pull_request"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly workspace: string; readonly repository: string; readonly number: number; readonly branch_code: string };
+/** A run of `workspace` that sets a wake on an event at a connection (runner/wake-rows.ts), put to the host that hears of
+ *  them: whether the run may wait for `event` at the connection `name`, of the conversation `thread` alone when it names
+ *  one. `wake`: the wake's id, which each event handed over names. `until`: its last day. */
+export type ConnectionQuestion = { readonly kind: "connection"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly workspace: string; readonly wake: string; readonly name: string; readonly event: string; readonly thread?: string; readonly until: string };
 /** A run on a model login its host supplies asking for its login token (runner/host-model-login.ts): run `run_id`, the
  *  claim's `epoch` and `turn`, the run's connection (`provider`, `connection_id`, `generation`: its launch's
  *  model_access), the X25519 public key its own process made for the claim (`worker_public_key`, base64url), and after a
@@ -152,7 +156,7 @@ export type ModelLoginQuestion = { readonly kind: "model_login"; readonly run_id
 export type MessageCheckQuestion = { readonly kind: "message_check"; readonly agent_id: string; readonly run_id: string; readonly workspace: string | null; readonly caller: string | null; readonly labels: Readonly<Record<string, string>>; readonly source: "attach" | "api"; readonly text: string; readonly probe?: true };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
  *  GitHub token, or a person's message. */
-export type HostQuestion = LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | MessageCheckQuestion | ModelLoginQuestion;
+export type HostQuestion = LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -293,7 +297,7 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
     return { unjudged: "the host's answer is not JSON" };
   }
   if (kind === "github_token") return githubAnswerOf(body);
-  if (kind === "pull_request") return claimAnswerOf(body);
+  if (kind === "pull_request" || kind === "connection") return claimAnswerOf(body);
   if (kind === "model_login") return modelLoginAnswerOf(body);
   if (kind === "learning_served") {
     const items = itemVerdictsOf((body as { verdicts?: unknown } | null)?.verdicts);
@@ -315,11 +319,11 @@ function githubAnswerOf(body: unknown): HostVerdict {
   return { unjudged: typeof one.unavailable === "string" ? "the host has no GitHub token for this run" : "the host's answer names no GitHub token" };
 }
 
-/** The host's answer to a `pull_request` ask: `{"claimed": true}`, or `{"unavailable": "<code>"}`, a refusal under it. */
+/** The host's answer to a `pull_request` or a `connection` ask: `{"claimed": true}`, or `{"unavailable": "<code>"}`, a refusal under it. */
 function claimAnswerOf(body: unknown): HostVerdict {
   const one = (typeof body === "object" && body !== null ? body : {}) as { claimed?: unknown; unavailable?: unknown };
   if (one.claimed === true) return { keep: true };
-  return typeof one.unavailable === "string" ? refusedOf({ category: one.unavailable }) : { unjudged: "the host's answer claims no pull request" };
+  return typeof one.unavailable === "string" ? refusedOf({ category: one.unavailable }) : { unjudged: "the host's answer claims nothing" };
 }
 
 /** The longest expiry text a model login's answer may write. */
@@ -422,8 +426,8 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
     // A host from before the model login kind refuses it 422 `{"code": "unknown_kind"}`: a refusal of its own, read
     // from a bounded body, so the run's failure says the host does not supply model logins yet.
     if (ask.kind === "model_login" && res.status === 422) return await unknownKindOf(res);
-    // A GitHub token, a claimed pull request and a model login come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
-    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "model_login") && res.status !== 200)) {
+    // A GitHub token, a claimed wake and a model login come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
+    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login") && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
     }
@@ -907,19 +911,19 @@ export function githubTokenOf(settings: AskStore, data: string | undefined, opti
   };
 }
 
-/** Asks the host whether a pull request is its run's own: claimed, or not, under the host's code where it gave one. Never
- *  throws. */
-export type PullRequestAsk = (question: PullRequestQuestion) => Promise<{ readonly claimed: true } | { readonly claimed: false; readonly code?: string }>;
+/** Asks the host whether a run may wait for what its wake names, a pull request or an event at a connection: claimed, or
+ *  not, under the host's code where it gave one. Never throws. */
+export type WakeAsk = (question: PullRequestQuestion | ConnectionQuestion) => Promise<{ readonly claimed: true } | { readonly claimed: false; readonly code?: string }>;
 
-/** The ask a claim on `data` makes for a pull request its run would wait for, by the server's row read at each ask: not
+/** The ask a claim on `data` makes for what its run would wait for, by the server's row read at each ask: not
  *  claimed where the server has no launch hook; else the server's host, in this process when the runner is beside it, else
  *  through the store. Its bound is LAUNCH_HOOK_TIMEOUT_MS. */
-export function pullRequestOf(settings: AskStore, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): PullRequestAsk {
+export function wakeAskOf(settings: AskStore, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): WakeAsk {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
     if (row === "unreadable" || row === undefined || !row.relay) return { claimed: false };
-    const verdict = await asked(settings, data, { ...question, event_id: `pull_${randomUUID().replaceAll("-", "")}` }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock).catch((): HostVerdict => ({ unjudged: "the ask could not be made" }));
+    const verdict = await asked(settings, data, { ...question, event_id: `${question.kind === "connection" ? "connection" : "pull"}_${randomUUID().replaceAll("-", "")}` }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock).catch((): HostVerdict => ({ unjudged: "the ask could not be made" }));
     if ("keep" in verdict) return { claimed: true };
     return { claimed: false, ...("refused" in verdict && verdict.category ? { code: verdict.category } : {}) };
   };

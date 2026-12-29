@@ -30,7 +30,11 @@ export function wakeRegistration(): ToolRegistration {
           type: "object", additionalProperties: false, required: ["repository", "number"], description: "With set: when something happens on your pull request.",
           properties: { repository: { type: "string", description: "owner/name" }, number: { type: "integer" } },
         },
-        until: { type: "string", description: "With every_s, cron or pull_request: the last time it may come, an ISO date-time with an offset." },
+        connection: {
+          type: "object", additionalProperties: false, required: ["name", "event"], description: "With set: when an event comes at a connection of yours. Needs until.",
+          properties: { name: { type: "string", description: "The connection, such as googlecalendar." }, event: { type: "string", description: "What to wait for there, such as calendar_change." }, thread: { type: "string", description: "The id of the one conversation to wait for, begun by you." } },
+        },
+        until: { type: "string", description: "With every_s, cron, pull_request or connection: the last time it may come, an ISO date-time with an offset." },
         id: { type: "string", description: "With remove: the wake's id." },
       },
     } as unknown as TSchema,

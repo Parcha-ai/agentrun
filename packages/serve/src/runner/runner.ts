@@ -817,11 +817,24 @@ export function startRunner(options: RunnerOptions): Runner {
   let unwatchCommands: (() => void) | undefined;
   let polling = false;
 
-  /** Run `runId`'s census for its end (RunnerOptions.census), as a patch's part: none past censusMs, or when it fails.
+  /** Store.closeToMessages, never rejecting: a run that cannot be closed ends as it would have. */
+  const closeToMessages = async (claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean> => {
+    try {
+      return (await store.closeToMessages?.(claim, options)) ?? true;
+    } catch (error) {
+      if (!isFenced(error)) emit({ type: "error", runId: claim.runId, step: "close to messages", message: message(error) });
+      return true;
+    }
+  };
+
+  /** The census of `claim`'s run for its end (RunnerOptions.census), as a patch's part: none past censusMs, or when it fails.
    *  Either is said as an error event (step "census") with the run's id and why, so a 403 on the run's files after its
    *  end can be traced, and as a census-failed event, which a log-based alert counts: an error's code or name only,
    *  never its message, which may name a file of the run's. */
-  const censusFor = async (runId: string): Promise<Pick<RunPatch, "census">> => {
+  const censusFor = async (claim: Pick<Claim, "runId" | "epoch">): Promise<Pick<RunPatch, "census">> => {
+    const { runId } = claim;
+    // First: a message taken from here on would have its values left out of the count, and be refused by the end.
+    await closeToMessages(claim, { now: true });
     if (!census) return {};
     const watch: CensusWatch = { files: 0, bytes: 0, capped: false };
     const began = performance.now();
@@ -941,7 +954,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  read could. A store fault its calls throw, a commit's or a read's, is noted in `faults` as it passes, never changed
    *  (FaultSeen): pi fails its Session on a commit's and says so in words of its own, so only here is the store's own
    *  error seen. */
-  const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, lost: () => void, faults: FaultSeen): Journal => {
+  const fenced = (journal: Journal, fence: Fence, claim: Pick<Claim, "runId" | "epoch">, ended: () => void, lost: () => void, faults: FaultSeen): Journal => {
+    const { runId } = claim;
     // A commit's fault: the first stands (pi's Session failed on it), over any read's before it. Each is marked with its
     // kind as it passes (markStoreFault), so a run's process, past which its class and cause do not cross, judges it so too.
     const noted = (error: unknown) => {
@@ -987,7 +1001,7 @@ export function startRunner(options: RunnerOptions): Runner {
             // As the store keeps it: a run patch or rows staged again replace the one staged before.
             if (staged?.run !== undefined || staged?.also !== undefined) {
               finalEffect = isFinalRunState(staged.run?.state) ? Number(staged.effect) : undefined;
-              finalStaged = finalEffect !== undefined && given ? { staged: given as never, census: censusFor(runId) } : undefined;
+              finalStaged = finalEffect !== undefined && given ? { staged: given as never, census: censusFor(claim) } : undefined;
             }
             return result;
           };
@@ -1527,7 +1541,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // A run whose journal holds no conversation never sent a request: its end carries a cost of $0, as a loop's end does.
     let neverSent = false;
     // Where in the run's files what its caller handed it sits, written in its place as this end erases it.
-    const counted = await censusFor(claim.runId);
+    const counted = await censusFor(claim);
     try {
       const journal = store.journal(claim);
       const [root] = (await journal.scanConversations({}, 1, undefined, BACKGROUND_CONTEXT)).items;
@@ -1598,7 +1612,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  never took its end is never reopened. */
   const endOnRow = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost) => {
     const end = stopEnd(stop.kind === "cancel");
-    await store.runs.update(claim, { state: end.state, summary: headCut(redact, end.summary, SHOWN_HEAD_CHARS), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim.runId)) }, { take: [stop.id] });
+    await store.runs.update(claim, { state: end.state, summary: headCut(redact, end.summary, SHOWN_HEAD_CHARS), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim)) }, { take: [stop.id] });
     landed();
     await releaseStopped(claim, stop);
   };
@@ -2176,7 +2190,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
       modelAsked: () => void (asked = true),
-      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending(), () => heldNow && loseClaim(heldNow, "fenced"), faults),
+      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim, () => ending(), () => heldNow && loseClaim(heldNow, "fenced"), faults),
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
       signal: abort.signal,
@@ -2198,6 +2212,7 @@ export function startRunner(options: RunnerOptions): Runner {
         await heldNow.inFlight?.catch(() => undefined);
         await deliver(heldNow);
       },
+      closeToMessages: () => closeToMessages(claim),
       refuse: (commandId, reason) => settle(commandId, reason),
       take: (commandId) => settle(commandId),
       redact,
@@ -2666,7 +2681,7 @@ export function startRunner(options: RunnerOptions): Runner {
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
-          await store.runs.update(claim, { state: "failed", summary: headCut(redact, message(error), SHOWN_HEAD_CHARS), ...(await censusFor(claim.runId)) }).catch(() => {});
+          await store.runs.update(claim, { state: "failed", summary: headCut(redact, message(error), SHOWN_HEAD_CHARS), ...(await censusFor(claim)) }).catch(() => {});
           await store.flush().catch(() => {});
           await release(claim, {}).catch(() => {});
         }

@@ -26,7 +26,7 @@ import type { OwnerMissing } from "./harness-owned.js";
 import { CURSOR_DEFAULT_MODEL, CURSOR_KEY, cursorCardOf, cursorHidden, cursorLimitsOf, cursorMissing } from "./harness-cursor.js";
 import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
-import { type BakedSeen, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
+import { type BakedSeen, HARNESS_INSTALLS, IMAGE_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
 import { chooseModel, gatewayClaudeModel, hostModel, MODEL_PROVIDER } from "./model.js";
 import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
@@ -72,6 +72,9 @@ export interface HarnessEntry {
   readonly runner?: RunnerHarness;
   /** Whether it takes a message mid-turn; else a message waits for the turn's end. */
   readonly steer: boolean;
+  /** A run on it goes on with another version of its agent (run-revision-move.ts): it takes the new instructions and
+   *  tools at its next turn. Absent: its run stays on the version it was started on. */
+  readonly movesRevision?: true;
   /** A managed run's own admitted requests reach the runner's first-model-request hook. */
   readonly observesFirstModelRequest?: true;
   /** What one of its runs reserves in memory while its process lives, in MiB (host.ts). */
@@ -82,6 +85,9 @@ export interface HarnessEntry {
   readonly facts?: AdapterFacts;
   /** What a first use installs into the data's harnesses directory (harness-install.ts); none when nothing does. */
   readonly installs?: HarnessInstallEntry;
+  /** What an image may hold of it and no server ever installs (harness-install.ts IMAGE_INSTALLS): OpenCode's. A claim
+   *  takes the image's install as it does one of `installs`; with none there, its adapter says what it runs. */
+  readonly bakes?: HarnessInstallEntry;
   /** Whether it runs the model `id` (as named, `provider/model-id`). */
   runs(env: NodeJS.ProcessEnv, id: string): boolean;
   /** Whether its model is chosen and priced on its wire's own settings (modelOn, providerFor), not as pi's are. */
@@ -103,7 +109,7 @@ export interface HarnessEntry {
   route?(env: NodeJS.ProcessEnv, needs: AdapterNeeds): Promise<SessionRoute>;
   /** Its adapter's own check of the skills it would load itself, where it loads them. */
   skillCheck?(): Promise<SkillCheck | undefined>;
-  /** What its first-use install needs (installs). */
+  /** What its install needs (installs, bakes). */
   pins?(): Promise<HarnessPins>;
   /** A runner's pass of its binary in the image's install at `root`, which the runner checked (runner/harness-look.ts),
    *  for a claim's own process to keep in place of its own check (AdapterNeeds.cliVouch); none where the runner can't
@@ -234,6 +240,7 @@ const PI: HarnessEntry = Object.freeze({
   id: DEFAULT_HARNESS,
   label: "Pi",
   steer: true,
+  movesRevision: true,
   runMib: 128,
   oneAlwaysFits: true,
   runs: () => true,
@@ -247,12 +254,13 @@ const PI: HarnessEntry = Object.freeze({
 const onOpenRouter = (id: string, vendor: string): boolean => new RegExp(`^openrouter/${vendor}/[^/]+$`).test(id);
 
 /** An adapter harness's entry, from its facts and the factory that builds its adapter. */
-function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden" | "observesFirstModelRequest"> = {}): HarnessEntry {
+function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden" | "observesFirstModelRequest" | "movesRevision"> = {}): HarnessEntry {
   const { wire, id } = facts;
   // A harness billed to its own plan is acpEntryOf's plan-billed entry (Cursor's): this one is for a model wire of ours.
   if (!modelWire(wire)) throw new Error(`${id} is billed to its own plan, so its table entry is its own, never adapterEntry's`);
   const { vendor, gateway } = WIRES[wire];
   const installs = HARNESS_INSTALLS[id];
+  const bakes = IMAGE_INSTALLS[id];
   const onPlan = PLAN_HARNESSES.includes(id);
   const entry: HarnessEntry = {
     id,
@@ -262,6 +270,7 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
     oneAlwaysFits: false,
     facts,
     ...(installs ? { installs } : {}),
+    ...(bakes ? { bakes } : {}),
     ...extra,
     // Its wire's vendor's model, or that vendor's on OpenRouter; behind serve's gateway, on the wire it serves, any id,
     // which is the gateway's own string and names no provider here, and on Messages any model the run names as the
@@ -739,12 +748,14 @@ export const BUILTIN_OWN_KEYS: readonly string[] = Object.freeze([CURSOR_KEY]);
 const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   [DEFAULT_HARNESS]: PI,
   [claudeFacts.id]: adapterEntry(claudeFacts, async (env, needs) => (await import("./adapters.js")).claudeOf(env, needs), {
+    movesRevision: true,
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-claude")),
     pins: async () => (await import("./adapters.js")).claudePins(),
     vouch: async (root) => (await import("./adapters.js")).claudeCliVouch(root),
   }),
   [codexFacts.id]: adapterEntry(codexFacts, async (env, needs) => (await import("./adapters.js")).codexOf(env, needs), {
     observesFirstModelRequest: true,
+    movesRevision: true,
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-codex")),
     pins: async () => (await import("./adapters.js")).codexPins(),
     vouch: async (root, how) => (await import("./adapters.js")).codexVouch(root, how),
@@ -756,6 +767,7 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
       const check = await packageSkillCheck(() => import("./harness-opencode/index.js"));
       return check && ((skills) => check(servedSkills(skills)));
     },
+    pins: async () => (await import("./adapters.js")).openCodeInstallPins(),
   }),
   // Goose, over ACP, where its package is beside serve (acp-package.ts): its owner installs its pinned binary
   // (`agentrun harness install goose`, harness-goose.ts), never a run; listed only once it is installed and verified.

@@ -5,6 +5,7 @@
 // failed request, and each key makes one run. An old server that hangs in its drain is taken over within the takeover
 // bound; a new server that dies mid-takeover leaves the old one serving until the next one stands by.
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { client as pgClient, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seed, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
@@ -12,7 +13,7 @@ import { front, healthStatus, load, summary } from "./fixtures/handoff-harness.m
 import { schemaProblems } from "./schema-support.mjs";
 const { openapiDocument } = await import("../dist/openapi.js");
 
-const { handoffSettingsOf, HANDOFF_DEFAULTS } = await import("../dist/handoff.js");
+const { handoffSettingsOf, HANDOFF_DEFAULTS, HttpDrain } = await import("../dist/handoff.js");
 
 /** Where a health answer (`health`) differs from GET /v2/health's schema for its status. */
 function healthProblems({ status, body }) {
@@ -153,6 +154,23 @@ test("a new server whose schema check waits behind a table lock fails its start 
   assert.ok(stuck.said(/the standby's check of the schema/), stuck.err.join("\n"));
   assert.ok(!stuck.said(/standing by/), "it never stood by, so it never answered ready");
   assert.equal((await health(old.port)).body.status, "ok", "the old server still serves the store");
+});
+
+test("a request a closing drain did not start is answered as a restart's: 503, to be sent again", async (t) => {
+  const drain = new HttpDrain(async () => "ok");
+  const server = createServer(drain.request((_req, res) => res.end()));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  // The drain closes a stand-in, so this server still takes the request a real one would get on an open connection.
+  await drain.drain({ server: { close() {}, closeIdleConnections() {} }, store: undefined, settings: { ...HANDOFF_DEFAULTS, lingerMs: 0, standbyWaitMs: 0, drainMs: 0 }, say: () => {} });
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/v2/agents`);
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("retry-after"), "1");
+  const { error } = await res.json();
+  assert.equal(error.code, "unavailable");
+  assert.equal(error.message, "This AgentRun server is handing over to a new one, and did not start the request. Send it again in 1 s.");
+  assert.equal(error.retryable, true);
+  assert.equal(error.details?.reason, "server_unavailable");
 });
 
 test("AGENTRUN_HANDOFF's settings: off unless set to 1, each bound a duration, and a takeover bound longer than a whole drain", () => {

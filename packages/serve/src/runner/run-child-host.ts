@@ -87,7 +87,7 @@ import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
-import { claimRunToken } from "../onepassword/lease.js";
+import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostLogin, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
@@ -135,7 +135,7 @@ import { heldJev } from "./held-jev.js";
 import { needsOf } from "../run-secrets.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
-import { emailModeOf, type EmailSendQuestion, emailSendOf, pullRequestOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
+import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion, wakeAskOf } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { type RunCompiled, runCompiled } from "./run-compiled.js";
 import { RUN_COMPILED_ENV } from "./run-compiled-env.js";
@@ -1450,7 +1450,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // claim, with what the process walks again by stat (harness-look.ts).
   const harnessLook = async (): Promise<HarnessLook> => {
     const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
-    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
+    const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
+    const look = await runnerHarnessLook(entry, claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
+    return entry?.bakes && (await hostsWorkspaces(store)) ? { ...look, apiOnly: true } : look;
   };
   // The same look, begun as the run's process starts (lookAhead) and handed to its first ask alone.
   let ahead: Promise<HarnessLook> | undefined;
@@ -1819,7 +1821,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
       // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
       const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
-        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, askPull: pullRequestOf(store.settings, deps.data) }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ask: wakeAskOf(store.settings, deps.data) }, args, typeof callId === "string" ? callId : undefined, Date.now())));
       wakeLine = call.then(() => undefined, () => undefined);
       return call;
     },
@@ -3001,6 +3003,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.stopFirst?.();
               case "deliverNow":
                 return loopDeps.deliverNow?.();
+              case "closeToMessages":
+                return loopDeps.closeToMessages?.() ?? true;
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "take":

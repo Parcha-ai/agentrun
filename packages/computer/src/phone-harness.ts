@@ -46,7 +46,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail, withBrought } from "./result.js";
 import { daemonWatch, redactWords, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -1232,6 +1232,16 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return listTested("Phone harness", await this.list({}, context));
 	}
 
+	/** The account's prepaid credit: one GET /me. Below zero is an answer too: a session may end past the last cent. */
+	async credit({ signal }: CallContext = {}): Promise<Result<{ cents: number }>> {
+		const got = await this.#api("GET", "/me", signal ? { signal } : {});
+		if (!got.ok) return got;
+		const cents = (got.value.json as { balance_cents?: unknown } | null | undefined)?.balance_cents;
+		// The answer holds the account's own details, so none of it is in the words.
+		if (typeof cents !== "number" || !Number.isFinite(cents)) return vendorFail("phone-harness", "GET /me answered no balance_cents");
+		return ok({ cents: Math.floor(cents) });
+	}
+
 	async #list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		// The ledger is read before the account's sessions: a phone whose entry is read was made before the GET, so it is
 		// in its answer unless it is gone. An entry a create writes later is not seen by this list, and so not forgotten.
@@ -1689,7 +1699,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (fields) this.#lastPhoned.set(endpoint, { pid: Number(fields[1]), start: fields[2] });
 		if (!hello.ok) {
 			await end();
-			return vendorFail("phone-harness",`phoned did not say hello on the phone (${hello.error.code}: ${redactWords(hello.error.message)}); its log on the phone is ${base}.log`);
+			if (hello.error.unasked) return hello;
+			return withBrought(vendorFail("phone-harness", `phoned did not say hello on the phone (${hello.error.code}: ${redactWords(hello.error.message)}); its log on the phone is ${base}.log`), hello.error);
 		}
 		if (!fields) {
 			await end();
@@ -1795,6 +1806,10 @@ class PhoneClient implements ComputerClient {
 		if (this.#closing.signal.aborted) return Promise.resolve(fail("gone", "the connection to the phone is closed"));
 		const signal = options.signal ? AbortSignal.any([options.signal, this.#closing.signal]) : this.#closing.signal;
 		return this.daemon.call(method, params, { signal });
+	}
+
+	brought() {
+		return this.daemon.brought();
 	}
 
 	close(): void {

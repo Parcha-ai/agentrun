@@ -28,6 +28,7 @@ import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
+import type { OpenCodeEgress } from "./host/egress.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
 import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
 import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, type RoutingTurn } from "./turn-routing.js";
@@ -80,6 +81,8 @@ export interface OpenCodeHarnessOptions {
   /** OpenCode, or a test's stand-in for it. */
   command: { command: string; args: string[]; env?: Record<string, string> };
   confine?: ConfineChild;
+  /** Hold OpenCode's network to the drive's model proxy and MCP server, or start none (host/egress.ts). */
+  egress?: OpenCodeEgress;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
   provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm" };
@@ -624,6 +627,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.egress ? { egress: { ...options.egress, ports: [proxy.url, mcp.url].map((url) => Number(new URL(url).port)) } } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy checks
         // that it comes from this OpenCode's own process.

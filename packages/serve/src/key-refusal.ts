@@ -8,7 +8,7 @@ import { harnessOf } from "./harness-table.js";
 import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -452,6 +452,24 @@ function tailOf(text: string, start: number, to: number, count: number, fold: bo
   return undefined;
 }
 
+/** Where the last `count` characters of `text` begin, as the view of the matcher that shows least of its end counts them
+ *  (match.ts shownIn, with `fold` as peek's, read as tailOf reads a run's end), so what a view reads as nothing between
+ *  them moves the place back; 0 where a view shows fewer. For a text still being written (runner/live-answer.ts). */
+export function tailStart(text: string, count: number, fold: boolean): number {
+  if (text.length <= count) return 0;
+  const marks = marksOf(text);
+  for (let size = 2 * count; ; size *= 4) {
+    const from = referenceStart(text, 0, Math.max(0, text.length - size));
+    let start = text.length;
+    for (const ends of shownIn(text.slice(from), fold, undefined, Number.POSITIVE_INFINITY, marks.openAt(from))) {
+      const before = (ends?.length ?? 0) - count;
+      start = before > 0 ? Math.min(start, from + ends![before - 1]!) : 0;
+      if (start === 0) break;
+    }
+    if (start > 0 || from === 0) return start;
+  }
+}
+
 /** text from `from` on, each run of whitespace written short as every view reads it alike (match.ts shortRun: one
  *  space where it stands outside any terminal sequence and no backspace after it can strike past it), as far as `size`
  *  characters so written (`whole` where that reaches the text's end), and, short of its end, never ending inside an
@@ -528,9 +546,12 @@ function keyWhole(text: string, from: number, end: number): number {
   const window = text.slice(start, end);
   const begin = window.lastIndexOf("-----BEGIN");
   scanned.chars += window.length;
-  if (begin < 0) return end;
-  const block = privateKeyEnd(text, start + begin);
-  if (block <= end) return end;
+  const block = begin < 0 ? -1 : privateKeyEnd(text, start + begin);
+  if (block <= end) {
+    // A key's lines with no BEGIN line before them: the piece ends where they start, or, started by them, where they end.
+    const part = keyPartAcross(text, end, end - start);
+    return part ? (part[0] > from ? part[0] : part[1]) : end;
+  }
   const before = window.slice(0, begin);
   const space = before.search(/\s\S*$/);
   if (before.includes("-----", space + 1)) return start + begin;

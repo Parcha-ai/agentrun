@@ -15,7 +15,9 @@ import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { CodexCheck, HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { checkInstallParent, CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { apiOnlyRefusal, bakedCheck, bakeRefusal, checkInstallParent, CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { namesHarness } from "./harness-allow.js";
+import { type FoundOpenCode, openCodeIn, openCodePlatform, OPENCODE_VERSION } from "./harness-opencode/binary.js";
 import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
 import { planOf } from "./chatgpt-plan.js";
@@ -311,14 +313,18 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  `skillArgs`: claude-agent hands a skill the arguments the model's Skill call gives it (its `$ARGUMENTS`), set only on a
  *  server that serves its owner alone (serves-others.ts); elsewhere the model's arguments are dropped, and the skill loads
  *  by its name alone. `installRoot`: the folder of the harness's install its claim's look already found holding
- *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `cliVouch`: the claim's
+ *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `noImageInstall`: that
+ *  look found the image holds none, so opencodeOf takes no look of its own. `apiOnly`: the run's server is API-only by the
+ *  store's word (cli-run-spec.ts), whatever this environment says; opencodeOf alone reads it. `cliVouch`: the claim's
  *  runner's pass of the harness's binary there (harness-table.ts vouch: claude-agent's CLI, Codex's binary with its
  *  code-mode hosts), which a run's own process keeps in place of its own sha256 reads and `--version` while those are the
  *  same files; handed only with the image's install the claim's look found (cli-run-spec.ts), never from the environment. `codexStateSeed`: the seed of Codex's state databases
  *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone.
  *  `redact`: the run's redactors as one (cli-run-spec.ts), which cut the harness's own log lines (harnessLog) as the
- *  run's other output. `subagents`: how many of its own sub-agents the harness may run at once, and how deep they may nest; none when it is left out. */
-export type AdapterNeeds = { /** Who pays for the run's model requests now, where that may change between its turns (CodexProvider.payer). */ payer?: string; codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
+ *  run's other output. `subagents`: how many of its own sub-agents the harness may run at once, and how deep they may nest; none when it is left out.
+ *  With them, for a harness whose sub-agents never see the session's own prompt (claude-agent's), the server's words to each
+ *  as it starts (`startNote`), and to each of an earlier claim with the next work it is sent (`resumeNote`). */
+export type AdapterNeeds = { /** Who pays for the run's model requests now, where that may change between its turns (CodexProvider.payer). */ payer?: string; codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number; readonly startNote?: string; readonly resumeNote?: string }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; noImageInstall?: true; apiOnly?: boolean; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -456,6 +462,9 @@ export async function codexPins(): Promise<HarnessPins> {
   const target = codex.codexTarget();
   return { version: codex.CODEX_VERSION, platform: target?.pkg ?? `${process.platform}-${process.arch}`, ...(target ? { target: target.target } : {}) };
 }
+
+/** What an image's install of OpenCode is named by: the pinned release, and this machine's platform. */
+export const openCodeInstallPins = async (): Promise<HarnessPins> => ({ version: OPENCODE_VERSION, platform: openCodePlatform() });
 
 /** A runner's pass of Codex in the image's install at `root` (the package's codexBinaryVouch: its sha256 and its
  *  code-mode hosts' against the pins, then `codex --version`, once while they stay the same files), for the claim's own
@@ -782,22 +791,48 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
     attach: standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {} });
 }
 
-/** What an API-only server says of OpenCode, which it does not offer. OpenCode tries to install its plugin package from npm
- *  at each start; harness-opencode keeps that install offline, which alone does not open it here. */
+/** What an API-only server says of OpenCode where its operator did not name it (AGENTRUN_SERVE_HARNESSES). Named, it still
+ *  runs only from the install its image holds (imageOpenCode). */
 export const OPENCODE_OFF = "OpenCode is off on an API-only server (AGENTRUN_API_ONLY): it is not among the harnesses such a server offers. Choose another harness for this agent.";
+
+/** The OpenCode the image holds (harness-install.ts IMAGE_INSTALLS), from the folder the claim's look found holding
+ *  (a run's needs.installRoot; none in it, its noImageInstall) or a look taken here. None where the image holds none and this server is not
+ *  API-only: it then runs the one beside it, as findOpenCode says. An API-only server runs the image's alone, and refuses
+ *  without one; one that can't be used is refused on every server, and no other is run in its place. */
+async function imageOpenCode(env: NodeJS.ProcessEnv, apiOnly: boolean, { installRoot: found, noImageInstall }: Pick<AdapterNeeds, "installRoot" | "noImageInstall">): Promise<{ binary: FoundOpenCode; refused(why: string): Error } | undefined> {
+  const entry = harnessOf(env, openCodeFacts.id)!.bakes!;
+  const pins = await openCodeInstallPins();
+  const dir = installDirOf(dataOf(env), openCodeFacts.id);
+  const refused = (why?: string) => new HarnessUnavailable((apiOnly ? apiOnlyRefusal(entry, dir, pins, why) : bakeRefusal(entry, dir, pins, why!)).message, "install");
+  const look = found !== undefined ? { at: found } : noImageInstall ? undefined : await bakedCheck(entry, pins, env);
+  if (look && "why" in look) throw refused(look.why);
+  if (!look) {
+    if (apiOnly) throw refused();
+    return undefined;
+  }
+  const binary = openCodeIn(look.at);
+  // Gone since its look: refused, never handed on as nothing, which would run the OpenCode beside this server.
+  if (!binary) throw refused(`it has no binary for ${pins.platform}`);
+  return { binary, refused };
+}
 
 /** opencode's adapter, from `load` (this server's own, src/harness-opencode; a test gives its own). Its model goes where
  *  its wire's do (providerFor): serve's gateway (AGENT_MODEL_BASE_URL), OpenAI or OpenRouter, on the Responses API,
  *  through the adapter's proxy. */
 export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("./harness-opencode/index.js")> = () => import("./harness-opencode/index.js"), npx = startedByNpx()): Promise<AgentAdapter> {
-  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new Error(OPENCODE_OFF);
+  const apiOnly = needs.apiOnly === true || runtimeFetchRefused(env) || runtimeFetchRefused(process.env);
+  if (apiOnly && !namesHarness(env, openCodeFacts.id)) throw new Error(OPENCODE_OFF);
+  const image = env[OPENCODE_STANDIN_ENV] && !apiOnly ? undefined : await imageOpenCode(env, apiOnly, needs);
   const opencode = await load();
   const standIn = env[OPENCODE_STANDIN_ENV] ? (JSON.parse(env[OPENCODE_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
   if (!standIn) {
     try {
       // Off the event loop, as codexOf checks its binary; the adapter's own check then answers from what this kept.
-      await opencode.verifyOpenCodeAsync();
+      await opencode.verifyOpenCodeAsync(image?.binary);
     } catch (error) {
+      // The image's own, sealed and yet not the pinned build here: in the words of an install that can't be used, which
+      // name no path and no line that installs another.
+      if (image) throw image.refused(error instanceof opencode.OpenCodePinMismatch ? `its binary is not the pinned build: its ${error.pin.replace("_", " ")} is ${error.found}, not ${error.expected}` : "its binary could not be checked");
       // serve's own line, which installs the adapter with its pinned CLI, in place of the adapter's (the CLI alone).
       const message = (error as Error).message.replace(opencode.OPENCODE_INSTALL, openCodeFacts.install.npmLine);
       throw unavailable(openCodeFacts, Object.assign(new Error(message), { code: (error as { code?: unknown } | null)?.code }), npx, env);
@@ -812,7 +847,7 @@ export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, lo
   const skills = needs.skills && servedSkills(needs.skills);
   // A model the route translates onto the wire (an Ollama model): its proxies forward with the route's own fetch, and its
   // window and output ceiling are the route's (routedLimits).
-  return opencode.openCodeAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(openCodeFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(skills?.length ? { skills } : {}), ...(standIn ? { standIn } : {}) });
+  return opencode.openCodeAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(openCodeFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(skills?.length ? { skills } : {}), ...(standIn ? { standIn } : image ? { binary: image.binary } : {}) });
 }
 
 /** Why `harness` cannot run here, or undefined when it can (its entry's refusal): its package and pins, its provider, and

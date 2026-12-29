@@ -48,8 +48,9 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -71,8 +72,12 @@ export const HISTORY_KEPT = 200;
 export const DUE_KEPT = 20;
 /** How long a refused event is told to wait (Retry-After). */
 const FULL_RETRY_S = 30;
-/** The kinds of source this server has: its adapters' ids. */
-export const SOURCE_KINDS: readonly string[] = TRIGGER_ADAPTERS.map((a) => a.id);
+/** The adapters whose source a body may give: every one but a wake's on a connection, which the server alone makes. */
+function givable(adapters: readonly TriggerAdapter[]): TriggerAdapter[] {
+  return adapters.filter((a) => a.id !== connection.id);
+}
+/** The kinds of source a trigger may be made with: those adapters' ids. */
+export const SOURCE_KINDS: readonly string[] = givable(TRIGGER_ADAPTERS).map((a) => a.id);
 export const TARGET_KINDS = ["start_run", "message_run"] as const;
 export const FIRING_STATUSES = ["due", "started", "sent", "skipped", "failed", "missed"] as const;
 /** The reason of a firing the launch hook's host took (a 2xx) without starting its run here under the firing (RunCreate
@@ -255,7 +260,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents"> & Partial<Pick<Store, "pairedComputers">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands"> & Partial<Pick<Store, "pairedComputers">>;
   /** The refusal of a trigger of source `kind` made or turned on here, when it cannot be (the connection it needs is not
    *  there: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -344,10 +349,12 @@ function nextAfter(adapter: TriggerAdapter | undefined, source: Source, after: n
   return at !== null && Number.isFinite(at) && Math.abs(at) <= DATE_MAX_MS ? at : null;
 }
 
-/** nextAfter for a trigger of `target`: a wake has no time past its last day. */
+/** nextAfter for a trigger of `target`: a wake has no time past its last day, which is the one time of a wake on a
+ *  connection. */
 function nextFor(adapter: TriggerAdapter | undefined, source: Source, target: unknown, after: number): number | null {
   const at = nextAfter(adapter, source, after);
   const wake = wakeOf(target);
+  if (wake && connectionOf(source)) return lastOf(wake) > after ? lastOf(wake) : null;
   return at !== null && wake && at > lastOf(wake) ? null : at;
 }
 
@@ -357,7 +364,8 @@ const local = (ms: number, zone: string) => new Intl.DateTimeFormat("en-US", { t
 /** "A, B or C". */
 const either = (items: readonly string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items.at(-1)}`);
 
-function sourceOf(adapters: readonly TriggerAdapter[], value: unknown, now: number, issues: InputIssue[]): Source | undefined {
+function sourceOf(every: readonly TriggerAdapter[], value: unknown, now: number, issues: InputIssue[]): Source | undefined {
+  const adapters = givable(every);
   const bad = (field: string, reason: string, message: string) => void issues.push({ field: `source${field ? `.${field}` : ""}`, reason, message });
   if (!isObject(value)) return bad("", value === undefined ? "missing" : "wrong_type", `source is an object: ${either(adapters.map((a) => a.describe))}`), undefined;
   const adapter = typeof value.kind === "string" ? adapterIn(adapters, value.kind) : undefined;
@@ -903,7 +911,23 @@ export class Triggers {
     return true;
   }
 
-  /** receive, for a wake that waits for a pull request (wake-pull-request.ts): kept due for WAKE_SETTLE_MS, told with what
+  /** What the launch hook's host hands over of a connection that run `runId` waits on: as handedPull. True for every event
+   *  of a live wake, one past DUE_KEPT too, which is dropped: the run is then told that there may be more. */
+  async handedConnection(agentId: string, runId: string, event: ConnectionEvent): Promise<boolean> {
+    const row = await this.store.triggers.get(event.wake);
+    const wake = row && wakeOf(row.target);
+    const place = row && connectionOf(row.source);
+    if (!wake || !place || !row.enabled || row.agentId !== agentId || (row.target as { run_id?: unknown }).run_id !== runId || this.clock.now() >= lastOf(wake)) return false;
+    try {
+      await this.receive(row.id, event.key, ...connectionTold(place, event));
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === "rate_limited")) throw error;
+    }
+    return true;
+  }
+
+  /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
+   *  a time of its own to gather in, and its last event kept however many wait): kept due for WAKE_SETTLE_MS, told with what
    *  else comes by then. A push (`moved`) wakes nobody: a check of an older commit not told yet is dropped with it. A
    *  closed pull request is the wake's last event. One that comes once the wake's last time is over is ignored, a push
    *  too: what came before it and waits is told as it was. */
@@ -911,8 +935,9 @@ export class Triggers {
     const { id } = trigger;
     const now = this.clock.now();
     const { moved, closed } = attrs;
+    const place = connectionOf(trigger.source);
     const over = now >= lastOf(wakeOf(trigger.target)!);
-    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved || over ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved && !over });
+    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved || over ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved && !over && !(closed && place) });
     if (over && recorded.created) return { created: true, firing: firingView(recorded.firing), settled: true };
     if (moved && !over) {
       for (const firing of await this.store.triggers.pending(id)) {
@@ -922,11 +947,19 @@ export class Triggers {
       return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
     }
     if (recorded.created) {
-      await this.store.triggers.settle(id, key, { retryAt: now + WAKE_SETTLE_MS });
+      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + WAKE_SETTLE_MS });
       if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
       await this.arm();
     } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
     return { created: recorded.created, firing: firingView(recorded.firing) };
+  }
+
+  /** When an event that comes now to the wake `trigger` is told: with those its run's wakes gather already, else a minute on. */
+  private async gatheredAt(trigger: Trigger, now: number): Promise<number> {
+    const { run_id: runId } = trigger.target as { run_id: string };
+    const wakes = (await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId);
+    const waiting = (await Promise.all(wakes.map((t) => this.store.triggers.pending(t.id)))).flat().filter((f) => f.status === "due" && f.reason === WAKE_GATHERS && (f.retryAt ?? 0) > now);
+    return waiting.length ? Math.min(...waiting.map((f) => f.retryAt!)) : now + CONNECTION_GATHER_MS;
   }
 
   /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and
@@ -1789,7 +1822,8 @@ export class Triggers {
     // The message a launch hook's host was asked to take (hooked: written before its first hand) and has not brought, nor
     // ended: the same key keeps its firings, whatever came due since.
     const asked = this.deps.launchHook ? due.find((f) => f.hooked !== null) : undefined;
-    const lead = asked ?? due[0]!;
+    // An event at a connection leads only where nothing else came due: its turns are counted by what led them (gatherMs).
+    const lead = asked ?? due.find((f) => !heard(f)) ?? due[0]!;
     const with_ = wakeToldWith(lead.key);
     const others = due.filter((f) => f !== lead && (!asked || f.reason === with_));
     const since = due.filter((f) => f !== lead && !others.includes(f));
@@ -1808,10 +1842,13 @@ export class Triggers {
     const [issue] = await this.deps.targetIssues(target);
     const owes = issue ? undefined : await this.deps.targetRefusal?.(target);
     if (issue || owes) return rest(issue?.message ?? owes!.message);
+    if (!asked && heard(lead)) {
+      const gathered = due[0]!.nominalAt + (await gatherMs(this.store, runId, rows, due[0]!.nominalAt));
+      if (now < gathered) return later(due, gathered, WAKE_GATHERS);
+    }
     const told = [...rows.values()].flatMap((row) => {
       const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
-      const news = mine.flatMap((f) => (f.payload === null ? [] : [f.payload]));
-      return mine.length ? [{ id: row.id, source: row.source.kind, reason: wakeOf(row.target)!.reason, times: mine.map((f) => second(f.nominalAt)), news }] : [];
+      return mine.length ? [wakeTold(row, mine, now)] : [];
     });
     const input = wakeInput(told);
     // A failed try of the first wake is one of them all: tried again together.
@@ -2705,7 +2742,7 @@ export class Triggers {
       ...(hook ? { hook_url: `${this.deps.publicUrl ?? ""}${hook}` } : {}),
       ...(adapter?.poll ? { last_check: check ? { at: check.at, ok: check.ok, message: check.message } : null } : {}),
       id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
-      max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
+      max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null || connectionOf(trigger.source) ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
       created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null,
     };
   }
@@ -2800,9 +2837,19 @@ export class Triggers {
   /** The run's input (firedInput). `reply`: a later event of a conversation, a message to its run. */
   private inputOf(trigger: Trigger, firing: Pick<FiringRow, "by" | "nominalAt" | "payload"> & { attrs?: unknown }, reply = false): Json {
     const wake = wakeOf(trigger.target);
-    if (wake) return wakeInput([{ id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: [second(firing.nominalAt)], news: firing.payload === null ? [] : [firing.payload] }]);
+    if (wake) return wakeInput([wakeTold(trigger, [firing], this.clock.now())]);
     return firedInput(this.adapters, trigger, firing, reply);
   }
+}
+
+/** The wake `trigger` as its run's message tells it, with its firings `mine`, oldest first. */
+function wakeTold(trigger: Trigger, mine: readonly (Pick<FiringRow, "nominalAt" | "payload"> & { attrs?: unknown })[], now: number): WakeTold {
+  const wake = wakeOf(trigger.target)!;
+  const lines = mine.flatMap((f) => (f.payload === null ? [] : [f.payload]));
+  const told = { id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: mine.map((f) => second(f.nominalAt)) };
+  if (!connectionOf(trigger.source)) return { ...told, news: lines };
+  const gone = mine.some((f) => isObject(f.attrs) && f.attrs.closed !== undefined);
+  return { ...told, heard: lines, more: lines.length >= DUE_KEPT, ...(gone ? { ended: "connection" as const } : !trigger.enabled && now >= lastOf(wake) ? { ended: "day" as const } : {}) };
 }
 
 /** The input a run a trigger starts is given: the trigger's, then a pushed firing's payload marked untrusted (tagged with

@@ -513,7 +513,7 @@ test("a message names the stop it answers: after a 503 and another caller's turn
   const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 0 };
   await at.store.runners.put({ ...runner, version: "0.1.0-beta.1399" });
   assert.equal((await at.send(runId, body, headers)).status, 503);
-  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1400" });
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1443" });
   at.state.refusal = SPENT;
   const other = await at.send(runId, {});
   assert.equal(other.status, 202, JSON.stringify(other.body));

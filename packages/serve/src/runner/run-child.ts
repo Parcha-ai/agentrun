@@ -169,6 +169,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         delivered: (channel.call("runner", "delivered", []) as Promise<void>).catch(() => undefined),
         stopFirst: () => channel.call("runner", "stopFirst", []) as Promise<boolean>,
         deliverNow: () => channel.call("runner", "deliverNow", []) as Promise<void>,
+        closeToMessages: () => (channel.call("runner", "closeToMessages", []) as Promise<boolean>).catch(() => true),
         // A row this process's dispatch took for now and its loop then refused: written refused by the runner, under its claim.
         refuse: (commandId, reason) => channel.call("runner", "refuse", [commandId, carried()?.(reason) ?? reason]) as Promise<void>,
         take: (commandId) => channel.call("runner", "take", [commandId]) as Promise<void>,

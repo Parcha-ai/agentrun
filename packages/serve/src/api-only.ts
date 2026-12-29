@@ -79,7 +79,8 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
  *  - the launch hook's host (the backend in front of this server) releases a firing it took and will start no run for
  *    (releaseTriggerFiring, triggers.ts release), so its trigger's room frees at once; with no launch hook the route is
  *    the route's own 422. It hands over what happened to a pull request that a run waits for (handPullRequestEvent,
- *    wake-pull-request.ts); with no launch hook that route is a 404;
+ *    wake-pull-request.ts), or at a connection it waits on (handWakeEvent, wake-connection.ts); with no launch hook
+ *    those routes are a 404;
  *  - the backend that charges for its users' fal jobs on its own fal key asks the price of each (quoteFalJob, fal-quote.ts):
  *    serve's pricer at the fal price it read, with its own token alone (never in a workspace: WORKSPACE_ROUTES leaves it
  *    out), stores nothing and holds no fal key. It lists the fal models this server can price (listFalModels,
@@ -111,7 +112,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "listAgentPanes", "setCurrent", "archiveAgent", "unarchiveAgent",
-  "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring", "handPullRequestEvent",
+  "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring", "handPullRequestEvent", "handWakeEvent",
   "listComposioToolkits", "listComposioTools", "quoteFalJob", "listFalModels",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
@@ -368,7 +369,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
-  "createRun", "createInlineRun", "createMediaRun", "sendMessage", "handPullRequestEvent", "stopRun", "cancelRun",
+  "createRun", "createInlineRun", "createMediaRun", "sendMessage", "handPullRequestEvent", "handWakeEvent", "stopRun", "cancelRun",
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunChanges", "listRollouts", "listRunRollouts", "getRunUsage", "getLiveRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",

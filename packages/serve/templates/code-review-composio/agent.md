@@ -24,6 +24,8 @@ effort: low
 # the skill's own files; subagent starts the eight reviewers, each on the agent's own model with a subset of its tools.
 computer: [none]
 tools: [read, subagent]
+# No web and no browser, which every agent gets by default: all it reads is the pull request and its repository.
+tool_policy: { web_fetch: deny, web_search: deny, browser: deny }
 mcp:
   - source: composio
     toolkit: github

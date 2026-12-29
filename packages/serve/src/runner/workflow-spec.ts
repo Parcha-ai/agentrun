@@ -968,7 +968,7 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     // limit holds and sends at most the tool's own maximum, even on a small run.
     const ceiling = model.outputCeiling ?? 0;
     const defaultMaxTokens = input.maxTokens === undefined && ceiling > LLM_MAX_TOKENS && raisedWindowModel(model.id)?.vendor === "particle" ? LLM_MAX_TOKENS : undefined;
-    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? Math.max(LLM_DEFAULT_OUTPUT, ceiling);
+    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? (ceiling || LLM_DEFAULT_OUTPUT);
     const usd = requestPrice(pricingOf(model.price), bound)(output);
     return { usd, name: `the ${model.id} answer`, basis: `${model.id}'s worst price for ${bound} input and ${output} output tokens`, llm: { price: model.price, ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }) } };
   }

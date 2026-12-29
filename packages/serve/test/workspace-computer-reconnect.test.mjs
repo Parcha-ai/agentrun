@@ -70,7 +70,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {} } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {}, before } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -92,6 +92,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
        *  awaited before a refusal is answered, as a hosted one's read of its vendor is. */
       cut(up = false) { this.up = up; this.socket += 1; for (const end of [...this.live]) end(); } };
     machines.set(id, machine);
+    if (kind === "phone") Object.assign(machine.computer.overrides, { "screen.shot": () => ({ size: 1, data: "", eof: true }) });
+    before?.({ seen, store, pass, machine });
     return machine;
   };
   const provider = {
@@ -113,14 +115,17 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       const live = machine.socket;
       let using = live;
       const pending = new Set();
-      const end = () => { dead ||= !machine.dials; for (const one of pending) one(err("gone")); pending.clear(); };
-      const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected" }));
+      let why = {};
+      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : machine.sent ? { unaskedSent: { lines: machine.sent, bytes: 0 } } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
+      const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected", ...why }));
       machine.live.add(end);
       const client = {
         async call(method, params, options) {
           if (dead || !machine.up) return refuse();
           if (machine.socket !== (stays ? live : using)) { using = machine.socket; return refuse(); }
           seen.sent.push([id, method, params]);
+          // `mumbles`: a machine that answers whether it started again with nothing to read.
+          if (machine.mumbles && method === "exec.run") return ok({ exitCode: 0, stdout: "", stderr: "" });
           return new Promise((resolve) => {
             pending.add(resolve);
             options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
@@ -128,6 +133,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           });
         },
         close() {},
+        // As a package client counts them: lines sent on this connection, before its end too.
+        brought: () => (machine.sent ? { lines: machine.sent, bytes: 0 } : undefined),
       };
       return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true), ...(kind === "phone" ? { endedBy: () => (dead ? machine.endedBy : undefined) } : {}) });
     },
@@ -625,6 +632,111 @@ test("a stop ends a waiting call at once, and time not yet charged counts agains
   assert.deepEqual(seen.released, ["c1"]);
 });
 
+/** The connection of `machine` ended over lines nobody asked for, as a computer package client says it. */
+const flood = (machine) => { machine.unasked = true; machine.cut(true); };
+const KEPT_SENDING = /^The computer was lost: it kept sending lines nobody asked for, so its connection was ended for good\. No new one starts in this run\.$/;
+
+test("a connection ended over lines nobody asked for is made again once; the second time every call fails in words, the computer is deleted, no new one is made, and the run goes on", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  flood(machine);
+  assert.equal((await call(...STAT)).ok, true, "the call was never sent, so it waits for the one new connection");
+  assert.equal(seen.connects, connects + 1);
+  flood(machine);
+  for (let n = 0; n < 4; n++) assert.match((await call(...STAT)).error.message, KEPT_SENDING);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  assert.ok(seen.notes.some((words) => words.startsWith("Its computer was given up: it kept sending lines nobody asked for")), JSON.stringify(seen.notes));
+  assert.deepEqual(seen.paused, [], "the run is not stopped");
+  await pause(80);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]], "deleted once: the run's end asks for no second delete");
+});
+
+test("the first connection that ends so while an ordinary cut is waited out is the first time: the computer comes back, and only the next one is its loss", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unasked: true });
+  machine.cut();
+  const waits = call(...STAT);
+  await until(() => seen.connects > connects);
+  machine.connect = undefined;
+  machine.up = true;
+  assert.equal((await waits).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  flood(machine);
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+for (const sent of [900, 0]) test(sent ? "a computer whose connections each hang up after 900 lines nobody asked for is given up at the third" : "a computer that only drops its line, three times, is connected to again each time", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.sent = sent;
+  for (let n = 1; n <= 2; n++) {
+    machine.cut(true);
+    assert.equal((await call(...STAT)).ok, true, `connection ${n}`);
+  }
+  machine.cut(true);
+  const third = await call(...STAT);
+  if (sent) {
+    assert.match(third.error.message, KEPT_SENDING);
+    await until(() => seen.released.length === 1);
+    assert.deepEqual([seen.connects, seen.created], [connects + 2, ["c1"]]);
+  } else {
+    assert.equal(third.ok, true);
+    assert.deepEqual([seen.connects, seen.created, seen.released], [connects + 3, ["c1"], []]);
+  }
+  await answer.release();
+});
+
+test("a connection left while it is still up counts what it brought: a computer that says at none whether it started again, 900 lines on each, is given up at the third", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.cut(true);
+  machine.sent = 900;
+  machine.mumbles = true;
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
+  await answer.release();
+});
+
+test("connections that never come up add their lines to the others'", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unaskedSent: { lines: 900, bytes: 0 } });
+  machine.cut();
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
+  await answer.release();
+});
+
+test("a computer whose connections are taken no more is lost at the first try, not at the end of the wait", async (t) => {
+  const { seen, answer, call, machine } = await claim(t, { reconnect: { withinMs: 60_000, pausesMs: [5], sayMs: 200, pingMs: 200, deleteAgainMs: 60_000 } });
+  const connects = seen.connects;
+  machine.connect = err("gone", { goneReason: "not_connected", standing: "failed", unasked: true });
+  machine.cut();
+  assert.equal((await call(...STAT)).ok, false);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  await answer.release();
+});
+
+test("the one new connection that ends the same way before it is up is the second time: no third, and no new computer", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unasked: true });
+  flood(machine);
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  assert.match((await call(...STAT)).error.message, KEPT_SENDING);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  await answer.release();
+});
+
 test("a loss past the most new ones ends the run, in words that say what happened", async (t) => {
   const { seen, answer, call, machines } = await claim(t);
   for (const id of ["c1", "c2"]) {
@@ -770,10 +882,76 @@ const TAP = ["input.touch", { actions: [{ type: "tap", x: 1, y: 1 }] }];
 async function phone(t, more = {}) {
   const one = await claim(t, { kind: "phone", ...more });
   Object.assign(one.machine.computer.overrides, { "input.touch": () => ({ done: 1 }), "screen.shot": () => ({ png: "" }) });
+  one.seen.sent.length = 0;
   /** How long each phone's interval says it lived: a phone's price needs no size, so this is what it is billed by. */
   const lived = async () => Object.fromEntries((await one.store.computerIntervals.forRun("run-1")).map((row) => [row.providerId, row.endedAt === null ? null : row.endedAt - row.startedAt]));
   return { ...one, lived };
 }
+/** The looks a start had at its new phone's screen. */
+const looks = (seen) => seen.sent.filter(([, method, params]) => method === "screen.shot" && params.region !== undefined).length;
+const LOOK = { withinMs: 200, pauseMs: 5 };
+/** A phone's start whose looks answer `shots` in turn (past them, a picture): "cut" ends the connection, "none" is an
+ *  error, "empty" a picture of no bytes, "silent" never answers. */
+async function started(t, shots, { releases = [] } = {}) {
+  let given;
+  const take = (one) => {
+    given = one;
+    one.machine.hold = (method) => {
+      if (method !== "screen.shot") return undefined;
+      const shot = shots.shift();
+      one.pass(2_000);
+      if (shot === "cut") one.machine.cut(true);
+      if (shot === "silent" || shot === "cut") return new Promise(() => {});
+      one.machine.computer.overrides["screen.shot"] = shot === "none" || shot === "denied" ? { result: { ok: false, error: { code: shot === "none" ? "vendor" : "denied", message: "SECRET no mapper" } } } : () => ({ size: shot === "empty" ? 0 : 1, data: "", eof: true });
+      return undefined;
+    };
+    Object.defineProperty(one.machine, "releasing", { get: () => (releases.shift() === "fails" ? err("vendor") : ok()) });
+  };
+  const outcome = await claim(t, { kind: "phone", before: take, deps: { screenLook: LOOK } }).then((one) => ({ one }), (error) => ({ error }));
+  const rows = await given.store.computerIntervals.forRun("run-1");
+  return { ...outcome, ...given, rows, line: given.seen.lines.find((words) => words.includes("phone_no_picture")) };
+}
+
+for (const shots of [["cut", "cut"], ["none", "none"], ["empty", "empty"], ["silent", "cut"]]) {
+  test(`a new phone that shows no screen twice (${shots.join(", ")}) is deleted, was never connected to as its interval says, and its start ends in words with no other phone made`, async (t) => {
+    const { error, seen, rows, line } = await started(t, shots);
+    assert.equal(error?.message, "computer_unavailable: Phone harness could not start a phone computer: the phone could not show its screen, so the run did not use it. Start again for another one");
+    assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen)], [["c1"], ["c1"], 2, 2]);
+    assert.deepEqual(rows.map((row) => [row.providerId, row.connectedAt ?? null, row.endedAt !== null]), [["c1", null, true]]);
+    assert.match(line, /phone_no_picture .*run=run-1 .*seconds=4 .*ended=true/);
+    assert.ok(!seen.lines.concat(seen.notes).join().includes("SECRET"));
+  });
+}
+
+test("a new phone that shows its screen at the second look is an ordinary phone, on the connection that look was made on, and is not looked at again when its connection comes back", async (t) => {
+  const { one, seen, rows, line, machine } = await started(t, ["cut"]);
+  assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen), line], [["c1"], [], 2, 2, undefined]);
+  assert.ok(rows[0].connectedAt > rows[0].startedAt);
+  machine.cut(true);
+  assert.equal((await one.call("screen.shot", {})).ok, true);
+  assert.deepEqual([seen.connects, looks(seen)], [3, 2]);
+  await one.answer.release();
+});
+
+test("a new phone whose screen refuses a picture, for a window that forbids one, is an ordinary phone: what is on it never decides", async (t) => {
+  const { one, seen, rows, line } = await started(t, ["denied"]);
+  assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen), line], [["c1"], [], 1, 1, undefined]);
+  assert.ok(rows[0].connectedAt > rows[0].startedAt);
+  await one.answer.release();
+});
+
+test("a phone with no picture whose delete fails is asked to end again, up to twice more", async (t) => {
+  const twice = await started(t, ["none", "none"], { releases: ["fails", "fails"] });
+  assert.deepEqual([twice.seen.released, twice.rows[0].endedAt !== null], [["c1", "c1", "c1"], true]);
+  assert.match(twice.line, /ended=true/);
+});
+
+test("one whose delete never answers ok is said so on the log, its interval left open for the janitor", async (t) => {
+  const never = await started(t, ["none", "none"], { releases: ["fails", "fails", "fails", "fails", "fails", "fails"] });
+  assert.deepEqual([never.seen.released.length, never.rows[0].endedAt], [3, null]);
+  assert.match(never.line, /ended=false/);
+});
+
 const taps = (seen) => seen.sent.filter(([, method]) => method === "input.touch").length;
 
 test("a phone's connection that dies: a tap on its way is never sent again and may have happened, a screenshot waits and runs once, a tap made meanwhile is not run, and the same phone goes on, charged once", async (t) => {
@@ -2001,6 +2179,55 @@ test("two calls that come after a loss, at once: one is told that it did not run
   assert.equal(startsOn(seen, "c2"), 1);
   await answer.release();
 });
+
+for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]]) {
+  /** One call of the main conversation's (`whose` undefined) or of a sub-agent's. */
+  const callsOf = (client) => {
+    let calls = 0;
+    return (whose, method = STAT) => bookedIn({ call: `call-${++calls}`, ...(whose === undefined ? {} : { conversation: whose }), pause: async () => {} }, () => inside(() => client.call(...method)));
+  };
+  const sentTo = (seen, id) => seen.sent.filter(([on]) => on === id).length;
+
+  test(`a computer lost and replaced, ${where}: each conversation that worked on it is told before anything of its own runs on the new one, once; one that never did is not`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    for (const whose of [undefined, "a", "b"]) assert.equal((await call(whose)).ok, true);
+    const before = seen.sent.length;
+    machine.hold = () => new Promise(() => {});
+    const cut = call("a", RUN);
+    await until(() => seen.sent.length === before + 1);
+    machine.cut();
+    await tells(cut, WAS_CUT);
+    await until(() => seen.released.length === 1);
+    const told = await call(undefined);
+    await tells(told, NOT_RUN);
+    assert.equal((await call(undefined)).ok, true, "the main conversation goes on");
+    for (const whose of ["a", "b"]) {
+      const sent = sentTo(seen, "c2");
+      const said = await call(whose, START);
+      assert.deepEqual([said, sentTo(seen, "c2") - sent], [told, 0], `${whose}: told as the first was, and nothing sent`);
+      assert.equal((await call(whose, START)).ok, true, `${whose}: once`);
+    }
+    assert.equal((await call("c", START)).ok, true, "one that starts on the new computer");
+    for (const whose of [undefined, "a", "b", "c"]) assert.equal((await call(whose)).ok, true);
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+
+  test(`two conversations' calls at work on a computer as it is lost, ${where}: each is told by its own call, and goes on with its next`, async (t) => {
+    const { seen, answer, client, machine } = await claim(t);
+    const call = callsOf(client);
+    machine.hold = () => new Promise(() => {});
+    const both = [call(undefined, RUN), call("a", RUN)];
+    await until(() => seen.sent.length === 2);
+    machine.connect = err("gone", { goneReason: "provider_deleted" });
+    machine.cut();
+    for (const one of both) await tells(one, RAN);
+    for (const whose of ["a", undefined]) assert.equal((await call(whose)).ok, true, "told already");
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    await answer.release();
+  });
+}
 
 for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])
   for (const lost of [true, false]) test(`a paid request of a tool call whose computer is then ${lost ? "lost" : "cut off"}, ${where}: held once and settled once, and nothing the call still sends books it again`, async (t) => {

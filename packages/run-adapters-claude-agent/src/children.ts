@@ -8,7 +8,7 @@
 //  - A restart answers the calls each was cut in, in its own transcript (resume.ts). The CLI starts none of them again: the
 //    main conversation is told which were cut, and goes on with one by SendMessage.
 import type { DriveContext, HostTool } from './host/kernel.js';
-import type { NativeJournal } from './host/process.js';
+import { hostNoteText, type NativeJournal } from './host/process.js';
 import type { JournalSessionStore } from './store.js';
 import { SYNTHETIC_MODEL } from './transcript.js';
 
@@ -21,11 +21,17 @@ export const AGENT_TOOLS_WERE: readonly string[] = Object.freeze(['Task', 'KillS
 export interface SubagentsOption {
   maxThreads: number;
   maxDepth: number;
+  /** The host's words to each as it starts: the CLI gives a sub-agent a system prompt of its own, without the session's. */
+  startNote?: string;
+  /** The host's words to each started before this session opened, once, with the next work it is sent. */
+  resumeNote?: string;
 }
 
 /** The harness's `subagents`: the limits, and the host's tools for one sub-agent, which say whose calls they are. */
-export interface HarnessSubagents extends SubagentsOption {
+export interface HarnessSubagents extends Omit<SubagentsOption, 'resumeNote'> {
   tools(conversation: string): HostTool[];
+  /** `resumeNote`, once: the first drive of the session takes it. */
+  takeResumeNote?(): string | undefined;
 }
 
 const CHILD_STREAM = 'claude-child';
@@ -49,6 +55,8 @@ interface ChildRecord {
   unread?: true;
   /** The main conversation was told that it was cut, or that its answer never came. */
   told?: true;
+  /** What it is still to be told (SubagentsOption.resumeNote): until its model answers after it. */
+  owed?: string;
 }
 
 interface Child<T> {
@@ -70,6 +78,8 @@ export interface ChildrenDeps<T> {
   /** What one sub-agent's calls run through (the harness's Talk). */
   open(id: string): T;
   waitMs: number;
+  /** What each the log holds is told with its next work (SubagentsOption.resumeNote). */
+  resumeNote?: string;
   /** The sub-agent `id` ended, or was stopped. */
   ended?(id: string): void;
 }
@@ -90,6 +100,7 @@ export class Children<T> {
     for (const record of records.values()) {
       this.known.set(record.id, { record, talk: deps.open(record.id), state: record.working ? 'unknown' : 'idle', background: false });
       if (record.working) this.say(record.id);
+      if (deps.resumeNote !== undefined) this.keep(this.known.get(record.id)!, { owed: deps.resumeNote });
       if (record.told) continue;
       if (record.working) this.cut.push(record.id);
       else if (record.unread && record.parent === undefined && !deps.store.notified(record.run)) this.unheard.push(record.id);
@@ -180,6 +191,13 @@ export class Children<T> {
     this.deps.ctx.live({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), ...(record.callId ? { callId: record.callId } : {}), ...(record.title ? { title: record.title } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), state, ...(failed === undefined ? {} : { failed }) });
   }
 
+  /** A SendMessage's input with what the sub-agent it goes to is still to be told before it. The CLI hands a start hook's
+   *  words to a new sub-agent only, so one that goes on reads them in its message. */
+  message(to: string, input: Record<string, unknown>): Record<string, unknown> | undefined {
+    const owed = this.known.get(to)?.record.owed;
+    return owed === undefined || typeof input.message !== 'string' ? undefined : { ...input, message: `${hostNoteText(owed)}\n\n${input.message}` };
+  }
+
   /** The run of a sub-agent that works now (the CLI's id, a new one each time it is sent work). */
   running(id: string): string | undefined {
     const child = this.known.get(id);
@@ -199,6 +217,7 @@ export class Children<T> {
     if (m.type === 'assistant') {
       const message = m.message as { model?: unknown; content?: unknown } | undefined;
       if (!child || message?.model === SYNTHETIC_MODEL) return;
+      if (child.record.owed !== undefined) this.keep(child, { owed: undefined });
       if (str(message?.model) && child.model !== message!.model) {
         child.model = message!.model as string;
         this.say(id);

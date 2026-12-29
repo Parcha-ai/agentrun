@@ -5,10 +5,11 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
+import { connectionOf } from "./wake-connection.js";
 import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null; /** Every pull request its live wakes wait for, the next one's or not. */ pull_requests?: WatchedPull[] };
@@ -41,16 +42,20 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands">, ru
 }
 
 /** The next of the wakes `rows` of each run: the soonest by time, else one that waits on an event. One whose time has come
- *  and that has not reached the run yet counts, at that time. */
+ *  and that has not reached the run yet counts, at that time; one whose events are still gathered, when they are told. The
+ *  last day of a wake on a connection is no time it comes at. */
 async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, NextWake>> {
   const next = new Map<string, NextWake>();
   const now = Date.now();
   const due = new Map<string, number>();
-  for (const firing of waiting) due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, firing.nominalAt));
+  for (const firing of waiting) {
+    const at = firing.reason === WAKE_GATHERS ? (firing.retryAt ?? firing.nominalAt) : firing.nominalAt;
+    due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, at));
+  }
   const soonest = new Map<string, { id: string; why: string; at: number }>();
   const pulls = new Map<string, WatchedPull[]>();
   for (const row of rows) {
-    const at = due.get(row.id) ?? (row.enabled && lastOf(wakeOf(row.target)!) > now ? (row.nextAt ?? Infinity) : undefined);
+    const at = due.get(row.id) ?? (row.enabled && lastOf(wakeOf(row.target)!) > now ? ((connectionOf(row.source) ? null : row.nextAt) ?? Infinity) : undefined);
     if (at === undefined) continue;
     const runId = (row.target as { run_id: string }).run_id;
     const pull = row.enabled ? watchedPull((row.source as { pull_request?: unknown }).pull_request) : undefined;
