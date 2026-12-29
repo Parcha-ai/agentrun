@@ -9391,7 +9391,9 @@ last answered request unchanged, apart from the messages it adds, is bounded by 
 whole input at (its answer's input, cache read and cache write tokens) plus the bytes of the messages it adds, each
 image among them at what it is billed as, when that is below its byte bound: the earlier request's system prompt, tools
 and messages bill alike in the later one, and what it adds is bounded as the byte bound bounds any body. A request that
-differs in anything else, or adds a document, keeps its other bounds.
+differs in anything else, or adds a document, keeps its other bounds. On codex and claude-agent, a process that takes a
+run up bounds its first request the same way from the run's records, which keep each request's item count and a hash of
+what it sent, never its text.
 
 **The smallest cap that works.** The byte bound reads text as about two to three times the tokens it is billed as, and a
 step is sent only when the run's spend plus that step's least (its whole input bound at the cache-write price, and a
