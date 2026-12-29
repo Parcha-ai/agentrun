@@ -266,6 +266,40 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(result("toolu_mcp__hands__read"), [{ type: "text", text: "out" }]);
 });
 
+const showCommand = (tools, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: "call", name: `mcp__hands__${name}`, input }] } }, tools).message.content[0];
+const commandAnswer = (tools, text, is_error = false) => shownAs({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "call", is_error, content: [{ type: "text", text }] }] } }, tools);
+
+test("a background command is Bash with the task id from the start answer", () => {
+  const tools = new Map();
+  const command = "python3 -m http.server 8123";
+  const description = "Serve the directory";
+  assert.deepEqual(showCommand(tools, "bash_background", { command, description, tty: true }), {
+    type: "tool_use", id: "call", name: "Bash", input: { command, description, run_in_background: true },
+  });
+  const text = 'Started background process 12 (process group 345) on a terminal. Read it with bash_output {"id": "12"}.';
+  assert.deepEqual(commandAnswer(tools, text).tool_use_result, { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "12" });
+  assert.deepEqual(showCommand(tools, "bash_background", { command }).input, { command, run_in_background: true });
+  showCommand(tools, "bash", { command });
+  assert.deepEqual(commandAnswer(tools, text).tool_use_result, { stdout: text, stderr: "", interrupted: false });
+});
+
+test("a failed background start stays an error without a task id", () => {
+  const tools = new Map();
+  showCommand(tools, "bash_background", { command: "sleep 5" });
+  const answer = commandAnswer(tools, "Could not start the command", true);
+  assert.equal(answer.message.content[0].is_error, true);
+  assert.deepEqual(answer.tool_use_result, { stdout: "", stderr: "Could not start the command", interrupted: false });
+});
+
+for (const [name, input, text] of [
+  ["bash_output", { id: "12", offset: 42 }, "Read the output of background command 12"],
+  ["bash_input", { id: "12", text: "some input" }, "Send input to background command 12"],
+  ["bash_signal", { id: "12", signal: "INT" }, "Send INT to background command 12"],
+  ["bash_list", {}, "List background commands"],
+]) test(`${name} is one readable line`, () => {
+  assert.deepEqual(showCommand(new Map(), name, input), { type: "text", text });
+});
+
 test("display of an edit: the run's hunks make the TUI's own edit result; without them, or for another tool, the result is as it came", () => {
   const hunks = [{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" kept", "-a", "+b"] }];
   const tools = new Map();
