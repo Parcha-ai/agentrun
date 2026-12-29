@@ -137,8 +137,12 @@ function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'inf
  *  The runner's own keep theirs: each of those is a notice of its own. */
 const sentAs = (submission: string): string => (RUNNER_ID.test(submission) ? submission : submission.replace(/:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, ''));
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
- *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
-const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(sentAs(submission)) ? sentAs(submission) : uuid);
+ *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own, for one sent again the one it
+ *  had the first time. */
+const wireId = (uuid: unknown, submission: string | undefined): unknown => {
+  const first = submission && sentAs(submission);
+  return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
+};
 
 const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';

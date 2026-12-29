@@ -705,6 +705,7 @@ test('a message sent again under a new id, its turn having failed before the mod
       hub.join(later, door());
       await tick();
       assert.equal(drawn(later).length, 1, `a later client, held by the journal ${held}: ${sent}`);
+      assert.equal(drawn(later)[0].uuid, drawn(here)[0].uuid, `a client that drew it and comes back knows it by its id, held by the journal ${held}: ${sent}`);
       if (sent.startsWith('6')) assert.equal(drawn(later)[0].uuid, sent, 'under the id its client typed it with');
     }
   }
