@@ -1,5 +1,5 @@
 import { ApiError, invalid } from "./errors.js";
-import type { Answer, Question } from "./questions.js";
+import { type Answer, type Question, visibleQuestionPlaces } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 
 function refuse(field: string, reason: string): never {
@@ -77,12 +77,21 @@ const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf
   c => c.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
 
 export function answerText(questions: Question[], answers: Answer[]): string {
-  const byPlace = new Map(answers.map(a => [a.question, a]));
+  const visible = new Set(visibleQuestionPlaces(questions));
+  const byPlace = new Map(answers.filter(a => picks(a).length || words(a).length).map(a => [a.question, a]));
+  // A client can answer the earlier plain copy. Don't report its later copy as unanswered.
+  const answeredPlain = new Set<string>();
+  let number = 0;
   const lines = ["The person answered the agent's questions:"];
   for (const [i, q] of questions.entries()) {
-    lines.push(`Question ${i + 1}: ${quote(q.question)}`);
     const a = byPlace.get(i);
-    if (!a || (!picks(a).length && !words(a).length)) {
+    if (!visible.has(i)) {
+      if (!a) continue;
+      answeredPlain.add(q.question.trim());
+    }
+    if (!a && answeredPlain.has(q.question.trim())) continue;
+    lines.push(`Question ${++number}: ${quote(q.question)}`);
+    if (!a) {
       lines.push("not answered");
       continue;
     }
