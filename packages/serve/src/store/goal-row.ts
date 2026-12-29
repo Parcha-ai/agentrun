@@ -3,7 +3,7 @@
 // close to messages (Store.closeToMessages), or with a failed or broken-off end (Staged.wake), under that write's locks and
 // its claim's fence.
 import { createHash } from "node:crypto";
-import { endOpens, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, WAKE_GOAL_SETTLED, wakeOf } from "../run-wakes.js";
+import { endOpens, needsOwnKey, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, WAKE_GOAL_SETTLED, wakeOf } from "../run-wakes.js";
 import { KINDS } from "../runner/journal-kinds.js";
 import type { Dialect } from "./dialect.js";
 import type { SqliteExecutor } from "./sqlite/connection.js";
@@ -94,6 +94,15 @@ export async function brokeOff(tx: Pick<Tx, "get"> & { readonly dialect: Dialect
   const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
   const last = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
   return last !== undefined && JSON.parse(last.record).data?.brokeOff === true;
+}
+
+/** Whether trigger `id` is a wake of run `runId` that may not open it with no key brought: the run had one of its own. */
+export async function wakeNeedsKey(tx: Tx, id: string, runId: string): Promise<boolean> {
+  const row = await tx.get<{ target: string }>("SELECT target FROM triggers WHERE id = ?", id);
+  if (!row || !wakeOf(JSON.parse(row.target))) return false;
+  const launch = await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  const commands = await tx.all<{ body: string }>("SELECT body FROM commands WHERE run_id = ?", runId);
+  return needsOwnKey(JSON.parse(launch?.body ?? "null"), commands.map(({ body }) => ({ body: JSON.parse(body) as unknown })));
 }
 
 async function endOf(tx: Pick<Tx, "get">, runId: string): Promise<{ readonly epoch: number; readonly state: string; readonly outcome: string | null } | undefined> {

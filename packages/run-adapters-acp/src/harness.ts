@@ -1206,7 +1206,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         else {
           const pid = agent.pid;
           // Kept apart from `proxy`, which its close clears while the last looks are still taken.
-          const given = proxy?.env ?? {};
+          const given = { ...proxy?.env, work: root };
           const node = realpathSync(process.execPath);
           // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
           const stdio = recipe.declares.mcp === "stdio";

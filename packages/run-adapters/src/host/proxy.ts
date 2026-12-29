@@ -17,7 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal, type RequestAlone } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
@@ -800,6 +800,8 @@ export interface ProxyRequest {
   model: string;
   /** The most input tokens it can be billed for (see `inputTokensMaxOf`), undefined when that could not be measured. */
   inputTokensMax?: number;
+  /** Its bounds by itself, never lowered by an earlier answer of the session (ModelRequest.alone). */
+  alone?: RequestAlone;
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
@@ -2299,6 +2301,8 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
   const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
   let outputTokensAsked: number | undefined;
   let outputTokensLeast: number | undefined;
+  /** The same with none of the session's reasoning seen. */
+  let outputTokensLeastAlone: number | undefined;
   /** The effort the body names (the policy's `effortOf`): words only, never a figure, so one it cannot read is none. */
   let effort: string | undefined;
   try {
@@ -2314,7 +2318,9 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
   const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy), tokens: policy.contentTokensOf?.bind(policy) });
   try {
     outputTokensAsked = figure(policy.outputAsked?.(body));
-    outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most: reasoningMost() }) : policy.outputLeast?.(body));
+    const most = ownModel ? reasoningMost() : undefined;
+    outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most }) : policy.outputLeast?.(body));
+    outputTokensLeastAlone = most === undefined ? outputTokensLeast : figure(policy.outputLeast?.(body));
     hiddenTokens = figure(policy.reasoningHidden?.(body)) ?? 0;
   } catch (error) {
     say(`model proxy (${policy.id}): the policy could not read the body's output; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
@@ -2331,7 +2337,7 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
     say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     inputTokensMax = undefined;
   }
-  return { inputTokensMax, byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd };
+  return { inputTokensMax, byteBound, outputTokensAsked, outputTokensLeast, outputTokensLeastAlone, effort, hiddenTokens, sentOf, feeUsd };
 }
 
 /** Read the earlier measured request for this conversation and any tighter input bound it gives. */
@@ -2806,14 +2812,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const ownModel = asked === model && host === undefined;
     const recordedMost = ownModel && measuring ? recordedOutputMost(hooks, policy, body, asked, conversation, say) : undefined;
     const initial = initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost: () => (recordedMost === undefined ? reasoningMost : Math.max(recordedMost, reasoningMost ?? 0)), say });
-    const { byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd } = initial;
+    const { byteBound, outputTokensAsked, outputTokensLeast, outputTokensLeastAlone, effort, hiddenTokens, sentOf, feeUsd } = initial;
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
     let boundBy: "bytes" | "count" | "local" | "earlier" | "recorded" = "bytes";
     /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
     let localCount: number | undefined;
     /** What that count says of the body's sealed reasoning items, where it says. */
-    const tally: SealedTally = {};
+    let tally: SealedTally = {};
+    /** The input bound with none of the session's earlier answers known. */
+    let inputTokensMaxAlone = inputTokensMax;
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2907,6 +2915,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (gone.signal.aborted || res.destroyed) return;
       if (counted !== undefined && inputTokensMax !== undefined && counted < inputTokensMax) {
         inputTokensMax = counted;
+        inputTokensMaxAlone = counted;
         boundBy = "count";
       }
     }
@@ -2916,7 +2925,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
+      const { matchedLess = 0, ...said } = tally;
+      tally = said;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
+        inputTokensMaxAlone = Math.min(inputTokensMax, local + matchedLess);
         inputTokensMax = local;
         boundBy = "local";
       }
@@ -2925,6 +2937,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputSize: InputSize | undefined = route.free || inputTokensMax === undefined ? undefined
       : boundBy === "local" ? { by: "local", n: inputTokensMax } : textInputSize(policy, body, sent, byteBound);
     let inputSizeWithoutNote: InputSize | undefined;
+    /** Its bounds by itself, none lowered by an earlier answer: what a run with no such answer is held at. */
+    const alone: RequestAlone | undefined = inputTokensMaxAlone === undefined ? undefined
+      : { inputTokensMax: inputTokensMaxAlone, ...(outputTokensLeastAlone === undefined ? {} : { outputTokensLeast: outputTokensLeastAlone }) };
     const { billedKey, earlier, lowerBound, afterParts } = earlierMeasurement({
       policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say,
     });
@@ -2989,6 +3004,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(policy.cachedAcrossTurns === undefined ? {} : { cachedAcrossTurns: policy.cachedAcrossTurns }),
         ...(policy.cachedAsReported === true ? { cachedAsReported: true as const } : {}),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
+        ...(alone === undefined ? {} : { alone }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
         // A turn's own request asks for its share of what the run has left; a side request beside it (a title: no answer

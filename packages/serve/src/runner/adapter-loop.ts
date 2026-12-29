@@ -154,7 +154,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { answerHad, escaped, everWoke, goalOf, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goesOnAfter, mayOpenAgain, type GoingOnData, keptOf, nextOf, wokenInVain } from "../going-on.js";
+import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, wokenInVain } from "../going-on.js";
 import { goalTarget } from "../run-wakes.js";
 import { goalRowId } from "../store/goal-row.js";
 import type { GoalWake, ServerWake } from "../store/store.js";
@@ -2022,10 +2022,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const goal = goalOf(entries, aside);
     if (!goal || !(on.all || everWoke(entries))) return undefined;
     const clear = { wake: { clear: true } } as const;
-    if (pressedNow() || escaped(entries) || (await on.ownWake())) return clear;
+    if (pressedNow() || escaped(entries) || (!known.needsKey && (await on.ownWake()))) return clear;
     const server = goalRowId(runId);
     let answer = answerHad(entries);
-    let next = nextOf(keptOf(entries, aside, server));
+    // No wake can open a run that needs a key brought: its person is told instead, once.
+    const nextFor = (kept: Kept): Next => { const to = nextOf(kept); return known.needsKey && to !== "none" ? "tell" : to; };
+    let next = nextFor(keptOf(entries, aside, server));
     if (!answer && next === "none") return clear;
     if (!answer) {
       const gone = (): boolean => pressedNow() || loopStop.snapshot.reason !== undefined || deps.signal.aborted || afterTurn.length > 0 || steeredIn.length > 0;
@@ -2044,13 +2046,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const goes = given !== "done" && given !== "person";
       const at = now();
       answer = { answer: given, at, ...(read && "reason" in read ? { nearer: read.nearer, model: read.model, ...(read.reason ? { reason: read.reason } : {}) } : {}) };
-      next = nextOf(keptOf([...entries, { kind: KINDS.goingOn, data: answer }], aside, server));
+      next = nextFor(keptOf([...entries, { kind: KINDS.goingOn, data: answer }], aside, server));
       answer = { ...answer, ...(goes && next === "tell" ? { told: true as const } : {}), ...(goes && typeof next !== "string" && next.asks ? { asks: true as const } : {}) };
       await harness!.commit((tx) => tx.appendEntry(root!.id, { kind: KINDS.goingOn, data: answer as unknown as JsonValue }), context);
     }
     if (pressedNow() || answer.answer === "done" || answer.answer === "person") return clear;
     const reason = answer.reason ?? (answer.answer === "unanswered" ? GOAL_UNANSWERED : GOAL_UNREAD);
-    if (answer.told || typeof next === "string") return { ...clear, tell: answer.answer === "unread" ? GOAL_UNCHECKED : `${GOAL_WAITS}${answer.reason ? ` Still open: ${answer.reason}` : ""}` };
+    if (answer.told || typeof next === "string") return { ...clear, tell: answer.answer === "unread" ? GOAL_UNCHECKED : `${known.needsKey ? GOAL_NEEDS_KEY : GOAL_WAITS}${answer.reason ? ` Still open: ${answer.reason}` : ""}` };
     return { wake: { set: { target: goalTarget(runId, reason, answer.asks === true), nextAt: answer.at + next.afterMs } } };
   };
 
@@ -3184,7 +3186,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           if (!journalOf || !rootOf || gate?.sealed) return;
           for (const result of calls) {
-            const observed = !result.ok && computerObservation(result.code);
+            const observed = !result.ok && computerObservation(result.code, result.method);
             if (observed) sandbox(observed);
           }
           const at = stepNow();

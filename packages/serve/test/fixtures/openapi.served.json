@@ -509,6 +509,7 @@
         "TimelineRow.origin",
         "TimelineRow.source",
         "TimelineRow.trigger",
+        "TimelineRow.wake",
         "TimelineRow.learned_nodes",
         "TimelineRow.computer_calls",
         "TimelineRow.media_job",
@@ -69900,6 +69901,11 @@
                                 "minimum": 0,
                                 "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                               },
+                              "fresh_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -71633,7 +71639,7 @@
                 }
               }
             },
-            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it; a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
+            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it (but `wake`, which the run then isn't given: it never wakes); a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
             "x-agentrun-serve": "runtooldenies/1"
           },
           "pane": {
@@ -74425,6 +74431,11 @@
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                   },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -77201,6 +77212,11 @@
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                   },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -78196,6 +78212,47 @@
             "description": "On a trigger's row (`origin` `trigger`) alone: the trigger whose input the row is, so a client labels it by its source without reading its summary. Absent on every other row.",
             "x-agentrun-serve": "origin/1"
           },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "why",
+              "at"
+            ],
+            "properties": {
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "pull_request": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "repository",
+                  "number"
+                ],
+                "properties": {
+                  "repository": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                    "description": "owner/name"
+                  },
+                  "number": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "description": "On a successful wake set's tool_result row with a visible preview, the reason after redaction and the next time as set, null while waiting for an event. A pull request wake also names the repository and number. The details remain after the run wakes.",
+            "x-agentrun-serve": "timelinewake/1"
+          },
           "learned_nodes": {
             "type": "array",
             "items": {
@@ -78928,7 +78985,7 @@
                 "description": "The firing's id, as the launch hook sent it (its webhook-id too)."
               }
             },
-            "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the message firing the hook handed this host as kind `message` (a message_run trigger's firing, or a later event of a conversation), which this message delivers. The server delivers no such firing itself: the host admits it and sends it here. Only the host sends it: it is taken from a request a server token (AGENTRUN_TOKENS) opened that names no person (no `AgentRun-Caller`); a key made in the console, a console or owner session, or a server token with `AgentRun-Caller` is 403 `forbidden` with field `trigger_firing`, and nothing is written. (RunCreate's `trigger_firing` keeps its own rule: a host's start may name the person it is for.) A conversation's events are handed in order: the next one only once the host answered the one before it, 2xx or final. The message is the trigger's, as one the server sent would be: its origin is the trigger's (never the caller's), it waits within the trigger's bound for the run, and a conversation's event steers, answers the run's question or opens a completed run again as a person's message does. `content` is what the run is told (the hand's `input.content`); the message's id is the firing's. Its launch secrets (`model_key`, `mcp_auth`, `keys`) ride as on any message: sealed for the run in the message's own write, whether it is queued for a run that is working or opens a completed one again. It carries no person's words for learning: `said` or `learn` with it is 422 `not_allowed`. The firing reads `sent` with the run in the same write. A second delivery of the same firing writes nothing and answers the same `message_id`, with `Idempotent-Replayed: true`: the firing is the message's key, so the request takes no Idempotency-Key (422 with one). The host may deliver it before or after it answers the hook: a firing it answered 2xx is `sent` to the run with a `start_by` 10 minutes after that answer, until which it takes this one delivery. Every 422 for it is `input_invalid`, with its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` for a trigger the server does not have; `trigger_firing.firing_id` with reason `not_found` for a firing the trigger does not have, and `not_due` for one not handed for this run (another run's, skipped, failed, or past its `start_by`). A run that takes no message from the trigger now (it waits on an approval or its cap, a message_run firing reaches a run that waits on a question, or the trigger's messages already waiting fill its bound) is 409 `not_continuable`, and the firing is `skipped` in those words, as it would be here; any other refusal of the message is answered as for any message and ends the firing as the server's own delivery would.",
+            "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the message firing the hook handed this host as kind `message` (a message_run trigger's firing, or a later event of a conversation), which this message delivers. The server delivers no such firing itself: the host admits it and sends it here. Only the host sends it: it is taken from a request a server token (AGENTRUN_TOKENS) opened that names no person (no `AgentRun-Caller`); a key made in the console, a console or owner session, or a server token with `AgentRun-Caller` is 403 `forbidden` with field `trigger_firing`, and nothing is written. (RunCreate's `trigger_firing` keeps its own rule: a host's start may name the person it is for.) A conversation's events are handed in order: the next one only once the host answered the one before it, 2xx or final. The message is the trigger's, as one the server sent would be: its origin is the trigger's (never the caller's), it waits within the trigger's bound for the run, and a conversation's event steers, answers the run's question or opens a completed run again as a person's message does. `content` is what the run is told (the hand's `input.content`); the message's id is the firing's. Its launch secrets (`model_key`, `mcp_auth`, `keys`) ride as on any message: sealed for the run in the message's own write, whether it is queued for a run that is working or opens a completed one again. It carries no person's words for learning: `said` or `learn` with it is 422 `not_allowed`. The firing reads `sent` with the run in the same write. A second delivery of the same firing writes nothing and answers the same `message_id`, with `Idempotent-Replayed: true`: the firing is the message's key, so the request takes no Idempotency-Key (422 with one). The host may deliver it before or after it answers the hook: a firing it answered 2xx is `sent` to the run with a `start_by` 10 minutes after that answer, until which it takes this one delivery. Every 422 for it is `input_invalid`, with its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` for a trigger the server does not have; `trigger_firing.firing_id` with reason `not_found` for a firing the trigger does not have, and `not_due` for one not handed for this run (another run's, skipped, failed, or past its `start_by`). A run that takes no message from the trigger now (it waits on an approval or its cap, a message_run firing reaches a run that waits on a question, or the trigger's messages already waiting fill its bound) is 409 `not_continuable`, and the firing is `skipped` in those words, as it would be here; any other refusal of the message is answered as for any message and ends the firing as the server's own delivery would. While AGENTRUN_RUN_WAKES is off, a wake the run set is 409 `not_continuable` with `details.reason` `wakes_off`, nothing is written, and the same firing goes in once it is on, while its time lasts.",
             "x-agentrun-serve": "launchhook/2"
           },
           "onepassword_token": {
@@ -80508,7 +80565,7 @@
                 }
               }
             },
-            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it; a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
+            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it (but `wake`, which the run then isn't given: it never wakes); a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
             "x-agentrun-serve": "runtooldenies/1"
           },
           "pane": {

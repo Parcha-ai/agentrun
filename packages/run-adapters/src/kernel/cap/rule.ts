@@ -49,6 +49,15 @@ export function priced(request: ModelCapRequest) {
   return { asked, cost, least: asked === undefined ? 0 : outputLeast(request, asked) };
 }
 
+/** RefusalFigures.freshNeedsUsd: `request` at its bounds by itself, none of its input cached, on the price tier that input
+ *  reaches. */
+function freshNeeds({ alone, cachedInputTokens: _cached, ...request }: ModelCapRequest, needsUsd: number): number | undefined {
+  if (alone === undefined) return undefined;
+  const p = priced({ ...request, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }), ...(alone.outputTokensAsked === undefined ? {} : { outputAsked: alone.outputTokensAsked }) });
+  const usd = p?.cost(p.least);
+  return isFigure(usd) ? Math.max(usd, needsUsd) : undefined;
+}
+
 function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost }: Known): Judged {
   // A request on a person's subscription plan (CapModel.plan) is billed to the plan, never in dollars: held at $0, its
   // output never limited (the plan's own limits apply), and admitted at any known spend, even one at the cap. Whatever else the run pays for (a
@@ -80,7 +89,8 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   const output = kept ?? mostOutput(p.cost, p.least, p.asked ?? 0, left);
   if (output === undefined) {
     const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
-    throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
+    const fresh = freshNeeds(request, p.cost(p.least));
+    throw new CapRefused(text, { forGood: false, spentUsd: spent, figures: fresh === undefined ? figures : { ...figures, freshNeedsUsd: fresh } });
   }
   const heldUsd = p.cost(output);
   // A stop counts what streamed and the allowance, with its input: as its answer reported it when it did (its cache read

@@ -38,6 +38,8 @@ export const GOAL_WAKES_MAX = 30;
 export const GOAL_OPEN = "goal_open";
 /** What the server says there, to the person. */
 export const GOAL_WAITS = "The goal is still open, and the run waits for you: write to it to go on.";
+/** What it says there of a run that needs a model key brought (run-wakes.ts needsOwnKey). */
+export const GOAL_NEEDS_KEY = "The goal is still open. This run was started with its own model key: write to it with a key to go on.";
 /** What it says where nobody could read the run's ends. */
 export const GOAL_UNCHECKED = "I couldn't check whether this is finished, and the run waits for you: write to it to go on.";
 /** The reason a wake carries where no reader gave one. */
