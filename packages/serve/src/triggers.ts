@@ -973,9 +973,10 @@ export class Triggers {
     const run = await this.store.runs.get(news.run_id);
     if (waits === "stopped" || run?.state === "stopped") {
       if (run?.state !== "stopped" || (await sleeps(this.store, run, this.clock.now()))) return;
-      // Nor is a stop told that is over by now: that wake, or a message, opened the run as this was read. Its next end is.
+      // Nor is a stop told that is over by now: that wake, or a message, opened the run as this was read. Its next end is,
+      // under that end's own mark.
       const still = await this.store.runs.get(news.run_id);
-      if (still?.state !== "stopped" || still.endedAt !== run.endedAt) return;
+      if (still?.state !== "stopped" || still.endedAt !== run.endedAt || (waits === "stopped" && marker !== stopMarkerOf(still.endedAt ?? 0))) return;
     }
     if (waits === undefined) {
       // An end the run goes on from is none.
