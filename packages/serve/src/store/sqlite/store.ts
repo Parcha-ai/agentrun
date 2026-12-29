@@ -26,7 +26,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { holdGoalRow, opensAt, writeGoalRow } from "../goal-row.js";
+import { holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -2833,6 +2833,7 @@ class SqliteStore implements Store, LeaseStore {
           await refuseMovedOn(tx, runId, afterMessageId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
           if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
+          if (firing && !firing.keyed && (await wakeNeedsKey(tx, firing.triggerId, runId))) throw new RunKeyNeeded(true);
           // Only the grading service supplies feedbackEpoch. Its steer continues the
           // graded turn, including its spend. A command body cannot opt into this path.
           if (feedbackEpoch !== undefined) {

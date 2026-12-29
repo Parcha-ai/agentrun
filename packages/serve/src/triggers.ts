@@ -2426,6 +2426,8 @@ export class Triggers {
       if (!isFinalRunState((await this.store.runs.get(runId))?.state ?? "ended")) return;
       const detail = typeof why === "string" ? why : why.message;
       await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, receipt });
+      // One that came without the model key its run needs is skipped alone, as on a server with no host: the next may bring it.
+      if (why instanceof ApiError && why.code === "model_key_required") return this.sleptOut(row.agentId, runId);
       return this.restWakes(row.agentId, runId, detail);
     }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
