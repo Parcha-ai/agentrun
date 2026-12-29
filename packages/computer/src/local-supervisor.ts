@@ -14,12 +14,11 @@
 // the relay goes with it. The relay and the proxy are the browser's only way out (chromeFence), and they live here, so a
 // browser made by one process is driven from another with its fence intact.
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, createWriteStream, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
+import { startBrowserEgress } from "./browser-egress.js";
 import { alive, chromeFence, killTree, NO_SANDBOX, ownDebugger, answeringPath, singletonDir } from "./chrome.js";
-import { startEgressProxy } from "./docker/egress-proxy.js";
 import { isCommand } from "./entry.js";
 
 /** The browser's record, written by local-chrome.ts before the supervisor starts: the label a list finds it by. */
@@ -36,13 +35,6 @@ export const PROFILE_DIR = "profile";
 export const EGRESS_SOCKET_FILE = "e.sock";
 export const CHROME_LOG = "chrome.log";
 export const EGRESS_LOG = "egress.log";
-/** How much of the proxy's decisions are kept: a long session's log stops there. */
-const EGRESS_LOG_BYTES = 1024 * 1024;
-/** Connections open at once, and in all: Chrome holds up to 32 sockets to one proxy, and a page opens one to each host it loads from (#1718's numbers). */
-export const BROWSER_MAX_TUNNELS = 128;
-export const BROWSER_MAX_CONNECTIONS = 100_000;
-/** Where the relay to the proxy listens: this machine's loopback, which the proxy itself refuses. */
-const RELAY_HOST = "127.0.0.1"; // key-gate: loopback-rule the local Chrome's relay to its egress proxy listens here
 /** How long Chrome has to answer on its debugging port. */
 export const READY_MS = 20_000;
 
@@ -103,31 +95,10 @@ export async function supervise(dir: string, out: (line: SupervisorLine) => void
 	const profile = join(dir, PROFILE_DIR);
 	let child: ChildProcess | undefined;
 	let ending: Promise<never> | undefined;
-	const open = new Set<Socket>();
-	const log = createWriteStream(join(dir, EGRESS_LOG), { flags: "a", mode: 0o600 });
-	let logged = 0;
-	const proxy = await startEgressProxy({
+	const egress = await startBrowserEgress({
 		socketPath: join(dir, EGRESS_SOCKET_FILE),
-		maxTunnels: BROWSER_MAX_TUNNELS,
-		maxConnections: BROWSER_MAX_CONNECTIONS,
+		logPath: join(dir, EGRESS_LOG),
 		...(record.allow ? { allow: record.allow } : {}),
-		log: (line) => {
-			if (logged > EGRESS_LOG_BYTES) return;
-			logged += line.length + 1;
-			log.write(`${line}\n`);
-		},
-	});
-	const relay = createServer((client) => {
-		const upstream = connect(join(dir, EGRESS_SOCKET_FILE));
-		for (const socket of [client, upstream]) {
-			open.add(socket);
-			socket.once("close", () => open.delete(socket));
-			socket.on("error", () => {
-				client.destroy();
-				upstream.destroy();
-			});
-		}
-		client.pipe(upstream).pipe(client);
 	});
 
 	/** Ends the browser: Chrome's group, then the relay and the proxy, then every file of the browser's. */
@@ -138,12 +109,7 @@ export async function supervise(dir: string, out: (line: SupervisorLine) => void
 				const gone = child;
 				await Promise.race([new Promise((done) => gone.once("exit", done)), sleep(5_000)]);
 			}
-			await new Promise<void>((done) => {
-				relay.close(() => done());
-				for (const socket of open) socket.destroy();
-			});
-			await proxy.close().catch(() => undefined);
-			log.end();
+			await egress.close();
 			const socketDir = await singletonDir(profile);
 			if (socketDir) await rm(socketDir, { recursive: true, force: true }).catch(() => undefined);
 			// A browser's last writes can land in its profile after the kill: the removal is tried again.
@@ -160,17 +126,9 @@ export async function supervise(dir: string, out: (line: SupervisorLine) => void
 
 	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => void end(0));
 
-	try {
-		await new Promise<void>((done, failed) => relay.once("error", failed).listen(0, RELAY_HOST, () => done()));
-	} catch (error) {
-		out({ failed: `the local browser's relay to its egress proxy could not listen on loopback (${(error as Error).message})` });
-		return end(1);
-	}
-	const relayPort = (relay.address() as AddressInfo).port;
-
 	const stderr = openSync(join(dir, CHROME_LOG), "a", 0o600);
 	try {
-		const args = [...record.args, ...chromeFence(`http://${RELAY_HOST}:${relayPort}`), `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "about:blank"]; // key-gate: loopback-rule the local Chrome's DevTools socket listens on loopback alone
+		const args = [...record.args, ...chromeFence(egress.url), `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "about:blank"]; // key-gate: loopback-rule the local Chrome's DevTools socket listens on loopback alone
 		// Chrome inherits this process's environment, which the provider cut to what Chrome reads (local-chrome.ts chromeEnv).
 		child = spawn(record.executablePath, args, {
 			stdio: ["ignore", "ignore", stderr],
@@ -203,7 +161,7 @@ export async function supervise(dir: string, out: (line: SupervisorLine) => void
 		}
 		const own = await ownDebugger(profile);
 		if (own && (await answeringPath(own.port)) === own.path) {
-			const state: BrowserState = { supervisor: process.pid, pid: child.pid as number, port: own.port, path: own.path, relay: relayPort };
+			const state: BrowserState = { supervisor: process.pid, pid: child.pid as number, port: own.port, path: own.path, relay: egress.port };
 			try {
 				writeFileSync(join(dir, STATE_FILE), JSON.stringify(state), { mode: 0o600 });
 			} catch (error) {
