@@ -354,5 +354,8 @@ test("prose keeps other pages' addresses and its own punctuation where a withhel
     ["See https://marked.example/Reports?id=7. Next `https://MARKED.example/Reports?id=7` (marked.example/Reports#a).", "See [withheld]. Next `[withheld]` ([withheld])."],
     ["https://marked.example/Reports,https://result.example/home; **https://marked.example/Reports**", "[withheld],https://result.example/home; **[withheld]**"],
     ["[Home](https://result.example/home)", "[[withheld]](https://result.example/home)"],
+    ["[Start](https://result.example/home)[Home](https://marked.example/Reports)", "[Start](https://result.example/home)[[withheld]]([withheld])"],
+    ["[Eight](https://marked.example/Reports?id=8)[Home](https://marked.example/Reports?id=7)", "[Eight](https://marked.example/Reports?id=8)[[withheld]]([withheld])"],
+    ["[https://marked.example/Reports](https://marked.example/Reports)", "[[withheld]]([withheld])"],
   ]) assert.equal(await said(text), left ?? text);
 });

@@ -15,7 +15,7 @@ import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebCl
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
 import { type FetchProvider, type KeyedProvider, type ProviderId, providerOf, type ProviderSettings, type SearchProvider, settingsProblemsOf } from "./providers/registry.js";
-import { targetEnd, TEXT_URL, trimmed } from "./text-urls.js";
+import { trimmed } from "./text-urls.js";
 import { type Breaker, breakers, datedResults, fitSearch, type Holding, type Limit, renderSearch, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
 
 /** What an answer took and cost. `asked`: a search's objective, a fetch's URL as its page names it (no user name or
@@ -183,19 +183,42 @@ function withoutNames(text: string, hits: readonly { url: string; title: string 
   const hosts = [...new Set(hits.flatMap(({ url }) => [url.replace(/^[a-z][a-z\d+.-]*:\/\//i, "").replace(/[/?#].*$/s, ""), parsed(url)?.host ?? ""]).map((host) => host.replace(/^www\./i, "")))].filter(Boolean);
   let left = text;
   if (hosts.length) {
-    // An address runs to what ends a URL in text, or to a comma or semicolon that the next one follows.
-    const address = new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:https?:\\/\\/)?(?:www\\.)?(?:${hosts.map(literal).join("|")})(?![\\p{L}\\p{N}_-])(?:(?![,;]https?:\\/\\/)[^\\s"\`<>\\\\|])*`, "giu");
-    left = left.replace(address, (raw) => {
-      const written = trimmed(raw.slice(0, targetEnd(raw)));
+    const address = new RegExp(`(?<![\\p{L}\\p{N}_.@-])(?:https?:\\/\\/)?(?:www\\.)?(?:${hosts.map(literal).join("|")})(?![\\p{L}\\p{N}_-])`, "giu");
+    left = cutNames(left, address, (written) => {
       const url = parsed(written);
-      return url && pages.has(pageOf(url)) && !others.has(url.href) ? `[withheld]${raw.slice(written.length)}` : raw;
+      return url !== null && pages.has(pageOf(url)) && !others.has(url.href);
     });
   }
   // The longest first, so a title that holds another is cut whole.
   const titles = hits.map(({ title }) => title.trim()).filter(Boolean).sort((a, b) => b.length - a.length);
   if (!titles.length) return left;
-  const words = new RegExp(`((?<![\\p{L}\\p{N}_])(?:${titles.map(literal).join("|")})(?![\\p{L}\\p{N}_]))|${TEXT_URL.source}`, "giu");
-  return left.replace(words, (found, title: string | undefined) => (title === undefined ? found : "[withheld]"));
+  return cutNames(left, new RegExp(`(?<title>(?<![\\p{L}\\p{N}_])(?:${titles.map(literal).join("|")})(?![\\p{L}\\p{N}_]))|https?:\\/\\/`, "giu"), () => false);
+}
+
+/** `text` with each title `at` finds cut, and each address it finds the start of, where `cut` says so. The search goes
+ *  on where an address ends, so links written side by side are each read, and the reading stays linear. */
+function cutNames(text: string, at: RegExp, cut: (address: string) => boolean): string {
+  let left = "", from = 0;
+  for (let found = at.exec(text); found; found = at.exec(text)) {
+    const title = found.groups?.title !== undefined;
+    const written = title ? found[0] : trimmed(text.slice(found.index, addressEnd(text, at.lastIndex)));
+    const end = found.index + Math.max(written.length, 1);
+    left += text.slice(from, found.index) + (title || cut(written) ? "[withheld]" : text.slice(found.index, end));
+    from = at.lastIndex = end;
+  }
+  return left + text.slice(from);
+}
+
+/** Where the address running through `from` ends in `text`: at what ends a URL in text, at a ")" it did not open, at a
+ *  markdown "](", or at a comma or semicolon that the next address follows. */
+function addressEnd(text: string, from: number): number {
+  let end = from;
+  for (let depth = 0; end < text.length && !/[\s"`<>\\|]/.test(text[end]!); end++) {
+    if (text[end] === "(") depth++;
+    else if (text[end] === ")" && depth-- === 0) break;
+    else if (text.startsWith("](", end) || /^[,;]https?:\/\//i.test(text.slice(end, end + 9))) break;
+  }
+  return end;
 }
 
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
