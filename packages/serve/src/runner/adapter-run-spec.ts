@@ -492,6 +492,8 @@ export async function goesOnOf(
 ): Promise<{ readonly spec: GoesOn; readonly route?: ModelRoute } | undefined> {
   const mode = runGoesOn(deps.env ?? {});
   if (!mode || kind !== "agentic" || !granted.includes(WAKE_TOOL) || launch.toolsLeftOut?.some(({ tool }) => tool === WAKE_TOOL) || launch.replay || launch.audit || launch.harness === "learning") return undefined;
+  // No wake opens a run on a budget for each turn: only its host's guarded message does (the store's reopen).
+  if (launch.features?.turn_budget_v1) return undefined;
   const hostKey = (await runnerSeam()?.hostKey()) ?? hostKeyNow(launch.goal, []);
   const spec = { all: mode === "granted", ownWake: async () => (await runnerSeam()?.wakeStands()) ?? false, aside: async () => (await runnerSeam()?.goalAside()) ?? { stopped: 0, host: [], input: false } };
   // A person's own sign-in is for their harness's own requests alone: nothing of the server's goes out on it, on any model.

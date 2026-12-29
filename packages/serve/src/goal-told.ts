@@ -1,6 +1,7 @@
 // The goal of a run as a wake the server sets tells it (triggers.ts wakeRun): read from the run's journal as it is woken,
 // for the message (run-wakes.ts wakeInput) and for the launch hook's host, which is told whose words each part is.
 import type { Context } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { goalOf, type GoalShown, goalShown, type GoalWords } from "./going-on.js";
 import { readLaunchBody } from "./run-launch.js";
@@ -27,7 +28,9 @@ async function goesAtItsEnd(store: Pick<Store, "runs" | "agents">, runId: string
 export async function goalTold(store: Pick<Store, "readJournal" | "commands" | "triggers" | "runs" | "agents">, runId: string, context: Context): Promise<GoalTold | undefined> {
   const row = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   const launch = row && readLaunchBody(row.body);
-  const records = await journalRecords(store.readJournal(runId), context);
+  const all = await journalRecords(store.readJournal(runId), context);
+  // The run's own conversation alone: what a model asks of its subagent stands in one of its own, as a person's words would.
+  const records = { ...all, entries: all.entries.filter((entry) => entry.conversationId === ROOT_CONVERSATION_ID) };
   const aside = await goalAside(store, runId, launch?.goal?.byHost === true);
   const goal = goalOf(records.entries, { stopped: aside.stopped, host: hostsEntries(records, aside) });
   if (!goal) return undefined;

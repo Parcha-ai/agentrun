@@ -164,6 +164,13 @@ test("a run on a person's own sign-in is read by no model, its own among them: n
   }
 });
 
+test("a run on a budget for each turn is not kept going: no wake may open it, so none is promised", async () => {
+  const deps = { env: { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" }, routeOf: async (model) => ({ model }) };
+  const of = (features) => goesOnOf({ launch: { maxCostUsd: 1, features }, granted: ["wake"], kind: "agentic", ownModel: "claude-opus-5-6", claimed: {}, runKey: undefined, ownLogin: false, claim: { runId: "r", turn: 1, attempt: 1 }, cut: (text) => text, log: () => {} }, deps, { models: () => "asked" });
+  assert.notEqual(await of({ live_usage_v1: true }), undefined);
+  assert.equal(await of({ live_usage_v1: true, turn_budget_v1: true }), undefined);
+});
+
 test("an answer on the record is taken up again only while the turn it was given for is the last", () => {
   const journal = start().slice(0, -1);
   assert.equal(answerHad(journal)?.answer, "not_yet");

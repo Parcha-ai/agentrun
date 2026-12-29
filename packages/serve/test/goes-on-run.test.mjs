@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agent, follow, scratch } from "./support.mjs";
-import { GOAL, server } from "./goes-on-support.mjs";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { goalTold } from "../dist/goal-told.js";
+import { GOAL, runEntries, server } from "./goes-on-support.mjs";
 import { firings } from "./trigger-support.mjs";
 
 for (const harness of [undefined, "claude-agent", "codex"]) {
@@ -131,3 +133,44 @@ test("switched off, by a run that set no wake where only those that did go on, o
     });
   }
 });
+
+test("on pi, what a run asks of its subagent is no word of its person's: neither the wake nor what the host is told holds it, before a stop or after it", async (t) => {
+  const { api, store, start, answers } = await server(t, { answer: "not_yet", reason: "The list is old." });
+  const task = "Look up the oat price.";
+  const first = `${GOAL}\nCalls ${JSON.stringify([["subagent", { prompt: task }]])}`;
+  const run = await start("keeper", { tools: ["wake", "subagent"], more: first.slice(GOAL.length) });
+  const told = async (turns) => {
+    for (let i = 0; (await answers(run)).length < turns || (await api("GET", `/runs/${run}`)).body.status !== "completed"; i++) { assert.ok(i < 1200); await new Promise((resolve) => setTimeout(resolve, 50)); }
+    const { mark, shown } = await goalTold(store, run, BACKGROUND_CONTEXT);
+    assert.ok(![...shown.messages, ...shown.before].some(({ text }) => text === task));
+    return mark;
+  };
+  const write = async (content) => (await api("POST", `/runs/${run}/messages`, { content })).body.message_id;
+  await told(1);
+  assert.ok((await runEntries(store, run)).some(({ conversationId, kind, model }) => conversationId !== 1 && kind === "pi.user" && JSON.stringify(model).includes(task)), "the subagent had it");
+  const oats = { message_id: await write("And the oats."), text: "And the oats." };
+  assert.ok(oats.message_id);
+  assert.deepEqual(await told(2), { messages: [{ message_id: null, text: first }, oats] });
+  assert.ok((await api("POST", `/runs/${run}/stop`)).status < 300);
+  const rye = { message_id: await write("Now the rye."), text: "Now the rye." };
+  assert.deepEqual(await told(3), { messages: [rye], before_stop: [{ message_id: null, text: first }, oats] });
+});
+
+for (const [what, features, goes] of [["a budget for each turn, which no wake may open", { turn_budget_v1: true }, false], ["no such budget", undefined, true]]) {
+  test(`a run on ${what}, its goal open: ${goes ? "it goes on, and its wake is set" : "it ends as it always did, nobody asked and no wake promised"}`, async (t) => {
+    const { api, store, asked, closes, answers } = await server(t, { answer: "not_yet", reason: "The list is old." }, {
+      inProcess: true,
+      // The turn's counter, as a usage cut would read it: this store keeps no cut to read.
+      opening: ({ runs }) => { if (features) runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, turnId: "one", baselineSequence: 0 }); },
+    });
+    assert.equal((await api("POST", "/agents", agent("keeper", { tools: ["wake"] }))).status, 201);
+    const { currentRevision: revisionId } = await store.agents.get("keeper");
+    await store.runs.create({ id: "run-1", agentId: "keeper", revisionId }, { body: {
+      input: { content: GOAL }, title: "Prices", place: { mode: "runner" }, max_cost_usd: 1,
+      ...(features ? { features, host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" }, turn_id: "one", turn_rates: { "*": 1 } } : {}),
+    } });
+    await follow(api, "run-1", ["completed"], { deadlineMs: 60_000 });
+    const { goes_on } = (await api("GET", "/runs/run-1")).body;
+    assert.deepEqual([asked().length, (await answers("run-1")).length, closes.filter(({ wake }) => wake?.set).length, goes_on ?? false], goes ? [1, 1, 1, true] : [0, 0, 0, false]);
+  });
+}
