@@ -75,18 +75,20 @@ The run's loop looks after them as it does for a Codex or Claude Code run.
 - **The terminal counts them.** Every client is sent `{type: "background", tasks: [{task_id, description}]}` when the
   list changes, and after its history when there are any. The footer shows how many. `bash_list` has the details.
 
-## Idle pause
+## Idle end
 
-A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet left, gives up its runner and reads
-`idle_paused: true`. A command going keeps it from pausing.
+A sandbox pi run with nothing to do for 10 minutes ends, a terminal open or not yet left, and reads `completed`. A
+command going, or a person using the run's desktop, keeps it open.
 
-- `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
-  Text typed there is sent once the run is back.
-- A message from the console, the API or a trigger wakes it too.
-- A terminal that reconnects by itself does not wake it. Only a person's action does.
-- A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each
-  later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
-- A run that ended (`completed`) while the terminal was away, or one waiting on a person's question, keeps `agentrun pi`
-  open too: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
+- `agentrun pi` stays open and says that the run ended and that the next message goes on with it. That message opens the
+  run again with the same conversation and the files its folder keeps.
+- A message from the console or the API opens it again too, and so does a trigger's where the server runs wakes
+  (`AGENTRUN_RUN_WAKES=1`).
+- A turn stopped with Esc before the end does not come back.
+- A run an earlier server paused (`idle_paused: true`) is woken as before: `agentrun pi` says "paused, press Enter to
+  wake it", and a message from anywhere wakes it too. pi's session reads a turn stopped before that pause as still open
+  on each later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
+- A run that ended while the terminal was away, or one waiting on a person's question, keeps `agentrun pi` open the same
+  way: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
   rejoins once the session is back. A single line typed while reconnecting waits and goes in once the run is back (or
   goes back to the editor if the run is waiting on a question or an approval).

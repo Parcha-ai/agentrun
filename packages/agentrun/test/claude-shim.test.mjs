@@ -1470,7 +1470,7 @@ const userSaid = (uuid, content) => ({ type: "user", uuid, message: { role: "use
 const modelSaid = (uuid, text) => ({ type: "assistant", uuid, message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "text", text }] } });
 const ASKS = { asks: "Which color?", id: "2026-01-01T00:00:00.000Z", at: "2026-01-01T00:00:00.000Z" };
 const ASKED = "agentrun: the run asks you: Which color? Your next message here is the answer.";
-const ENDED = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const ENDED = "agentrun: the run ended. Its conversation is kept, and your next message here goes on with it.";
 const STOPPED = "agentrun: the run was stopped from outside this terminal. Its conversation is kept, and your next message here goes on with it.";
 
 test("a run that waits on its question: the TUI stays, the question is said once however often it is dialed, and the next message is its answer, sent once and drawn once", async (t) => {
@@ -1760,7 +1760,7 @@ async function endedShim(t, answers, options) {
   made.run.now = { ended: "completed" };
   made.run.answers.push(...answers);
   made.run.leave();
-  await untilRead(async () => (await made.notices()).some((words) => words.includes("ended while this terminal was away")));
+  await untilRead(async () => (await made.notices()).some((words) => words.includes("the run ended. ")));
   return made;
 }
 

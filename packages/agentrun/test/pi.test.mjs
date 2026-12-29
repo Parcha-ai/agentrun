@@ -462,7 +462,7 @@ test("a first frame arriving after the first-frame bound on an open connection s
   assert.doesNotMatch(run.err(), /To attach again/);
 });
 
-const ENDED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const ENDED_NOTICE = "agentrun: the run ended. Its conversation is kept, and your next message here goes on with it.";
 
 test("completed run while away keeps the terminal open with the notice once; next message is one POST with a key, rejoins once, and the same words later are a new message", { timeout: 60_000 }, async (t) => {
   let phase = "open";

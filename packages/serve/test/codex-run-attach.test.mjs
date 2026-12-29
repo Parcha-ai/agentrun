@@ -22,6 +22,8 @@ import { launchBody } from "../dist/run-launch.js";
 import { RunFinal } from "../dist/store/index.js";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { pauseAsBefore } from "./idle-support.mjs";
+import { armed, fakeClock } from "./trigger-support.mjs";
+import { WAKE_BEHIND_TURN, WAKE_WORDS } from "../dist/run-wakes.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
@@ -2171,6 +2173,40 @@ test("a trigger's message wakes a run an earlier server paused and runs once", {
   assert.equal(askedWith(gw, "trigger words"), 1, "it ran once");
 });
 
+test("a wake the run set itself comes due with its TUI left open: the run ends at its idle bound, then the wake goes on with it once, and a TUI attached to that turn hears its answer", { timeout: 300_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const NOTE = "See whether the build has ended.";
+  const clock = fakeClock(new Date().toISOString());
+  const dialled = Promise.withResolvers();
+  const server = await codexServe(t, { triggerClock: clock }, { attachIdleMs: HELD }, async (body) => {
+    if (!JSON.stringify(body.input).includes(NOTE)) return "Codex answered.";
+    await dialled.promise;
+    return "The build has ended.";
+  });
+  const { api, gw, store } = server;
+  const { id, tui } = await talked(t, server);
+  const due = clock.now() + 60_000;
+  await store.triggers.create({ id: "own-wake", agentId: "coder", name: "own wake", enabled: true, source: { kind: "schedule", at: new Date(due).toISOString() }, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: id, input: { content: "Wake." }, wake: { by: "run", reason: NOTE, until: new Date(due + 86_400_000).toISOString() } } });
+  await armed(clock, due);
+  clock.to(new Date(due).toISOString());
+  // Due while the TUI holds the run: it waits for the run's end, and nothing reaches the model before.
+  await until(async () => (await store.triggers.firings("own-wake"))[0]?.reason === WAKE_BEHIND_TURN, "the wake waits behind the held run");
+  assert.equal(askedWith(gw, NOTE), 0);
+  assert.deepEqual(await tui.closed, [1001, "the session stopped"]);
+  await until(() => askedWith(gw, NOTE) === 1, "the wake's turn on the model", 60_000);
+  const again = await dial(t, server, id);
+  assert.ok(again, "a TUI attached to the wake's turn");
+  dialled.resolve();
+  const answers = () => again.got.filter((m) => m.method === "item/completed" && m.params?.item?.type === "agentMessage" && m.params.item.text === "The build has ended.").length;
+  await until(() => answers() === 1, "the wake's answer at the TUI", 60_000);
+  await endedSoon(server, id);
+  assert.deepEqual([answers(), askedWith(gw, NOTE)], [1, 1], "answered once");
+  assert.deepEqual((await store.triggers.firings("own-wake")).map((f) => f.status), ["sent"]);
+  // Its words are the server's own, sent by the wake and by no person.
+  const said = (await api("GET", `/runs/${id}/timeline`)).body.rows.filter((one) => JSON.stringify(one).includes(NOTE));
+  assert.ok(said.length === 1 && JSON.stringify(said[0]).includes(WAKE_WORDS) && JSON.stringify(said[0]).includes("own-wake"), JSON.stringify(said));
+});
+
 test("a client attaching is a use of the run: the idle bound counts from it", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { id, tui } = await talked(t, server);
@@ -2269,7 +2305,8 @@ for (const late of [false, true]) {
     tokens = 1000;
     await endedSoon(server, id);
     const parked = () => until(async () => (await read(api, id)).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 40_000);
-    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
+    // Its own key left with its end, and this server holds none: the message brings it again.
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words", model_key: first })).status, 202);
     await parked();
     const spent = (await read(api, id)).cost.usd;
     assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);

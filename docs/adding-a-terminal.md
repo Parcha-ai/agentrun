@@ -44,11 +44,11 @@ Each step can be proved before the next one starts.
 | 1 | **The hub.** The harness's session gets `attach(client, door)`: history first, then live messages to every client. A client's turn goes to `door`. | `packages/run-adapters-codex/src/attach.ts`, `packages/run-adapters-claude-agent/src/attach.ts`, `packages/serve/src/runner/adapters/pi-attach.ts` | A fake client joins, sees the history, sends a turn and sees its answer. |
 | 2 | **The rule for which runs take it.** Add the tool to `RUN_ATTACH_CLIS` and `runAttachCliOf`. | `packages/serve/src/attach-clis.ts` | A run of another harness answers as a missing run. So does one with no sandbox, if the tool needs one (pi does). |
 | 3 | **The screen on the server.** A list of what may go out and what may come in. Everything else is dropped or refused. Each message out is rebuilt from known fields and redacted whole. | `packages/serve/src/runner/claude-run-screen.ts`, `pi-run-screen.ts` | A held secret printed by a tool never reaches a client, in history or live. |
-| 4 | **The front.** Open it on the run's session, and hand the run's loop its holds: clients, background commands, idle pause. | `packages/serve/src/runner/run-front-open.ts`, `codex-run-front.ts`, and `attached` in `cli-run-spec.ts` | The run stays open between turns while a client is there, and ends after the last one leaves. |
+| 4 | **The front.** Open it on the run's session, and hand the run's loop its holds: clients, background commands, the idle bound. | `packages/serve/src/runner/run-front-open.ts`, `codex-run-front.ts`, and `attached` in `cli-run-spec.ts` | The run stays open between turns while a client is there, and ends after the last one leaves. |
 | 5 | **The command.** `agentrun <tool>`, with `--agent`, `--run`, `--continue`, `--task` and `--max-cost-usd`. Reuse the shared start, wait and end words. | `packages/agentrun/lib/pane.mjs`, `claude.mjs`, `codex.mjs`, `pi.mjs` | With no flags it starts a run and opens the screen, or says the next step. |
 | 6 | **The pin.** One exact version of the tool, with a checksum for each platform. The command and the server use the same one. | `packages/agentrun/lib/codex-pin.mjs` | A test fails when the two versions differ. |
 
-A complete hub is not enough. Background commands, their ends and the idle pause live in the run's loop (step 4), and a
+A complete hub is not enough. Background commands, their ends and the idle bound live in the run's loop (step 4), and a
 terminal can look finished without them. The rows below for each of these catch it.
 
 ## Prove it
@@ -115,11 +115,24 @@ background shell off: it would run on the wrong machine and end with the turn.
 | Let one end by itself, once between turns and once during a turn. | The agent is told once, without asking: which command, how it ended, its last output. |
 | Let one fail. | The same, with its exit code. |
 | Close the terminal while one runs, and wait past 30 seconds. | The run stays open for it, up to an hour. Attach again: it is still running, or its end was told. |
-| Leave one running with no turns for longer than the idle pause. | The run does not pause. |
+| Leave one running with no turns for longer than the idle bound. | The run neither ends nor pauses. |
 | Look at the terminal's own list of background work, if it has one. | It matches `bash_list`. |
 | Stop the run. | Every command is gone, and nothing is left running or billed. |
 
+### Idle end
+
+For a tool whose terminal goes on with an ended run (Claude Code, Codex, pi).
+
+| Do | You must see |
+|---|---|
+| Leave the terminal open with nothing to do for 10 minutes. | The run reads `completed` and no runner holds it. The terminal stays open and says once that the run ended. |
+| Type the next message there. | It is answered once, with the same conversation and the files the run's folder keeps. |
+| Leave it again, and send a message from the API. | It is answered once. |
+| Stop a turn with Esc, leave the run until it ends, then send a message. | Only the new message is answered. The stopped turn does not come back. |
+
 ### Idle pause and wake
+
+For a tool whose terminal closes when its run ends (Grok Build, Muse Code).
 
 | Do | You must see |
 |---|---|

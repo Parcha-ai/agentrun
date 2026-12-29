@@ -1320,7 +1320,10 @@ for (const late of [false, true]) {
     usage.output = 100;
     await until(async () => (await store.runs.get(id)).state === "ended" && (await read()).claim === null, "the run ended idle", 90_000);
     const parked = () => until(async () => (await read()).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 90_000);
-    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
+    // Its own key left with its end, and this server holds none: the message brings it again.
+    const keyless = await api("POST", `/runs/${id}/messages`, { content: "no room words" });
+    assert.deepEqual([keyless.status, keyless.body.error?.code], [422, "model_key_required"], JSON.stringify(keyless.body));
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words", model_key: first })).status, 202);
     await parked();
     const spent = (await read()).cost.usd;
     assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
