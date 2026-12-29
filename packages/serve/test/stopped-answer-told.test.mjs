@@ -13,6 +13,8 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
+import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runner/loop/computer-notes.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
 
 const KEY = `not-a-secret-${"gateway"}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
@@ -25,6 +27,50 @@ const until = async (check, what, ms = 60_000) => {
 const FIRST = "The keeper climbed the stairs at dusk.";
 const SECOND = "He found the lamp already burning.";
 const LONG = `OPENING-OF-IT ${"filler ".repeat(1_425)}`.slice(0, 9_986) + " CLOSING-OF-IT";
+
+// Which turn counts, and what of its words the note holds, over a record written by hand.
+
+const entriesOfKinds = (rows) => rows.map(([kind, data, model], at) => ({ id: at + 1, kind, data, ...(model ? { model } : {}) }));
+const turn = (words, end = { status: "interrupted", byPerson: true }) => [[KINDS.message, { role: "person", text: "go" }], [KINDS.turnStart, {}], ...(words === undefined ? [] : [[KINDS.message, { role: "model", text: words }]]), [KINDS.turnEnd, end]];
+const quoted = (note) => note?.words.split("<stopped-answer>\n")[1]?.split("\n</stopped-answer>")[0];
+const asItIs = (text) => text;
+
+test("only the last stopped answer counts, and a turn that ended any other way adds nothing", () => {
+  const read = (...rows) => quoted(cliStoppedAnswer(entriesOfKinds(rows), asItIs));
+  assert.equal(read(...turn("one"), ...turn("two")), "two");
+  assert.equal(read(...turn("one"), ...turn(undefined)), "one", "a turn that wrote nothing and made no call leaves it");
+  for (const end of [{ status: "completed" }, { status: "failed" }, { status: "interrupted" }]) {
+    assert.equal(read(...turn("one"), ...turn("two", end)), undefined, JSON.stringify(end));
+  }
+  const call = [[KINDS.turnStart, {}], [KINDS.message, { role: "model", text: "Running it." }], [KINDS.callStart, { callId: "c" }], [KINDS.callEnd, { callId: "c" }], [KINDS.turnEnd, { status: "interrupted", byPerson: true }]];
+  assert.equal(read(...turn("one"), ...call), undefined, "stopped while a command ran: nothing was being written");
+  const told = cliStoppedAnswer(entriesOfKinds(turn("one")), asItIs);
+  const row = computerNoteRow(told);
+  assert.equal(read(...turn("one"), [row.kind, row.data]), undefined, "said once");
+  assert.equal(row.data.words, undefined, "the row holds no words for the Timeline");
+});
+
+test("a stopped answer is redacted whole before it is shortened, and never cut through a surrogate pair", () => {
+  const held = "not-a-secret-held-value";
+  const redact = (text) => text.replaceAll(held, "[redacted]");
+  // The value lies across the end of the first 1,000 characters.
+  const across = `${"a".repeat(990)}${held}${"b".repeat(5_000)}`;
+  const [head] = quoted(cliStoppedAnswer(entriesOfKinds(turn(across)), redact)).split("\n\n[... ");
+  assert.equal(head, `${"a".repeat(990)}[redacted]`);
+  const paired = `${"a".repeat(999)}\u{1F600}${"b".repeat(5_000)}\u{1F600}${"c".repeat(2_999)}`;
+  const cut = quoted(cliStoppedAnswer(entriesOfKinds(turn(paired)), asItIs));
+  assert.ok(cut.isWellFormed(), "no half of a pair");
+  assert.equal(quoted(cliStoppedAnswer(entriesOfKinds(turn("x".repeat(4_000))), asItIs)), "x".repeat(4_000), "4,000 characters go whole");
+});
+
+test("pi's: the newest answer, only where a stop cut it", () => {
+  const said = (stopReason, text) => ["pi.assistant", {}, [{ role: "assistant", stopReason, content: [{ type: "text", text }] }]];
+  const read = (...rows) => quoted(piStoppedAnswer(entriesOfKinds(rows), asItIs));
+  assert.equal(read(said("stop", "one"), said("aborted", "two")), "two");
+  assert.equal(read(said("aborted", "one"), said("stop", "two")), undefined);
+  assert.equal(read(said("toolUse", "Running it.")), undefined);
+  assert.equal(read(said("aborted", "")), undefined);
+});
 
 /** What the stand-in model says to the person's newest words: an answer it never ends, nothing at all for as long as the
  *  request lasts, a command, or a short answer. */
