@@ -1,0 +1,247 @@
+// The search of an ended run's mounted folder (workspace/folder-end-search.ts), over a real store, the Archil disk fake
+// and the control plane's fake. The values are fake canaries; no network.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { putSealedKey } from "../dist/server-keys.js";
+import { startJanitor } from "../dist/workspace/computer-janitor.js";
+import { fileChecks } from "../dist/workspace/checked-files.js";
+import { searchEndedFolders } from "../dist/workspace/folder-end-search.js";
+import { FOLDER_VALUES_MS, folderValues, readClean } from "../dist/workspace/folder-values.js";
+import { ARCHIL_API_KEY_ROW, runKey, serverRunWorkspace } from "../dist/workspace/index.js";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { memoryIntervals } from "./memory-intervals.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
+
+const DISK = "dsk-0000000000000fa0";
+const CANARY = "fake-canary-in-a-computer";
+const ROOT = runKey("agent-1", "run-1");
+const ROW = "folder_search:run-1";
+
+/** Run-1 ended, its one computer gone, its folder on the disk with `files`; each part can be put back by a test. */
+async function ended(t, files = { "notes.md": "clean", "bad.md": `see ${CANARY}` }) {
+  const { store: db, dir } = await storeOn(t);
+  await queued(db, "run-1");
+  await saveArchilSettings(db, { region: "aws-us-east-1", s3Url: "https://s3.archil.example" });
+  await storeAgentDisk(db, "agent-1", { diskId: DISK });
+  const sealKey = randomBytes(32);
+  await putSealedKey(db, sealKey, ARCHIL_API_KEY_ROW, "fake-archil-account-key");
+  const disk = new FakeArchilDisk();
+  disk.dirs.add(ROOT);
+  for (const [path, text] of Object.entries(files)) disk.files.set(`${ROOT}/${path}`, Buffer.from(text));
+  const clock = { ahead: 0 };
+  const sealedKeys = { get: (...a) => db.sealedKeys.get(...a), clock: async () => (await db.sealedKeys.clock()) + clock.ahead };
+  const intervals = memoryIntervals();
+  const store = new Proxy(db, { get: (on, key) => {
+    if (key === "sealedKeys") return sealedKeys;
+    if (key === "computerIntervals") return intervals;
+    const value = Reflect.get(on, key, on);
+    return typeof value === "function" ? value.bind(on) : value;
+  } });
+  const claim = await db.claim("run-1", "runner-a");
+  const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
+  const values = folderValues(db.settings, sealKey, sealedKeys.clock);
+  await values.add(at, [CANARY]);
+  await intervals.opened({ provider: "e2b", providerId: "box-1", runId: "run-1", kind: "sandbox", startedAt: 1 });
+  const control = archilControlFetch({ existing: [{ identifier: "u-1", type: "token", nickname: `agentrun:run-1:${claim.epoch}`, token: "fake-token", disk: DISK }, { identifier: "u-2", type: "token", nickname: "agentrun:run-2:1", token: "fake-token-2", disk: DISK }] });
+  const log = [];
+  const deps = { store, sealKey, env: {}, makeDisk: () => disk, mountControl: { fetch: control.fetch }, log: (line) => log.push(line) };
+  const said = new Map();
+  const reads = [];
+  const stream = disk.getRangeStream.bind(disk);
+  disk.getRangeStream = (key, ...rest) => (key.startsWith(ROOT) && reads.push(key.slice(ROOT.length + 1)), stream(key, ...rest));
+  const shown = async (path) => Buffer.from(await (await serverRunWorkspace(store, "run-1", { data: dir, sealKey, env: {}, makeDisk: () => disk, checks: fileChecks() })).read(path)).toString();
+  return {
+    db, store, disk, clock, intervals, control, log, deps, values, at, reads, shown, claim,
+    end: () => db.runs.update(claim, { state: "ended", costUsd: 0 }),
+    gone: () => intervals.ended("e2b", "box-1", 2),
+    pass: (more = {}) => searchEndedFolders({ ...deps, ...more }, new AbortController().signal, said),
+    state: async () => (await values.read(at)).state,
+  };
+}
+
+test("an ended run's folder is searched once its computer is gone, its credential removed first, and its values erased", async (t) => {
+  const run = await ended(t);
+  await run.pass();
+  assert.deepEqual([run.reads, run.control.requests.length], [[], 0], "a run that goes on is left");
+  await run.end();
+  await run.pass();
+  assert.deepEqual([run.reads, run.control.requests.length], [[], 0], "its computer is not proved gone");
+  assert.ok((await run.db.settings.get(ROW)).until > 0, "its last day is set all the same");
+  await run.gone();
+  const list = run.disk.listPage.bind(run.disk);
+  let standing;
+  run.disk.listPage = (...a) => (standing ??= run.control.users.has("u-1"), list(...a));
+  await run.pass();
+  assert.equal(standing, false, "its mount credential ended before the first look at the folder");
+  assert.ok(run.control.users.has("u-2"), "another run's stays");
+  assert.equal(await run.state(), "through");
+  assert.equal((await run.db.settings.get(ROW)).sealed, null);
+  assert.equal(await run.shown("notes.md"), "clean");
+  await assert.rejects(run.shown("bad.md"), /holds a key/);
+  const n = run.reads.length;
+  await run.pass();
+  assert.equal(run.reads.length, n, "searched once");
+  assert.ok(!run.log.join().includes(CANARY));
+});
+
+test("nothing is searched while a kept computer, an unproved one or a credential may still reach the folder", async (t) => {
+  const run = await ended(t);
+  await run.end();
+  await run.gone();
+  const waits = async (why, more) => {
+    await run.pass(more);
+    assert.deepEqual([run.reads, await run.state()], [[], "holding"], why);
+  };
+  await waits("no record of any computer", { store: new Proxy(run.store, { get: (on, key) => (key === "computerIntervals" ? memoryIntervals() : on[key]) }) });
+  await run.intervals.opened({ provider: "e2b", providerId: "box-2", runId: "run-1", kind: "sandbox", startedAt: 3 });
+  await waits("one of two is not gone");
+  await run.intervals.ended("e2b", "box-2", 4);
+  await run.db.settings.put("computer_kept:run-1", { not: "readable" });
+  await waits("a kept row that doesn't read");
+  await run.db.settings.remove("computer_kept:run-1");
+  await waits("Archil refuses the credential's removal", { mountControl: { fetch: async () => new Response("{}", { status: 503 }) } });
+  assert.match(run.log.join("\n"), /run run-1's folder: its mount credential could not be removed/);
+  await run.pass();
+  assert.equal(await run.state(), "through");
+});
+
+test("a turn that begins during the search keeps the values and what it adds is searched for at the next end", async (t) => {
+  const run = await ended(t);
+  await run.end();
+  await run.gone();
+  const list = run.disk.listPage.bind(run.disk);
+  run.disk.listPage = async (...a) => {
+    run.disk.listPage = list;
+    await run.values.add(run.at, []);
+    return list(...a);
+  };
+  await run.pass();
+  const now = await run.values.read(run.at);
+  assert.deepEqual([now.state, now.values], ["holding", [CANARY]]);
+  assert.equal((await run.db.settings.get(ROW)).until, undefined);
+});
+
+test("a search cut short keeps what it found clean, and a later pass goes on from there", async (t) => {
+  const run = await ended(t, { "a.md": "clean a", "b.md": "clean b" });
+  await run.end();
+  await run.gone();
+  const stream = run.disk.getRangeStream;
+  let fails = true;
+  run.disk.getRangeStream = (key, ...rest) => {
+    if (fails && key.endsWith("b.md")) throw new Error(`no ${key}`);
+    return stream(key, ...rest);
+  };
+  await run.pass();
+  assert.equal(await run.state(), "holding");
+  assert.ok(run.log.every((line) => !line.includes("b.md")) && /not every file/.test(run.log.join()));
+  fails = false;
+  await run.pass();
+  assert.equal(await run.state(), "holding", "the search is still the first pass's");
+  run.clock.ahead = 10 * 60_000; // What the first pass found clean is still known.
+  run.disk.getRangeStream = (key, ...rest) => {
+    if (key.endsWith("a.md")) throw new Error(`no ${key}`);
+    return stream(key, ...rest);
+  };
+  await run.pass();
+  const { mac } = await run.values.read(run.at);
+  assert.equal((await readClean(run.disk, run.deps.sealKey, run.at, mac)).sums.size, 2);
+  run.disk.getRangeStream = stream;
+  run.clock.ahead = 20 * 60_000;
+  await run.pass();
+  assert.equal(await run.state(), "through");
+  assert.equal(await run.shown("b.md"), "clean b");
+});
+
+test("a run a claim holds is left, and equal bytes under a name that holds a value keep the other file shown", async (t) => {
+  const run = await ended(t, { "a.md": "same bytes", [`${CANARY}.md`]: "same bytes" });
+  await run.end();
+  await run.gone();
+  const runs = new Proxy(run.db.runs, { get: (on, key) => (key === "heldAt" ? async () => 7 : typeof on[key] === "function" ? on[key].bind(on) : on[key]) });
+  await run.pass({ store: new Proxy(run.store, { get: (on, key) => (key === "runs" ? runs : on[key]) }) });
+  assert.equal(await run.state(), "holding");
+  await run.pass();
+  assert.equal(await run.state(), "through");
+  assert.equal(await run.shown("a.md"), "same bytes");
+});
+
+test("what one turn refused stays refused in every later one, a line added to it too", async (t) => {
+  const run = await ended(t, { "notes.md": "clean", "bad.md": `see ${CANARY}`, "more.md": `see ${CANARY} too` });
+  await run.end();
+  await run.gone();
+  await run.pass();
+  run.disk.files.set(`${ROOT}/more.md`, Buffer.from(`see ${CANARY} too\nand a line`));
+  run.disk.files.set(`${ROOT}/${CANARY}.md`, Buffer.from("clean"));
+  for (const values of [["another-fake-canary"], [], []]) {
+    await run.values.add(run.at, values);
+    for (const state of ["holding", "through"]) {
+      assert.equal(await run.state(), state);
+      assert.equal(await run.shown("notes.md"), "clean");
+      await assert.rejects(run.shown("bad.md"), /holds a key/);
+      await assert.rejects(run.shown("more.md"), /could not be checked/);
+      await assert.rejects(run.shown(`${CANARY}.md`), /no such file/);
+      await run.pass();
+    }
+  }
+});
+
+test("a file of a later turn is shown where the folder held no value, though no computer was made in it", async (t) => {
+  const run = await ended(t, { "a.md": "clean" });
+  await run.end();
+  await run.gone();
+  await run.pass();
+  await run.values.add(run.at, []);
+  run.disk.files.set(`${ROOT}/b.md`, Buffer.from("written by the server"));
+  assert.equal(await run.shown("b.md"), "written by the server");
+  await run.pass();
+  assert.deepEqual([await run.state(), await run.shown("b.md")], ["through", "written by the server"]);
+});
+
+test("a link alone doesn't keep the values: it is counted, and never handed on", async (t) => {
+  const run = await ended(t);
+  run.disk.links.set(`${ROOT}/out`, "../../elsewhere");
+  await run.end();
+  await run.gone();
+  await run.pass();
+  assert.deepEqual([await run.state(), (await run.db.settings.get(ROW)).links], ["through", 1]);
+  await assert.rejects(run.shown("out"));
+});
+
+test("values not searched by their last day are erased, the folder stays shut, and a purged run's row goes", async (t) => {
+  const run = await ended(t);
+  await run.end();
+  await run.pass({ makeDisk: () => { throw new Error("no key"); } });
+  assert.ok((await run.db.settings.get(ROW)).until > 0, "its last day runs though its disk can't be reached");
+  run.clock.ahead = FOLDER_VALUES_MS + 60_000;
+  await run.gone();
+  await run.pass();
+  assert.equal(await run.state(), "lost");
+  await assert.rejects(run.shown("notes.md"), /could not be checked/);
+  const other = await ended(t);
+  await other.end();
+  await other.db.runs.purge("run-1", { meters: null, spend: { usd: 0 }, learning: null });
+  await other.pass();
+  assert.equal(await other.db.settings.get(ROW), undefined);
+});
+
+test("the janitor searches after its sweep, and its close waits for the search it cut", async (t) => {
+  const run = await ended(t);
+  await run.end();
+  await run.gone();
+  const { promise: started, resolve: began } = Promise.withResolvers();
+  const list = run.disk.listPage.bind(run.disk);
+  let over = false;
+  run.disk.listPage = async (...a) => {
+    began();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    over = true;
+    return list(...a);
+  };
+  const janitor = startJanitor({ ...run.deps, computers: { kinds: { PROVIDERS: [] }, providers: {}, keyOf: async () => undefined } });
+  await started;
+  await janitor.close();
+  assert.equal(over, true);
+  assert.equal(await run.state(), "holding");
+});

@@ -835,7 +835,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const bashPolicy = bashPolicyOf(body.toolSettings);
   const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
   const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  const entering = { hold: (values: readonly string[]) => cut.hold(values), ...(archil ? { enters: (values: readonly string[]) => archil.enters(values) } : {}) };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, entering, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   // A run's own process copies nothing: its runner placed them before the process started (run-child-host.ts).
   // A computer held with no agent has none: nothing is written in its Workspace. Nor does a claim of a run whose
@@ -924,9 +925,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
   // path under .agents/skills/ from the claim's skills, as the pi spec's does.
   // Hold the claim's credentials independently of whether a command may receive them.
-  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, async (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); await archil?.enters([token]); }) : undefined;
   holds.hold({ github });
   const onepassword = await onepasswordAtClaim;
+  if (onepassword !== undefined) await archil?.enters([onepassword]);
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
@@ -951,7 +953,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ tools: { end: (options) => remoteProjectCapture ? Promise.resolve() : tools.end(options) }, ...(run.stillHolds ? { stillHolds: run.stillHolds } : {}), ...(run.claimLost ? { lost: run.claimLost } : {}) });
   // On an Archil region with no serverless exec, the checkout now, as the pi spec makes it (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, entering, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
   const root = runFolder(deps.data, runRow.agentId, claim.runId);

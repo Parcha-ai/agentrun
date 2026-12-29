@@ -340,7 +340,7 @@ export interface ComputerForClaimDeps {
   /** Told when the claim attaches a computer an earlier claim kept at its park, whose run folder is mounted under that
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
-  readonly inheritMount?: () => void;
+  readonly inheritMount?: () => void | Promise<void>;
   /** The kind of the run's computer an earlier claim's deny turned off for the run (runner/computer-journal.ts
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
@@ -2823,7 +2823,7 @@ export async function computerForClaim(
       }
       const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === back.id) : undefined;
       if (row) await meter?.start(entry.id, back.id, row);
-      deps.inheritMount?.();
+      await deps.inheritMount?.();
       const again = waitedFor(back.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, back.kind, back.untold)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: back.epoch, disk: back.disk };
       outcome = launchResult({ source: "left", kind: back.kind, reach });
@@ -2954,7 +2954,7 @@ export async function computerForClaim(
         // Metered again from here, with what its interval says it was made with: the time it was kept is no claim's.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
         if (row) await meter?.start(entry.id, record.id, row);
-        deps.inheritMount?.();
+        await deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
         const again = waitedFor(record.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, record.kind, record.untold)) : taken;
@@ -3132,7 +3132,7 @@ export async function computerForClaim(
         }
         return;
       }
-      deps.inheritMount?.();
+      await deps.inheritMount?.();
       try {
         const provider = await vendorProvider(entry, await side.keysOf(entry.id), {});
         if (await deleteKept(provider, record)) await writes.ended(entry.id, record.id);

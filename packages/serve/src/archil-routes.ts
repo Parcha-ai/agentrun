@@ -43,6 +43,8 @@ import type { RunState, Store } from "./store/index.js";
 import { ID, unknownFields } from "./validate.js";
 import { externalKey } from "./agents-store.js";
 import { uuidv7 } from "./ids.js";
+import { folderSearch } from "./env-switch.js";
+import { withoutRunFolders } from "./workspace-disk-files.js";
 import { copyAgentFolder, type CopiedFile, type NotCopied, readOnly, reserveImportAgent } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
@@ -442,7 +444,8 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).", { details: { reason: "no_workspace_disk" } });
     const account = await accountFor(settings, disk.region, "The workspace's Archil disk can't be read");
     const files = (options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: disk.region, s3BaseUrl: account.s3Url, key: account.control.key });
-    return (root) => archilWorkspace(files, root, { region: disk.region });
+    const at = (root: string) => archilWorkspace(files, root, { region: disk.region });
+    return folderSearch(env) ? (root) => withoutRunFolders(at(root), root) : at;
   }
 
   /** The request's workspace's own disk made (or found, for a workspace whose ensure was cut off) and laid out, with a

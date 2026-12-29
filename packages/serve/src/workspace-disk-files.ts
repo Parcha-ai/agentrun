@@ -14,6 +14,7 @@
 // characters with no segment over 255 bytes, and a write no deeper than the list goes.
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth, decodedPath, ownedBy } from "./home-path.js";
 import { ApiError } from "./errors.js";
+import type { Workspace } from "./workspace/workspace.js";
 import { MODEL_LOGINS_FOLDER, WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
 
 /** The folders a list with no `under` walks, in the order it lists them (each sorted by path): what people write. */
@@ -46,4 +47,28 @@ export function diskFilePath(raw: string, write: boolean, { decoded = false, ver
   if (refusal !== undefined) throw new ApiError("system_file_forbidden", `${rel} is not ${verb} through the API: ${refusal}`, { details: { reason: "not_written_here" } });
   checkWriteDepth(rel);
   return rel;
+}
+
+const RUN_FOLDERS = /^agents\/[^/]+\/runs(?:\/|$)/;
+/** The workspace disk's folder `root` with no run's folder in it, not listed and refused by name: where runs' files are
+ *  checked (workspace/checked-files.ts), they are read through their run alone. */
+export function withoutRunFolders(folder: Workspace, root: string): Workspace {
+  const hidden = (path: string): boolean => RUN_FOLDERS.test(path === "" ? root : `${root}/${path}`);
+  const refused = () => new ApiError("system_file_forbidden", "A run's files are read through the run.", { details: { reason: "run_files" } });
+  const open = (path: string): string => {
+    if (hidden(path)) throw refused();
+    return path;
+  };
+  const { fileEntry } = folder;
+  return {
+    ...folder,
+    listDeep: undefined,
+    read: async (path, range) => folder.read(open(path), range),
+    list: async (dir) => (await folder.list(open(dir))).filter((entry) => !hidden(dir === "" ? entry.name : `${dir}/${entry.name}`)),
+    stat: async (path) => folder.stat(open(path)),
+    ...(fileEntry === undefined ? {} : { fileEntry: async (path: string) => fileEntry.call(folder, open(path)) }),
+    grep: async () => Promise.reject(refused()),
+    write: async (path, ...rest) => folder.write(open(path), ...rest),
+    remove: async (path, ...rest) => folder.remove(open(path), ...rest),
+  };
 }

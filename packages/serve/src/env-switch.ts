@@ -61,6 +61,10 @@ export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
  *  it does with this off. */
 export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
 
+/** A run's mounted folder is searched for the values its computer held, and the server hands on only its files found
+ *  clean (workspace/checked-files.ts). On only when every server and runner of the store is of a build that knows it. */
+export const FOLDER_SEARCH_ENV = "AGENTRUN_FOLDER_SEARCH";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
@@ -74,6 +78,7 @@ const SWITCHES = {
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
+  [FOLDER_SEARCH_ENV]: ["the files a run's computer wrote on a mounted folder are checked before the server hands them on", "no check"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -138,6 +143,12 @@ export function dialHandover(env: NodeJS.ProcessEnv): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether mounted folders are searched (AGENTRUN_FOLDER_SEARCH on); any other value, which the CLI refuses at start, is on
+ *  too: a check is never dropped for a misspelling. */
+export function folderSearch(env: Readonly<Record<string, string | undefined>>): boolean {
+  return !["", "0", "false"].includes(env[FOLDER_SEARCH_ENV]?.trim().toLowerCase() ?? "");
 }
 
 /** The MCP origins an API-only server's token may save a per_run MCP server at: the serve README's API-only section. */

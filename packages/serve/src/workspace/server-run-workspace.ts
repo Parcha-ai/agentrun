@@ -21,6 +21,8 @@ import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./archil-di
 import { archilAccount } from "./archil-key.js";
 import { archilWorkspace } from "./archil.js";
 import type { Processes } from "./attach.js";
+import type { FileChecks, JudgedBy } from "./checked-files.js";
+import { folderValues, readClean, type SearchedFolder, wasMounted } from "./folder-values.js";
 import { localWorkspace } from "./local.js";
 import { recordingsKey, runFolder, runKey } from "./paths.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -42,6 +44,8 @@ export interface ServerRunWorkspaceOptions {
   /** The server's log, where Archil's own words go when a read of the run's files fails (the caller reads serve's,
    *  provider-error-words.ts). Default: the server's stderr. */
   readonly log?: (line: string) => void;
+  /** This server's checks (checked-files.ts): with them, a folder that was mounted hands on only what they judged clean. */
+  readonly checks?: FileChecks;
 }
 
 const serverLog = (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`);
@@ -113,23 +117,57 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     const cut = key.lastIndexOf("/");
     if ((await archilWorkspace(disk, key.slice(0, cut), { tell }).stat(key.slice(cut + 1)))?.kind !== "dir") return null;
     workspace = archilWorkspace(disk, key, { tell });
+    if (options.checks) return readOnlyWorkspace(await checkedWhereMounted(workspace, options.checks, store, disk, { runId, agentId: run.agentId, disk: location!.diskId }, options.sealKey));
   }
   return readOnlyWorkspace(workspace);
+}
+
+/** `workspace` through `checks` where a computer mounts, or mounted, its folder `at`; as it is where none has. A folder
+ *  whose record is gone or can't be read is shut, never read as one not mounted. */
+async function checkedWhereMounted(workspace: Workspace, checks: FileChecks, store: Pick<Store, "settings" | "sealedKeys">, disk: ArchilDisk, at: SearchedFolder, sealKey: Buffer | undefined): Promise<Parameters<typeof readOnlyWorkspace>[0]> {
+  const values = sealKey && folderValues(store.settings, sealKey, () => store.sealedKeys.clock());
+  const marked = await wasMounted(disk, at);
+  const judgedBy = async (): Promise<JudgedBy | undefined> => {
+    const now = await values?.read(at);
+    if (now === undefined || now.state === "none") return marked ? "shut" : undefined;
+    if (now.state === "holding") return now.lost ? "shut" : now;
+    return now.state === "through" && now.mac !== undefined ? { mac: now.mac } : "shut";
+  };
+  const checked = checks(workspace, `${at.disk}/${runKey(at.agentId, at.runId)}`, async () => (await judgedBy()) ?? "shut", (mac) => readClean(disk, sealKey!, at, mac));
+  const from = async () => ((await judgedBy()) === undefined ? workspace : checked);
+  return {
+    read: async (path, range) => (await from()).read(path, range),
+    list: async (dir) => (await from()).list(dir),
+    stat: async (path) => (await from()).stat(path),
+    grep: async (pattern, options) => (await from()).grep(pattern, options),
+    ...(workspace.listDeep === undefined ? {} : { listDeep: async function* (dir: string, options?: { readonly after?: string }) { yield* (await from()).listDeep!(dir, options); } }),
+    ...(workspace.fileEntry === undefined ? {} : { fileEntry: async (path: string) => (await from()).fileEntry!(path) }),
+  };
 }
 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
  *  (archil-key.ts), the disk made with it as the claim makes it, with no exec image (the server's view runs nothing), and
  *  where Archil's words go, cut of the key. A key not saved, or no seal key, is UNAVAILABLE in words naming what to save. */
-async function serverDiskOf(store: Pick<Store, "sealedKeys" | "settings">, runId: string, location: DiskLocation, defaults: ArchilSettings, options: ServerRunWorkspaceOptions): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
+async function serverDiskOf(store: Pick<Store, "sealedKeys" | "settings">, runId: string, location: DiskLocation, defaults: ArchilSettings, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<{ disk: ArchilDisk; tell: ProviderTell; control: Awaited<ReturnType<typeof archilAccount>>["control"] }> {
   try {
     const account = await archilAccount(location.region, { store, defaults, env: options.env, sealKey: options.sealKey });
     const disk = (options.makeDisk ?? archilDisk)({ disk: location.diskId, region: location.region, s3BaseUrl: account.s3Url, key: account.control.key });
     // Archil's words on the log line are cut of the account key, as of every secret's shape.
-    return { disk, tell: { runId, log: options.log ?? serverLog, secrets: [account.control.key()] } };
+    return { disk, tell: { runId, log: options.log ?? serverLog, secrets: [account.control.key()] }, control: account.control };
   } catch (error) {
     if (error instanceof ArchilClaimRefused) throw new WorkspaceError("UNAVAILABLE", `the server can't read this run's files: ${error.message}`, { cause: error });
     throw new WorkspaceError("UNAVAILABLE", `the server can't make this server's Archil disk: ${(error as Error)?.message ?? error}`, { cause: error });
   }
+}
+
+/** Where run `run`'s folder is, the server's handle on that disk and its account. Undefined in Mode 1, or with no disk yet. */
+export async function runFolderOnDisk(store: Pick<Store, "runs" | "settings" | "sealedKeys">, run: { readonly id: string; readonly agentId: string }, options: Omit<ServerRunWorkspaceOptions, "data">) {
+  const settings = await loadArchilSettings(store, options.env);
+  const location = settings && await diskForRead(store, run.id, run.agentId, settings, options.env);
+  if (!settings || !location) return undefined;
+  const { disk, control } = await serverDiskOf(store, run.id, location, settings, options);
+  const at: SearchedFolder = { runId: run.id, agentId: run.agentId, disk: location.diskId };
+  return { at, disk, control };
 }
 
 /**

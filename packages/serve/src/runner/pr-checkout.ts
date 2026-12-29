@@ -454,7 +454,8 @@ export async function prCheckoutForClaim(
   run: string,
   workspace: Workspace,
   launch: { readonly input: unknown; readonly repo?: string | undefined; readonly inputOrigin?: { readonly kind: string; readonly source?: string } | undefined; /** The run can push its branch (RepoCheckoutOptions.push). */ readonly push?: boolean },
-  redact: { hold(values: readonly string[]): void },
+  /** `enters`: a token about to go into the run's computer (archil-claim.ts), awaited before it is handed on. */
+  redact: { hold(values: readonly string[]): void; enters?: (values: readonly string[]) => Promise<void> },
   signal?: AbortSignal,
   held?: (part: { end(): Promise<void>; needsNewComputer?: true }) => void,
   kind: Checkout = "pull_request",
@@ -462,7 +463,11 @@ export async function prCheckoutForClaim(
 ): Promise<PrCheckout> {
   const fromGitHub = launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github";
   const access = await githubAppAccess(deps.store, deps.sealKey, launch.input, { run, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold: (values) => redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
-  const common = { workspace, input: launch.input, fromGitHub, ...(access ? { mint: access.mint } : {}), ...(access?.revoke ? { revoke: access.revoke } : {}), hold: (secrets: readonly string[]) => redact.hold(secrets), ...(deps.githubWeb ? { web: deps.githubWeb } : {}), ...(signal ? { signal } : {}), ...(held ? { held } : {}) };
+  const common = { workspace, input: launch.input, fromGitHub, ...(access ? { mint: async (...to: Parameters<typeof access.mint>) => {
+    const minted = await access.mint(...to);
+    if (minted.ok) await redact.enters?.([minted.token]);
+    return minted;
+  } } : {}), ...(access?.revoke ? { revoke: access.revoke } : {}), hold: (secrets: readonly string[]) => redact.hold(secrets), ...(deps.githubWeb ? { web: deps.githubWeb } : {}), ...(signal ? { signal } : {}), ...(held ? { held } : {}) };
   // A repository's checkout borrows from the repository's warm copy on the run's Archil disk where the fetch runs on it
   // (Archil's exec): never in Mode 1 (warmCopyOf), nor in a computer, whose exec mounts nothing else. It is made on the
   // run's own branch either way.
@@ -485,7 +490,7 @@ export async function checkoutWhereNoExec(
   run: string,
   mounted: { readonly workspace: Workspace; readonly fresh: boolean } | undefined,
   launch: Parameters<typeof prCheckoutForClaim>[3],
-  redact: { hold(values: readonly string[]): void },
+  redact: Parameters<typeof prCheckoutForClaim>[4],
   signal: AbortSignal | undefined,
   held: (part: { end(): Promise<void>; needsNewComputer?: true }) => void,
   kind: Checkout,

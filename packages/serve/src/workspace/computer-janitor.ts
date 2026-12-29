@@ -66,6 +66,7 @@ import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.j
 import type { ComputerDeps } from "./computer-deps.js";
 import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptForRaise, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
+import { type EndSearchDeps, searchEndedFolders } from "./folder-end-search.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
 import { providerKeys } from "./resolve-computer.js";
@@ -114,6 +115,8 @@ export interface JanitorDeps {
   readonly sealKey: Buffer | undefined;
   /** Archil's control plane for that remove, as the claims' mountControl: a test's fake. Absent: the region's own. */
   readonly mountControl?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
+  /** Makes the Archil disk an ended run's folder is searched on (folder-end-search.ts): a test's fake. */
+  readonly makeDisk?: EndSearchDeps["makeDisk"];
   /** The runner this janitor sweeps for (its name and presence incarnation): a computer kept at a park pinned to another
    *  runner still there is that runner's to end, never this one's kept pass's (computer-kept.ts sweepKept). Absent:
    *  every pinned row whose runner is there is left. */
@@ -880,8 +883,15 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       }
       await importKeepers();
     });
-  const first = once();
-  const timer = setInterval(() => void (cut.signal.aborted || running || once()), deps.everyMs ?? JANITOR_EVERY_MS);
+  /** The search of ended runs' folders, after each sweep and beside the next: a long one holds up no computer's end. */
+  let searching: Promise<void> | undefined;
+  const saidOfFolders = new Map<string, string>();
+  const search = (): void => {
+    if (cut.signal.aborted) return;
+    searching ??= searchEndedFolders(deps, cut.signal, saidOfFolders).catch(() => undefined).finally(() => (searching = undefined));
+  };
+  const first = once().finally(search);
+  const timer = setInterval(() => void (cut.signal.aborted || running || once().finally(search)), deps.everyMs ?? JANITOR_EVERY_MS);
   timer.unref();
   return {
     first,
@@ -889,10 +899,10 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       cut.abort();
       clearInterval(timer);
       clearTimeout(wake);
-      if (!running) return;
+      if (!running && !searching) return;
       // A vendor call that ignores the cut (a release takes no signal) is left to finish on its own after this bound.
       let bound: NodeJS.Timeout | undefined;
-      await Promise.race([running, new Promise<void>((resolve) => (bound = setTimeout(resolve, deps.closeMs ?? JANITOR_CLOSE_MS)))]);
+      await Promise.race([Promise.all([running, searching]), new Promise<void>((resolve) => (bound = setTimeout(resolve, deps.closeMs ?? JANITOR_CLOSE_MS)))]);
       clearTimeout(bound);
     },
   };

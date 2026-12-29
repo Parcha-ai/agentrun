@@ -114,6 +114,7 @@ export function workspaceRoutes({
       bytes = Buffer.from((body as { content: string }).content, "utf8");
     } else bytes = await bytesOf(req);
     await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
+      if (error instanceof ApiError) throw error;
       throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
     const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
@@ -131,6 +132,7 @@ export function workspaceRoutes({
     const disk = folder(rel.slice(0, cut));
     // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
     const entry = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
+      if (error instanceof ApiError) throw error;
       throw new ApiError("upstream_failed", `The workspace's disk could not be read at ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);

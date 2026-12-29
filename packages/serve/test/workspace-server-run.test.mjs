@@ -12,6 +12,8 @@ import { test } from "node:test";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { ARCHIL_API_KEY_ROW, recordingsKey, runFolder, runKey, serverRecordingsWorkspace, serverRunWorkspace } from "../dist/workspace/index.js";
+import { fileChecks } from "../dist/workspace/checked-files.js";
+import { folderValues, markMounted } from "../dist/workspace/folder-values.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 
@@ -180,4 +182,22 @@ test("Mode 2: a run's recordings folder on its disk, beside its folder, read-onl
   const mode1 = await storeOn(t);
   await queued(mode1.store, "run-1");
   assert.equal(await serverRecordingsWorkspace(mode1.store, "run-1", { data: mode1.dir, sealKey: undefined }), null, "Mode 1: the folder on this machine is the one");
+});
+
+test("with checks, a mounted folder hands on only what was judged clean, and one never mounted is read as it is", async (t) => {
+  const { store, disk, options } = await mode2(t);
+  const checked = { ...options, checks: fileChecks() };
+  await reads(await serverRunWorkspace(store, "run-1", checked));
+  const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
+  const values = folderValues(store.settings, options.sealKey, () => store.sealedKeys.clock());
+  const text = async (path) => Buffer.from(await (await serverRunWorkspace(store, "run-1", checked)).read(path)).toString();
+  await values.add(at, ["fake-canary-in-a-computer"]);
+  disk.files.set(`${runKey("agent-1", "run-1")}/bad.md`, Buffer.from("see fake-canary-in-a-computer"));
+  assert.equal(await text("notes.md"), "line one\nneedle here\n");
+  await assert.rejects(text("bad.md"), /^Error: This file holds a key, so it isn't shown\.$/);
+  await everyWriteRefused(await serverRunWorkspace(store, "run-1", checked));
+  // The record gone, the disk still says a computer mounted it: shut.
+  await markMounted(disk, at);
+  await store.settings.remove("folder_search:run-1");
+  await assert.rejects(text("notes.md"), /could not be checked/);
 });

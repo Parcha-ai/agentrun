@@ -11,8 +11,8 @@ import { serve, withEnv } from "./support.mjs";
 
 const KEY = "fake-archil-account-key-0004";
 
-async function setup(t) {
-  withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+async function setup(t, more = {}) {
+  withEnv(t, { ARCHIL_API_KEY: KEY, ...more }, ["AGENTRUN_FOLDER_SEARCH", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
   const disks = new Map();
   const makeDisk = (options) => {
@@ -248,4 +248,25 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   const underDesk = await unshed(() => env.api("GET", "/workspace/disk/files?under=desk"));
   assert.equal(underDesk.status, 200, JSON.stringify(underDesk.body));
   assert.deepEqual(underDesk.body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
+});
+
+test("where runs' files are checked, a run's folder is read, listed, written and deleted by no path of the disk's", { timeout: 120_000 }, async (t) => {
+  const paths = async (more) => {
+    const env = await setup(t, more);
+    const made = await env.api("POST", "/workspace/disk");
+    const disk = env.disks.get(made.body.workspace_disk.disk_id);
+    for (const key of ["agents/a/runs/r1/work/out.md", "agents/a/home/runs/kept.md", "desk/runs/plan.md"]) await disk.putObject(key, Buffer.from("x\n"));
+    const status = async (method, path, body) => (await env.raw(method, `/workspace/disk/files${path}`, body)).status;
+    const listed = async (query = "") => (await env.api("GET", `/workspace/disk/files${query}`)).body.files?.map((file) => file.path).filter((path) => path.includes("runs/"));
+    return { disk, status, listed };
+  };
+  const open = await paths({});
+  assert.equal(await open.status("GET", "/agents/a/runs/r1/work/out.md"), 200);
+  assert.ok((await open.listed()).includes("agents/a/runs/r1/work/out.md"));
+  const shut = await paths({ AGENTRUN_FOLDER_SEARCH: "1" });
+  for (const [method, body] of [["GET"], ["HEAD"], ["PUT", "y"], ["DELETE"]]) assert.equal(await shut.status(method, "/agents/a/runs/r1/work/out.md", body), 403, method);
+  assert.equal(Buffer.from(shut.disk.files.get("agents/a/runs/r1/work/out.md")).toString(), "x\n");
+  assert.deepEqual(await shut.listed(), ["desk/runs/plan.md", "agents/a/home/runs/kept.md"]);
+  for (const under of ["agents/a/runs", "agents/a/runs/r1", "agents/a/runs/r1/work"]) assert.equal(await shut.status("GET", `?under=${under}`), 403, under);
+  assert.equal(await shut.status("GET", "/agents/a/home/runs/kept.md"), 200);
 });
