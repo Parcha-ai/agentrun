@@ -2455,20 +2455,20 @@ export function startRunner(options: RunnerOptions): Runner {
     return kept !== undefined && kept.until > at && !kept.ending && !kept.ended && kept.taking === undefined && incarnation !== undefined && keptBy(kept, { runner: name, incarnation });
   };
   const storeClock = async (): Promise<number> => (store.sealedKeys ? await store.sealedKeys.clock() : Date.now());
-  /** Whether a claim that a poll begun before the close made goes on in the drain all the same: a parked run whose computer
-   *  is kept here. Given back it would rest running, which no pin holds, and the next runner would take it on a new
-   *  computer. A read that fails says no: it is given back. */
+  /** Whether a claim that a poll begun before the close made goes on in the drain all the same: a parked run, or one opened
+   *  again, whose computer is kept here. Given back, no pin holds it, and the next runner would take it on a new computer.
+   *  A read that fails says no: it is given back. */
   const goesOnHere = async (claim: Claim): Promise<boolean> => {
-    if (!shutdown.closed || !drainClaims() || claim.from !== "parked" || !store.settings) return false;
+    if (!shutdown.closed || !drainClaims() || (claim.from !== "parked" && claim.from !== "running") || !store.settings) return false;
     try {
       return keepsHere(await store.settings.get(`${KEPT_PREFIX}${claim.runId}`), await storeClock());
     } catch {
       return false;
     }
   };
-  /** The runs only this process can go on with on their own computer: parked, kept here (keepsHere), and
-   *  claimable now (answered, woken, stopped), its time to be kept not over. What a runner still claims while it drains,
-   *  and nothing else: the claim rule leaves them to it until that time, and to any runner after it. */
+  /** The runs only this process can go on with on their own computer: parked or opened again, kept here (keepsHere), and
+   *  claimable now (answered, woken, sent a message, stopped), its time to be kept not over. What a runner still claims
+   *  while it drains, and nothing else: the claim rule leaves them to it until that time, and to any runner after it. */
   const keptHere = async (): Promise<string[]> => {
     if (!store.settings || !incarnation) return [];
     const rows = await store.settings.all({ prefix: KEPT_PREFIX });

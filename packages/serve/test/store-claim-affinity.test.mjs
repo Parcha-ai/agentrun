@@ -5,7 +5,7 @@
 // Another runner's claim, claimMany and claimable({runner}) leave it out: nothing is claimed and given back, the epoch
 // stays. Once the pin stops holding, any runner claims it. The count of what waits (no runner) still counts it. The pin
 // holds a run claimable by its wake or an answering command only: an untaken stop or cancel row makes it any runner's at
-// once (a person's stop never waits on a pin).
+// once (a person's stop never waits on a pin). A run opened again is that runner's in the same way until its first claim.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -129,4 +129,151 @@ test("store: a kept row retains its runner and incarnation, and the resume's com
   assert.deepEqual(await readKept(store.settings, "run-2"), { ...row, taking: 3 }, "the row stays while the resume reaches the machine");
   assert.equal(await keptTaken(store.settings, "run-2", taking), true, "the mark as written: the resume takes it off");
   assert.equal(await readKept(store.settings, "run-2"), undefined);
+});
+
+/** run-1 claimed by runner-a, parked with a desktop kept for it, stopped by a person and opened again by a message, with
+ *  the kept row as its park wrote it: `running` with no runner, runner-a's word in the store. `extra` goes over the row. */
+async function openedAgain(t, extra = {}) {
+  const { store, clock } = await storeOn(t);
+  await queued(store, RUN);
+  assert.equal(await store.runners.put({ runner: "runner-a", incarnation: "inc-a", refused: null }), true);
+  const claim = await store.claim(RUN, "runner-a", { leaseMs: 30_000 });
+  const { startedAt } = await store.runs.get(RUN);
+  await store.release(claim, { state: "parked" });
+  await store.settings.put(keptKeyOf(RUN), { provider: "docker", kind: "sandbox", id: "a-s1", name: "a-s1", epoch: claim.epoch, until: clock.now + KEEP_MS, started: startedAt, runner: "runner-a", incarnation: "inc-a", ...extra });
+  await store.command(RUN, { kind: "stop" });
+  const [ending] = await store.runs.claimMany("runner-a", 1);
+  await store.runs.update(ending, { state: "stopped", outcome: "stopped" });
+  await store.runs.reopen(RUN, { kind: "steer", body: { content: "Go on." } });
+  const run = await store.runs.get(RUN);
+  assert.deepEqual([run.state, run.runner], ["running", null], "opened again, no claim on it");
+  return { store, clock, epoch: run.epoch, startedAt };
+}
+const claimed = (claims) => claims.map((claim) => [claim.runId, claim.runner, claim.epoch, claim.from]);
+/** Runner-b's next poll takes the run, and the poll after it nothing. */
+async function anyRunners({ store }, why) {
+  const { epoch } = await store.runs.get(RUN);
+  assert.deepEqual(claimed(await store.runs.claimMany("runner-b", 1)), [[RUN, "runner-b", epoch + 1, "running"]], why);
+  assert.deepEqual(await store.runs.claimMany("runner-c", 1), [], `once: ${why}`);
+}
+
+test("store: a run opened again goes to the runner that keeps its computer", async (t) => {
+  const one = await openedAgain(t);
+  for (let poll = 0; poll < 20; poll += 1) {
+    one.clock.now += 1_000;
+    assert.equal(await one.store.runners.renew("runner-a", "inc-a", null), true);
+    assert.deepEqual(await one.store.runs.claimMany("runner-b", 1), [], `runner-b's poll ${poll} claims nothing`);
+  }
+  assert.equal(await one.store.claim(RUN, "runner-b", { leaseMs: 30_000 }), null, "nor by its id");
+  assert.equal((await one.store.runs.get(RUN)).epoch, one.epoch, "the epoch did not move");
+  assert.deepEqual(claimed(await one.store.runs.claimMany("runner-a", 1)), [[RUN, "runner-a", one.epoch + 1, "running"]], "runner-a goes on with it");
+});
+
+test("store: claimable({ runner }) leaves a run opened again out for another runner; claimable() and the capacity read count it", async (t) => {
+  const { store } = await openedAgain(t);
+  assert.deepEqual(await store.runs.claimable({ runner: "runner-b" }), []);
+  assert.deepEqual(await store.runs.claimable({ runner: "runner-a" }), [RUN]);
+  assert.deepEqual(await store.runs.claimable(), [RUN]);
+  assert.equal((await store.runners.capacity(60_000)).queued, 1);
+});
+
+test("store: a run opened again by a message that waited at its end goes to the runner that keeps its computer", async (t) => {
+  const one = await openedAgain(t);
+  const [claim] = await one.store.runs.claimMany("runner-a", 1);
+  // Runner-a ends the run with the message still untaken: the end's own commit opens it again.
+  await one.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  const run = await one.store.runs.get(RUN);
+  assert.deepEqual([run.state, run.runner], ["running", null]);
+  assert.deepEqual(await one.store.runs.claimMany("runner-b", 1), []);
+  assert.deepEqual((await one.store.runs.claimMany("runner-a", 1)).map((next) => next.runner), ["runner-a"]);
+});
+
+test("store: a pause before a message is tried again holds the runner that keeps the computer too, and any runner may end the run in it", async (t) => {
+  const one = await openedAgain(t);
+  for (let end = 0; end < 2; end += 1) {
+    const [claim] = await one.store.runs.claimMany("runner-a", 1);
+    await one.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  }
+  const { backoffUntil } = await one.store.runs.get(RUN);
+  assert.ok(backoffUntil > one.clock.now, "it pauses");
+  for (const runner of ["runner-a", "runner-b"]) assert.deepEqual(await one.store.runs.claimMany(runner, 1), [], `${runner} in the pause`);
+  one.clock.now = backoffUntil;
+  assert.deepEqual(await one.store.runs.claimMany("runner-b", 1), [], "after it, runner-b still leaves it");
+  assert.deepEqual(await one.store.runs.claimable({ runner: "runner-a" }), [RUN], "and runner-a may take it");
+  one.clock.now = backoffUntil - 1;
+  await one.store.command(RUN, { kind: "stop" });
+  await anyRunners(one, "a stop in the pause");
+});
+
+test("store: a pin that is over holds no run opened again", async (t) => {
+  const over = {
+    "its runner not seen in time": async ({ clock }) => void (clock.now += RUNNER_STALE_MS + 1),
+    "its runner started again": async ({ store }) => void (await store.runners.put({ runner: "runner-a", incarnation: "inc-a2", refused: null })),
+    "its runner refuses": async ({ store }) => void (await store.runners.put({ runner: "runner-a", incarnation: "inc-a", refused: "its disk is full" })),
+    "its time passed": async ({ store, clock }) => {
+      clock.now += KEEP_MS;
+      assert.equal(await store.runners.renew("runner-a", "inc-a", null), true);
+    },
+  };
+  for (const [why, ends] of Object.entries(over)) {
+    const one = await openedAgain(t);
+    await ends(one);
+    await anyRunners(one, why);
+  }
+  for (const mark of [{ ending: true }, { ended: true }, { taking: 2 }]) await anyRunners(await openedAgain(t, mark), JSON.stringify(mark));
+});
+
+test("store: a run its keeper gave back is held by no pin: opened again and given back, its lease run out, or answered and given back", async (t) => {
+  for (const release of [{}, { cut: "retry" }, { cut: "drain" }, { state: "running" }]) {
+    const one = await openedAgain(t);
+    const [claim] = await one.store.runs.claimMany("runner-a", 1);
+    await one.store.release(claim, release);
+    await anyRunners(one, `given back ${JSON.stringify(release)}`);
+  }
+  const lapsed = await openedAgain(t);
+  await lapsed.store.runs.claimMany("runner-a", 1, { leaseMs: 5_000 });
+  lapsed.clock.now += 5_001;
+  await anyRunners(lapsed, "its claim ran out, runner-a still there");
+
+  const { store } = await pinnedParked(t, {}, { wake: false });
+  await store.settings.put(keptKeyOf(RUN), { ...(await store.settings.get(keptKeyOf(RUN))), started: (await store.runs.get(RUN)).startedAt });
+  await store.command(RUN, { kind: "steer", body: { content: "Go on." } });
+  const [answered] = await store.runs.claimMany("runner-a", 1);
+  assert.equal(answered.from, "parked");
+  await store.release(answered, {});
+  await anyRunners({ store }, "answered, then given back");
+});
+
+test("store: a stop or a cancel of a run opened again waits for no pin", async (t) => {
+  for (const kind of ["stop", "cancel"]) {
+    const one = await openedAgain(t);
+    await one.store.command(RUN, { kind });
+    await anyRunners(one, kind);
+  }
+});
+
+test("store: a kept row of an earlier run under the same id, or one that names no start, holds no run opened again", async (t) => {
+  await anyRunners(await openedAgain(t, { started: 1 }), "another start");
+  await anyRunners(await openedAgain(t, { started: undefined }), "no start");
+});
+
+test("store: a new run, and one woken or opened again with no computer kept, are any runner's at once", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  assert.equal(await store.runners.put({ runner: "runner-a", incarnation: "inc-a", refused: null }), true);
+  assert.deepEqual(claimed(await store.runs.claimMany("runner-b", 1)), [[RUN, "runner-b", 1, "queued"]], "a new run");
+
+  const second = await openedAgain(t);
+  await second.store.settings.remove(keptKeyOf(RUN));
+  second.clock.now += RUNNER_STALE_MS + 1;
+  await anyRunners(second, "no computer kept, its earlier runner gone");
+});
+
+test("store: a run its own wake opened, no computer kept for it, is any runner's while its last runner is still there", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  assert.equal(await store.runners.put({ runner: "runner-a", incarnation: "inc-a", refused: null }), true);
+  await store.runs.update(await store.claim(RUN, "runner-a", { leaseMs: 30_000 }), { state: "ended", outcome: "completed" });
+  await store.runs.reopen(RUN, { kind: "steer", body: { content: "Look again.", origin: { kind: "trigger", trigger_id: "trg-1", source: "schedule", owner: true } } });
+  await anyRunners({ store }, "opened by its wake");
 });

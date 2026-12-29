@@ -167,13 +167,14 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
     // The server's anonymous counts (telemetry.ts) hear a run's end: its state alone, never which run or agent.
     if (event.type === "ended") onRunEnded?.(event.status);
   };
-  // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts).
+  // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts), as the
+  // runner below, whose incarnation is read once it started.
   const { runEndComputers } = await import("../workspace/run-end-computers.js");
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
   // And a workflow run's own folder under this machine's temporary folder (runner/workflow-temp.ts).
   const { removingWorkflowTemp } = await import("./workflow-temp.js");
-  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
+  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key, self: () => (runner.incarnation ? { runner: name, incarnation: runner.incarnation } : undefined) })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's. Its claims hold
   // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.

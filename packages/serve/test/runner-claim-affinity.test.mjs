@@ -757,6 +757,29 @@ for (const [by, runnerA] of [["count", {}], ["memory", BY_MEMORY]]) test(`a drai
   assert.deepEqual(await intervals(one), ["a-d1"], "one desktop, paid once");
 });
 
+/** run-1 stopped by a person, ended by whichever runner takes the stop, then opened again by a message. */
+const openAgain = async (one) => {
+  await one.server.command(RUN, { kind: "stop" });
+  await until(one.changed, async () => {
+    const row = await one.server.runs.get(RUN);
+    return row.state === "stopped" && row.runner === null;
+  });
+  await one.server.runs.reopen(RUN, { kind: "steer", body: { content: "Go on." } });
+};
+
+for (const [when, how] of [["in it", (t) => parkedInDrain(t).then(async (one) => (await openAgain(one), one))], ["as it closed, its poll already under way", (t) => parkedInDrain(t, { atTheClose: openAgain })]]) {
+  test(`a drain: a run opened again ${when} goes on on the runner that keeps its desktop, while another runner polls`, { timeout: 120_000 }, async (t) => {
+    const one = await how(t);
+    const from = one.parkedEpoch + 2;
+    await ends(one);
+    assert.equal(one.drain.closed, false, "gone on while A was still draining");
+    assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "the same desktop, none made elsewhere");
+    assert.equal((await one.server.runs.get(RUN)).epoch, from + 2, "claimed once and released once");
+    one.release();
+    await one.drain.closing;
+  });
+}
+
 /** run-1's desktop kept for `ms` more on the store's clock, everything else as it is. */
 const keptUntil = async (one, ms) => {
   const kept = await readKept(one.server.settings, RUN);
