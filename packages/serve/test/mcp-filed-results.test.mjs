@@ -85,7 +85,7 @@ async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard, r
     ...(resultMaxBytes ? { resultMaxBytes } : {}),
     ...(send ? { fetch: send } : {}),
   });
-  const call = (tool) => gateway.call("fake", tool, {}, { signal: new AbortController().signal });
+  const call = (tool, callId) => gateway.call("fake", tool, {}, { signal: new AbortController().signal, ...(callId ? { callId } : {}) });
   return { fake, gateway, work, call };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
@@ -676,3 +676,29 @@ for (const bound of [40_000, 30_000]) {
     });
   }
 }
+
+// A call nested in another (`<outer id>/<key>`) by a script or a learned workflow is read by code: a JSON answer is its
+// object there, as with no bound. tools_call's nested call is the model's to read, so it keeps the bound and the note.
+test("the harness's bytes are on what its model reads: a script's and a workflow's call get a JSON answer whole, tools_call's is cut with its note", async (t) => {
+  const { scriptValue, metaTools } = await import("../dist/runner/meta-tools.js");
+  const ROWS = { rows: Array.from({ length: 700 }, (_, i) => ({ id: i, note: "a row of a JSON answer of 35 KB" })) };
+  const json = JSON.stringify(ROWS);
+  assert.ok(json.length > 30_000 && json.length < MCP_CLIP, `${json.length} characters`);
+  const allowed = { runId: "run-a", agentId: "agent-a", mode: "gate", check: async () => ({ verdict: "allow" }) };
+  for (const options of [{}, { resultGuard: allowed }]) {
+    const { fake, call, work } = await setup(t, { ...options, resultMaxBytes: 30_000 });
+    fake.tools.words.run = () => ({ content: words(json) });
+    for (const id of ["call-1/s1", "call-1/s12", "call-2/fetch-0123456789abcdef", "call-2/call-0123456789abcdef-1"]) {
+      const text = textOf(await call("words", id));
+      assert.equal(text, json, id);
+      assert.deepEqual(scriptValue({ text }), ROWS, id);
+    }
+    assert.deepEqual(await readdir(work), [], "nothing filed for code");
+    // The id tools_call gives its call, taken from the tool itself.
+    const tool = { name: "words", description: "Words.", inputSchema: { type: "object" }, replay: "never", call: async () => ({ text: "" }) };
+    let key;
+    const nested = { call: async (_name, _args, given) => { key = given; return { text: "", fresh: true }; }, memo: async (_key, value) => value };
+    await metaTools({ tools: () => [tool], granted: async () => true, discovery: { search: true, call: true } }).find((one) => one.name === "tools_call").call({ name: "words", args: {} }, { callId: "call-3", signal: new AbortController().signal, nested });
+    for (const id of ["call-3", `call-3/${key}`]) within(textOf(await call("words", id)), 30_000);
+  }
+});
