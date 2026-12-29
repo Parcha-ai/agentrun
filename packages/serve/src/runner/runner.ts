@@ -49,6 +49,7 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
+import { saidByHost } from "../goal-says.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
 import { lostTooOftenWords } from "./lost-too-often.js";
@@ -1449,7 +1450,7 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           if (row.kind === "stop" || row.kind === "cancel") {
             if (!blocked) held.cursor = Math.max(held.cursor, row.id);
-            stopLoop(held, { kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });
+            stopLoop(held, { kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : saidByHost(row.body) ? { byHost: true as const } : {}) });
             // A stop that keeps the run's computer leaves the rows after it to be handed on (the loop head ends the rest).
             continue;
           }
@@ -1538,7 +1539,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; byHost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1592,7 +1593,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
   const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
     try {
-      const end = stopEnd(stop.kind === "cancel");
+      const end = { ...stopEnd(stop.kind === "cancel"), ...(stop.kind === "stop" && saidByHost(stop.body) ? { byHost: true as const } : {}) };
       await endRun(claim, end, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
       return true;
     } catch (error) {

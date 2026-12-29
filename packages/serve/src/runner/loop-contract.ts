@@ -155,8 +155,8 @@ export type LoopEnd =
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
-   *  row, whose end says so, in main's words). */
-  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true }
+   *  row, whose end says so, in main's words; `byHost`: the run's host stopped it, no person, which its end keeps). */
+  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true; readonly byHost?: true }
   /** The runner could not renew before the claim ran out (or was fenced): the loop must write nothing more. */
   | { readonly kind: "claim-lost" }
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */

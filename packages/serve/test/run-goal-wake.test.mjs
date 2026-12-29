@@ -86,6 +86,8 @@ test("a turn that broke off goes on by the wake set at it; a person's Stop then 
   // A turn that broke off by itself stands in the store as a stopped one does, in other words alone.
   assert.equal((await api("POST", `/runs/${run}/stop`)).body.stopped, true);
   await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
+  // The API says so from the stop's answer on; the end is in the store once its runner wrote it.
+  for (let i = 0; (await store.runs.get(run)).state === "running" && i < 600; i++) await sleep(50);
   const { epoch, state, outcome } = await store.runs.get(run);
   assert.deepEqual([state, outcome], ["stopped", "stopped"]);
   const { id, come } = await goalWake(store, clock, run, { opens: epoch });

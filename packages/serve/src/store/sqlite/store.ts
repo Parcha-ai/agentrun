@@ -4573,6 +4573,10 @@ class SqliteStore implements Store, LeaseStore {
       const at = this.#now();
       const fence = claimFence(claim, storeNow(tx.dialect, () => at));
       if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(runId, epoch);
+      if (wake && "clear" in wake && wake.stays) {
+        await writeGoalRow(tx, runId, epoch, wake, at);
+        return true;
+      }
       const closed = await isClosing(tx, runId);
       // A failed end refuses what waits: its wake is set all the same.
       const fails = wake !== undefined && "set" in wake && wake.set.opens === true;

@@ -34,7 +34,7 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
-import { goalSaysNow } from "../goal-says.js";
+import { hostKeyNow } from "../goal-says.js";
 import { serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
@@ -1831,8 +1831,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
-    stoppedAsleep: async () => (await import("./wake-rows.js")).stoppedAsleep(store, claim.runId),
-    goalSays: async () => goalSaysNow(launch.goal, await store.commands(claim.runId, 0)),
+    goalAside: async () => (await import("./wake-rows.js")).goalAside(store, claim.runId, launch.goal?.byHost === true),
+    hostKey: async () => hostKeyNow(launch.goal, await store.commands(claim.runId, 0)),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);

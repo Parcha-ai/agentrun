@@ -1094,8 +1094,8 @@ export interface components {
     after_message_id?: string | null;
     question_asked_at?: string;
     goal?: {
-      cap_by_person?: boolean;
       host_key?: boolean;
+      by_host?: boolean;
     };
     follow_up_after?: string;
     resolve_only?: true;
@@ -1718,8 +1718,8 @@ export interface components {
       generation: number;
     };
     goal?: {
-      cap_by_person?: boolean;
       host_key?: boolean;
+      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -1827,8 +1827,8 @@ export interface components {
       generation: number;
     };
     goal?: {
-      cap_by_person?: boolean;
       host_key?: boolean;
+      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -8639,9 +8639,6 @@ export interface operations {
     body: {
       after_message_id?: string | null;
       ceiling_usd?: number;
-      goal?: {
-        cap_by_person?: boolean;
-      };
       max_cost_usd?: number;
       limits?: {
         time_usd?: number;

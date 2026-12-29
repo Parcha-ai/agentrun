@@ -21,8 +21,8 @@ async function gatewayFor(t, harness, reading) {
     if (!(body?.tools ?? []).some(({ name }) => name === "answer")) return undefined;
     const said = body.messages ?? body.input ?? [];
     asked.push({ model: body.model, system: [body.system, body.instructions, said.filter(({ role }) => role === "system" || role === "developer")], tools: body.tools.map(({ name }) => name), messages: said.filter(({ role }) => role !== "system" && role !== "developer") });
-    const { answer, reason } = reading();
-    return { name: "answer", input: { reason, answer } };
+    const { answer, nearer = false, reason } = reading();
+    return { name: "answer", input: { reason, nearer, answer } };
   } });
   t.after(() => gateway.close());
   const key = ["not-a-secret", "gateway"].join("-");

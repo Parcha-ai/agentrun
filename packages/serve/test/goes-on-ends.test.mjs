@@ -1,12 +1,20 @@
 // AGENTRUN_RUN_GOES_ON where a turn fails, breaks off or loses its runner: which ends set the server's wake, and which end
 // for good, on servers with the faux model.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { Fenced } from "../dist/store/index.js";
-import { follow } from "./support.mjs";
+import { follow, scratch } from "./support.mjs";
 import { server } from "./goes-on-support.mjs";
 
 for (const [id, what, words, goes] of [
+  ["dropped", "a dropped connection sets the wake", "Connection error.", true],
+  ["early", "an answer that broke off sets the wake", "Anthropic stream ended before message_stop", true],
+  ["laden", "an overload said without a status sets the wake", '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', true],
+  ["unreached", "a server that refused the connection sets the wake", "503 upstream connect error: Connection refused", true],
   ["busy", "a provider's overload sets the wake that opens the run again", "503 the service is overloaded", true],
   ["spent", "a used-up budget ends the run for good", "429 the monthly budget is used up", false],
   ["filtered", "a refusal ends the run for good", "Provider finish_reason: content_filter", false],
@@ -28,6 +36,42 @@ test("claude-agent: a turn that broke off with no stop on the record ends as it 
   assert.deepEqual([asked().length, (await answers(run)).map(({ answer }) => answer), closes.at(-1)?.wake.set.opens], [0, ["unanswered"], true]);
   assert.equal((await api("GET", `/runs/${run}`)).body.error ?? null, null);
 });
+
+/** A wake of the server's from an earlier end of `run`, half an hour off. */
+const standing = (store, run, agentId) => {
+  const nextAt = Math.ceil(Date.now() / 1000) * 1000 + 1_800_000;
+  return store.triggers.create({ id: goalRowId(run), agentId, name: "wake", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget(run, { by: "run", goal: true, reason: "The list is old." }), nextAt, catchupWindowS: 3600 });
+};
+for (const [id, what, harness, more, ends] of [
+  ["capped", "its cap", "claude-agent", "Cost all.", ["completed", "failed", "input_required"]],
+  ["refused", "a refusal", undefined, "Fail with Provider finish_reason: content_filter", ["failed"]],
+]) {
+  test(`a wake that still stands is taken away by the end of a turn that must not go on: ${what}`, async (t) => {
+    const go = join(await scratch(t), "go");
+    const { api, store, asked, start } = await server(t, { answer: "not_yet", reason: "x" });
+    const run = await start(id, { harness, more: `\n${more}\nWait for ${go}` });
+    await standing(store, run, id);
+    writeFileSync(go, "");
+    await follow(api, run, ends, { deadlineMs: 60_000 });
+    assert.deepEqual([asked().length, (await store.triggers.get(goalRowId(run))).enabled], [0, false]);
+    assert.equal((await api("GET", `/runs/${run}`)).body.goes_on, undefined);
+  });
+}
+
+for (const harness of [undefined, "claude-agent", "codex"]) {
+  test(`${harness ?? "pi"}: a woken turn that came no nearer, by the reader's word, makes the next wake wait five minutes, and the reader has its last answer`, { timeout: 150_000 }, async (t) => {
+    const { api, asked, start, answers, closes, lines } = await server(t, { answer: "not_yet", nearer: false, reason: "The list is old." }, { route: harness });
+    const run = await start("keeper", { harness, tools: ["wake", "read", "write"], more: `\nTurn by turn ${JSON.stringify([["write", { path: "a.txt", content: "one" }], ["write", { path: "b.txt", content: "two" }]])}` });
+    for (let i = 0; (await answers(run)).length < 2 || closes.filter(({ wake }) => wake?.set).length < 2; i++) { assert.ok(i < 1_800, lines.join("\n")); await new Promise((resolve) => setTimeout(resolve, 50)); }
+    await follow(api, run, ["completed"], { deadlineMs: 60_000 });
+    const given = await answers(run);
+    assert.deepEqual(closes.filter(({ wake }) => wake?.set).map(({ wake }, i) => wake.set.nextAt - given[i].at), [0, 300_000]);
+    assert.deepEqual(given.map(({ answer, nearer }) => [answer, nearer]), [["not_yet", false], ["not_yet", false]]);
+    assert.deepEqual(asked().map((one) => JSON.stringify(one.messages).includes("not_yet, not nearer: ")), [false, true]);
+    const { rows } = (await api("GET", `/runs/${run}/timeline`)).body;
+    assert.ok(JSON.stringify(rows).includes("b.txt"), "the woken turn's own call ran");
+  });
+}
 
 test("a runner lost between the reader's answer and the close: the next claim takes the answer up, and nobody is asked twice", async (t) => {
   let tried = 0;

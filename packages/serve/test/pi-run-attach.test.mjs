@@ -181,16 +181,18 @@ async function piFront(t, { script = [{ say: "the key is hold-me" }], submit = a
   const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
   t.after(async () => ((holding = false), await runner.close()));
   const turns = [];
+  const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: await session,
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact: redactor,
     screen: "pi",
   });
   t.after(() => front.close());
-  return { front, turns, stops: () => stops, go };
+  return { front, turns, order, stops: () => stops, go };
 }
 
 async function dialPi(t, front, headers = {}) {
@@ -205,7 +207,7 @@ async function dialPi(t, front, headers = {}) {
 const events = (client, type) => client.got.filter((f) => f.message?.type === type).map((f) => f.message);
 
 test("a pi client's turn goes through the run's door as the person its attach named, answered under its ack; the run's events reach it redacted; Esc is the run's stop; every other command is refused in words", async (t) => {
-  const { front, turns, stops, go } = await piFront(t);
+  const { front, turns, order, stops, go } = await piFront(t);
   const caller = "token:t1/user:alice";
   const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
   const client = await dialPi(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
@@ -224,6 +226,7 @@ test("a pi client's turn goes through the run's door as the person its attach na
   client.send({ event: { type: "abort" }, ack: "a2" });
   await until(() => client.answer("a2"), "the stop answered");
   assert.equal(stops(), 1);
+  assert.deepEqual(order, ["pressed", "stopped"], "the run's record hears of the Esc first");
   const refused = { a3: { type: "set_model", provider: "x", modelId: "y" }, a4: { type: "new_session" }, a5: { type: "bash", command: "ls" }, a6: { type: "prompt", message: "look", images: [] }, a7: { type: "prompt", message: "x".repeat(PI_TURN_MAX + 1) }, a8: { type: "Not-A-Command" } };
   for (const [ack, event] of Object.entries(refused)) client.send({ event, ack });
   await until(() => Object.keys(refused).every((ack) => client.answer(ack)), "each answered");

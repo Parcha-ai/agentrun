@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, wakeTarget } from "../dist/run-wakes.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { Fenced } from "../dist/store/store.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
@@ -35,6 +36,19 @@ test("a run that closes with its goal open has one wake, moved by the next and t
   assert.equal(await store.closeToMessages(claim, clear), true);
   const [gone] = await rows();
   assert.deepEqual([gone.enabled, gone.nextAt, gone.disabled], [false, null, null]);
+});
+
+test("the wake of a run that stays open is taken away alone: the run still takes messages", async (t) => {
+  const { store, claim, rows } = await claimed(t);
+  await store.closeToMessages(claim, set());
+  const { store: other, claim: open, rows: left } = await claimed(t);
+  await other.triggers.create({ id: goalRowId("run-1"), agentId: "agent-1", name: "wake", enabled: true, source: { kind: "schedule", at: new Date(T0 + 5_000).toISOString() }, target: target(), nextAt: T0 + 5_000, catchupWindowS: 3600 });
+  await other.command("run-1", once("before"));
+  assert.equal(await other.closeToMessages(open, { wake: { clear: true, stays: true } }), true);
+  assert.deepEqual((await left()).map(({ enabled, nextAt }) => [enabled, nextAt]), [[false, null]]);
+  await other.command("run-1", once("after"));
+  assert.equal((await rows())[0].enabled, true);
+  await assert.rejects(store.command("run-1", once("late")), "closed, a run takes none");
 });
 
 test("closed with nothing to clear, or as before, a run has no wake", async (t) => {
@@ -137,6 +151,7 @@ for (const reason of [REMOVED_BY_PERSON, OFF_BY_PERSON]) {
     await store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: new Date(clock.now).toISOString(), reason } });
     clock.now += 1_000;
     await store.command("run-1", { kind: "steer", body: { text: "poke", origin: { kind: "trigger", trigger_id: "other", source: "schedule" } } });
+    await store.command("run-1", { kind: "steer", body: { text: "The pause is over.", goal: { by_host: true } } });
     await store.closeToMessages(claim, set(T0 + 60_000));
     await store.closeToMessages(claim, clear);
     assert.deepEqual((await rows()).map((row) => [row.enabled, row.disabled?.reason]), [[false, reason]]);

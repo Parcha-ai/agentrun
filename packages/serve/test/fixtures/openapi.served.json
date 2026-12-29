@@ -1800,18 +1800,6 @@
                     "description": "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.",
                     "x-agentrun-serve": "ceiling/1"
                   },
-                  "goal": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "x-agentrun-serve": "rungoeson/1",
-                    "properties": {
-                      "cap_by_person": {
-                        "type": "boolean",
-                        "description": "Whether a person set the run's cap. `true`: a server that keeps the run going until its goal is reached goes by that cap while the run moves. Absent or `false`: nobody did (a default, a balance), and it does so for a day at most."
-                      }
-                    },
-                    "description": "What the run's host says of it, for a server that keeps runs going. On a raise `cap_by_person` alone: a raise without it is nobody's, whatever was said before. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
-                  },
                   "max_cost_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -2298,6 +2286,15 @@
             "schema": {
               "type": "string",
               "minLength": 1
+            }
+          },
+          {
+            "name": "by_host",
+            "in": "query",
+            "required": false,
+            "description": "`true`: the run's host stops it by its own decision, no person. The run stops as it does for a person, and its goal stays, for a server that keeps runs going. Absent or `false`: a person's stop, which ends the goal. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first.",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -71130,13 +71127,13 @@
             "additionalProperties": false,
             "x-agentrun-serve": "rungoeson/1",
             "properties": {
-              "cap_by_person": {
-                "type": "boolean",
-                "description": "Whether a person set the run's cap. `true`: a server that keeps the run going until its goal is reached goes by that cap while the run moves. Absent or `false`: nobody did (a default, a balance), and it does so for a day at most."
-              },
               "host_key": {
                 "type": "boolean",
                 "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
+              },
+              "by_host": {
+                "type": "boolean",
+                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
               }
             },
             "description": "What the run's host says of it, for a server that keeps runs going. On a start. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
@@ -78619,16 +78616,16 @@
             "additionalProperties": false,
             "x-agentrun-serve": "rungoeson/1",
             "properties": {
-              "cap_by_person": {
-                "type": "boolean",
-                "description": "Whether a person set the run's cap. `true`: a server that keeps the run going until its goal is reached goes by that cap while the run moves. Absent or `false`: nobody did (a default, a balance), and it does so for a day at most."
-              },
               "host_key": {
                 "type": "boolean",
                 "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
+              },
+              "by_host": {
+                "type": "boolean",
+                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
               }
             },
-            "description": "What the run's host says of it, for a server that keeps runs going. `host_key` is about the `model_key` this message brings, `cap_by_person` about its `max_cost_usd`; one that comes without its word loses it. A message that brings neither, and says nothing, changes neither. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
+            "description": "What the run's host says of it, for a server that keeps runs going. `host_key` is about the `model_key` this message brings: one that comes without its word is the person's own, and a message that brings none changes nothing. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
           },
           "follow_up_after": {
             "type": "string",
@@ -80119,13 +80116,13 @@
             "additionalProperties": false,
             "x-agentrun-serve": "rungoeson/1",
             "properties": {
-              "cap_by_person": {
-                "type": "boolean",
-                "description": "Whether a person set the run's cap. `true`: a server that keeps the run going until its goal is reached goes by that cap while the run moves. Absent or `false`: nobody did (a default, a balance), and it does so for a day at most."
-              },
               "host_key": {
                 "type": "boolean",
                 "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
+              },
+              "by_host": {
+                "type": "boolean",
+                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
               }
             },
             "description": "What the run's host says of it, for a server that keeps runs going. On a start. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."

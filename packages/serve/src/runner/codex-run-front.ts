@@ -156,6 +156,8 @@ export interface RunFrontOptions {
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
   readonly backgroundMs?: number;
+  /** Called as a client asks for a stop of the run's turn, before the turn is stopped. */
+  readonly pressed?: () => Promise<void>;
   /** The hold ends that long after a turn, clients attached or not, and reads `idle`. None: no bound. */
   readonly idleMs?: number;
   /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
@@ -261,7 +263,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest();
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
-  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: () => stopTold(() => given.interrupt()), ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: async () => (await opts.pressed?.(), stopTold(() => given.interrupt())), ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -457,6 +459,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         }
         const stopping = request && method === "turn/interrupt" ? shells.get(String(((message as RpcMessage).params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
         if (stopping) return void (stopping.abort(), toClient({ id, result: {} }));
+        // One that stops the main thread alone while sub-agents work reaches no door (codex attach.ts AttachLink.interrupt).
+        if (request && method === "turn/interrupt") void opts.pressed?.();
         // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
         const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });

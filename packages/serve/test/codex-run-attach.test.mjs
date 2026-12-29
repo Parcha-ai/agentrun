@@ -286,6 +286,20 @@ test("the front holds the run while a client is attached, with no cap; then the 
   assert.equal(waiting.held(Date.now() + 5_001), false, "and no longer than that");
 });
 
+// The run's record hears of a client's stop before the turn does (a runner may be lost in between), by either road: the
+// run's own stop, and Codex's of its main thread alone while sub-agents work, which reaches no door.
+for (const [road, method, order] of [["the run's turn", "stop", ["pressed", "stopped"]], ["Codex's main thread alone", "turn/interrupt", ["pressed", "sent on"]]]) {
+  test(`a client's stop of ${road} is told as it is pressed, before the turn is stopped`, async (t) => {
+    const heard = [];
+    const session = { attach: (_client, door) => ({ receive: (m) => (m.method === "stop" ? void door.interrupt() : heard.push("sent on")), close: () => {} }) };
+    const { front } = await echoFront(t, { session, pressed: async () => { heard.push("pressed"); await new Promise((resolve) => setTimeout(resolve, 20)); }, door: { submit: async () => {}, interrupt: async () => void heard.push("stopped") } });
+    const { ws } = await dialFront(t, front, front.token);
+    ws.send(JSON.stringify({ id: 1, method, params: { threadId: "t", turnId: "u" } }));
+    await until(() => heard.length === 2, "both");
+    assert.deepEqual(heard, order);
+  });
+}
+
 test("the front drops a client it no longer hears from, and keeps one that answers its pings", async (t) => {
   const { front } = await echoFront(t, { graceMs: 200, liveness: { heartbeatMs: 50, silentMs: 300 } });
   const live = (await dialFront(t, front, front.token)).ws;

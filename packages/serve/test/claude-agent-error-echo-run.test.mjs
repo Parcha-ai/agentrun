@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -120,10 +122,21 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, drive } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, goesOn, drive, slow } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // `slow`: how long a commit of the journal waits first (`commit`, ms), and each close's wake told (`close`).
+  if (slow) {
+    const [journal, close] = [store.journal.bind(store), store.closeToMessages.bind(store)];
+    store.closeToMessages = async (claim, options) => (slow.close?.(options?.wake), close(claim, options));
+    if (slow.commit) store.journal = (...claim) => {
+      const own = journal(...claim);
+      const commit = own.commit.bind(own);
+      own.commit = async (batches, ...more) => (await new Promise((resolve) => setTimeout(resolve, slow.commit(batches))), commit(batches, ...more));
+      return own;
+    };
+  }
   let runner;
   t.after(async () => {
     await runner?.close().catch(() => {});
@@ -148,7 +161,7 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
   };
   const callsNode = (text) => (text.includes("Read the whole repository.") ? "call node {}" : undefined);
   const sdk = plan
-    ? scripted(plan, booked ? { afterToolResult: true, script: callsNode } : { once: attached !== undefined })
+    ? scripted(plan, booked ? { afterToolResult: true, script: callsNode } : { once })
     : fakeSdk({ mirrorLagMs: 10, script: () => undefined, reply: () => "done" });
   const harness = await productionCliHarness("claude-agent", {
     model: MODEL,
@@ -159,12 +172,15 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
   });
   t.after(() => harness.close());
   let session;
+  let escape;
   const loop = createAdapterLoop(
     async (_claim, r) => {
+      escape = r.escape;
       atBuild = r.ledger?.models("learned_workflow");
       return {
         adapter: { ...harness.adapter, open: async (...args) => (session = await harness.adapter.open(...args)) },
         ...(attached ? { attached: { held: () => true, used: () => {}, idle: () => false, ...attached } } : {}),
+        ...(goesOn ? { goesOn } : {}),
         facts: claudeFacts,
         record: harness.record,
         session: { key: "root", label: "root", system: ["Go."], tools: booked ? [node] : [], context: "fresh" },
@@ -179,7 +195,7 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
   if (command) command.stop = () => server.command("run-1", { kind: "stop" });
   runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING, ...(commandPollMs ? { commandPollMs } : {}) });
   if (stopAt) await stopAt.then(() => server.command("run-1", { kind: "stop" }));
-  await drive?.({ server, dir, interrupt: () => session.interrupt() });
+  await drive?.({ server, dir, escape: () => escape(), interrupt: () => session.interrupt() });
   const deadline = Date.now() + 60_000;
   let row;
   for (;;) {
@@ -442,4 +458,130 @@ for (const held of [true, false]) test(`interrupted with a message already waiti
 
 test("interrupted on a run that then pauses idle: the CLI's error is one step", { timeout: 120_000 }, async (t) => {
   await escaped(t, async () => {}, { attached: { held: () => false, idle: () => true }, open: "parked", end: "parked" });
+});
+
+// A run the server keeps going (going-on.ts): which interrupted turn broke off by itself, and which its person ended.
+const goesOn = { all: true, ownWake: async () => false, aside: async () => ({ stopped: 0, host: [], input: false }) };
+let looks = 0;
+for (const [what, attached, pressed, ends] of [
+  ["a person stopped at a terminal, which then closed, leaves no wake to bring the run back", { held: () => false }, 1, "stopped"],
+  ["a person stopped twice, on a run that then pauses idle with its terminal open, leaves none either", { held: () => false, idle: () => true }, 2, "parked"],
+  ["nobody stopped broke off by itself: its end sets the wake", { held: () => false }, 0, "stopped"],
+  ["nobody stopped broke off by itself, its terminal open as it ended", { held: () => looks++ < 3 }, 0, "stopped"],
+]) {
+  test(`an interrupted turn ${what}`, { timeout: 120_000 }, async (t) => {
+    looks = 0;
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    let store;
+    let atPress;
+    const nextAt = Math.ceil(Date.now() / 1000) * 1000 + 1_800_000;
+    const kept = async (dir) => (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.going_on").map(({ data }) => data.answer);
+    let at;
+    const out = await run(t, [{ hang: () => hang() }], {
+      attached,
+      goesOn,
+      drive: async ({ server, dir, escape, interrupt }) => {
+        [store, at] = [server, dir];
+        await server.triggers.create({ id: goalRowId("run-1"), agentId: "agent-1", name: "wake", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget("run-1", { by: "run", goal: true, reason: "Something is left." }), nextAt, catchupWindowS: 3600 });
+        await hung;
+        for (let n = 0; n < pressed; n++) await escape();
+        // On the record, and the wake gone, while the turn still works: a runner lost here changes nothing of it.
+        atPress = [await kept(dir), (await server.triggers.get(goalRowId("run-1"))).enabled];
+        await interrupt();
+      },
+    });
+    assert.deepEqual([out.state, atPress, await kept(at)], [ends, pressed ? [["esc"], false] : [[], true], pressed ? ["esc"] : ["unanswered"]]);
+    if (ends === "parked") assert.ok((await store.command("run-1", { kind: "steer", body: { text: "go on", reopens: false } })).id > 0, "it takes a message that would open no ended run");
+    const row = await store.triggers.get(goalRowId("run-1"));
+    assert.deepEqual([row.enabled, row.target.wake.opens !== undefined, row.nextAt !== null && row.nextAt < nextAt], pressed ? [false, false, false] : [true, true, true]);
+  });
+}
+
+for (const [road, awaited] of [["the stop waits for it a second or two, no longer", true], ["the stop does not wait for it", false]]) {
+  test(`an interrupted turn whose Esc is slow to be written: ${road}, and the turn's end sets no wake`, { timeout: 120_000 }, async (t) => {
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    const closes = [];
+    let waited;
+    const out = await run(t, [{ hang: () => hang() }], {
+      goesOn,
+      attached: { held: () => false },
+      slow: { commit: (batches) => (JSON.stringify(batches).includes('"esc"') ? 8_000 : 0), close: (wake) => closes.push(wake) },
+      drive: async ({ escape, interrupt }) => {
+        await hung;
+        const from = Date.now();
+        const written = escape();
+        if (awaited) await written;
+        waited = Date.now() - from;
+        await interrupt();
+      },
+    });
+    assert.ok(waited < 5_000, `the stop waited ${waited} ms for the store`);
+    assert.equal(out.state, "stopped");
+    assert.ok(closes.some((wake) => wake?.clear), "its end takes the wake away");
+    assert.deepEqual(closes.filter((wake) => wake?.set), []);
+  });
+}
+
+test("an Esc while the reader reads, and the store fails to take the wake away then: the turn's end takes it, and sets none", { timeout: 120_000 }, async (t) => {
+  let reads;
+  const reading = new Promise((resolve) => (reads = resolve));
+  let go;
+  const freed = new Promise((resolve) => (go = resolve));
+  const closes = [];
+  let store;
+  const nextAt = Math.ceil(Date.now() / 1000) * 1000 + 1_800_000;
+  await run(t, null, {
+    goesOn: { ...goesOn, reader: async () => { reads(); await freed; throw new Error("no route"); } },
+    attached: { held: () => false },
+    slow: { close: (wake) => { if (wake?.stays) throw new Error("the store is away"); closes.push(wake); } },
+    drive: async ({ server, escape }) => {
+      store = server;
+      await server.triggers.create({ id: goalRowId("run-1"), agentId: "agent-1", name: "wake", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget("run-1", { by: "run", goal: true, reason: "Something is left." }), nextAt, catchupWindowS: 3600 });
+      await reading;
+      await escape();
+      go();
+    },
+  });
+  assert.deepEqual([closes.filter((wake) => wake?.set), (await store.triggers.get(goalRowId("run-1"))).enabled], [[], false]);
+});
+
+test("an interrupted turn nobody stopped, after one a person did in the same claim, sets its wake", { timeout: 120_000 }, async (t) => {
+  const hangs = [];
+  const hung = [0, 1].map((n) => new Promise((resolve) => (hangs[n] = resolve)));
+  let done = false;
+  let at;
+  const closes = [];
+  const out = await run(t, [{ hang: () => hangs.shift()() }], {
+    once: false, // each turn hangs, not the first alone
+    goesOn,
+    attached: { held: () => !done, used: () => {} },
+    slow: { close: (wake) => closes.push(wake) },
+    drive: async ({ server, dir, escape, interrupt }) => {
+      at = dir;
+      await hung[0];
+      await escape();
+      await interrupt();
+      await server.command("run-1", { kind: "steer", body: { text: "Now the other one." } });
+      await hung[1];
+      done = true;
+      await interrupt();
+    },
+  });
+  assert.equal(out.state, "stopped");
+  const entries = await journalOf(at, "run-1");
+  assert.deepEqual(entries.filter(({ kind }) => kind === "agentrun.going_on").map(({ data }) => data.answer), ["esc", "unanswered"]);
+  // The stop took a standing wake away; the last turn's end set one, and no later close takes that away.
+  assert.deepEqual(closes.filter(Boolean).map((wake) => Object.keys(wake)[0]), ["clear", "set"]);
+});
+
+test("a run whose end no reader may read asks the model nothing for it, and its wake comes all the same", { timeout: 120_000 }, async (t) => {
+  let left;
+  const out = await run(t, null, {
+    goesOn,
+    drive: async ({ server }) => { left = server; },
+    read: async (dir) => { left = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.going_on").map(({ data }) => [data.answer, data.model]); },
+  });
+  assert.deepEqual([out.state, out.requests, left], ["ended", 0, [["unread", undefined]]]);
 });

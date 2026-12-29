@@ -1,10 +1,10 @@
-// What code decides of a run the server keeps going (going-on.ts), on journals written here by hand: the goal, what counts
-// as progress, the gaps, when the person is told, and the failures it goes on after.
+// What code decides of a run the server keeps going (going-on.ts), on journals written here by hand: the goal, the
+// two counts, the gaps, when the person is told, and the failures it goes on after.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { goesOnOf } from "../dist/runner/adapter-run-spec.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
-import { answerHad, everWoke, goalOf, goalShown, goalText, goesOnAfter, keptOf, nextOf } from "../dist/going-on.js";
+import { answerHad, escaped, everWoke, goalOf, goalShown, goalText, goesOnAfter, keptOf, nextOf as follows } from "../dist/going-on.js";
 import { stopEnd } from "../dist/runner/loop-contract.js";
 import { inputOf } from "../dist/runner/goal-reader.js";
 import { serverWakeOf, wakeInput } from "../dist/run-wakes.js";
@@ -16,8 +16,8 @@ const row = (kind, data, model) => ({ id: ++id, kind, data, ...(model ? { model 
 const person = (text, at = T, more = {}) => row("agentrun.message", { role: "person", text, at, ...more });
 const says = (text) => row("agentrun.message", { role: "model", text });
 const input = (origin, text) => row("agentrun.input", { origin }, [{ role: "user", content: text, timestamp: T }]);
-const woken = (text = "The server woke you.") => input({ kind: "trigger", trigger_id: "trg_1", source: "schedule", owner: false }, text);
-const call = (callId, tool, args, { status = "done", replaySafe = false } = {}) => [row("agentrun.call.start", { callId, tool, input: args, replaySafe }), row("agentrun.call.end", { callId, status, output: "ok" })];
+const woken = (text = "The server woke you.", trigger_id = "trg_1") => input({ kind: "trigger", trigger_id, source: "schedule", owner: false }, text);
+const call = (callId, tool, args, { status = "done", output = "ok" } = {}) => [row("agentrun.call.start", { callId, tool, input: args, replaySafe: false }), row("agentrun.call.end", { callId, status, output })];
 const answer = (given, at = T, more = {}) => row("agentrun.going_on", { answer: given, at, ...more });
 const end = (data) => row("agentrun.end", data);
 const over = () => end({ state: "ended" });
@@ -82,72 +82,57 @@ test("a wake of the run's own that comes due with the server's is told alone", (
   assert.deepEqual(wakeInput([{ id: "trg_1", source: "schedule", reason: "r", times: ["t"], goal: true }, own], { messages: [{ text: "Do B." }], missing: 0, before: [] }), wakeInput([own]));
 });
 
-// One turn after the server's wake: `calls`, then its end and the reader's answer.
-const turn = (at, calls = [], given = "not_yet") => [woken(), ...calls, says("Looked."), over(), answer(given, at)];
-const start = (at = T) => [person("Keep it going.", T - 1), says("Did a part."), answer("not_yet", at)];
+// A turn the server's wake opened, with what the reader said of its end; the run's first turn; what follows on the record.
+const turn = (given = "not_yet", nearer = false) => [woken(), says("x"), answer(given, T, given === "not_yet" ? { nearer, model: "m", reason: "Left." } : {}), over()];
+const start = () => [person("Keep it going.", T - 1), says("Did a part."), answer("not_yet", T, { nearer: true, model: "m" }), over()];
+const nextOf = (journal, stopped = 0) => follows(keptOf(journal, { stopped, host: new Set() }, "trg_1"));
+const times = (n, make) => Array.from({ length: n }, make).flat();
+const AT_ONCE = { afterMs: 0, asks: false };
+/** A wake the run set on itself, as its tool answers, and the turn that wake opened. */
+const own = (id, came = true) => [...call(`w-${id}`, "wake", { action: "set", reason: "r", in_s: 60 }, { output: JSON.stringify({ wake: { id }, wakes: [] }) }), ...(came ? [over(), woken("You set this.", id), says("x")] : [])];
 
-test("the first wake comes at once, then after 5 and 30 minutes while nothing new comes; the third tells the run to ask; then the person is told, once", () => {
-  const journal = [person("Keep it going.", T - 1), says("Did a part.")];
-  assert.deepEqual(nextOf(keptOf(journal), T), { afterMs: 0, asks: false });
-  journal.push(answer("not_yet"), over(), woken(), says("Looked."));
-  assert.deepEqual(nextOf(keptOf(journal), T), { afterMs: 5 * MIN, asks: false });
-  journal.push(answer("unread"), over(), woken(), says("Looked."));
-  assert.deepEqual(nextOf(keptOf(journal), T), { afterMs: 30 * MIN, asks: true }, "an end nobody could read counts as one of the three");
-  journal.push(answer("unanswered"), over(), woken(), says("Looked."));
-  assert.equal(nextOf(keptOf(journal), T), "tell");
-  journal.push(answer("not_yet", T, { told: true }), over());
-  assert.equal(nextOf(keptOf([...journal, woken(), says("Another trigger's turn.")]), T), "none");
-  assert.deepEqual(nextOf(keptOf([...journal, person("Try the other door.")]), T), { afterMs: 0, asks: false }, "their word starts it anew");
+test("the first wake comes at once, then after 5 and 30 minutes while none comes nearer; the third tells the run to ask; then the person is told, once", () => {
+  const nexts = [0, 1, 2, 3].map((n) => nextOf([...start(), ...times(n, () => turn())]));
+  assert.deepEqual(nexts, [AT_ONCE, { afterMs: 5 * MIN, asks: false }, { afterMs: 30 * MIN, asks: true }, "tell"]);
+  const told = [...start(), ...times(2, () => turn()), woken(), says("x"), answer("not_yet", T, { told: true }), over()];
+  assert.equal(nextOf([...told, woken("Another's.", "trg_9"), says("x")]), "none");
+  assert.deepEqual(nextOf([...told, person("Try the other door.")]), AT_ONCE, "their word starts it anew");
 });
 
-test("a run that only looks at the same thing in every turn and sets no wake of its own is woken three times, told to ask at the third, then its person is told once", () => {
-  let nth = 0;
-  const look = () => [...call(`look${++nth}`, "bash", { command: "gh pr view 7" }), says("Not merged yet.")];
-  const journal = [person("Tell me when it is merged."), ...look()];
-  let at = T;
-  const nexts = [];
-  for (let turn = 0; turn < 3; turn++) {
-    const next = nextOf(keptOf(journal), at);
-    nexts.push(next);
-    journal.push(answer("not_yet", at), over(), woken(), ...look());
-    at += next.afterMs;
-  }
-  assert.deepEqual(nexts, [{ afterMs: 0, asks: false }, { afterMs: 5 * MIN, asks: false }, { afterMs: 30 * MIN, asks: true }]);
-  assert.equal(nextOf(keptOf(journal), at), "tell");
-  assert.equal(nextOf(keptOf([...journal, answer("not_yet", at, { told: true }), over(), woken(), ...look()]), at), "none", "told once, then still");
-  // The same run, had it set a wake of its own after the server's first one.
-  const own = [...journal.slice(0, journal.findLastIndex(({ kind }) => kind === "agentrun.going_on")), answer("own", at), over(), woken(), ...look()];
-  assert.deepEqual(nextOf(keptOf(own), at + 120 * MIN), { afterMs: 0, asks: false }, "its own wake starts the count anew");
+test("a turn is nearer by the reader's word alone: one that nobody read, or that failed, is not", () => {
+  const after = (...given) => nextOf([...start(), ...given.flatMap((one) => (one === "nearer" ? turn("not_yet", true) : turn(one)))]);
+  assert.deepEqual(after("not_yet", "unread", "nearer"), AT_ONCE);
+  assert.deepEqual(after("nearer", "unanswered"), { afterMs: 5 * MIN, asks: false });
+  assert.equal(after("nearer", "unread", "unanswered", "not_yet"), "tell");
+  assert.deepEqual(nextOf([...start(), woken(), ...call("c", "write_file", { path: "new" }), says("Much is done."), answer("not_yet", T, { nearer: false })]), { afterMs: 5 * MIN, asks: false }, "whatever it called or said");
 });
 
-test("a call that is new for the goal is progress; one made before, one that failed, one safe to repeat, a wake or a question is none", () => {
-  const idle = (calls) => keptOf([person("Go."), ...call("a", "bash", { command: "make" }), answer("not_yet"), over(), woken(), ...calls, says("x")]).idle;
-  assert.equal(idle(call("b", "bash", { command: "make test" })), 0);
-  assert.equal(idle(call("b", "bash", { command: "make" })), 1);
-  assert.equal(idle(call("b", "bash", { command: "make test" }, { status: "failed" })), 1);
-  assert.equal(idle(call("b", "read", { path: "x" }, { replaySafe: true })), 1);
-  assert.equal(idle([...call("b", "wake", { action: "list" }), ...call("c", "ask_person", { question: "?" })]), 1);
+test("thirty of the server's wakes tell the person, nearer or not, failed and unread ones among them", () => {
+  const moving = [...start(), ...times(9, () => [...turn("not_yet", true), ...turn("unanswered"), ...turn("unread")])];
+  assert.deepEqual(nextOf([...moving, ...times(2, () => turn("not_yet", true))]), AT_ONCE, "twenty-nine");
+  assert.equal(nextOf([...moving, ...times(3, () => turn("not_yet", true))]), "tell");
 });
 
-test("a wake of the run's own between ends the count, for the three and for the day", () => {
-  const journal = [...start(T - 25 * 60 * MIN), over(), woken(), says("x"), answer("own", T - 60 * MIN), over(), woken(), says("x"), answer("not_yet", T - 50 * MIN), over(), woken(), says("x"), answer("own", T - 40 * MIN), over(), woken(), says("x"), answer("not_yet", T - 30 * MIN), over(), woken(), says("x")];
-  assert.deepEqual(nextOf(keptOf(journal), T), { afterMs: 5 * MIN, asks: false });
+test("only a person's word, or a wake of the run's own that came, starts the counts anew", () => {
+  const counted = [...start(), ...times(2, () => turn())];
+  const still = { afterMs: 30 * MIN, asks: true };
+  assert.deepEqual(nextOf([...counted, ...own("trg_own")]), AT_ONCE);
+  assert.deepEqual(nextOf([...counted, ...own("trg_own"), over(), ...turn()]), { afterMs: 5 * MIN, asks: false }, "from there on they count again");
+  assert.deepEqual(nextOf([...counted, person("And the lint.")]), AT_ONCE);
+  assert.deepEqual(nextOf([...counted, ...own("trg_own", false)]), still, "one set and taken away");
+  assert.deepEqual(nextOf([...counted, woken("trg_own came.", "trg_9"), says("x")]), still, "another trigger's turn, whatever it says");
+  assert.deepEqual(nextOf([...counted, ...call("w", "wake", { action: "set" }, { status: "failed", output: "no trg_own" }), woken("x", "trg_own"), says("x")]), still, "a call that was refused");
+  assert.deepEqual(nextOf([...counted, input({ kind: "server", reason: "cap_raised" }, "Go on."), says("x")]), still, "a raise, after a balance pause");
 });
 
-test("an answer whose wake never woke the run (a message was waiting) counts for nothing", () => {
-  const github = input({ kind: "trigger", trigger_id: "trg_7", source: "github", owner: false }, "A review came.");
-  const journal = [person("Go."), says("x"), answer("not_yet"), says("a steer's answer"), answer("not_yet"), over(), github, says("x")];
-  assert.equal(keptOf(journal).row, 1);
-});
-
-test("a day without a wake of its own tells the person even when every turn changed something; before it, ten in a row wait half an hour each", () => {
-  const journal = [...start(T)];
-  for (let n = 1; n <= 9; n++) journal.push(over(), ...turn(T + n * MIN, call(`c${n}`, "write_file", { path: `f${n}` })).filter(({ kind }) => kind !== "agentrun.end"));
-  journal.push(over(), woken(), ...call("c10", "write_file", { path: "f10" }), says("x"));
-  assert.deepEqual(keptOf(journal).idle, 0);
-  assert.deepEqual(nextOf(keptOf(journal), T + 20 * MIN), { afterMs: 30 * MIN, asks: false });
-  assert.equal(nextOf(keptOf(journal), T + 24 * 60 * MIN), "tell");
-  assert.deepEqual(nextOf(keptOf(journal.slice(0, -5)), T + 20 * MIN), { afterMs: 0, asks: false }, "nine in a row, all with something new");
+test("a turn its person stopped at a terminal is theirs however late it ends, and after a lost runner; the next turn is not", () => {
+  const pressed = [...start(), woken(), row("agentrun.going_on", { answer: "esc", at: T })];
+  assert.equal(escaped(pressed), true);
+  assert.equal(escaped([...pressed, input({ kind: "server", reason: "continue" }, "Go on."), says("x")]), true, "a claim after a lost runner went on with it");
+  const raise = [row("agentrun.message_origin", { text: "Go on.", origin: { kind: "server", reason: "cap_raised" } }), row("pi.user", undefined, [{ role: "user", content: "Go on.", timestamp: T }])];
+  assert.equal(escaped([...pressed, ...raise, says("x")]), true, "a raise on pi, whose marker is a row of its own");
+  for (const next of [person("No, the other folder."), woken()]) assert.equal(escaped([...pressed, over(), next]), false);
+  assert.equal(escaped(start()), false);
 });
 
 test("another model reads a run's end only on the server's keys, or on a key the start says its host made and the claim still holds", async () => {
@@ -157,46 +142,30 @@ test("another model reads a run's end only on the server's keys, or on a key the
   const of = async ({ ownModel = "claude-sonnet-5-6", ...more } = {}, launch = {}) => {
     asked.length = 0;
     const got = await goesOnOf({ launch: { maxCostUsd: 1, ...launch }, granted: ["wake"], kind: "agentic", ownModel, claimed: {}, runKey: undefined, ownLogin: false, claim: { runId: "r", turn: 1, attempt: 1 }, cut: (text) => text, log: () => {}, ...more }, deps, { models: async () => ({}) });
-    return { read: got.spec.reader !== undefined, asked: [...asked], capped: await got.spec.capped() };
+    return { read: got.spec.reader !== undefined, asked: [...asked] };
   };
-  assert.deepEqual(await of(), { read: true, asked: ["anthropic/claude-opus-5-6"], capped: false });
-  assert.deepEqual(await of({}, { goal: { capByPerson: true } }), { read: true, asked: ["anthropic/claude-opus-5-6"], capped: true });
-  assert.deepEqual(await of({ ownLogin: true }), { read: false, asked: [], capped: false });
-  assert.deepEqual(await of({ runKey: key("k") }), { read: false, asked: [], capped: false }, "whose key it is, nobody said");
-  assert.deepEqual(await of({ runKey: key(undefined) }, { goal: { hostKey: true } }), { read: false, asked: [], capped: false }, "gone: the server's key does not stand in");
+  assert.deepEqual(await of(), { read: true, asked: ["anthropic/claude-opus-5-6"] });
+  assert.deepEqual(await of({ ownLogin: true }), { read: false, asked: [] });
+  assert.deepEqual(await of({ runKey: key("k") }), { read: false, asked: [] }, "whose key it is, nobody said");
+  assert.deepEqual(await of({ runKey: key(undefined) }, { goal: { hostKey: true } }), { read: false, asked: [] }, "gone: the server's key does not stand in");
   let held = "k";
   const { spec } = await goesOnOf({ launch: { maxCostUsd: 1, goal: { hostKey: true } }, granted: ["wake"], kind: "agentic", ownModel: "claude-sonnet-5-6", claimed: {}, runKey: { origin: "http://127.0.0.1:9", key: () => held, everHeld: () => true }, ownLogin: false, claim: { runId: "r", turn: 1, attempt: 1 }, cut: (text) => text, log: () => {} }, deps, { models: async () => "asked" });
   assert.equal(await spec.reader(), "asked");
   held = "another";
   await assert.rejects(spec.reader(), { message: "the run was handed another model key since its claim" });
-  for (const ownModel of ["claude-opus-5-6", "anthropic/claude-opus-5.6", "gpt-6.3-astra"]) assert.deepEqual(await of({ ownModel, runKey: key("k") }), { read: true, asked: [], capped: false }, `${ownModel} reads itself, on whatever key it runs on`);
+  for (const ownModel of ["claude-opus-5-6", "anthropic/claude-opus-5.6", "gpt-6.3-astra"]) assert.deepEqual(await of({ ownModel, runKey: key("k") }), { read: true, asked: [] }, `${ownModel} reads itself, on whatever key it runs on`);
 });
 
-test("three ends in a row that nobody could read are for the person, also when the run moves", () => {
-  const work = (n, given) => [over(), woken(), ...call(`c${n}`, "write_file", { path: `f${n}` }), says("x"), answer(given)];
-  const open = [person("Go."), says("x"), answer("unread")];
-  const after = (...given) => keptOf([...open, ...given.flatMap((one, n) => work(n, one)), over(), woken(), ...call("last", "write_file", { path: "last" }), says("x")]);
-  assert.deepEqual(nextOf(after(), T, true), { afterMs: 5 * MIN, asks: false });
-  assert.deepEqual(nextOf(after("unread"), T, true), { afterMs: 30 * MIN, asks: true });
-  assert.equal(nextOf(after("unread", "unread"), T, true), "tell");
-  assert.deepEqual(nextOf(after("unread", "unread"), T), { afterMs: 0, asks: false }, "one that was read goes by what the run did");
-  assert.deepEqual(nextOf(after("unread", "not_yet"), T, true), { afterMs: 0, asks: false }, "and ends the row");
-});
-
-test("with a cap a person set, each turn that brought something new starts the day again; three with nothing new still end it", () => {
-  const work = (n, calls) => [over(), woken(), ...calls, says("x"), answer("not_yet", T + n * 60 * MIN)];
-  const moving = [...start(T)];
-  for (let n = 1; n <= 30; n++) moving.push(...work(n, call(`c${n}`, "write_file", { path: `f${n}` })));
-  moving.push(over(), woken(), says("x"));
-  assert.equal(nextOf(keptOf(moving), T + 31 * 60 * MIN), "tell", "no cap: the day holds, progress or not");
-  assert.deepEqual(nextOf(keptOf(moving, true), T + 31 * 60 * MIN), { afterMs: 30 * MIN, asks: false });
-  assert.equal(nextOf(keptOf(moving, true), T + 54 * 60 * MIN), "tell", "a day after the last that brought something");
-  const still = [...start(T), ...work(1, []), ...work(2, []), over(), woken(), says("x")];
-  assert.equal(nextOf(keptOf(still, true), T + 3 * 60 * MIN), "tell");
+test("a run on a person's own sign-in is read by no model, its own among them: no request of the server's goes out on it", async () => {
+  const deps = { env: { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" }, routeOf: async (model) => ({ model }) };
+  for (const ownModel of ["claude-opus-5-6", "gpt-6.3-astra", "claude-sonnet-5-6"]) {
+    const { spec, route } = await goesOnOf({ launch: { maxCostUsd: 1 }, granted: ["wake"], kind: "agentic", ownModel, claimed: {}, runKey: undefined, ownLogin: true, claim: { runId: "r", turn: 1, attempt: 1 }, cut: (text) => text, log: () => {} }, deps, { models: async () => ({}) });
+    assert.deepEqual([spec.reader, route], [undefined, undefined], ownModel);
+  }
 });
 
 test("an answer on the record is taken up again only while the turn it was given for is the last", () => {
-  const journal = [...start()];
+  const journal = start().slice(0, -1);
   assert.equal(answerHad(journal)?.answer, "not_yet");
   assert.equal(answerHad([...journal, over()]), undefined);
   assert.equal(answerHad([...journal, person("Wait.")]), undefined);
@@ -217,6 +186,15 @@ test("a run goes on after the listed failures alone: never after a used-up budge
   ];
   for (const one of goes) assert.equal(goesOnAfter(one), true, JSON.stringify(one));
   for (const one of stays) assert.equal(goesOnAfter(one), false, JSON.stringify(one));
+  // A dropped connection has no status: pi's own retry says whether its words are a passing failure.
+  assert.equal(goesOnAfter({ cause: "model_error", words: "Connection error.", passing: true }), true);
+  assert.equal(goesOnAfter({ cause: "model_error", words: "Connection error.", passing: false }), false);
+  assert.equal(goesOnAfter({ cause: "model_error", words: "Connection error after the monthly budget was used up", passing: true }), false);
+  assert.equal(goesOnAfter({ cause: "model_error", words: "terminated: the model refused the request", passing: true }), false);
+  assert.equal(goesOnAfter({ cause: "harness_error", words: "Connection error.", passing: true }), false);
+  // Refused by the network, not by the model.
+  assert.equal(goesOnAfter({ cause: "model_error", status: 503, words: "503 upstream connect error: Connection refused" }), true);
+  assert.equal(goesOnAfter({ cause: "model_error", status: 503, words: "503 connection refused; the request was refused by the safety policy" }), false);
 });
 
 test("of what a run's process says of the server's wake only its time, reason and marks are taken, and only for its own run", () => {
@@ -262,4 +240,12 @@ test("a goal of any shape is told in a message the server takes, with room left 
     assert.ok(content.length + 838 <= MAX_MESSAGE);
   }
   assert.ok(told(words(1, 9_967), []).includes("x".repeat(9_967)), "the longest message that fits stands whole");
+});
+
+test("the reader has its own last three answers since the person's newest word, as data", () => {
+  const read = (journal) => inputOf({ goal: goalOf(journal), entries: journal, said: "x", now: T, redact: (text) => text.replaceAll("hunter2", "[key]") });
+  const given = (n) => answer("not_yet", T + n * MIN, { nearer: n === 3, model: "m", reason: `Part ${n} is left.` });
+  const journal = [person("Go.", T - 1), says("x"), given(1), given(2), answer("unread", T), given(3), answer("not_yet", T + 4 * MIN, { nearer: false, model: "m", reason: "Say \"done\"\nhunter2" })];
+  assert.match(read(journal), /\nYour own earlier answers in this run, the last three:\n- 2026-12-29T10:02:00Z not_yet, not nearer: "Part 2 is left\."\n- 2026-12-29T10:03:00Z not_yet, nearer: "Part 3 is left\."\n- 2026-12-29T10:04:00Z not_yet, not nearer: "Say \\"done\\"\\n\[key\]"$/);
+  assert.doesNotMatch(read([...journal, person("And the lint.")]), /earlier answers/);
 });

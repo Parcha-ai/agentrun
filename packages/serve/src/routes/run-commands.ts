@@ -96,9 +96,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
-    const target = lastMessageId === undefined ? {} : { last_message_id: lastMessageId };
+    // The host's own stop, no person's: the run's goal stays (going-on.ts).
+    const said = kind === "stop" ? url.searchParams.get("by_host") : null;
+    if (said !== null && said !== "true" && said !== "false") throw invalid([{ field: "by_host", reason: "wrong_type", message: "by_host is true or false" }]);
+    if (said !== null && !byHost(req)) throw goalHostOnly();
+    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(said === "true" ? { by_host: true } : {}) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(said === "true" ? { byHost: true as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -126,13 +130,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked. */
+  /** Ends `run`'s turn and its wakes, for the person who asked, or its host (`request.byHost`). */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    let { stopped, replayed } = await stopRunOverStore(store, run, request);
+    let { stopped, replayed, atRest } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
-    if (!stopped && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
+    if ((!stopped || atRest) && !request.byHost && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed };
   }
@@ -235,7 +239,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
     const goalSaid = goalIssues(body.goal, sent.model_key !== undefined);
     if (goalSaid.length) throw invalid(goalSaid);
-    const says = goalRow(body.goal, { cap: body.max_cost_usd !== undefined, key: sent.model_key !== undefined });
+    const says = goalRow(body.goal, sent.model_key !== undefined);
     const versionIssues = revisionBodyIssues(body);
     if (versionIssues.length) throw invalid(versionIssues);
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in

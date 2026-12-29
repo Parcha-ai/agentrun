@@ -66,8 +66,11 @@ export async function opensAt(tx: Tx, id: string, runId: string): Promise<number
 const endFirings = (tx: Tx, id: string): Promise<void> =>
   tx.run(`UPDATE trigger_firings SET status = 'skipped', run_id = NULL, reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND (status = 'due' OR (status = 'sent' AND retry_at IS NOT NULL))`, WAKE_GOAL_SETTLED, id);
 
-/** Whether a person wrote to the run after `since`: a message that names no origin. */
+/** Whether a person wrote to the run after `since`: a message that names no origin, and is not its host's own. */
 async function wroteSince(tx: Tx, runId: string, since: number): Promise<boolean> {
   const rows = await tx.all<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND kind = 'steer' AND created_at > ?", runId, since);
-  return rows.some(({ body }) => (JSON.parse(body) as { origin?: unknown } | null)?.origin === undefined);
+  return rows.some(({ body }) => {
+    const sent = JSON.parse(body) as { origin?: unknown; goal?: { by_host?: true } } | null;
+    return sent?.origin === undefined && sent?.goal?.by_host !== true;
+  });
 }

@@ -235,10 +235,12 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs, held } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
+  const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: { attach: (client, door) => hub.join(client, door) },
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact,
     ...(held ? { held: () => held } : {}),
@@ -247,7 +249,7 @@ async function claudeFront(t, { submit = async () => {}, interrupt = async () =>
     ...(graceMs !== undefined ? { graceMs } : {}),
   });
   t.after(() => front.close());
-  return { hub, front, turns, stops: () => stops };
+  return { hub, front, turns, order, stops: () => stops };
 }
 
 async function dialClaude(t, front, headers = {}) {
@@ -278,7 +280,7 @@ test("an Esc while the door holds a Claude client's turn goes again once the doo
 });
 
 test("a Claude client's turn goes through the run's door as the person its attach named, answered under its ack; the run's messages reach it redacted; Esc is the run's stop; any other request is refused in words", async (t) => {
-  const { hub, front, turns, stops } = await claudeFront(t);
+  const { hub, front, turns, order, stops } = await claudeFront(t);
   const caller = "token:t1/user:alice";
   const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
   const client = await dialClaude(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
@@ -294,6 +296,7 @@ test("a Claude client's turn goes through the run's door as the person its attac
   client.send({ event: { type: "control_request", request_id: "r2", request: { subtype: "set_model", model: "other" } } });
   await until(() => client.got.filter((f) => f.message?.type === "control_response").length === 2, "both answered");
   assert.equal(stops(), 1);
+  assert.deepEqual(order, ["pressed", "stopped"], "the run's record hears of the Esc first");
   const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
   assert.equal(answers.r1.subtype, "success");
   assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", "agentrun: this run keeps the model it was started with. For another one, start another run"]);
@@ -1161,9 +1164,12 @@ test("a claude-agent run the server keeps going, its turn ended by an Esc: no re
     const close = store.closeToMessages.bind(store);
     store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
   } });
-  assert.deepEqual(wakes.filter((wake) => wake !== undefined), []);
+  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
+  // a wake still standing then would bring back a run its person has just stopped.
+  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
   assert.equal(run.fake.messages().length, requests);
-  assert.ok(!(await journalEntries(run.store.readJournal(run.id), BACKGROUND_CONTEXT)).some(({ kind }) => kind === "agentrun.going_on"));
+  const said = (await journalEntries(run.store.readJournal(run.id), BACKGROUND_CONTEXT)).filter(({ kind }) => kind === "agentrun.going_on");
+  assert.deepEqual(said.map(({ data }) => data.answer), ["esc"], "the Esc alone, no reader's answer");
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

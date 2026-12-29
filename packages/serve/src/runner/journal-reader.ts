@@ -72,7 +72,7 @@ export async function journalRecords(journal: JournalReads, context: Context): P
 
 /** The request each message's entry came under, by the entry's id: pi's from its submission, a CLI's from the entry itself. One
  *  taken again after a lost runner, or put back by a stop, is the same request. */
-export function requestsOf({ entries, submissions }: JournalRecords): Map<number, string> {
+export function requestsOf({ entries, submissions }: Pick<JournalRecords, "entries" | "submissions">): Map<number, string> {
   const requests = new Map<number, string>();
   for (const item of submissions ?? []) if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
   for (const entry of entries) {
@@ -83,6 +83,13 @@ export function requestsOf({ entries, submissions }: JournalRecords): Map<number
   }
   for (const [id, request] of requests) requests.set(id, request.replace(/(:again)+$/, ""));
   return requests;
+}
+
+/** The entries whose words are the run's host's own: the messages that came under one of `host`, request ids, and with
+ *  `input` the run's first (wake-rows.ts GoalAside). */
+export function hostsEntries(records: Parameters<typeof requestsOf>[0], { host, input }: { readonly host: readonly string[]; readonly input: boolean }): Set<number> {
+  const first = input ? records.entries.find(({ kind }) => kind === "pi.user" || kind === KINDS.input || kind === KINDS.message) : undefined;
+  return new Set([...(first ? [Number(first.id)] : []), ...(host.length ? [...requestsOf(records)].flatMap(([entry, request]) => (host.includes(request) ? [entry] : [])) : [])]);
 }
 
 /** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts

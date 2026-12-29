@@ -82,7 +82,7 @@ import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { goalSaysNow } from "../goal-says.js";
+import { hostKeyNow } from "../goal-says.js";
 import { goalReaders, resultGuardFrom, runGoesOn } from "../env-switch.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { GOAL_READER } from "./goal-reader.js";
@@ -492,15 +492,15 @@ export async function goesOnOf(
 ): Promise<{ readonly spec: GoesOn; readonly route?: ModelRoute } | undefined> {
   const mode = runGoesOn(deps.env ?? {});
   if (!mode || kind !== "agentic" || !granted.includes(WAKE_TOOL) || launch.toolsLeftOut?.some(({ tool }) => tool === WAKE_TOOL) || launch.replay || launch.audit || launch.harness === "learning") return undefined;
-  const says = async () => (await runnerSeam()?.goalSays()) ?? goalSaysNow(launch.goal, []);
-  const { hostKey } = await says();
-  const capped = async () => launch.maxCostUsd !== undefined && (await says()).capByPerson;
-  const spec = { all: mode === "granted", capped, ownWake: async () => (await runnerSeam()?.wakeStands()) ?? false, stoppedAsleep: async () => (await runnerSeam()?.stoppedAsleep()) ?? 0 };
+  const hostKey = (await runnerSeam()?.hostKey()) ?? hostKeyNow(launch.goal, []);
+  const spec = { all: mode === "granted", ownWake: async () => (await runnerSeam()?.wakeStands()) ?? false, aside: async () => (await runnerSeam()?.goalAside()) ?? { stopped: 0, host: [], input: false } };
+  // A person's own sign-in is for their harness's own requests alone: nothing of the server's goes out on it, on any model.
+  if (ownLogin) return { spec };
   const readers = goalReaders(deps.env ?? {});
   // One model is claude-opus-5-6 at one provider and claude-opus-5.6 at another.
   const idOf = (model: string): string => model.slice(model.lastIndexOf("/") + 1).replaceAll(".", "-");
   if (readers.some((reader) => idOf(reader) === idOf(ownModel))) return { spec: { ...spec, reader: () => ledger.models(GOAL_READER) } };
-  if ((runKey?.everHeld() && !(hostKey && runKey.key() !== undefined)) || ownLogin || readers.length === 0) return { spec };
+  if ((runKey?.everHeld() && !(hostKey && runKey.key() !== undefined)) || readers.length === 0) return { spec };
   const env = claimModelEnv(deps.env, [claimed], runKey, claim);
   try {
     const route = await deps.routeOf(readers[0], env, "default", PI_WIRES, undefined, cut);
@@ -1288,6 +1288,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
         // run.redact) cuts a client's words before they are written, and every frame a client is sent.
         opened = await openRunFront(session, () => session.interrupt(), {
+          pressed: run.escape,
           cli: attachCli,
           claim,
           deps,
