@@ -4313,10 +4313,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     changesOf: (id) => servedRunChanges(servedTimelineDeps, store, id, ctx),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
-    wakes: runWakes(env),
+    wakes: runWakes(env), teams: runTeams(env),
   });
   const { listRuns, listAllRuns, standingOf } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env),
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({

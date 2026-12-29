@@ -547,6 +547,11 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -1122,6 +1127,11 @@ export type Run = {
   wake_missed?: {
     at: string;
     reason: string;
+  };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
   };
   waiting?: {
     for: "runner";

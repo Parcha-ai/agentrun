@@ -5616,7 +5616,8 @@ the lead's folder under `team/<worker>/`, at a place the server chooses, over no
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
 each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers.
+person's stop of the lead ends its workers. The lead's run says how many workers it started, as `team: {workers}`, and a
+worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 

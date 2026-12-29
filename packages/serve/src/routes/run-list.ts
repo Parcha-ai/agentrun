@@ -16,6 +16,7 @@ import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
+import { teamsOf } from "../run-team-view.js";
 import { runWakesOf } from "../run-wake-view.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
@@ -85,6 +86,8 @@ interface RunListDeps {
   runCut(runId: string): Promise<RunCut>;
   /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
   readonly wakes?: boolean;
+  /** Runs lead teams here (AGENTRUN_RUN_TEAMS): a run says how many workers it started, or whose it is. */
+  readonly teams?: boolean;
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
@@ -93,7 +96,7 @@ interface RunListDeps {
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, clock = () => performance.now(),
+  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, teams = false, clock = () => performance.now(),
 }: RunListDeps) {
   /** `work`, which calls `begin` before it builds a listing: from there to its end the lister renews none. */
   async function building<T>(work: (begin: () => void) => Promise<T>): Promise<T> {
@@ -240,11 +243,12 @@ export function runListRoutes({
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
-  /** `page` with each run's next wake and missed one (run-wake-view.ts), read once for them all. */
+  /** `page` with each run's next wake and missed one (run-wake-view.ts), and how many workers it leads or whose it is
+   *  (run-team-view.ts), each read once for them all. */
   async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
-    if (!wakes) return page;
-    const next = await runWakesOf(store, page.runs, runCut);
-    return next.size === 0 ? page : { ...page, runs: page.runs.map((run) => ({ ...run, ...next.get(String(run.run_id)) })) };
+    const [next, led] = await Promise.all([wakes ? runWakesOf(store, page.runs, runCut) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
+    if (!next?.size && !led?.size) return page;
+    return { ...page, runs: page.runs.map((run) => ({ ...run, ...next?.get(String(run.run_id)), ...led?.get(String(run.run_id)) })) };
   }
 
   async function listRuns(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
