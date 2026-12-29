@@ -8,6 +8,11 @@ export const NOT_RUN = "It was not run: nothing was sent and nothing was charged
 export const RAN_UNKNOWN = "It had started before the deny, and whether it took effect is not known.";
 /** What a sub-agent of a CLI harness's own is answered when it asks the person. */
 export const CHILD_ASKS_NOBODY = "Not asked: a sub-agent cannot ask the person. Put the question in your answer: the agent that started you can ask it.";
+/** What one is answered when it calls a tool that speaks for the whole run, by the tool: refused whatever the call asks. */
+export const CHILD_NEVER: Readonly<Record<string, string>> = {
+  wake: "Not done: only the run's main agent can set a wake; tell it what to wait for.",
+  team: "Not done: only the run's main agent can lead a team; tell it what another agent should do.",
+};
 /** What the model reads of a call that only reads, cut by its runner's stop (a deploy): the next runner never runs it again. */
 export const CUT_BY_STOP = "This call was interrupted because the server stopped. It has no result. Call it again if you still need it.";
 /** The same of a tool that calls others (a script, tools_call, a learned workflow): one of those may have taken effect. */
