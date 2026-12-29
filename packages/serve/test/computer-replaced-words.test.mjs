@@ -57,6 +57,14 @@ test("the model's note, each kind and mode, exactly", () => {
   assert.equal(computerReplacedNote({ kind: "sandbox", folder: "sync" }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The new one starts with the run folder as it was last saved; anything outside it is gone.", "sandbox, synced");
 });
 
+test("the model's note on a sandbox whose folder was bound from this machine and found here: it says the folder is kept and to check its files, and the owner's row stays as it was", () => {
+  const replaced = { kind: "sandbox", folder: "bind", found: true };
+  assert.equal(computerReplacedNote(replaced), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone. Check its files again before relying on them.");
+  const said = { provider: "E2B", kind: "sandbox", hello: HELLO, replaced };
+  assert.equal(computerReadyWords(said), "The sandbox is ready: Linux (amd64), from E2B. It's a new sandbox: the one before is gone, with what was on it. The run folder is kept.");
+  assert.equal(computerReadyTells(said), "computer_replaced_folder_kept");
+});
+
 test("a new sandbox's row and its step's name say what became of the run's folder: kept where it is the same folder, as it was last saved where it is a copy, nothing where it isn't known", () => {
   const said = (folder) => ({ provider: "E2B", kind: "sandbox", hello: HELLO, replaced: { kind: "sandbox", ...(folder ? { folder } : {}) } });
   const row = "The sandbox is ready: Linux (amd64), from E2B. It's a new sandbox: the one before is gone, with what was on it.";
