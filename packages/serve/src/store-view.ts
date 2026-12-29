@@ -6,6 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { showsPlace } from "./given-place.js";
+import { ASK_TOOL } from "./tools.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -1650,7 +1651,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
  *  the clock alone (the ask it waits on expires, or LISTING_RETRY_MS after a build that could not read a sign-in
  *  or a tool report);
  *  and what outside the run it read (LISTING_HELD, LISTING_KEYED). Undefined for an unknown run. */
-export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunListing | undefined> {
+export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<(RunListing & { readonly questionInFlight?: true }) | undefined> {
   // Read before the passing ones: a token made between the two is then in the second list alone, which changes no digest.
   const lasting = deps.serverSecrets();
   const cut = listingDigest(lasting, deps.passingSecrets?.() ?? []);
@@ -1669,7 +1670,13 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   // A report can recover the known subtotal while the total stays unknown, leaving the row's mark unchanged.
   const expiries = read.withheld || run.checked?.reports === null ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
+  // The result can precede settlement of the input, even while other calls in its round are still running.
+  // Settlement alone can then expose the question without a new entry. Only the in-memory lister needs this hint.
+  const questionInFlight = status === "working" && run.rows.findLast((row) =>
+    isMessageRow(row) || (row.kind === "tool_result" && row.tool_name === ASK_TOOL && row.tool_status === "success"),
+  )?.tool_name === ASK_TOOL;
   return {
+    ...(questionInFlight ? { questionInFlight: true } : {}),
     item: { ...summary, console_url: null, archived_at: null },
     cut,
     status,
