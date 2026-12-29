@@ -149,8 +149,9 @@ export type LoopEnd =
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
    *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
-   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true };
+   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). `forMessage`: parked for a
+   *  message, so one left untaken is tried again after a pause (store release `forMessage`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true; readonly forMessage?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
