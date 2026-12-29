@@ -1315,6 +1315,36 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+// A runner that closes hands a run on at rest (Loop.heldForClients), whatever command it left in the background; a turn
+// that works with Claude Code attached ends first.
+for (const [name, words] of [["at rest with a background command running: handed on at once", "start the watcher"], ["its turn in flight: the turn ends first", "hang here"]]) {
+  test(`a runner closing on a claude-agent run in its own process with its TUI attached, ${name}`, { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const events = [];
+    const run = await idleClaude(t, {}, { childRuns: {}, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => void events.push(event) });
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, words);
+    const working = words === "hang here";
+    if (working) await until(() => run.askedWith(words) === 1, "the turn in flight", 60_000);
+    else await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    // The process's word of its clients crosses its channel apart from the client's own frames.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const from = Date.now();
+    const closing = run.closeRunner();
+    if (working) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      assert.ok((await run.row()).runner !== null, "held while its turn works");
+      run.release();
+    }
+    await closing;
+    assert.ok(Date.now() - from < 45_000, "handed on at rest, not at the drain's bound");
+    const now = await run.row();
+    assert.deepEqual([now.state, now.runner], ["running", null], "released still running");
+    assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), working ? [[1, 0]] : []);
+    if (working) assert.ok(said(tui, "assistant", "Late."), "the TUI heard the turn's answer");
+    assert.equal(run.askedWith(words), 1, "its request sent once");
+  });
+}
+
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const usage = { input: 1000, output: 59_500 }; // the first turn takes all but a few tenths of a cent of the $0.60, at $10 a million out, and leaves the window room
