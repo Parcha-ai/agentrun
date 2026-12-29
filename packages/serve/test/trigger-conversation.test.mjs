@@ -12,6 +12,7 @@ import { openStore } from "../dist/store/index.js";
 import { webhook } from "../dist/trigger-webhook.js";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { fakeClock, firings, hookServer, keyOf, made, until } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 
@@ -255,6 +256,7 @@ const GATE = { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("
 // A run a person stopped goes on with that person's message alone. Five events, since five failures in a row pause a trigger.
 for (const hooked of [false, true]) test(`a thread's events after a person stopped its run ${hooked ? "and the launch hook's host delivers them " : ""}are skipped in words, after a restart too: the run stays stopped, the trigger stays on, and the thread is heard again once the person writes`, { timeout: 200_000 }, async (t) => {
   withEnv(t, { ...SEAL, FAUX_WEB_LOG: join(await scratch(t), "dialled.txt") });
+  await serverStoreOnTarget();
   let api;
   const answers = [];
   const hook = hooked && await hookServer(t, async (res, sent) => {
@@ -309,6 +311,7 @@ for (const hooked of [false, true]) test(`a thread's events after a person stopp
 
 test("a thread's event to a run a person asked to stop is skipped before the stop is taken", { timeout: 60_000 }, async (t) => {
   withEnv(t, SEAL);
+  await serverStoreOnTarget();
   const data = join(await scratch(t), "agents");
   const first = await serve(t, { data });
   await made(first.api, "threads");
