@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -250,7 +250,7 @@ function appServers(folder) {
   });
 }
 
-test("only setpriv's start of the jail is left out of the look for Codex: one that setpriv starts without the jail is seen", { skip: process.platform !== "linux" && "setpriv is Linux's", timeout: 30_000 }, async (t) => {
+test("only setpriv's start of the jail is left out of the look for Codex: one that setpriv starts without the jail is seen", { skip: !real && !existsSync("/usr/bin/setpriv") && "no setpriv here", timeout: 30_000 }, async (t) => {
   const jail = "/opt/jail";
   const line = (...words) => ["/usr/bin/setpriv", "--no-new-privs", "--", ...words, "/opt/codex", "app-server", "--stdio", ""];
   assert.equal(startsJail(line(jail, "pane", "--network-only", "--connect", "1", "--"), jail), true);
@@ -259,7 +259,7 @@ test("only setpriv's start of the jail is left out of the look for Codex: one th
   }
   // The same as a process: a stand-in with Codex's words, started by setpriv and no jail.
   const folder = mkdtempSync(join(tmpdir(), "no-jail-"));
-  const child = spawn("setpriv", ["--no-new-privs", "--", "/bin/sh", "-c", "read line; :", "codex", "app-server"], { env: { PATH: process.env.PATH, CODEX_HOME: folder }, stdio: ["pipe", "ignore", "ignore"] });
+  const child = spawn("/usr/bin/setpriv", ["--no-new-privs", "--", "/bin/sh", "-c", "read line; :", "codex", "app-server"], { env: { PATH: process.env.PATH, CODEX_HOME: folder }, stdio: ["pipe", "ignore", "ignore"] });
   t.after(() => { child.kill("SIGKILL"); rmSync(folder, { recursive: true, force: true }); });
   await once(child, "spawn");
   let seen = [];
