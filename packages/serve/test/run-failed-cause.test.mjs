@@ -151,6 +151,23 @@ test("a run whose Muse Code turn ended because its model's service did not answe
   }
 });
 
+test("a run whose Claude Code turn ended because the connection to its model broke off at every try: run_ended and its error say model_not_answering; a provider's own status stays model_error, and the same words quoted stay harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  // The pinned CLI's words (run-adapters-claude-agent's lost-connection-real.test.mjs has it say them).
+  const lost = "API Error: Connection to the API was lost (ECONNRESET). This is usually temporary — try again.";
+  for (const [id, harness, words, reason] of [
+    ["claude-lost", "claude-agent", lost, "model_not_answering"],
+    ["claude-status", "claude-agent", "API Error: 502 the provider did not answer", "model_error"],
+    ["claude-quoted", "claude-agent", `the tool said: ${lost}`, "harness_error"],
+    ["codex-same-words", "codex", lost, "harness_error"],
+  ]) {
+    const { line, error } = await failed(server, lines, id, "hi", { harness, instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, reason, `${id}: ${JSON.stringify(line)}`);
+    assert.equal(error.details?.reason, reason, JSON.stringify(error));
+  }
+});
+
 // A Claude Code run whose CLI refused its input itself, before any request (its own "Prompt is too long"): its adapter
 // keeps the CLI's error out of what the model said, so the run shows no model message, booked nothing and spent $0,
 // known: never unknown, as a model message with no request booked reads. What a person sees still says why, once: the
