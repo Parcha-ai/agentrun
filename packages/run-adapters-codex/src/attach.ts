@@ -190,6 +190,9 @@ export class CodexAttachHub implements AttachPoint {
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
   private turnId: string | undefined;
+  /** Whether a turn's end is sent and no next one has begun: for the clients none runs, though the drive may not be done
+   *  with it. */
+  private over = false;
   /** Each client request waiting for a link: what refuses it alone (refuseRequests). */
   private readonly asking = new Set<(error: Error) => void>();
   /** Clients' turns not yet started, by submission id. */
@@ -216,6 +219,16 @@ export class CodexAttachHub implements AttachPoint {
 
   private changed(): void {
     for (const listener of [...this.listeners]) listener();
+  }
+
+  /** The turn's end is sent, and nothing of a next one. */
+  get ended(): boolean {
+    return this.over;
+  }
+
+  /** The session starts a turn: what comes is that one's. */
+  turnStarts(): void {
+    this.over = false;
   }
 
   /** How many clients are attached. */
@@ -292,8 +305,13 @@ export class CodexAttachHub implements AttachPoint {
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (child) {
       // The run's turn is the main thread's alone.
-    } else if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
-    else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
+    } else if (notification.method === 'turn/started' && typeof turn === 'string') {
+      this.turnId = turn;
+      this.over = false;
+    } else if (notification.method === 'turn/completed') {
+      if (turn === this.turnId) this.turnId = undefined;
+      this.over = this.turnId === undefined;
+    }
     const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
     for (const resume of this.resuming.values()) resume.kept.push(message);
     // A client still resuming (one that started a turn before its resume was answered, too) gets these after the answer.
@@ -314,7 +332,10 @@ export class CodexAttachHub implements AttachPoint {
   started(id: string, answer: unknown): void {
     // Codex answers turn/start before it announces the turn: a client's stop right after its answer names this turn.
     const turn = (answer as { turn?: { id?: unknown } } | undefined)?.turn?.id;
-    if (typeof turn === 'string') this.turnId = turn;
+    if (typeof turn === 'string') {
+      this.turnId = turn;
+      this.over = false;
+    }
     const resolve = this.starts.get(id);
     this.starts.delete(id);
     resolve?.(answer);

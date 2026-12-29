@@ -112,6 +112,7 @@ const SUBJECTS = {
       };
     },
     stopped: "success",
+    ends: ({ message }) => message?.type === "result",
   },
   Codex: {
     cli: "codex",
@@ -150,6 +151,7 @@ const SUBJECTS = {
       };
     },
     stopped: "{}",
+    ends: ({ method }) => method === "turn/completed",
   },
   pi: {
     cli: "pi",
@@ -171,6 +173,7 @@ const SUBJECTS = {
       return { say: (words) => sent({ type: "prompt", message: words }, `${words} acknowledged`), stop: () => sent({ type: "abort" }, "the stop answered") };
     },
     stopped: undefined,
+    ends: ({ message }) => message?.type === "agent_settled",
   },
 };
 
@@ -196,6 +199,8 @@ async function talking(t, subject, more = {}) {
   const bodies = async () => (await model.bodies()).filter((body) => wordsIn(body).length > 0);
   const talk = {
     ...(await subject.join(client)), texts,
+    /** How many turns' ends its terminal was sent. */
+    ends: () => client.got.filter(subject.ends).length,
     /** What the model was asked, a request each: its newest words. And its newest request whole. */
     asked: async () => (await bodies()).map((body) => wordsIn(body).at(-1)),
     last: async () => JSON.stringify((await bodies()).at(-1)),
@@ -339,3 +344,30 @@ test("while a stopped turn is ending, a stop that names it is not kept for the m
   await stop(3, {});
   assert.deepEqual([stops, front.stopped(message)], [1, true], "the message's stop");
 });
+
+for (const [name, subject] of Object.entries(SUBJECTS)) {
+  test(`${name}: a message sent as another turn's end reaches its terminal has a turn of its own, and a stop right after it stops it`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    // `after`: how long after the end the message is sent, the session done with that turn by then or not yet. `ms`: its stop.
+    for (const [n, after, ms] of [[2, 0, 0], [5, 0, 60], [8, 0, 120], [11, 90, 130]]) {
+      const ends = talk.ends();
+      assert.equal(await talk.say(`say ${n}`), undefined);
+      for (const end = Date.now() + 30_000; talk.ends() === ends; await pause(1)) assert.ok(Date.now() < end, `the end of say ${n} is sent`);
+      if (after) await pause(after);
+      const said = talk.say(`drop ${n + 1}`);
+      if (ms) await pause(ms);
+      assert.equal(await talk.stop(), subject.stopped);
+      const asked = (await talk.asked()).length;
+      await talk.rested(`drop ${n + 1}`);
+      if (ms === 0) assert.equal((await talk.asked()).at(-1), `say ${n}`, "the model is not asked for the stopped message");
+      assert.equal((await talk.asked()).length, asked, `nothing is asked after the stop, sent ${after} and ${ms} ms on`);
+      await said;
+      const before = (await talk.asked()).length;
+      assert.equal(await talk.say(`say ${n + 2}`), undefined);
+      await talk.answered(`say ${n + 2}`);
+      await talk.rested(`say ${n + 2}`);
+      assert.deepEqual((await talk.asked()).slice(before), [`say ${n + 2}`], "the next message is one request, and the stopped one none after its stop");
+      assert.equal((await talk.texts("user_message")).filter((text) => text.includes(`drop ${n + 1}`)).length, 1, "on the timeline once");
+    }
+  });
+}

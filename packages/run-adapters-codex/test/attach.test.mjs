@@ -101,9 +101,12 @@ test("a client's turn is the session's own submission: placed and journaled as a
   const init = await tui.ask('initialize', { clientInfo: { name: 'codex-tui' } });
   assert.equal(init.result.userAgent, 'fake-app-server/0');
   const paidBefore = s.booked.length;
+  /** Whether a turn runs for the clients, and whether they have the last one's end. */
+  const reads = () => [s.session.turning, s.session.ending];
   const started = await tui.ask('turn/start', { threadId: 'any', clientUserMessageId: 'tui-1', input: [{ type: 'text', text: 'from the tui' }] });
   assert.equal(typeof started.result.turn.id, 'string', JSON.stringify(started));
   assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.deepEqual(reads(), [false, true], 'over for the clients until the next begins');
   const folded = await s.folded();
   // One door: the client's message id is the submission's, placed before Codex's turn started.
   assert.ok(folded.submissions.some((x) => x.id === 'tui-1' && x.text === 'from the tui'));
@@ -118,6 +121,9 @@ test("a client's turn is the session's own submission: placed and journaled as a
   // Paid on the session's own booking, as a console's turn is.
   assert.equal(s.booked.length, paidBefore + 1);
   assert.ok(s.booked.at(-1) > 0);
+  await s.session.send('again');
+  assert.deepEqual(reads(), [true, false], 'the next turn runs');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
 });
 
 test("the runner's own text sent as a turn between turns keeps an id that says it is the runner's, the same id sent again too", { timeout: 30_000 }, async (t) => {
@@ -487,6 +493,25 @@ function bareHub() {
   const tick = () => new Promise((r) => setTimeout(r, 20));
   return { hub, release, door, got, attached, turn, tick };
 }
+
+test("a turn is over for the clients from the end they are sent until the next begins, whatever began it; a sub-agent's end is not the turn's", () => {
+  const { hub } = bareHub();
+  const turn = (state, id, child) => hub.notify({ method: `turn/${state}`, params: { turn: { id } } }, child);
+  assert.equal(hub.ended, false, "none ran yet");
+  turn("started", "t-1");
+  turn("completed", "child-1", true);
+  assert.equal(hub.ended, false, "a sub-agent's");
+  turn("completed", "t-1");
+  assert.equal(hub.ended, true);
+  hub.turnStarts();
+  assert.equal(hub.ended, false, "the session's next turn");
+  turn("started", "t-2");
+  turn("completed", "t-2");
+  hub.started("s-3", { turn: { id: "t-3" } });
+  assert.equal(hub.ended, false, "answered, not yet announced");
+  turn("completed", "t-2");
+  assert.equal(hub.ended, false, "an end said late is not the running one's");
+});
 
 test("a client that starts a turn before its resume is answered hears that turn once", async () => {
   const h = bareHub();
