@@ -303,7 +303,7 @@ export interface NestedFact {
   callId: string;
   tool: string;
   /** The session's own record (the effect of `tool:<id>`): none when the call never started. */
-  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number } };
+  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number; end?: true } };
   /** What the harness's recovery note of the same turn calls it (the kernel's one rule, packages/run-adapters/src/process/recovery.ts): `retryable` is a
    *  safe tool's call that a crash cut off, which the note tells the model is safe to repeat. */
   told?: "completed" | "failed" | "interrupted" | "retryable" | "running";
@@ -345,9 +345,9 @@ export function settle(fact: NestedFact): Settled {
 }
 
 /** Whether `text` is the cut of `whole` the bridge recorded (`bound`): `whole` as long as the record says, and `text`
- *  starting with its kept characters. */
-const cutOf = (text: string, whole: string, bound: { kept: number; whole: number } | undefined): boolean =>
-  bound !== undefined && whole.length === bound.whole && bound.kept <= whole.length && text.startsWith(whole.slice(0, bound.kept));
+ *  starting, or for a cut that keeps the end ending, with its kept characters. */
+const cutOf = (text: string, whole: string, bound: { kept: number; whole: number; end?: true } | undefined): boolean =>
+  bound !== undefined && whole.length === bound.whole && bound.kept <= whole.length && (bound.end ? text.endsWith(whole.slice(whole.length - bound.kept)) : text.startsWith(whole.slice(0, bound.kept)));
 
 /** The most a recovered script's output holds (a cut-off `exec`'s, or the `wait` on its cell): one result at the host's bound, as
  *  the script was handed it, and the words that tell each call's outcome around it. It stands in for the script's own output,

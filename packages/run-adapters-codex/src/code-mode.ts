@@ -177,8 +177,8 @@ function factOf(state: SessionState, rolled: ReturnType<typeof completedNested>,
   const status = told.get(tie.callId);
   // The bridge's record of the cut it handed Codex, if it cut the result: what settle compares the two records on.
   const cut = state.effects.get(boundKey(tie.callId));
-  const bound = cut?.status === "completed" ? (cut.output as { kept?: unknown; whole?: unknown } | null) : undefined;
-  const lengths = bound && typeof bound.kept === "number" && typeof bound.whole === "number" ? { bound: { kept: bound.kept, whole: bound.whole } } : {};
+  const bound = cut?.status === "completed" ? (cut.output as { kept?: unknown; whole?: unknown; end?: unknown } | null) : undefined;
+  const lengths = bound && typeof bound.kept === "number" && typeof bound.whole === "number" ? { bound: { kept: bound.kept, whole: bound.whole, ...(bound.end === true ? { end: true as const } : {}) } } : {};
   return {
     callId: tie.callId,
     tool: e ? e.name.replace(/^tool\./, "") : (rolled.get(tie.callId)?.tool ?? tie.tool ?? "a tool"),

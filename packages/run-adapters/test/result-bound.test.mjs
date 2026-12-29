@@ -175,13 +175,63 @@ test('following read offsets returns every line exactly once', async () => {
   assert.deepEqual(seen, lines);
 });
 
-for (const [name, whole] of [['read', 'x'.repeat(file.length)], ['bash', file]]) {
-  test(`${name} keeps the character cut for ${name === 'read' ? 'one oversized line' : 'shell output'}`, async () => {
-    const { text } = await toolBridge(await driveOf(name), [fileTool(name, whole)], { budget }).call(name, {}, 'cut');
-    cutOf(text, whole, WINDOW_NOTE);
-    assert.equal(text, boundResult(whole, budget).text);
+test('read keeps the character cut for one oversized line', async () => {
+  const whole = 'x'.repeat(file.length);
+  const { text } = await toolBridge(await driveOf('read'), [fileTool('read', whole)], { budget }).call('read', {}, 'cut');
+  cutOf(text, whole, WINDOW_NOTE);
+  assert.equal(text, boundResult(whole, budget).text);
+});
+
+// A command's answer as bash gives it: the last of its output, then where the whole is saved.
+const saved = '\n\nFull output: /workspace/.agentrun/output/0123456789abcdef.log';
+const shellNote = /^\[the last (\d+) of (\d+) characters: the start was cut( to fit this model's context window\. Ask for less\.)?\]\n/;
+/** `out` as `whole` cut at its start: its end is whole's end, and the note says how much. */
+function endOf(out, whole) {
+  const m = shellNote.exec(out);
+  assert.ok(m, `begins with its note: ${JSON.stringify(out.slice(0, 160))}`);
+  assert.equal(Number(m[2]), whole.length, 'the note names the whole length');
+  assert.equal(out.slice(m[0].length), whole.slice(-Number(m[1])), 'the kept part is the end of the whole');
+  return m;
+}
+
+for (const [name, shown, budget, most] of [
+  ['the window', file, { contextWindow: 36_667 }, 27_500],
+  ['bytes', 'l'.repeat(51_200), { contextWindow: 200_000, maxBytes: 40_000 }, 40_000],
+  ['bytes of longer characters', '€𝕏é'.repeat(9_000), { contextWindow: 200_000, maxBytes: 40_000 }, 40_000],
+  ['the host', 'h'.repeat(HOST_RESULT_MAX_CHARS + 1), undefined, HOST_RESULT_MAX_CHARS],
+]) {
+  test(`a command's output cut by ${name} keeps its last lines and the path of the whole`, async () => {
+    const whole = `${shown}${saved}`;
+    const { text, truncated } = await toolBridge(await driveOf(name), [fileTool('bash', whole)], { budget }).call('bash', {}, 'cut');
+    assert.equal(truncated, true);
+    assert.ok(text.endsWith(saved), text.slice(-200));
+    endOf(text, whole);
+    assert.ok(text.isWellFormed(), 'no character is split');
+    if (shown === file) assert.match(text.split('\n')[1], /^\d+\.+$/, 'the first line kept is a whole one');
+    const size = budget?.maxBytes ? Buffer.byteLength(text) : text.length;
+    assert.ok(size <= most && size > most - 200, `${size} of ${most}`);
   });
 }
+
+test("a failed command's long output keeps its end too", async () => {
+  const whole = `${file}${saved}\n\nCommand exited with code 1`;
+  const failing = { ...fileTool('bash', ''), execute: async () => { throw new Error(whole); } };
+  const { text, isError } = await toolBridge(await driveOf('failed'), [failing], { budget }).call('bash', {}, 'cut');
+  assert.equal(isError, true);
+  assert.ok(text.endsWith('Command exited with code 1'), text.slice(-200));
+  endOf(text, whole);
+});
+
+test("a command's cut is made again from its record, and one recorded before keeps its start", async () => {
+  const drive = await driveOf('bash-replay');
+  const tools = [fileTool('bash', file)];
+  const cut = await toolBridge(drive, tools, { budget }).call('bash', {}, 'new');
+  const replay = toolBridge(drive, tools);
+  assert.deepEqual(await replay.call('bash', {}, 'new'), cut);
+  const old = boundResult(file, budget).text;
+  await drive.effect('bound:old', { name: 'bound', replay: 'safe', input: null }, async () => ({ max: 27_500, kept: cutOf(old, file, WINDOW_NOTE), whole: file.length }));
+  assert.equal((await replay.call('bash', {}, 'old')).text, old);
+});
 
 test('read replays the recorded first line and preserves legacy character cuts', async () => {
   const drive = await driveOf('replay');
