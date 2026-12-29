@@ -35,6 +35,8 @@ const BODY = [
   ["approvals", { approvals: "never" }, {}],
   ["harness", {}, { harness: "codex" }, /another harness/],
   ["harness", { harness: "codex" }, {}],
+  ["harness", { harness: "codex" }, { harness: "codex" }],
+  ["harness", {}, { harness: "one-nobody-knows" }, /another harness/],
   ["computer", { computer: box }, { computer: none }],
   ["computer", { computer: box }, { computer: box }],
   ["computer", { computer: none }, {}, /another computer/],

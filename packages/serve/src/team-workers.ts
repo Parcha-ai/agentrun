@@ -8,7 +8,7 @@ import { isFinalRunState } from "./store/run-states.js";
 import type { RunRow, Store, TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
-import { TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
+import { LEAD, TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
 import { ANY_RUN, runSource, STARTED_BY } from "./wake-run.js";
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -23,7 +23,10 @@ export async function workersOf(store: Workers, lead: string): Promise<Map<strin
   const workers = new Map<string, Worker>();
   const of = (name: string) => workers.get(name) ?? workers.set(name, { name }).get(name)!;
   for (const row of await teamRows(store, lead)) {
-    const worker = of(teamOf(row.target)!.name);
+    const { name } = teamOf(row.target)!;
+    // A message to the lead, no worker's.
+    if (name === LEAD) continue;
+    const worker = of(name);
     if ((row.target as { kind: string }).kind === "start_run") worker.row = row;
     else (worker.incoming ??= []).push(row);
   }

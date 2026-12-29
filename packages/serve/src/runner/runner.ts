@@ -2646,10 +2646,11 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         // A worker whose start was on its way when its lead was stopped ends before its first turn (team-stop.ts).
         // Asked on each claim while no input of it went out, since a read that failed gives the claim back. Once: a stop
-        // taken before is this one, or the person's, and their later message opens the run.
-        if (!stop && store.triggers && store.runs.get && store.runs.workspace) {
+        // taken before is this one, or the person's, and their later message opens the run. The claim brings the labels:
+        // a read for each claim would wait behind every held run's writes (runner-batched-traffic.test.mjs).
+        if (!stop && claim.labels && store.triggers && store.runs.workspace) {
           try {
-            if ((await stoppedOnItsWay(store as unknown as Parameters<typeof stoppedOnItsWay>[0], claim.runId)) && (await noInputYet(claim)) && !(await store.commands(claim.runId, 0)).some((row) => row.kind === "stop" && row.takenAt !== null)) {
+            if ((await stoppedOnItsWay(store as unknown as Parameters<typeof stoppedOnItsWay>[0], claim.runId, claim.labels)) && (await noInputYet(claim)) && !(await store.commands(claim.runId, 0)).some((row) => row.kind === "stop" && row.takenAt !== null)) {
               await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: {} });
               stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
             }

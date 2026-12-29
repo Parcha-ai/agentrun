@@ -1,5 +1,5 @@
-// What wakes a run that waits for a run it started: a trigger source of its own, which the wake tool alone makes
-// (runner/wake-rows.ts). The follower that tells the outbound webhook of a run's end and wait tells it too
+// What wakes a run that waits for a run it started: a trigger source of its own, which the server alone makes for a
+// team's lead (team-workers.ts ensureTeamWake). The follower that tells the outbound webhook of a run's end and wait tells it too
 // (jobs/run-notices.ts, triggers.ts ranNews), and so again after a restart. What the run is told is ids and fixed words,
 // never the other run's text: it reads that itself, as a tool's answer.
 import { closedSchema, type Source, type TriggerAdapter } from "./trigger-adapter.js";
@@ -47,7 +47,7 @@ export const run: TriggerAdapter = {
   schemas: [],
   sent: [closedSchema({
     kind: { const: RUN },
-    run: { type: "string", pattern: RUN_ID_PATTERN, description: "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool." },
+    run: { type: "string", pattern: RUN_ID_PATTERN, description: "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, for a run that leads others." },
   })],
   parse: () => undefined,
   wellFormed: (source) => watchedRun(source) !== undefined,

@@ -463,8 +463,25 @@ test("a team sends at most 200 messages, and no list of triggers shows them", { 
   for (let n = 0; n < 200; n++) assert.deepEqual(await one.call({ action: "message", name: "asker", content: `note ${n}` }), { sent: "asker" });
   assert.match(await one.call({ action: "message", name: "asker", content: "one more" }), /has sent 200 messages, the most one may/);
   assert.match(await one.call({ action: "message", to: "lead", content: "one more" }, { run: asker }), /has sent 200 messages/);
+  assert.deepEqual((await one.call({ action: "list" })).workers.map((row) => row.name), ["asker"]);
   const listed = (await one.api("GET", "/triggers")).body.triggers;
   assert.ok(!listed.some((row) => row.target.kind === "message_run" && row.target.run_id === asker), "hidden");
+  await one.stop();
+});
+
+test("two workers that write to their lead at the same time, at the last message a team has, send one", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t);
+  const [a, b] = [await one.worker("a", calls([["ask_person", { question: "Which?" }]])), await one.worker("b", calls([["ask_person", { question: "Which?" }]]))];
+  for (const run of [a, b]) await one.is(run, "input_required");
+  for (let n = 0; n < 198; n++) assert.deepEqual(await one.call({ action: "message", name: "a", content: `note ${n}` }), { sent: "a" });
+  // Its own record does not hold this call yet: it counts all the same.
+  assert.equal((await one.call({ action: "message", to: "lead", content: "first" }, { run: a })).sent, "lead");
+  const both = await Promise.all([a, b].map((run) => one.call({ action: "message", to: "lead", content: "last" }, { run })));
+  assert.equal(both.filter((said) => said.sent === "lead").length, 1, JSON.stringify(both));
+  assert.match(both.find((said) => typeof said === "string"), /has sent 200 messages/);
+  const { workers } = await one.call({ action: "list" });
+  assert.deepEqual(workers.map((row) => [row.name, row.messages_not_delivered]).sort(), [["a", undefined], ["b", undefined]], "no worker called lead, and nothing to deliver");
+  assert.ok(!(await one.api("GET", "/triggers")).body.triggers.some((row) => row.name.startsWith("message ")), "hidden");
   await one.stop();
 });
 

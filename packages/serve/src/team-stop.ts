@@ -60,8 +60,9 @@ export async function grantedWithTeam(store: WorkerStore, env: NodeJS.ProcessEnv
   return teamGrant(granted, env, worker);
 }
 
-/** Whether run `runId`, about to take its first turn, is a worker whose start was called off while it was on its way. */
-export async function stoppedOnItsWay(store: WorkerStore, runId: string): Promise<boolean> {
-  const worker = await workerOf(store, runId, (await store.runs.get(runId))?.labels);
+/** Whether run `runId`, about to take its first turn, is a worker whose start was called off while it was on its way.
+ *  `labels`: the run's, as its claim read them, so that no other run costs a read here. */
+export async function stoppedOnItsWay(store: WorkerStore, runId: string, labels: Labels): Promise<boolean> {
+  const worker = await workerOf(store, runId, labels);
   return worker !== undefined && offReason((await store.triggers.get(startRowId(worker.lead, worker.name)))?.disabled) === TEAM_STOPPED;
 }

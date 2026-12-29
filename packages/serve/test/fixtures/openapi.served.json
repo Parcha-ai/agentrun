@@ -42929,7 +42929,7 @@
                                   "run": {
                                     "type": "string",
                                     "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                                    "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                                    "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, for a run that leads others."
                                   }
                                 }
                               }
@@ -45451,7 +45451,7 @@
                             "run": {
                               "type": "string",
                               "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, for a run that leads others."
                             }
                           }
                         }
@@ -46948,7 +46948,7 @@
                             "run": {
                               "type": "string",
                               "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, for a run that leads others."
                             }
                           }
                         }
@@ -49452,7 +49452,7 @@
                             "run": {
                               "type": "string",
                               "pattern": "^[A-Za-z0-9_-]{1,128}$",
-                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, for a run that leads others."
                             }
                           }
                         }

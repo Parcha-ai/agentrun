@@ -2372,12 +2372,14 @@ export class Triggers {
       .filter((f) => f.status === "due" && f.reason === wakeToldWith(key)).map((f) => ({ triggerId: f.triggerId, key: f.key, reason: wakeToldWith(key) })) : [];
     let skipped: string | undefined;
     let working: string | undefined;
+    let asks = false;
     // Read again, as close to the write as can be.
     if (team && (await this.store.triggers.get(triggerId))?.disabled) throw stopped();
     try {
       const answer = await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}), ...(own ? { wake: { told } } : {}), ...(team ? { team } : {}) });
       if (answer?.working) working = answer.skipped;
       else skipped = answer?.skipped;
+      if (team && skipped === WAITS_ON_A_PERSON) asks = true;
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
@@ -2394,6 +2396,11 @@ export class Triggers {
       const next = await this.fireAgain(trigger.id, key, runId, checkedAt);
       if (next !== undefined) this.lineUp(trigger.id, next);
       throw new ApiError("not_continuable", `The run takes no wake now: ${working}`, { details: { reason: "run_working" } });
+    }
+    // A team's message that finds the worker asking its person, since the host took it, waits as one the host held (handMessage).
+    if (asks) {
+      await this.fireAgain(trigger.id, key, runId, checkedAt + runAsksAgain(checkedAt - firing.nominalAt));
+      throw new ApiError("not_continuable", WAITS_ON_A_PERSON, { details: { reason: RUN_ASKS } });
     }
     if (skipped !== undefined) {
       await this.undelivered(trigger.id, firing, runId, conversation, skipped);

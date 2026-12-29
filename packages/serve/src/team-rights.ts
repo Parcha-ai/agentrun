@@ -7,6 +7,7 @@ import { githubTargetOf } from "./github.js";
 import type { RunLaunch } from "./run-launch.js";
 import { SUBAGENT_TIERS } from "./runner/subagent.js";
 import { harnessOfBody } from "./harness.js";
+import { storedHarness } from "./harness-table.js";
 import { settingOfDefinition } from "./computer-setting.js";
 import { canonical, isObject } from "./store/agent-body.js";
 import { type Permission, permissionOf, SHELL_FAMILY } from "./tool-gate.js";
@@ -83,7 +84,8 @@ export function moreThan({ lead, worker, settings }: Rights): string[] {
   // Another system runs it, keeps its runs or takes their work: a connection of the worker's own.
   for (const field of ["sourceSync", "sdk", "native", "cli_learning"]) if (theirs[field] !== undefined) more.add(`a connection of its own (${field})`);
   const harness = harnessOfBody(theirs);
-  if (harness !== "pi" && harness !== harnessOfBody(mine)) more.add(`another harness (${harness}), with tools and a sign-in of its own`);
+  // The default, which a definition never stores, is the server's own: no sign-in and no tools beside the run's.
+  if (storedHarness(harness) !== undefined && harness !== harnessOfBody(mine)) more.add(`another harness (${harness}), with tools and a sign-in of its own`);
   // A computer of another kind, provider, image, size or network: only the lead's own, or none at all.
   const [held, asked] = [computerOf(mine), computerOf(theirs)];
   if (asked?.kind !== "none" && canonical(held ?? null) !== canonical(asked ?? null)) more.add("another computer than yours");

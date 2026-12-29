@@ -11,6 +11,7 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { offReason, WAKE_SETTLE_MS } from "../run-wakes.js";
+import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
 import { type EntryLike, originOf } from "../timeline/index.js";
@@ -35,12 +36,9 @@ import { RECORDINGS } from "../workspace/paths.js";
 import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
+import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
 import { ensureTeamWake, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
 
-/** The most characters of a file one `read` answers. */
-const FILE_PART = 48_000;
-/** The most characters of a worker's last words `list` shows. */
-const SAID_SHOWN = 400;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const NOT_YOURS = "that is not one of your workers.";
 const NOT_STARTABLE = "that is not an agent you may start: list shows those you may.";
@@ -107,10 +105,10 @@ async function cutOf(deps: TeamDeps, runId: string): Promise<(text: string) => s
   return (text) => cutFileText(text, held.values);
 }
 
-/** Why the messages `rows` that came to nothing did, each once. */
+/** Why the messages `rows` that came to nothing did, each once: one that is tried again has not. */
 async function notDelivered(store: Store, rows: readonly TriggerRow[]): Promise<string[]> {
   const why = new Set<string>();
-  for (const row of rows) for (const { status, error, reason } of await store.triggers.firings(row.id)) if (row.disabled === null && (status === "failed" || status === "skipped" || status === "missed")) why.add(error?.message ?? reason ?? status);
+  for (const row of rows) for (const { status, error, reason } of await store.triggers.firings(row.id)) if (row.disabled === null && (status === "failed" || status === "skipped" || status === "missed") && reason !== WAKE_UNDELIVERED) why.add(error?.message ?? reason ?? status);
   return [...why];
 }
 
@@ -289,20 +287,19 @@ async function list(deps: TeamDeps, run: TeamRun, lead: string | undefined, args
     const others = workers.filter((worker) => worker.run?.id !== run.runId);
     return json({ team: [{ name: "lead", state: of && isFinalRunState(of.state) ? "ended or asleep" : "working" }, ...(await Promise.all(others.map(async (worker) => ({ name: worker.name, state: (await standing(store, worker, now)).state.replace(/: did not start:.*/s, ": did not start") }))))] });
   }
-  const rows = await Promise.all(workers.map(async (worker) => {
+  const rows = await Promise.all(workers.map(async (worker): Promise<ListedWorker> => {
     const { name, row, run: of, incoming } = worker;
     const { state } = await standing(store, worker, now);
     const agent = of?.agentId ?? row?.agentId;
     const lost = await notDelivered(store, incoming ?? []);
     if (!of) return { name, agent, state };
     const cut = await cutOf(deps, of.id);
-    return { name, run_id: of.id, agent, state, cost_usd: (await spent(store, of.id)) ?? null, ...(lost.length ? { messages_not_delivered: lost } : {}), last_words: cut((await saidBy(store, of.id)).words).slice(0, SAID_SHOWN) };
+    return { name, agent, state, run: { id: of.id, costUsd: (await spent(store, of.id)) ?? null, lost, words: cut((await saidBy(store, of.id)).words) } };
   }));
   // Who it may start: it has their ids from nowhere else.
   const workspace = await store.runs.workspace(run.runId);
   const agents = await Promise.all(((await leadOf(store, run.runId))?.startable ?? []).map((id) => startableAgent(store, id, workspace)));
-  const startable = agents.flatMap((one) => (one ? [{ agent_id: one.id, name: one.name, ...(one.description ? { description: one.description } : {}) }] : []));
-  return checked(deps, JSON.stringify({ workers: rows, you_may_start: startable }), args);
+  return checked(deps, listAnswer(rows, agents.flatMap((one) => one ?? [])), args);
 }
 
 async function checked(deps: TeamDeps, text: string, args: Record<string, unknown>): Promise<ToolExecutionResult> {
@@ -337,7 +334,7 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     // The question it waits on now, never one its person has answered.
     const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
     const files = workspace ? (await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })).files.map((file) => cut(file.path)).sort() : [];
-    return checked(deps, JSON.stringify({ name: worker.name, run_id: run.id, last_words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
+    return checked(deps, readAnswer({ name: worker.name, runId: run.id, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
   }
   if (typeof path !== "string" || typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) return refuse("path is one of its files, and from a place in it, 0 or more.");
   let rel: string;
@@ -373,15 +370,26 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     // own: what is cut from it on the way there must not break the words around it.
     return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(text === whole ? {} : { cut: true }) }) }, { type: "text", text }]);
   }
-  const next = from + FILE_PART;
-  return checked(deps, JSON.stringify({ name: worker.name, path: rel, from, text: text.slice(from, next), ...(next < text.length ? { next_from: next } : {}) }), args);
+  return checked(deps, filePartAnswer({ name: worker.name, path: rel, from, text }), args);
 }
 
-/** How many messages the team `lead` leads has sent: those to a run are rows, those to the lead its workers' own calls. */
-async function sentIn(store: Store, lead: string, workers: ReadonlyMap<string, Worker>): Promise<number> {
-  let sent = (await teamRows(store, lead)).filter((row) => (row.target as { kind: string }).kind === "message_run").length;
-  for (const { run } of workers.values()) if (run) sent += (await saidBy(store, run.id)).letters.length;
-  return sent;
+/** How many messages the team `lead` leads has sent: each is a row, one to the lead too (noteLetter). */
+const sentIn = async (store: Store, lead: string): Promise<number> => (await teamRows(store, lead)).filter((row) => (row.target as { kind: string }).kind === "message_run").length;
+
+/** The message of call `callId` of worker `me` (run `runId`) to its lead, kept as a row that never fires and holds no
+ *  words: the lead reads those in the worker's own record. What counts it is written in the turn that read the count.
+ *  False where the lead's agent takes no row any more: it is archived, or being deleted. */
+async function noteLetter(store: Store, me: { readonly lead: string; readonly name: string }, runId: string, callId: string, now: number): Promise<boolean> {
+  const id = `trg_${hash("team message", me.lead, runId, LEAD, callId).slice(0, 24)}`;
+  const of = await store.runs.get(me.lead);
+  if (!of) return false;
+  try {
+    await store.triggers.create({ id, agentId: of.agentId, name: `message ${id.slice(4, 16)}`, enabled: false, source: { kind: "schedule", at: iso(now) }, target: { kind: "message_run", run_id: me.lead, input: { content: "" }, team: { lead: me.lead, name: LEAD, from: me.name } } as never, nextAt: null, catchupWindowS: 3600 });
+  } catch (error) {
+    if (error instanceof AgentArchived || error instanceof AgentDeleting) return false;
+    if (!(error instanceof StoreConstraint && (await store.triggers.get(id)))) throw error;
+  }
+  return true;
 }
 
 /** The line a lead's wake is told of a message from run `runId`: it reads the words itself. */
@@ -426,8 +434,11 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   const to = (me ? args.to : args.name) ?? args.name;
   if (typeof content !== "string" || !content.trim()) return refuse("content is what you tell it.");
   const workers = await workersOf(store, lead);
-  if ((await sentIn(store, lead, workers)) >= TEAM_MESSAGES_MAX) return refuse(`this team has sent ${TEAM_MESSAGES_MAX} messages, the most one may.`);
-  if (me && to === "lead") return json({ sent: "lead", lead_is_woken: await tellLead(store, lead, run.runId, call, now) });
+  if ((await sentIn(store, lead)) >= TEAM_MESSAGES_MAX) return refuse(`this team has sent ${TEAM_MESSAGES_MAX} messages, the most one may.`);
+  if (me && to === LEAD) {
+    if (!(await noteLetter(store, me, run.runId, call, now))) return refuse("your lead takes no message: its agent is archived. Finish your task without it.");
+    return json({ sent: LEAD, lead_is_woken: await tellLead(store, lead, run.runId, call, now) });
+  }
   const worker = typeof to === "string" ? workers.get(to) : undefined;
   if (!worker || worker.run?.id === run.runId) return refuse(NOT_YOURS);
   if (offReason(worker.row?.disabled) === TEAM_STOPPED) return refuse("that worker was stopped: start another one for what is left.");
