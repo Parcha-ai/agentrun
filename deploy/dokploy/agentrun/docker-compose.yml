@@ -3,6 +3,8 @@ services:
   agentrun:
     # The newest published release. The version on main is an old one: a release moves it on its tag alone.
     image: ghcr.io/parcha-ai/agentrun-server:beta
+    # The tag moves with each release: without this a deploy starts the image the host already has.
+    pull_policy: always
     restart: unless-stopped
     expose:
       - 7340
