@@ -24,6 +24,7 @@ import {
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { OUTPUT_DIR } from "./attach.js";
+import { editArguments } from "./edit-arguments.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
@@ -438,13 +439,23 @@ export function bashTool(): ToolRegistration {
   return bash;
 }
 
+/** An edit call's arguments as pi's edit takes them: its replacements under pi's names (edit-arguments.ts), then pi's own
+ *  repair. Every harness's call gets it: the executors' and, before pi checks them against the schema, pi's own. */
+export function preparedEdit(args: unknown): unknown {
+  const given = editArguments(args);
+  const edit = ((CodingTools.tools ?? []) as readonly ToolRegistration[]).find((tool) => tool.name === "edit");
+  return edit?.prepareArguments ? edit.prepareArguments(given) : given;
+}
+
 /** pi's read, write and edit, each refusal of a path outside the run's folder named by the path the call gave, as it
  *  gave it ("../../.token: outside the workspace"), and nothing else of a tool changed but read's replay: safe, as it
- *  always was (a read changes nothing, so a call a crash cut off runs again). */
+ *  always was (a read changes nothing, so a call a crash cut off runs again), and edit's repair of its arguments, which
+ *  takes the names other edit tools give a replacement too (edit-arguments.ts). */
 export function fileTools(): ToolRegistration[] {
   return ((CodingTools.tools ?? []) as readonly ToolRegistration[]).filter((tool) => tool.name !== "bash").map((tool): ToolRegistration => ({
     ...tool,
     ...(tool.name === "read" ? { replay: "safe" as const } : {}),
+    ...(tool.name === "edit" ? { prepareArguments: (args: unknown) => preparedEdit(args) as never } : {}),
     async execute(args, api, context) {
       try {
         return await tool.execute(args, api, context);

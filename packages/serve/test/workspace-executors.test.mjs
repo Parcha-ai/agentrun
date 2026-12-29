@@ -3,7 +3,7 @@
 // tool's limits, the failure's words, then the diagnostics. A failure is the answer's `error`, its output kept, never
 // thrown; an abort throws.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -74,4 +74,34 @@ test("an executor gives pi's tool the call's model (the registry's ToolCall.mode
   assert.equal((await run({}, { model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } })).text, '{"provider":"anthropic","modelId":"claude-sonnet-5-5"}');
   assert.equal((await run({}, {})).text, "null");
   assert.equal((await run({}, { model: "not a model" })).text, "null", "anything else is no model");
+});
+
+// Models trained on other edit tools send one replacement by those tools' names, beside the path or in `edits`.
+for (const [said, args] of [
+  ["old_string and new_string beside the path", { path: "a.txt", old_string: "two", new_string: "2" }],
+  ["old_text and new_text beside the path", { path: "a.txt", old_text: "two", new_text: "2" }],
+  ["old_string and new_string in edits", { path: "a.txt", edits: [{ old_string: "two", new_string: "2" }] }],
+  ["oldText and newText beside the path", { path: "a.txt", oldText: "two", newText: "2" }],
+  ["edits as a JSON string", { path: "a.txt", edits: JSON.stringify([{ oldText: "two", newText: "2" }]) }],
+]) {
+  test(`an edit's replacement is read by the names a model gives it: ${said}`, async () => {
+    const root = scratch();
+    const env = piEnv(localWorkspace(root), { cwd: "/workspace", env: shellEnv(), defaultTimeoutS: 120 });
+    const given = structuredClone(args);
+    const answer = await piExecutor(tools().edit, env, ctx)(args, {});
+    assert.equal(answer.isError, false, answer.error);
+    assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "one\n2\n");
+    assert.deepEqual(args, given, "the call's own arguments stay as the model sent them");
+  });
+}
+
+test("an edit with half a replacement, or with two that name one text twice, is still refused and changes nothing", async () => {
+  const root = scratch();
+  const env = piEnv(localWorkspace(root), { cwd: "/workspace", env: shellEnv(), defaultTimeoutS: 120 });
+  const edit = piExecutor(tools().edit, env, ctx);
+  for (const args of [{ path: "a.txt", old_string: "two" }, { path: "a.txt", new_text: "2" }, { path: "a.txt", old_string: "two", new_text: "2" }, { path: "a.txt" }, { path: "../a.txt", old_string: "two", new_string: "2" }]) {
+    const answer = await edit(args, {});
+    assert.equal(answer.isError, true, JSON.stringify(args));
+  }
+  assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "one\ntwo\n");
 });

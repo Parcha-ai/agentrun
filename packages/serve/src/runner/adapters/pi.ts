@@ -36,6 +36,7 @@ import { TOOL_VALUE } from "../../result.js";
 import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
+import { preparedEdit } from "../../workspace/pi-env.js";
 import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
@@ -1148,6 +1149,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
     // record by its key (executeTool), never run twice.
     replay: tool.replay === "safe" || tool.nests ? "safe" : "unsafe",
     outputLimits: HOST_TOOL_OUTPUT,
+    ...(tool.name === "edit" ? { prepareArguments: preparedEdit as never } : {}),
     // A catalog tool the run defers: pi never offers it, and a nested call (tools_call, a script) runs it by its name.
     ...(tool.deferred ? { deferred: true as const } : {}),
     execute: async (args: unknown, api, toolContext: Context) => {
