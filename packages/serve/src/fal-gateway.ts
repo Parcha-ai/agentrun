@@ -985,8 +985,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           // One the gateway limits, to its hold or to an amount: its report counts at most that.
           const limitUsd = result.countUpTo === FAL_COUNT_AT_HOLD ? heldAtUsd : result.countUpTo;
           const upTo = limitUsd === undefined ? {} : { countUpToUsd: limitUsd };
-          // An amount takes the place of an estimate's own limits, which would leave a cost above the estimate unread.
-          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(amountSaid(result) !== undefined ? undefined : estimatedLength, unitUsd), ...upTo };
+          // An amount takes the place of an estimate's own limits, which would leave a cost above the estimate unread; the
+          // estimate's rate for a unit stays, as its billed units are still priced by it.
+          if (charge === null) return { key: falChargeKey(model, id, step), ...(amountSaid(result) !== undefined ? receiptRates(undefined, unitUsd ?? estimatedLength?.unitUsd) : receiptRates(estimatedLength, unitUsd)), ...upTo };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
           // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
@@ -1292,10 +1293,12 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   const booked = (...asked: Parameters<typeof report>): ReportedPrice | undefined => {
     const [, , ceilingUsd, , limits] = asked;
     const cost = (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered, result) : undefined) ?? report(...asked);
-    if (cost === undefined) return undefined;
     // An amount the gateway says beside the result lowers the one it said at submit, which the receipt keeps.
     const now = answered.countUpTo;
-    return countedReport(cost, typeof now === "number" ? { ...limits, countUpToUsd: Math.min(now, limits?.countUpToUsd ?? now) } : limits);
+    const upTo = typeof now === "number" ? { ...limits, countUpToUsd: Math.min(now, limits?.countUpToUsd ?? now) } : limits;
+    // Billed units with no rate to price them by: the job counts at the amount, the most the gateway charges for it.
+    if (cost === undefined) return ceilingUsd === undefined && whole !== undefined ? upTo?.countUpToUsd : undefined;
+    return countedReport(cost, upTo);
   };
   if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);

@@ -14,7 +14,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { FAL_COST_HEADER, FAL_COUNT_LIMIT_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, submittedUnpriced } from "../dist/fal-gateway.js";
+import { FAL_BILLABLE_UNITS_HEADER, FAL_COST_HEADER, FAL_COUNT_LIMIT_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, submittedUnpriced } from "../dist/fal-gateway.js";
 
 const { falMeter } = await import("../dist/fal-price.js");
 const H3 = "minimax/h3-max/lip-sync/image-to-video";
@@ -218,6 +218,20 @@ for (const [what, audio] of JOBS) {
       near(next.spentUsd(), counted, "the claim that collects it");
     });
   }
+}
+
+// The result states fal's billed units and no cost: priced at the endpoint's rate where its units are verified, else the
+// job counts at the amount, never at the estimate it was held at.
+for (const [what, verified, units, counted] of [["verified, under the amount", [H3], 10, 0.5], ["verified, over it", [H3], 900, 1.5], ["with no rate", [], 10, 1.5]]) {
+  test(`the gateway charges $0 and says 1.5, an audio unread, ${units} billed units ${what}: counts at ${as$(counted)}`, async () => {
+    const store = memorySessionStore();
+    const base = baseOf();
+    const answers = onGateway(base, limited("1.5"));
+    answers[`GET ${base}/fal-requests/${APP}/requests/${REQ}`] = json({ seed: 7 }, 200, { [FAL_BILLABLE_UNITS_HEADER]: String(units) });
+    const routes = fake(answers);
+    await falTool({ paid: await capOver(store) }, MP4, { base, fetch: routes.fetch, verifiedUnits: new Set(verified) });
+    near((await capOver(store)).spentUsd(), counted, "the next claim");
+  });
 }
 
 /** A submit's answer whose head arrived and whose body was cut. */
