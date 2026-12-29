@@ -46,7 +46,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail, withBrought } from "./result.js";
 import { daemonWatch, redactWords, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -1690,7 +1690,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (!hello.ok) {
 			await end();
 			if (hello.error.unasked) return hello;
-			return vendorFail("phone-harness",`phoned did not say hello on the phone (${hello.error.code}: ${redactWords(hello.error.message)}); its log on the phone is ${base}.log`);
+			return withBrought(vendorFail("phone-harness", `phoned did not say hello on the phone (${hello.error.code}: ${redactWords(hello.error.message)}); its log on the phone is ${base}.log`), hello.error);
 		}
 		if (!fields) {
 			await end();
@@ -1796,6 +1796,10 @@ class PhoneClient implements ComputerClient {
 		if (this.#closing.signal.aborted) return Promise.resolve(fail("gone", "the connection to the phone is closed"));
 		const signal = options.signal ? AbortSignal.any([options.signal, this.#closing.signal]) : this.#closing.signal;
 		return this.daemon.call(method, params, { signal });
+	}
+
+	brought() {
+		return this.daemon.brought();
 	}
 
 	close(): void {

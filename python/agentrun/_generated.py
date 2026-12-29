@@ -13511,6 +13511,9 @@ class GetTemplateResponseTemplateModelChoicesItem(TypedDict):
 class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: GetTemplateResponseTemplateToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _GetTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
@@ -13698,6 +13701,9 @@ class ImportTemplateResponseTemplateModelChoicesItem(TypedDict):
 class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: ImportTemplateResponseTemplateToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _ImportTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
@@ -13865,6 +13871,9 @@ class ListTemplatesResponseTemplatesItemModelChoicesItem(TypedDict):
 class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
     fal: ListTemplatesResponseTemplatesItemToolPolicyFal
+    web_fetch: Literal["deny"]
+    web_search: Literal["deny"]
+    browser: Literal["deny"]
 
 
 class _ListTemplatesResponseTemplatesItemToolPolicyFalRequired(TypedDict):

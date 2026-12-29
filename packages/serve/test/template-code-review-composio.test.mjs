@@ -48,7 +48,7 @@ test("no step needs a shell, the changed files are read page by page, and a re-r
 test("the package: no computer and no checkout, one required Composio GitHub need with every tool held to the repository and the review held to COMMENT, and a trigger on each new pull request there", () => {
   const pkg = readPackages().find((p) => p.name === "code-review-composio");
   const review = readPackages().find((p) => p.name === "code-review");
-  assert.deepEqual([pkg.tools, pkg.computer, pkg.checkout, pkg.toolPolicy], [["read", "subagent"], ["none"], undefined, undefined]);
+  assert.deepEqual([pkg.tools, pkg.computer, pkg.checkout, pkg.toolPolicy], [["read", "subagent"], ["none"], undefined, { web_fetch: "deny", web_search: "deny", browser: "deny" }]);
   assert.deepEqual(Object.keys(pkg.skills).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
   assert.deepEqual([pkg.output, pkg.approvals, pkg.learning], [{ schema: "skills/review/findings.schema.json" }, "never", false]);
   assert.deepEqual([pkg.budget, pkg.parameters], [{ per_run_usd: 2 }, review.parameters], "its own cap, and code-review's parameters");

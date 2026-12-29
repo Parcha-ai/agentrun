@@ -3001,6 +3001,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.stopFirst?.();
               case "deliverNow":
                 return loopDeps.deliverNow?.();
+              case "closeToMessages":
+                return loopDeps.closeToMessages?.() ?? true;
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "take":

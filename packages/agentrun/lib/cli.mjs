@@ -128,7 +128,7 @@ const SERVED_MS = 5_000;
  *  AGENTRUN_BASE_URL or a sign-in is read, and no token is sent; for the server on this machine, `--all`, or a setting
  *  that cannot be read, every command is kept. A document not read keeps every command too, its note saying why. */
 async function served(argv, env) {
-  const values = parseArgs({ args: argv, options: { ...GLOBAL, all: { type: "boolean" } }, allowPositionals: true, strict: false }).values;
+  const { values } = parse(argv, { ...GLOBAL, all: { type: "boolean" } }, [words(argv)[0] ?? "help"]);
   if (values.all === true) return {};
   let base;
   try {
@@ -627,10 +627,10 @@ const messageIdOk = (id) => typeof id === "string" && /^[\x21-\x7e]{1,256}$/.tes
 
 /** `runs wait RUN_ID [--timeout SECONDS] [--message MESSAGE_ID]`. */
 async function wait(argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" }, message: { type: "string" } });
+  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" }, message: { type: "string" } }, WAIT.command);
   if (values.help) return io.stdout.write(`${helpOf(WAIT, WAIT.help)}\n`), 0;
   const args = positionals.slice(WAIT.command.length);
-  if (args.length !== 1) throw usageError(`${helpOf(WAIT, WAIT.help)}\n\n${usageOf(WAIT)} takes 1 argument, given ${args.length}.`);
+  if (args.length !== 1) throw argumentError(WAIT, args, helpOf(WAIT, WAIT.help));
   if (!runIdOk(args[0])) throw usageError(`${usageOf(WAIT)}: RUN_ID may not be empty, . or ..`);
   if (values.message !== undefined && !messageIdOk(values.message)) throw usageError(`${usageOf(WAIT)}: --message takes a message id, the message_id runs message answers.`);
   const timeout = timeoutOf(values.timeout);
@@ -720,23 +720,67 @@ async function sendMessage(client, req, runId, { deadline = Infinity, answerMs =
   }
 }
 
-const parse = (argv, options) => {
+// Levenshtein distance, keeping just the preceding row. A unique prefix can also match a longer flag.
+function closeFlag(typed, name) {
+  if (name.startsWith(typed)) return true;
+  if (Math.abs(typed.length - name.length) > 2) return false;
+  let row = Array.from({ length: name.length + 1 }, (_, i) => i);
+  for (const letter of typed) {
+    const next = [row[0] + 1];
+    for (let i = 0; i < name.length; i++) {
+      next.push(Math.min(next[i] + 1, row[i + 1] + 1, row[i] + Number(letter !== name[i])));
+    }
+    row = next;
+  }
+  return row.at(-1) <= 2;
+}
+
+const parse = (argv, options, command) => {
+  // Positionals are allowed, so extra words are checked against the command's arity below
+  // instead of raising ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL for the command itself.
+  const config = { args: argv, options, allowPositionals: true, allowNegative: true };
   try {
-    return parseArgs({ args: argv, options, allowPositionals: true, allowNegative: true, strict: true });
+    return parseArgs(config);
   } catch (error) {
+    // Node supplies a code but no option name. Read tokens only on failure, preserving the no- prefix.
+    const unknown = error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+    if (!unknown && error.code !== "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw usageError(error.message);
+    const label = `agentrun ${command.join(" ")}`;
+    const { tokens } = parseArgs({ ...config, strict: false, allowNegative: false, tokens: true });
+    for (const { kind, name, rawName, value, inlineValue } of tokens) {
+      if (kind !== "option") continue;
+      const negated = name.startsWith("no-") && options[name.slice(3)]?.type === "boolean";
+      if (unknown && !Object.hasOwn(options, name) && !negated) {
+        const near = rawName.startsWith("--") ? Object.keys(options).filter((key) => closeFlag(name, key)) : [];
+        const hint = near.length === 1 ? ` Did you mean --${near[0]}?` : "";
+        throw usageError(`${label} has no flag ${rawName}.${hint} ${label} --help lists its flags.`);
+      }
+      if (!unknown && value !== undefined && (negated || options[name]?.type === "boolean")) break;
+      if (!unknown && options[name]?.type === "string" && (value === undefined || (!inlineValue && /^-./.test(value)))) {
+        const dash = value === undefined ? "" : ` One that begins with a dash is written ${rawName}="-...".`;
+        throw usageError(`${label}: ${rawName} needs a value.${dash}`);
+      }
+    }
     throw usageError(error.message);
   }
 };
+
+/** Too many or too few words after a command. It says how many, never which: a word too many can be a token (an unquoted
+ *  header's, or one meant for stdin), and stderr is kept in logs. */
+function argumentError(entry, args, help) {
+  const count = entry.pathParams.length;
+  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+}
 
 const checkHeader = (name, value) => {
   if (BAD_HEADER.test(value)) throw usageError(`The value of ${name} is not a valid header value.`);
 };
 
 async function api(argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, body: { type: "string" }, header: { type: "string", multiple: true } });
+  const { values, positionals } = parse(argv, { ...GLOBAL, body: { type: "string" }, header: { type: "string", multiple: true } }, ["api"]);
   const [, method, path] = positionals;
   if (values.help || method === undefined) return io.stdout.write(`Usage: agentrun api METHOD PATH [${BODY}] [--header 'NAME: VALUE']...\n\nAny route of the server; PATH is under the base URL (/agents, /runs/RUN_ID).\n`), values.help ? 0 : 2;
-  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError("Usage: agentrun api METHOD PATH [--body JSON|@FILE|-]; PATH starts with /");
+  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError(`Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word`);
   // fetch resolves `.` and `..` (and their encoded forms) against the base URL's own path, which may be longer than /v2.
   const segments = path.split(/[?#]/)[0].split("/").slice(1).map((segment) => segment.replace(/%2e/gi, "."));
   if (segments.some((segment, i) => segment === "." || segment === ".." || (segment === "" && i < segments.length - 1))) throw usageError("agentrun api: PATH may not hold a . or .. segment or an empty one (//).");
@@ -773,10 +817,10 @@ async function command(entry, argv, env, io) {
   if (entry.hasBody) Object.assign(options, { body: { type: "string" }, "body-type": { type: "string" } });
   Object.assign(options, FLAGS[entry.operationId]?.options);
   if (ALL.listing(entry)) options.all = { type: "boolean" };
-  const { values, positionals } = parse(argv, options);
+  const { values, positionals } = parse(argv, options, entry.command);
   if (values.help) return io.stdout.write(`${commandHelp(entry)}\n`), 0;
   const args = positionals.slice(entry.command.length);
-  if (args.length !== entry.pathParams.length) throw usageError(`${commandHelp(entry)}\n\n${usageOf(entry)} takes ${entry.pathParams.length || "no"} argument${entry.pathParams.length === 1 ? "" : "s"}, given ${args.length}.`);
+  if (args.length !== entry.pathParams.length) throw argumentError(entry, args, commandHelp(entry));
   // An agent names a file it wrote by its full path; the route takes the path from the run's work folder, /workspace.
   if (entry.operationId === "readRunFile") {
     const at = entry.pathParams.indexOf("path");
@@ -1190,13 +1234,18 @@ function namedRunOf(bytes) {
 /** A hand-written command of LOCAL: its flags and arguments checked, then its `run`, with this module's custody of the
  *  token (targetOf, BAD_HEADER) and its requests (clientOf, request). */
 async function local(entry, argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, ...entry.options });
+  const { values, positionals } = parse(argv, { ...GLOBAL, ...entry.options }, entry.command);
   if (values.help) return io.stdout.write(`${helpOf(entry, entry.help)}\n`), 0;
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
-  // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
-  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+  // An entry that passes its arguments to a program of its own (`codex resume`, `codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) {
+    if (["claude", "pi", "grok", "muse"].includes(entry.command[0])) {
+      throw usageError(`${usageOf(entry)} takes no arguments. For a first message, use --task "...".`);
+    }
+    throw argumentError(entry, args, helpOf(entry, entry.help));
+  }
   // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
   // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
   const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };

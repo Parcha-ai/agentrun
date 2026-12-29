@@ -310,6 +310,7 @@ export function downloadingConnection(
 			drop();
 			client.close();
 		},
+		brought: () => client.brought?.(),
 	};
 	return {
 		...connection,

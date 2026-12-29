@@ -25,6 +25,7 @@ import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-g
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { FAL_TOOL, falModelsIssues, falModelsOf } from "./fal-gateway-models.js";
 import { type FileSetting, fileIssues } from "./filed-tool.js";
 import { BOUND_TOOLS, toolOf, workflowTools } from "./tools.js";
@@ -191,6 +192,10 @@ const SCHEDULE_FIELDS = ["cron", "timezone"];
  *  reads again), the full commit SHA that ref was at when it was read, which is what was imported, and the GitHub account
  *  that publishes it. An upload's source is its id, its sha the package's sha256, its publisher empty. */
 export type PackageOrigin = { source: string; sha: string; publisher: string };
+/** The tools every agent gets by default (default-tools.ts BY_DEFAULT), as a package's `tool_policy` names them. */
+type DefaultTool = "web_fetch" | "web_search" | "browser";
+type ToolPolicy = { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } & { [name in DefaultTool]?: "deny" };
+
 export type Package = {
   /** Its identity here, the one apply and delete take: a bundled package's name (`kyb`); an imported one's source without
    *  its ref (`github:<owner>/<repo>[/<path>]`), so the bundled kyb and an imported kyb are two packages; an upload's
@@ -229,11 +234,12 @@ export type Package = {
    *  the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before any model request
    *  (computer-needs.ts); it names no image, which stays the server's (AGENTRUN_DOCKER_IMAGE). */
   needs?: string[];
-  /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
+  /** A policy by tool, which apply writes into the agent's tool settings: `deny` for a tool every agent gets by default
+   *  (default-tools.ts) as the tool's permission, which its owner can take away again; bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
    *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
    *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
-  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } };
+  toolPolicy?: ToolPolicy;
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -845,14 +851,15 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true, 
     }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
-  // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
-  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } | undefined;
+  // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal; and
+  // `deny` for a tool every agent gets by default (default-tools.ts), on a package that does not grant it.
+  let toolPolicy: ToolPolicy | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}}, at least one`;
-    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}, ${BY_DEFAULT.map((name) => `${name}?: deny`).join(", ")}}, at least one`;
+    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL, ...BY_DEFAULT]).length) bad(MANIFEST, shape);
     else {
-      const policy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } = {};
+      const policy: ToolPolicy = {};
       const refusals: string[] = [];
       if (given.bash !== undefined) {
         if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
@@ -870,6 +877,12 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true, 
         else if (onlyListed !== undefined && onlyListed !== true) refusals.push("tool_policy.fal.only_listed is true: the fal tool makes jobs on these models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there");
         else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
         else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!], ...(onlyListed === true ? { only_listed: true as const } : {}) };
+      }
+      for (const name of BY_DEFAULT) {
+        if (given[name] === undefined) continue;
+        if (given[name] !== "deny") refusals.push(`tool_policy.${name} is deny: every agent gets ${name} by default, and deny makes this one without it; leave it out to keep it`);
+        else if (tools?.includes(name)) refusals.push(`tool_policy.${name}: the package's tools grant ${name}, which this denies: take it out of one of them`);
+        else policy[name as DefaultTool] = "deny";
       }
       for (const refusal of refusals) bad(MANIFEST, refusal);
       if (!refusals.length) toolPolicy = policy;
@@ -1696,6 +1709,8 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
   // fal's catalog has that the server can price, unless only_listed holds it to them; on a server's own fal key, the only ones).
   if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models], ...(p.toolPolicy.fal.only_listed ? { only_listed: true as const } : {}) };
+  // A tool every agent gets by default that the package denies: the deny an owner would set, theirs to take away again.
+  for (const name of BY_DEFAULT) if (p.toolPolicy?.[name as DefaultTool]) settings[name] = { ...settings[name], permission: "deny" };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {

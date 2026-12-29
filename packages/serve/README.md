@@ -2776,7 +2776,8 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -3385,7 +3386,8 @@ run: nothing is written into a saved definition. `GET /capabilities` marks each 
 server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
 books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
 nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
-(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+(`"tool_settings": {"web_search": {"permission": "deny"}}`; a template package says it in its `tool_policy`,
+`web_search: deny`); one the run can't be given (a provider picked `off`, or
 picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
 work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
 tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in
@@ -5507,10 +5509,11 @@ check, the merge or the close of a pull request, `connection` for an event at a 
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
 
-**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent writes its question as the
-last words of the turn, and the run sleeps. A person's message is the answer. The run doesn't read `input_required`
-meanwhile, and no `run.needs_input` is sent. With no wake set the run waits on its question, and so it does when the model
-asks and sets its first wake in one answer. Approvals, budgets and hand-overs hold a run with or without a wake.
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent puts its question once
+where the person reads (the thread or mail it writes to them in, else the last words of its turn), and the run sleeps. A
+person's message is the answer. The run doesn't read `input_required` meanwhile, and no `run.needs_input` is sent. With
+no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
+Approvals, budgets and hand-overs hold a run with or without a wake.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.

@@ -5,7 +5,7 @@
 // computer; attachedProvider hands that computer to a run as a provider, one run at a time.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { PassThrough, type Readable, Writable } from "node:stream";
-import { DaemonClient, UNASKED_WORDS } from "./client.js";
+import { DaemonClient, UNASKED_WORDS, UnaskedRecord } from "./client.js";
 import { kindServed } from "./kinds.js";
 import { EPOCH_LABEL, epochOf } from "./labels.js";
 import { checkMount, type MountReadBack, WORKSPACE } from "./mount.js";
@@ -72,8 +72,8 @@ export const ATTACH_CLOSE = {
 	unasked: 1008,
 	/** A frame over maxLineBytes. */
 	tooBig: 1009,
-	/** The computer's hello is not what it paired as (another kind, os or arch), or two of its connections were closed
-	 *  with `unasked`: pair again. */
+	/** The computer's hello is not what it paired as (another kind, os or arch), or its connections brought too many
+	 *  frames nobody asked for (client.ts UnaskedRecord): pair again. */
 	mismatch: 4400,
 	/** The token is unknown or was revoked: pair again. */
 	unauthorized: 4401,
@@ -92,11 +92,8 @@ const STOPS: ReadonlySet<number> = new Set([ATTACH_CLOSE.mismatch, ATTACH_CLOSE.
 /** What a computer whose person pressed Stop at it is, to a run and to whoever starts one: no try again brings it back. */
 export const stoppedAtWords = (name: string): string => `the person at ${name} pressed Stop there: no run can use it until they allow it again on it`;
 
-/** How many of a computer's connections may end over frames nobody asked for before no more are taken: one, and the one
- *  made again after it. */
-const UNASKED_CONNECTIONS = 2;
-/** What such a computer is, to a run and to its driver. */
-export const refusedWords = (name: string): string => `${name} sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again`;
+/** What a computer that no more connections are taken from (AttachHub.refused) is, to a run and to its driver. */
+export const refusedWords = (name: string): string => `${name} kept sending lines nobody asked for, so no more connections are taken from it: update its driver, then pair it again`;
 /** What a connect or a call to such a computer answers: its connections are over, so nothing waits for another one. */
 export const refusedError = (name: string): ComputerError => ({ code: "gone", goneReason: "not_connected", standing: "failed", message: refusedWords(name), unasked: true });
 
@@ -393,9 +390,8 @@ export class AttachHub {
 	readonly #pending = new Map<string, Set<AttachSocket>>();
 	/** The computers whose person pressed Stop at them (ATTACH_CLOSE.stopped), until each attaches again. */
 	readonly #stopped = new Set<string>();
-	/** How many of each computer's connections were closed over frames nobody asked for: after UNASKED_CONNECTIONS none
-	 *  is taken. */
-	readonly #unasked = new Map<string, number>();
+	/** What the connections of each computer that brought any brought of frames nobody asked for. */
+	readonly #unasked = new Map<string, UnaskedRecord>();
 	/** Each computer's connections given out, by the function that closes one. */
 	readonly #given = new Map<string, Set<() => void>>();
 	/** The dials taken so far, in order, across every computer: a dial's number is taken before its hello is awaited. */
@@ -422,15 +418,17 @@ export class AttachHub {
 			return { ok: false, error };
 		}
 		const dial = ++this.#dials;
+		// Held by the dial itself: a socket that ends after its computer was removed counts on this one, and brings none back.
+		const record = this.#unasked.get(paired.id) ?? new UnaskedRecord();
+		this.#unasked.set(paired.id, record);
 		const pending = this.#pending.get(paired.id) ?? new Set<AttachSocket>();
 		this.#pending.set(paired.id, pending);
 		pending.add(socket);
 		const streams = socketStreams(socket);
 		const client = new DaemonClient(streams);
 		streams.readable.once("close", () => {
-			if (!client.unasked) return;
-			this.#unasked.set(paired.id, (this.#unasked.get(paired.id) ?? 0) + 1);
-			socket.close(ATTACH_CLOSE.unasked, UNASKED_WORDS);
+			if (client.ended) record.note(client, client.ended);
+			if (client.unasked) socket.close(ATTACH_CLOSE.unasked, UNASKED_WORDS);
 		});
 		// Listened for before the hello is awaited, so a close in that wait is never missed: it keeps the socket out of
 		// #live, or takes it out once in.
@@ -519,9 +517,9 @@ export class AttachHub {
 		return answer;
 	}
 
-	/** Whether no connection of the computer is taken any more, two of them having been closed over frames nobody asked for. */
+	/** Whether no connection of the computer is taken any more, for the frames nobody asked for that they brought. */
 	refused(id: string): boolean {
-		return (this.#unasked.get(id) ?? 0) >= UNASKED_CONNECTIONS;
+		return this.#unasked.get(id)?.over === true;
 	}
 
 	/** When the computer's live connection said hello and went live; undefined while it is not attached. */
@@ -670,6 +668,7 @@ export class AttachHub {
 		this.#live.get(id)?.socket.close(ATTACH_CLOSE.unauthorized, why);
 		this.#live.delete(id);
 		this.#stopped.delete(id);
+		this.#unasked.delete(id);
 		clearTimeout(this.#claims.get(id)?.timer);
 		this.#claims.delete(id);
 	}

@@ -16,6 +16,8 @@
 //     domain alone.
 //   - the pane's end: SIGKILL to the jail's own descendants (killDescendants), never kill -1: the jail's own domain
 //     scopes no signal, so kill -1 would reach every process of the runner's uid.
+//   - its caller's way in, for a CLI that is a server to it (--serve FD, pane_serve.go): one listener, which that caller
+//     alone can connect to.
 //   - every other pane layer: the kept environment and descriptors, no capabilities, no_new_privs, limits, the session,
 //     the subreaper, and the pane's filter.
 //
@@ -62,7 +64,7 @@ func runPaneSteps(steps []paneStep) ([]layer, error) {
 // gate that asks only what holding its network needs. It never runs one without the hold.
 func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []int, done []layer, err error) {
 	callerFd, net = -1, netOnly
-	if p.listens > 0 {
+	if p.listens > 0 || p.door != nil {
 		net = netListening
 	}
 	var abi int
@@ -78,7 +80,7 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 			if err == nil {
 				err = listenerGate()
 			}
-			if err == nil && p.listens > 0 {
+			if err == nil && net.listening() {
 				err = listenGate()
 			}
 			if err != nil {
@@ -90,8 +92,16 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 			if now := os.Getppid(); now != p.parent {
 				return "", fmt.Errorf("its caller, pid %d, went before the gate", p.parent)
 			}
+			if p.door != nil {
+				if err := p.door.check(p.parent); err != nil {
+					return "", err
+				}
+			}
 			nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0) // PR_GET_NO_NEW_PRIVS
 			listens := ""
+			if p.door != nil {
+				listens = fmt.Sprintf("; listening: 1 socket the jail made, on loopback, which its caller alone can connect to, through descriptor %d", p.door.fd)
+			}
 			if p.listens > 0 {
 				sockets := "sockets"
 				if p.listens == 1 {
@@ -115,18 +125,29 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 	}
-	listening, done, err = runPaneLayers(steps, p.listens, func() (string, error) { return networkLandlock(abi, p.connect) })
+	listening, done, err = runPaneLayers(steps, p.listeners(), func() (string, error) { return networkLandlock(abi, p.connect) })
 	return callerFd, net, listening, done, err
+}
+
+// listeners is what makes the pane's listeners, or nil for a pane with none.
+func (p panePolicy) listeners() func() ([]int, string, error) {
+	switch {
+	case p.door != nil:
+		return p.door.listener
+	case p.listens > 0:
+		return func() ([]int, string, error) { return paneListeners(p.listens) }
+	}
+	return nil
 }
 
 // Both modes create listeners after descriptor cleanup and before Landlock denies bind.
 // The caller supplies the Landlock policy for its mode. A failed layer leaves no listeners.
-func runPaneLayers(steps []paneStep, count int, landlock func() (string, error)) (listening []int, done []layer, err error) {
-	if count > 0 {
+func runPaneLayers(steps []paneStep, listeners func() ([]int, string, error), landlock func() (string, error)) (listening []int, done []layer, err error) {
+	if listeners != nil {
 		steps = append(steps, paneStep{"listeners", func() (string, error) {
 			var said string
 			var err error
-			listening, said, err = paneListeners(count)
+			listening, said, err = listeners()
 			return said, err
 		}})
 	}

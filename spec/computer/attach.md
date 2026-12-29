@@ -262,7 +262,7 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `1001` | The server is restarting, or the driver is quitting. | Dials again. |
 | `1003`, `1009` | A binary frame; a frame over the limit. | Dials again. |
 | `1008` | The server's relay to a runner held more than 16 MiB for one side that was not reading; or the computer sent more than 1,000 frames, or 4 MiB of them, that answer no request ([`wire.md`](wire.md#requests-replies-and-order)). | Dials again. |
-| `4400` | Its `hello` is not what it paired as: another kind, os or arch; or two of its connections were closed for frames that answer no request. | Stops: the person pairs it again. |
+| `4400` | Its `hello` is not what it paired as: another kind, os or arch; or its connections brought too many frames that answer no request: two were closed for them, or all together brought more than 2,000, or 8 MiB. | Stops: the person pairs it again. |
 | `4401` | Its token is unknown or revoked. | Stops: the person pairs it again. |
 | `4408` | Nothing heard for 60 s. | Dials again. |
 | `4409` | The same computer dialed again. | Dials again (the newer socket is already up). |

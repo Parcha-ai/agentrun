@@ -577,6 +577,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // The hub names no caller: the front's is put in its place.
       door: { submit: (text, id, _, again) => unsure(again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}) },
       redact: opts.redact,
+      ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
       sendMax,
       over: () => drop(ws, `with over ${sendMax} characters waiting`),
