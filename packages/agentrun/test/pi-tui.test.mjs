@@ -1043,3 +1043,84 @@ test("a question the run waits on keeps U+200C and U+200D, as a message does, an
   const line = screen.ui.render(110).find((drawn) => drawn.includes("the run asks you:"));
   assert.ok(line?.includes(`the run asks you: ${question} Your next`), JSON.stringify(line));
 });
+
+test("live pieces render in place with AssistantMessageComponent before message_end and each line appears once after message_end, including around tool calls", async (t) => {
+  const hub = await hubOf(t, { history: [], open: true, model: "claude-sonnet-5-5" });
+  const { term } = await tuiOf(t, hub);
+
+  hub.live({ type: "agent_start" }, { type: "message_end", message: user("Explain it.") });
+  hub.send({ live: { id: "ans-1", at: 0, text: "Line one of the answer.\n" } });
+  await until(async () => (await term.screen()).includes("Line one of the answer."), "first live piece shown", 2_000);
+  hub.send({ live: { id: "ans-1", at: 0, text: "Line two still streaming." } });
+  await until(async () => (await term.screen()).includes("Line two still streaming."), "second live piece shown", 2_000);
+
+  // Final message_end replaces the streamed component in place and adds a tool call.
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "text", text: "Line one of the answer.\nLine two still streaming. Finished." }, { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo hi" } }], "toolUse") },
+    { type: "tool_execution_start", toolCallId: "tc1", toolName: "bash", args: { command: "echo hi" } },
+    { type: "tool_execution_end", toolCallId: "tc1", toolName: "bash", result: { content: [{ type: "text", text: "hi" }] }, isError: false },
+  );
+  await until(async () => (await term.screen()).includes("Finished."), "final answer rendered", 2_000);
+
+  const afterFirst = await term.screen();
+  assert.equal(count(afterFirst, "Line one of the answer."), 1, "line one shown exactly once");
+  assert.equal(count(afterFirst, "Line two still streaming."), 1, "line two shown exactly once");
+
+  // Second streamed answer after the tool call renders cleanly too.
+  hub.send({ live: { id: "ans-2", at: 0, text: "After tool: all good." } });
+  await until(async () => (await term.screen()).includes("After tool: all good."), "second streamed answer shown", 2_000);
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "text", text: "After tool: all good. Done." }]) },
+    { type: "agent_settled" },
+  );
+  await until(async () => (await term.screen()).includes("After tool: all good. Done."), "second final answer rendered", 2_000);
+  const afterSecond = await term.screen();
+  assert.equal(count(afterSecond, "After tool: all good."), 1, "second answer shown once");
+});
+
+test("live pieces clear on retry/clear frame, on agent_settled without message_end, and on reconnect with fresh history; control sequences in live text stay inert", async (t) => {
+  const history = { history: [], open: true, model: "claude-sonnet-5-5" };
+  const hub = await hubOf(t, () => history);
+  const { term } = await tuiOf(t, hub);
+
+  // Attempt 1 with an OSC title escape sequence inside live text: must stay inert.
+  hub.send({ live: { id: "try-1", at: 0, text: "First attempt\x1b]0;pwned\x07 draft" } });
+  await until(async () => (await term.screen()).includes("First attempt"), "attempt 1 shown", 2_000);
+  assert.deepEqual(term.titles, [], "OSC title inside live text never executes");
+
+  // Explicit clear removes attempt 1 from screen.
+  hub.send({ live: { id: "try-1", clear: true } });
+  await until(async () => !(await term.screen()).includes("First attempt"), "attempt 1 cleared", 2_000);
+
+  // Attempt 2 replaced directly by attempt 3 (new id without explicit clear).
+  hub.send({ live: { id: "try-2", at: 0, text: "Second attempt text" } });
+  await until(async () => (await term.screen()).includes("Second attempt text"), "attempt 2 shown", 2_000);
+  hub.send({ live: { id: "try-3", at: 0, text: "Third attempt text" } });
+  await until(async () => {
+    const shown = await term.screen();
+    return shown.includes("Third attempt text") && !shown.includes("Second attempt text");
+  }, "attempt 3 replaces attempt 2", 2_000);
+
+  // agent_settled without message_end (e.g. abort/refusal) clears streamed text.
+  hub.live({ type: "agent_settled", aborted: true });
+  await until(async () => !(await term.screen()).includes("Third attempt text"), "settled without message_end clears live text", 2_000);
+
+  // Connection cut mid-stream and reconnect with fresh history clears stale live text without duplicating it.
+  hub.send({ live: { id: "cut-1", at: 0, text: "Partial before cut" } });
+  await until(async () => (await term.screen()).includes("Partial before cut"), "partial before cut shown", 2_000);
+  history.history = [assistant([{ type: "text", text: "Committed after reconnect." }])];
+  history.open = false;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "reconnected", 2_000);
+  await until(async () => {
+    const shown = await term.screen();
+    return shown.includes("Committed after reconnect.") && !shown.includes("Partial before cut");
+  }, "fresh history clears stale partial", 2_000);
+
+  // Malformed live frames are ignored safely.
+  hub.send({ live: { id: 123, at: 0, text: "bad" } });
+  hub.send({ live: { id: "ok", at: "0", text: "bad" } });
+  hub.send({ live: null });
+  await settle(80);
+  assert.equal((await term.screen()).includes("bad"), false);
+});
