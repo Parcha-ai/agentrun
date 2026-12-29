@@ -204,7 +204,7 @@ export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entr
 /** A provider's words that a budget, a credit or a quota is used up, whatever status they come with. */
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
 /** Never "connection refused": the network's words. */
-const REFUSED = /\b(?:refusal|(?<!connection )refused|safety|content[_ ]?(?:filter|policy)|moderat)/i;
+const REFUSED = /\b(?:refusal|(?<!connection )refused|safety|content[_ ]?(?:filter|policy)|usage polic|flagged|invalid_prompt|moderat)/i;
 
 /** Whether a run goes on after a turn that failed so. THE LIST, and nothing else: the model gave no answer, its service did
  *  not answer, or answered with an overload, a rate limit or a fault of its own (`status`: 408, 429, 5xx; `passing`: no

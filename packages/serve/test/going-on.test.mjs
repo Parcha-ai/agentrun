@@ -192,6 +192,9 @@ test("a run goes on after the listed failures alone: never after a used-up budge
   assert.equal(goesOnAfter({ cause: "model_error", words: "Connection error after the monthly budget was used up", passing: true }), false);
   assert.equal(goesOnAfter({ cause: "model_error", words: "terminated: the model refused the request", passing: true }), false);
   assert.equal(goesOnAfter({ cause: "harness_error", words: "Connection error.", passing: true }), false);
+  for (const words of ["Invalid prompt: your prompt was flagged.", "The request may violate our usage policies.", `{"error":{"code":"invalid_prompt","message":"Try another prompt."}}`]) {
+    for (const how of [{ cause: "model_error", status: 429 }, { cause: "model_error", status: 500 }, { cause: "model_error", passing: true }, { cause: "broke_off" }]) assert.equal(goesOnAfter({ ...how, words }), false, JSON.stringify([how, words]));
+  }
   // Refused by the network, not by the model.
   assert.equal(goesOnAfter({ cause: "model_error", status: 503, words: "503 upstream connect error: Connection refused" }), true);
   assert.equal(goesOnAfter({ cause: "model_error", status: 503, words: "503 connection refused; the request was refused by the safety policy" }), false);
