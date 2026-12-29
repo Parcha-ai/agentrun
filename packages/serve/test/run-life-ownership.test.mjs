@@ -76,11 +76,12 @@ async function record(dialect) {
 // Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
-// a message tried before (its clause). It reads the run's labels in the same SELECT. Include SQL whitespace, locks, parameters in bind order,
-// fence expectations and transaction options.
+// a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
+// It reads the run's labels in the same SELECT. Include SQL whitespace, locks, parameters in bind order, fence
+// expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "9fed21b5812425ef4dbe9bc39201e30926da32d64f5e4ce2a039e61ecec6becd"],
-  [postgresDialect("ownership"), "9d4d868f79e09399e0c36d8496fe010b599fce1eb1060c0bc9cf91501a1394bb"],
+  [SQLITE, "b3ad22b0f02afb401f9d10696c481368fc7f47bd6f52ed44ea08f7716cb8fcc2"],
+  [postgresDialect("ownership"), "030094d9b87417bf157fca786121ad1f6daccb7ad019f3fe10ea3633c95a4c90"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);

@@ -22,7 +22,7 @@ import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
-import { computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { capKeepKeyOf, capKeepOf, computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
@@ -4222,7 +4222,9 @@ async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", fea
   if (features) one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features } });
   assert.equal(await first.park(cause), true, "kept");
   await first.release();
-  const stop = async (epoch = 5, restore = true) => {
+  // `self` and `runners`: the runner the end runs in, and who is there, as a runner's own end reads them. `before`: what
+  // lands between the end's commit and its computers' end.
+  const stop = async (epoch = 5, restore = true, { self, runners, before } = {}) => {
     one.store.runs.take("run-1", epoch);
     one.store.runs.end("run-1");
     one.store.runs.set("run-1", "stopped");
@@ -4233,15 +4235,16 @@ async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", fea
     one.store.agents.revision = async () => ({ body: { computer: setting } });
     const { launch } = one.store.runs;
     one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
-    await runEndComputers({ store: one.store, computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
+    await before?.();
+    await runEndComputers({ store: runners ? { ...one.store, runners } : one.store, ...(self ? { self: () => self } : {}), computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
       ...(archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {}) })({ runId: "run-1", epoch, startedAt: STARTED });
     // Only the run's end reads them here: the claims and sweeps after it read the store as before.
     if (restore) one.store.runs.launch = launch;
     return logged;
   };
-  /** A follow-up queues the run again. */
+  /** A follow-up opens the run again: running, with no runner until its next claim. */
   const followUp = async () => {
-    one.store.runs.set("run-1", "queued");
+    one.store.runs.set("run-1", "running");
     delete (await one.store.runs.get("run-1")).outcome;
   };
   return { ...one, stop, followUp };
@@ -4317,6 +4320,37 @@ test("a run purged after a stop at the cap has its sandbox deleted and its mount
   (await one.store.runs.get("run-1")).purgedAt = T0;
   await soonTrue(() => nicknames(archil).length === 2);
   assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const [where, keeper, gone] of [["this runner", RUNNER_A, ["c1"]], ["another runner still there", RUNNER_B, []]]) {
+  test(`a run purged after a stop at the cap, its sandbox kept by ${where}: the end's pass ${gone.length ? "deletes it, with no janitor pass" : "leaves it to that runner"}`, async () => {
+    const one = await stoppedAtPark("cap");
+    const row = { ...(await readKept(one.store.settings, "run-1")), ...keeper };
+    await one.store.settings.put(keptKeyOf("run-1"), row);
+    await one.store.settings.put(capKeepKeyOf("run-1"), capKeepOf(row));
+    let reads = 0;
+    const runners = { live: async () => (reads += 1, [RUNNER_A, RUNNER_B].map((one) => ({ ...one, refused: null }))) };
+    const run = () => one.store.runs.get("run-1");
+    await one.stop(5, true, { self: RUNNER_A, runners });
+    assert.deepEqual(deletes(one.account), []);
+    (await run()).purgedAt = T0;
+    await soonTrue(() => (gone.length ? deletes(one.account).length > 0 : reads > 0));
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(deletes(one.account), gone);
+    if (!gone.length) assert.deepEqual(await one.store.settings.get(keptKeyOf("run-1")), row, "its row stays that runner's");
+  });
+}
+
+test("a follow-up that opens the run before its stop's end reaches its computers finds the same sandbox", async () => {
+  const one = await stoppedAtPark("cap");
+  const row = await readKept(one.store.settings, "run-1");
+  await one.stop(5, true, { before: () => one.followUp() });
+  assert.deepEqual(deletes(one.account), []);
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), row);
+  assert.deepEqual((await one.janitor()).ended, [], "nor by the janitor's kept pass before its claim");
+  const resumed = await one.claim(7, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), resumed.replaced], [["c1"], undefined]);
+  await resumed.release();
 });
 
 test("a computer end that throws in the watch after a stop is logged, and nothing is thrown", async () => {

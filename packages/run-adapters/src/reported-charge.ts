@@ -13,10 +13,21 @@ export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: 
  *  most units of its provider's own its report may count (units past it are no report). Each is kept apart from the
  *  other: a smaller reservation is not a smaller unit bound. For a length its provider picks, its price as it was held:
  *  `secondUsd` a whole second of the length its report states, at least `leastSeconds`, plus `baseUsd`; kept as written,
- *  so a report read on any claim or after a restart is priced the same. */
-export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number };
+ *  so a report read on any claim or after a restart is priced the same. `countUpToUsd`, for a call its
+ *  gateway limits to its hold: the most its report counts (countedReport). */
+export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number; countUpToUsd?: number };
+/** A report's price: the figure it counts at, or, where it counts at less than its provider's own figure, both. */
+export type ReportedPrice = number | { readonly usd: number; readonly billedUsd: number };
+/** What a report of `usd` counts at under `limits`: at most `countUpToUsd` where they name one, its whole figure kept
+ *  beside it (`billedUsd`); else `usd`. The one place that figure is taken: the run's cap, the runner's ledger and the
+ *  run's reported cost all read what this answers. */
+export const countedReport = (usd: number, limits: ReceiptLimits | undefined): ReportedPrice =>
+  limits?.countUpToUsd !== undefined && usd > limits.countUpToUsd ? { usd: limits.countUpToUsd, billedUsd: usd } : usd;
+/** A ReportedPrice's counted figure, and its provider's own where the two differ. */
+export const priceParts = (price: ReportedPrice | undefined): { usd?: number; billedUsd?: number } =>
+  price === undefined ? {} : typeof price === "number" ? { usd: price } : { usd: price.usd, billedUsd: price.billedUsd };
 /** `evidence` goes with a priced receipt's ceiling alone; `limits` with any receipt that names them. */
-export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>,
+export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => ReportedPrice | undefined | Promise<ReportedPrice | undefined>,
   options?: { acknowledge?(key: string, usd: number, signal?: AbortSignal): Promise<boolean> }) => Promise<number | undefined>;
 
 /** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
@@ -26,9 +37,10 @@ export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown;
     : undefined;
 /** The limits `receipt` names (ReceiptLimits), or undefined for one that names none. */
 export const limitsOf = (receipt: ReceiptLimits | undefined): ReceiptLimits | undefined =>
-  receipt?.limitUsd === undefined && receipt?.unitLimit === undefined ? undefined
+  receipt?.limitUsd === undefined && receipt?.unitLimit === undefined && receipt?.countUpToUsd === undefined ? undefined
     : {
       ...(receipt.limitUsd === undefined ? {} : { limitUsd: receipt.limitUsd }), ...(receipt.unitLimit === undefined ? {} : { unitLimit: receipt.unitLimit }),
+      ...(receipt.countUpToUsd === undefined ? {} : { countUpToUsd: receipt.countUpToUsd }),
       ...(typeof receipt.secondUsd === "number" ? { secondUsd: receipt.secondUsd, baseUsd: typeof receipt.baseUsd === "number" ? receipt.baseUsd : 0, leastSeconds: typeof receipt.leastSeconds === "number" ? receipt.leastSeconds : 0 } : {}),
     };
 

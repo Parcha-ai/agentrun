@@ -333,12 +333,14 @@ const wakesPark = (d: Dialect, summary: string): string =>
  *  runner claims the run at once to end it (runner.ts claimMore ends it without a loop, never taking the kept machine).
  *  The SQL tells the branches apart by place: the stop/cancel EXISTS is OR'ed beside a parenthesis holding the wake and
  *  the answer, and only that parenthesis carries `AND NOT keptElsewhere`.
+ *  With `claimer`, a run opened again (running, released) is left out the same way until its first claim (reopenedElsewhere).
  *  With `claimer` too, a running run its runner handed back for its drain is left out while drainHeld says so: to a
  *  claimer of that claim's build, while a runner of another build still claims (DRAIN_HAND_BACK_HELD_MS).
  *  A run that waits for a runner of this build (new-runner-wait.ts) is in before its wait ends: every claimer that runs
  *  this rule is one. */
 const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; params: SqliteValue[] } => {
   const pin = claimer === undefined ? undefined : keptElsewhere(d, n, claimer);
+  const reopened = claimer === undefined ? undefined : reopenedElsewhere(d, n, claimer);
   const held = claimer === undefined ? undefined : drainHeld(d, n, claimer);
   const waited = newRunnerWait(d, n, "backoff_until"), woken = newRunnerWait(d, n, "wake_at");
   const backedOff = `(backoff_until IS NULL OR backoff_until <= ${n.sql} OR ${waited.sql})`;
@@ -348,7 +350,8 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer' AND commands.tries > 1))`;
   return {
     sql: `(state = 'queued'
-  OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (${backedOff} OR ${stopped})${held ? `
+  OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (${backedOff} OR ${stopped})${reopened ? `
+    AND NOT ${reopened.sql}` : ""}${held ? `
     AND NOT ${held.sql}` : ""})
   OR (state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
@@ -356,7 +359,7 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
       OR (${backedOff} AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${wakesPark(d, "runs.summary")})))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
-    params: [...n.params, ...n.params, ...waited.params, ...(held?.params ?? []), ...n.params, ...n.params, ...woken.params, ...n.params, ...waited.params, IDLE_PAUSED_WORDS, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...waited.params, ...(reopened?.params ?? []), ...(held?.params ?? []), ...n.params, ...n.params, ...woken.params, ...n.params, ...waited.params, IDLE_PAUSED_WORDS, ...(pin?.params ?? [])],
   };
 };
 /** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
@@ -382,17 +385,40 @@ const drainHeld = (d: Dialect, n: StoreNow, claimer: string): { sql: string; par
  *  ahead, on the same clock it was stamped on. That runner's Docker engine or
  *  attach hub holds the machine, so only it can take it back (workspace/computer-kept.ts pinnedOf); once any of these
  *  stops holding, any runner claims the run. Read in the claim's own statement, so no check-then-act gap. A row with no
- *  runner (a computer any runner reaches: an exec vendor's, a phone; or one an earlier build kept) pins nothing. */
-const keptElsewhere = (d: Dialect, n: StoreNow, claimer: string): { sql: string; params: SqliteValue[] } => {
+ *  runner (a computer any runner reaches: an exec vendor's, a phone; or one an earlier build kept) pins nothing.
+ *  `reopened`: only a row this run's own start wrote (its `started`) that no claim is taking back. */
+const keptElsewhere = (d: Dialect, n: StoreNow, claimer: string, { reopened = false } = {}): { sql: string; params: SqliteValue[] } => {
   const value = readableJson(d, "kept.value");
   const field = (name: string) => d.jsonText(value, [name]);
   return {
     sql: `EXISTS (SELECT 1 FROM settings kept JOIN runners pin ON pin.runner = ${field("runner")}
       WHERE kept.key = '${KEPT_PREFIX}' || runs.id AND pin.runner <> ? AND pin.incarnation = ${field("incarnation")} AND pin.refused IS NULL
         AND pin.seen_at >= ${n.sql} - ${d.bigintParam} AND ${field("ending")} IS NULL AND ${field("ended")} IS NULL
-        AND ${d.jsonNumber(value, ["until"])} > ${n.sql})`,
+        AND ${d.jsonNumber(value, ["until"])} > ${n.sql}${reopened ? ` AND ${field("taking")} IS NULL AND ${d.jsonNumber(value, ["started"])} = runs.started_at` : ""})`,
     params: [claimer, ...n.params, RUNNER_STALE_MS, ...n.params],
   };
+};
+/** The run was opened again (run-patch.ts REOPEN_SET) and its computer is kept elsewhere (keptElsewhere), from that write
+ *  to the first claim after it: no claim holds it, its latest claim ended it (an end moves the epoch one past its claim's
+ *  and writes no hand_backs row, as every release that leaves a run running does, nor a cut). So a run given back, or one
+ *  whose claim ran out, is any runner's, and so is one with no such claim on record. An untaken stop or cancel waits for
+ *  no pin. */
+const reopenedElsewhere = (d: Dialect, n: StoreNow, claimer: string): { sql: string; params: SqliteValue[] } => {
+  const kept = keptElsewhere(d, n, claimer, { reopened: true });
+  return {
+    sql: `(runs.runner IS NULL
+      AND EXISTS (SELECT 1 FROM run_attempts ended WHERE ended.run_id = runs.id AND ended.epoch = runs.epoch - 1 AND ended.cut IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM hand_backs back WHERE back.run_id = runs.id AND back.epoch = runs.epoch - 1)
+      AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
+      AND ${kept.sql})`,
+    params: kept.params,
+  };
+};
+/** The run's computer is up with a runner still there, whichever branch of claimableIn reads it: what makes it wait for
+ *  no other runner (new-runner-wait.ts). */
+const pinnedNow = (d: Dialect, n: StoreNow): { sql: string; params: SqliteValue[] } => {
+  const parked = keptElsewhere(d, n, ""), reopened = reopenedElsewhere(d, n, "");
+  return { sql: `((state = 'parked' AND ${parked.sql}) OR (state = 'running' AND ${reopened.sql}))`, params: [...parked.params, ...reopened.params] };
 };
 /** A write under `claim` that keeps the run's epoch (a take, a retry, a pin; the journal's commit does the same): holds the
  *  run's row shared (dialect shareLock), so a write that moves the epoch waits for it and a renew never does, then checks
@@ -2894,7 +2920,7 @@ class SqliteStore implements Store, LeaseStore {
         return db.transaction(async (tx) => {
           const n = clock();
           const woken = await tx.runCounted(`UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked'`, ...n.params, runId);
-          if (woken > 0) await waitForNewRunner(tx, n, runId, { wake: true, pinned: keptElsewhere(d, n, "") });
+          if (woken > 0) await waitForNewRunner(tx, n, runId, { wake: true, pinned: pinnedNow(d, n) });
           return woken > 0;
         });
       },
@@ -4195,7 +4221,7 @@ class SqliteStore implements Store, LeaseStore {
     if (command?.kind === "stop" || command?.kind === "cancel") return;
     const n = this.#clock();
     const answers = (command?.body as { answers?: unknown } | null | undefined)?.answers !== false;
-    await waitForNewRunner(tx, n, runId, { answers, pinned: keptElsewhere(this.#db.dialect, n, "") });
+    await waitForNewRunner(tx, n, runId, { answers, pinned: pinnedNow(this.#db.dialect, n) });
   }
 
   /** Claims, in one transaction, the run `runId` when it is claimable, or up to `k` claimable runs oldest first: each read

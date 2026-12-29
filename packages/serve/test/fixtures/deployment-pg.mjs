@@ -50,6 +50,7 @@ export async function deployment(t, bounds) {
   };
   return {
     schema,
+    root,
     async start(name, more = {}, args = []) {
       const port = await freePort();
       return this.spawned(name, port, ["--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner", ...args], more);
@@ -59,11 +60,12 @@ export async function deployment(t, bounds) {
       const step = this.spawned("migrate", undefined, ["migrate", "--data", join(root, "migrate")], {});
       assert.equal(await step.exited, 0, step.err.join("\n"));
     },
-    spawned(name, port, args, more) {
+    /** A process of this build, or of `cli`, another build's: a runner says that it is ready on its stdout, so both are kept. */
+    spawned(name, port, args, more, cli = CLI) {
       mkdirSync(join(root, name), { recursive: true });
-      const child = spawn(process.execPath, [CLI, ...args], { env: { ...env, ...more }, stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn(process.execPath, [cli, ...args], { env: { ...env, ...more }, stdio: ["ignore", "pipe", "pipe"] });
       const err = [];
-      createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
+      for (const input of [child.stdout, child.stderr]) createInterface({ input }).on("line", (line) => err.push(line));
       const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
       const server = { name, port, child, err, exited, said: (pattern) => err.some((line) => pattern.test(line)) };
       servers.push(server);

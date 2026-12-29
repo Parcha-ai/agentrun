@@ -54,9 +54,9 @@ const json = (status, body, headers = {}) => new Response(JSON.stringify(body), 
  * A stand-in phoned on one end of a stream pair, answering JSON-RPC lines as phoned does: hello (its facts), ping,
  * apps.list, and exec.run, which answers only when $/cancelRequest names it (cancelled, -32800). Any other method is
  * -32601. Closing the stream's input ends it, as closing phoned's stdin does. `record` gets each request it reads;
- * `quiet` says which it never answers (true), or answers only after so many ms.
+ * `quiet` says which it never answers (true), or answers only after so many ms; `answers` gives a method the result it answers with.
  */
-export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, quiet = () => false, onEnd = () => {} } = {}) {
+export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, quiet = () => false, answers = {}, onEnd = () => {} } = {}) {
 	const [provider, phone] = duplexPair();
 	const held = new Map();
 	const send = (message) => {
@@ -73,6 +73,7 @@ export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release =
 			return;
 		}
 		if (method === "hello") return send({ id, result: { protocol: PROTOCOL_VERSION, version, os: "android", ...(release ? { osVersion: release } : {}), kind: "android", arch, groups: [...PHONE_GROUPS] } });
+		if (Object.hasOwn(answers, method)) return send({ id, result: answers[method] });
 		if (method === "ping") return send({ id, result: {} });
 		if (method === "apps.list") return send({ id, result: { apps: [{ id: SETTINGS, name: "Settings" }] } });
 		if (method === "exec.run") return void held.set(id, true);

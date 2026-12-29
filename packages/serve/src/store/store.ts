@@ -1810,10 +1810,10 @@ export interface Runs {
   newRunnerWaitsOver(): Promise<string[]>;
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
-   *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that
-   *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. So is a run
-   *  handed back for its runner's drain, to a claimer of that claim's build, while a runner of another build is there
-   *  (DRAIN_HAND_BACK_HELD_MS). */
+   *  out. A parked run, or one opened again and not claimed since, whose computer is kept for another runner that is still
+   *  there (its pin, KEPT_PREFIX) is that runner's alone: with `runner`, the claimer, such a run is left out; without it every
+   *  run is counted. So is a run handed back for its runner's drain, to a claimer of that claim's build, while a runner of
+   *  another build is there (DRAIN_HAND_BACK_HELD_MS). */
   claimable(options?: { limit?: number; runner?: string; parkedStops?: boolean }): Promise<string[]>;
   /** The epoch a runner's claim holds run `runId` at now, judged by the store's own clock (the one claims are stamped
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
@@ -2463,7 +2463,8 @@ export const DRAIN_HAND_BACK_HELD_MS = 120_000;
 
 /** The settings key prefix of the computers kept at a run's park, one row per run (workspace/computer-kept.ts). A row
  *  whose computer is pinned to the runner that kept it (its `runner` and `incarnation`) holds the run for that runner in
- *  the claim rule, while that runner is there under that incarnation and the keep lasts.
+ *  the claim rule, while that runner is there under that incarnation and the keep lasts: a parked run, and one opened
+ *  again from that write to its first claim. A stop or a cancel waits for neither.
  *
  *  "There", for a pinned row's runner, means one thing everywhere: its runners row seen within RUNNER_STALE_MS on the
  *  store's clock, under the incarnation the row names, refusing claims or not. That runner holds the machine: no other

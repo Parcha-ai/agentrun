@@ -66,7 +66,7 @@ import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
-import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptForRaise, type KeptMountRevoke, readKept } from "./computer-kept.js";
+import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptForRaise, type KeptHolder, type KeptMountRevoke, readKept } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
 import { endingDeletes, intervalWrites } from "./computer-intervals.js";
@@ -165,6 +165,9 @@ export interface RunEndComputersDeps {
    *  is marked ended. Absent `env`: that row is left ending, for the janitor's kept pass. */
   readonly env?: NodeJS.ProcessEnv;
   readonly sealKey?: Buffer | undefined;
+  /** The runner this end runs in, read at each use (its incarnation may be known only once it started): a computer kept by
+   *  it is its own to end, one kept by another runner still there is that runner's (computer-kept.ts heldElsewhere). */
+  readonly self?: () => KeptHolder | undefined;
   /** Archil's control plane for that remove: a test's fake. Absent: the region's own. */
   readonly mountControl?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
   /** The run's computers as the runner composed them (computer-deps.ts computerDepsFrom): the registry, the provider
@@ -327,7 +330,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   const endPurged = async (runId: string): Promise<void> => {
     if (!deps.env) return;
     const secrets = new Set<string>();
-    const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
+    const self = deps.self?.();
+    const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(self ? { self } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
     for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
   };
   /** A cancel or a purge of a stopped run is written with no runner to end it (store cancelStopped, runs.purge), so the
