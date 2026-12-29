@@ -434,6 +434,22 @@ test("a turn its run's model login stopped says why in the notice, and none of t
   assert.deepEqual(deliveries, [["hook", "stopped:1970-01-01T00:00:01.000Z", { ...firstNotice, pending }, pending]]);
 });
 
+test("a turn that broke off, read before the run's own end, is told once, by its name, as that end is in; a parked run's unnamed wait is told", async () => {
+  const { waits, frame, listeners, deliveries } = watchClaim();
+  listeners.add("hook");
+  const said = () => deliveries.splice(0).map(([, marker, , pending]) => [marker, pending]);
+  frame.view = { ...question, state: "idle", pending: null };
+  // The row as it was read before a runner took the run, and under its claim.
+  for (const row of [{ ...heldRow, runner: null }, heldRow]) assert.equal(await waits.tell(row), true);
+  assert.deepEqual(said(), []);
+  frame.view = { ...frame.view, pending: { kind: "stopped", broke_off: true } };
+  assert.equal(await waits.tell({ ...heldRow, state: "stopped", runner: null, endedAt: 1_000 }), true);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+  frame.view = { ...question, state: "idle", pending: null };
+  assert.equal(await waits.tell({ ...heldRow, state: "parked", runner: null, epoch: 9 }), true);
+  assert.deepEqual(said(), [["ask-1", undefined]]);
+});
+
 test("a browser handover uses the time it was asked even if the timeline still shows an earlier question", async () => {
   const { poll, frame, listeners, deliveries } = watchClaim();
   const browser = { ...heldRow, summary: "Waiting for you in the browser" };
