@@ -44,6 +44,7 @@ import { TensorlakeProvider } from "../dist/tensorlake.js";
 import { keyPair } from "./fake-agent37.mjs";
 import { BrowserbaseProvider } from "../dist/browserbase.js";
 import { E2BProvider } from "../dist/e2b.js";
+import { CubeProvider } from "../dist/cube.js";
 import { KernelProvider } from "../dist/kernel.js";
 import { LocalBrowserProvider } from "../dist/local-chrome.js";
 import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, KERNEL_KEY, KERNEL_URL } from "./fake-browser.mjs";
@@ -126,9 +127,9 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	// How E2B's, Modal's and Daytona's machines are reached: the provider's exec unless a server's settings say dial.
 	assert.deepEqual(extra.e2b.settings, [{ name: "e2bConnect", option: "connect" }]);
 	assert.deepEqual(extra.daytona.settings, [{ name: "daytonaConnect", option: "connect" }]);
-	// Daytona's image is the operator's snapshot when the server names one (an Archil mount needs box/Dockerfile's), and
-	// E2B's the operator's template; no other provider declares one.
-	assert.deepEqual(Object.entries(extra).filter(([, one]) => one.imageEnv !== undefined).map(([id, one]) => [id, one.imageEnv]), [["daytona", "AGENTRUN_DAYTONA_SNAPSHOT"], ["e2b", "AGENTRUN_E2B_TEMPLATE"]]);
+	// Daytona's image is the operator's snapshot when the server names one (an Archil mount needs box/Dockerfile's), E2B's
+	// the operator's template, and Cube's the template the operator registered; no other provider declares one.
+	assert.deepEqual(Object.entries(extra).filter(([, one]) => one.imageEnv !== undefined).map(([id, one]) => [id, one.imageEnv]), [["daytona", "AGENTRUN_DAYTONA_SNAPSHOT"], ["e2b", "AGENTRUN_E2B_TEMPLATE"], ["cube", "CUBE_TEMPLATE_ID"]]);
 	assert.deepEqual(extra["phone-harness"].ledger, { option: "ledger", sessionLimitEnv: "PHONE_HARNESS_SESSION_LIMIT" });
 	assert.deepEqual(extra.orgo.ledger, { option: "ledger" });
 	// Local Chrome reads where Chrome is from the server's own environment: the names its findChrome reads, then what
@@ -154,8 +155,9 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	const declaring = (field) => PROVIDERS.filter((entry) => entry[field] !== undefined).map((entry) => entry.id);
 	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b", "archil"]);
 	// The image made ready before the first create: Docker's built on this host; the box image registered, pulled or
-	// built as a snapshot in the key's account by the hosted ones (Cloudflare's is the one its relay was deployed FROM).
-	assert.deepEqual(declaring("prepareImage"), ["docker", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "smolcloud", "groundbox", "vercel", "northflank", "maritime", "freestyle", "archil"]);
+	// built as a snapshot in the key's account by the hosted ones (Cloudflare's is the one its relay was deployed FROM; Cube's
+	// the template its operator registered).
+	assert.deepEqual(declaring("prepareImage"), ["docker", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "smolcloud", "groundbox", "vercel", "northflank", "maritime", "freestyle", "archil", "cube"]);
 	assert.ok(declaring("prepareImage").every((id) => extra[id].prepareImage === true));
 	// Docker's computers run on this machine's engine; every other provider's are remote.
 	assert.deepEqual(declaring("local"), ["docker"]);
@@ -394,6 +396,8 @@ const BUILT = {
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),
 	render: [() => new RenderProvider({ apiKey: "fake-test-key", ownerId: "tea-abcdefghij0123456789", fetch: async () => new Response(null, { status: 500 }) })],
 	smolcloud: [() => new SmolcloudProvider({ apiKey: "fake-test-key", apiUrl: "https://api.example.test", fetch: async () => new Response(null, { status: 500 }) })],
+	// Each configuration built by its own create() options over E2B's SDK slice, pointed at an operator's cluster.
+	cube: PROVIDERS.find((one) => one.id === "cube").capabilities.map(({ options }) => () => new CubeProvider({ ...options, apiKey: "fake-test-key", Sandbox: E2B_SANDBOX, apiUrl: "https://cube-api.example.test", domain: "sandboxes.example.test", template: "tpl-test" })),
 };
 
 test("a built provider's capabilities, in each configuration, are its entry's static capabilities, and its network forms its entry's", () => {

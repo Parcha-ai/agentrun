@@ -109,16 +109,16 @@ test("the module's own table takes archil mounts on Modal and E2B, not Daytona: 
 
 test("a setting the registry does not give is refused in words that name the setting, the registry's own reasons in them", async () => {
   assert.deepEqual(await resolve({ kind: "laptop", provider: "docker" }, 1), { refused: "This agent's computer: \"laptop\" is not a setting kind: none, sandbox, desktop, phone, browser, embedded. Set it in Settings → Computers." });
-  assert.deepEqual(await resolve({ kind: "desktop" }, 1), { refused: "A desktop computer needs a provider: pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers." });
+  assert.deepEqual(await resolve({ kind: "desktop" }, 1), { refused: "A desktop computer needs a provider: pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox, Cube Sandbox for this agent's computer in Settings → Computers." });
   assert.deepEqual(await resolve({ kind: "desktop", provider: "morph" }, 2), {
-    refused: "Morph gives no desktop computer: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers.",
+    refused: "Morph gives no desktop computer: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox, Cube Sandbox for this agent's computer in Settings → Computers.",
   });
   // A kind the provider's descriptor refuses with its own reason (unserved) is refused in that reason, never the generic one.
   const why = "its window manager can't start there";
   const unserved = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "morph" ? { ...one, unserved: { desktop: why } } : one)) };
   for (const mode of [1, 2]) {
     assert.deepEqual(await resolve({ kind: "desktop", provider: "morph" }, mode, scratch(), undefined, unserved), {
-      refused: `Morph gives no desktop computer: ${why}. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers.`,
+      refused: `Morph gives no desktop computer: ${why}. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox, Cube Sandbox for this agent's computer in Settings → Computers.`,
     });
   }
   assert.deepEqual(await resolve({ kind: "phone", provider: "nokia" }, 2), { refused: "\"nokia\" is no computer provider this server knows: pick one of Phone harness for this agent's computer in Settings → Computers." });
@@ -527,7 +527,7 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   const daytona = (registry) => registry.PROVIDERS.find((one) => one.id === "daytona");
   const hosted = await here({});
   assert.deepEqual([daytona(hosted).mounts, daytona(hosted).imageNamed], [["sync"], undefined]);
-  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "AGENTRUN_E2B_TEMPLATE", "DAYTONA_ARCHIL_EGRESS"], "only the names an entry's mountsWith or imageEnv names are read");
+  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "AGENTRUN_E2B_TEMPLATE", "CUBE_TEMPLATE_ID", "DAYTONA_ARCHIL_EGRESS"], "only the names an entry's mountsWith or imageEnv names are read");
   assert.deepEqual(daytona(await here({ DAYTONA_ARCHIL_EGRESS: "  " })).mounts, ["sync"], "a value of whitespace alone is none");
   const relayed = await here({ DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-archil-0123456789ab" });
   assert.deepEqual([daytona(relayed).mounts, daytona(relayed).unmounted, daytona(relayed).imageNamed], [["sync", "archil"], {}, true]);
