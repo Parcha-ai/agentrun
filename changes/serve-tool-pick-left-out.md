@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A run no longer fails to start over a tool its agent names that can't run here. It starts without that tool, and its launch's `tools_left_out` says why: "<tool> is one of this agent's tools, and this run has none: …". That covers a web tool or the browser whose picked provider has no key, a browser with no vendor key, a native search the model or a spend cap rules out, a tool whose variables the server doesn't set, a monid endpoint with no Monid key, and a tool pi binds that the agent's harness doesn't. The save warns of each one, naming the tool and why, and a definition with a default cap saves instead of being refused. A pane run leaves its picks out the same way; its own `web_search` stays offered and answers that it doesn't run here, sending nothing. In a workflow, a tool that only model nodes take is left out too, and their calls of it answer why. A tool a call node calls still refuses the run at its start (409), naming the node, since the call's result would be the next node's input.
