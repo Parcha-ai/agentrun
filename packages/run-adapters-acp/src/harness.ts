@@ -198,6 +198,8 @@ const OWN_FIND_TRIES = 10;
 export interface AcpHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
+  /** Whether the host closes (SessionIO.hostCloses): a turn whose agent failed then is left open, no end written. */
+  hostCloses?: () => Promise<boolean>;
   recipe: AcpRecipe;
   /** The kernel's tools: exactly the host's. */
   tools: HostTool[];
@@ -1529,6 +1531,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         rt = await start(ctx, journal);
       } catch (error) {
         if (ctx.signal.aborted) throw ctx.signal.reason ?? error;
+        // The machine's stop may have ended the agent as it started: nothing is placed or ended, the next opening's to do.
+        if (await options.hostCloses?.()) return;
         // The session cannot start: the turn ends here, in the records, saying why.
         await placeSubmissions(ctx, ctx.pending());
         journal.message({ type: "turn", status: "failed", error: message(error).slice(0, 1000) } satisfies TranscriptEntry);
@@ -1539,6 +1543,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     const agent = rt;
     let interrupting = false;
+    /** The host closes and the agent failed with it: the turn is left open, and no other begins here. */
+    let leftOpen = false;
     /** The last copy of a turn whose stop halts the drive, on its way to the log: the drive's end waits for it. */
     let copying: Promise<void> | undefined;
     agent.current = cur;
@@ -1663,6 +1669,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // An agent that says why on its way out: its stderr is read once it has ended.
         await stderrRead(agent.agent);
         const named = refusalIn(`${agent.agent.stderrTail()}\n${message(failure)}`);
+        // A machine's stop signals every process in it: an agent ends on it, or says its session stopped, while its host
+        // closes. No end is written, as at the session's interrupt.
+        if (named === undefined && (await options.hostCloses?.())) {
+          log("acp: the agent failed as its host closes; its turn is left open", { ended: agent.agent.ended() ?? "it still runs", said: agentSaid(failure) });
+          leftOpen = true;
+          await journal.flush();
+          return { status: "interrupted" };
+        }
         // Why its model gave no whole answer, in our words: the agent's own may be the provider's, and are only logged.
         const unanswered = named === undefined && agent.agent.alive() ? agent.unanswered?.() : undefined;
         if (unanswered !== undefined) log("acp: the turn ended on a request its model did not answer whole", { said: agentSaid(failure) });
@@ -1691,7 +1705,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     try {
       // A turn a crash cut off: the kernel's note (quoting the turn's prompts, which a new agent session never saw), as a
       // user message, with the pending messages it carries.
-      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true });
+      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, ownTools: recipe.ownTools !== "refused" });
       if (note) {
         const text = [
           note.text,
@@ -1703,7 +1717,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         begin(note.pending.length === 0);
         await runTurn([text], `recovery:${transcriptOf(ctx.state()).length}`, [...note.turn.placed, ...note.pending.map((s) => s.id)]);
         // Interrupted, or the agent's process ended (past the plan's limit): the next turn is the next drive's.
-        if (interrupting || !agent.agent.alive()) return;
+        if (interrupting || leftOpen || !agent.agent.alive()) return;
       }
       // The inbox: one submission per turn.
       for (;;) {
@@ -1713,7 +1727,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         await placeSubmissions(ctx, [submission]);
         begin(false);
         await runTurn([submission.text ?? ""], submission.id);
-        if (interrupting || !agent.agent.alive()) return;
+        if (interrupting || leftOpen || !agent.agent.alive()) return;
       }
     } finally {
       await copying;

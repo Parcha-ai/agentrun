@@ -46,6 +46,8 @@ export interface RecoveryOptions {
   prompts?: boolean;
   /** How much of a tool's output, input or error to quote. Default 1500 characters. */
   clipChars?: number;
+  /** The agent runs tools of its own, whose calls the log does not hold: the note says so, and that one may have run. */
+  ownTools?: boolean;
 }
 
 export interface RecoveryNote {
@@ -74,11 +76,12 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
     if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t) => quote(clip(t, max))));
   }
   lines.push('');
-  if (calls.length === 0) lines.push('No tool call had started in that turn.');
+  if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');
   else {
     lines.push('What the log records about the tool calls since that turn began:');
     for (const c of calls) lines.push(...describe(c));
   }
+  if (options.ownTools) lines.push('', 'The log does not hold the calls of your own tools: one you made in that turn may have taken effect.');
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   if (pending.length) {
     lines.push('', 'New messages since then:');

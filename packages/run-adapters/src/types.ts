@@ -536,6 +536,10 @@ export interface SessionIO {
   /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
    *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
   crosses?: CutSpan;
+  /** Asked when the harness's own process failed a turn with nobody stopping it: whether the host closes, or begins to at
+   *  once. A platform that stops a machine may signal every process in it, the harness's beside the host's. Yes: the host
+   *  hands the session on, so the turn is left open for its next opening to recover, never ended failed. Absent: no. */
+  hostCloses?(): Promise<boolean>;
 }
 
 /** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
