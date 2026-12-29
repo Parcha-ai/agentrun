@@ -29,6 +29,7 @@ function runner(t, tools, launch = {}, toolSettings = {}) {
       },
     },
     commands: async () => [],
+    runs: { workspace: async () => null },
   };
   const sealKey = randomBytes(32);
   const claim = new AbortController();
@@ -224,6 +225,29 @@ test("a calendar grant returns the requested events with the address removed", a
   assert.ok(!JSON.stringify(result).includes(faux.address));
   await assert.rejects(held.emailCall("email_search", {}), /unavailable/);
 });
+
+for (const [named, workspace] of [["a run in a workspace", "sample-workspace"], ["a run the store does not hold", undefined]]) {
+  test(`${named} opens neither the server's mailbox nor its calendar`, async t => {
+    const faux = await mailbox(t);
+    faux.seed({ from: "sender@example.com", subject: "Topic", text: "First", messageId: "<topic@example.com>" });
+    const ics = await startIcsFaux();
+    t.after(() => ics.close());
+    ics.serve(FAUX_CALENDAR);
+    const tools = ["email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events"];
+    const run = runner(t, tools);
+    run.store.runs.workspace = async () => workspace;
+    await saveAccount(run.store, run.sealKey, accountBody(faux));
+    await saveCalendar(run.store, run.sealKey, { url: ics.address, name: null, time_zone: null });
+    run.store.commands = async () => [{ kind: "approve", refused: null, body: { approval: "sample", card: approvalCardDigest("email_send", letter) } }];
+    for (const [name, args] of [["email_search", { query: "Topic" }], ["email_read", { message_id: "<topic@example.com>" }], ["email_draft", letter], ["email_send", letter], ["email_file", { message_id: "<topic@example.com>", archive: true }], ["calendar_events", {}]]) {
+      const answer = await run.call(name, args);
+      assert.equal(answer.isError, true, name);
+      assert.match(answer.output[0].text, /a workspace doesn't use this server's (email account|calendar)/, name);
+    }
+    assert.equal(await run.held.emailKind(), undefined);
+    assert.deepEqual([faux.commands(), faux.sent().length, ics.requests().length], [[], 0, 0], "neither was asked anything");
+  });
+}
 
 test("a mailbox grant respects the tool setting and a switch to host delivery", async t => {
   const { held, store } = runner(t, ["email_search"], {}, { email_search: { permission: "deny" } });

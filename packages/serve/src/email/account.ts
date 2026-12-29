@@ -174,4 +174,4 @@ export async function removeAccount(store: AccountStore): Promise<void> {
 
 /** The refusal for a tool or a trigger when no account is kept. */
 export const NO_ACCOUNT = "This server has no email account: save one in Settings → Email.";
-export const noAccount = () => new ApiError("input_invalid", NO_ACCOUNT, { fields: [{ field: "source.account", reason: "not_set", message: NO_ACCOUNT }] });
+export const noAccount = (message = NO_ACCOUNT) => new ApiError("input_invalid", message, { fields: [{ field: "source.account", reason: "not_set", message }] });

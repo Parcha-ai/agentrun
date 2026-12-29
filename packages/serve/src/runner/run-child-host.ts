@@ -1422,7 +1422,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // The claim supplies the thread, tool settings, clock and network policy. The process supplies only a tool call.
   const fakes = deps.evalFakes?.(run.agentId);
   const mail = {
-    store, sealKey, hold, emailFake: fakes?.email, now: fakes?.now, toolSettings: revision.body.toolSettings,
+    store, sealKey, hold, where: { ref: { id: claim.runId } }, emailFake: fakes?.email, now: fakes?.now, toolSettings: revision.body.toolSettings,
     ...(launch.trigger && launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: launch.trigger, source: launch.inputOrigin.source } } : {}),
   };
   const mayUse = (name: string) => !modelRefused && granted.includes(name) && !launch.toolsLeftOut?.some((t) => t.tool === name);
@@ -1813,7 +1813,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const { calendarEvents } = await import("../calendar/tools.js");
         const abort = signal instanceof AbortSignal ? signal : undefined;
         const cancel = reads.signal && abort ? AbortSignal.any([reads.signal, abort]) : reads.signal ?? abort;
-        return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
+        return calendarEvents({ store, sealKey, where: mail.where, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
       });
     },
     wakeCall: async (input, callId) => {

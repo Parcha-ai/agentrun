@@ -13,7 +13,7 @@ import { forModel } from "../result.js";
 import type { ToolBinding, ToolHost } from "../tools.js";
 import { isObject } from "../validate.js";
 import { openCalendar, scrubAddress } from "./address.js";
-import { CALENDAR_ANSWER_MAX_CHARS, CALENDAR_DESCRIPTION, CALENDAR_ERROR_MAX_CHARS, CALENDAR_EVENTS, NAME_MAX, NO_CALENDAR } from "./names.js";
+import { CALENDAR_ANSWER_MAX_CHARS, CALENDAR_DESCRIPTION, CALENDAR_ERROR_MAX_CHARS, CALENDAR_EVENTS, NAME_MAX, NO_CALENDAR, WORKSPACE_NO_CALENDAR } from "./names.js";
 import { held } from "../runner/held.js";
 
 /** An answer: the calendar's name and time zone, the window read (ISO, in that zone), its events, and whether there were
@@ -84,7 +84,9 @@ function calendarTool(host: ToolHost): ToolRegistration {
 }
 
 /** Read and format a single window where the store and seal key live. */
-export async function calendarEvents(host: Pick<ToolHost, "store" | "sealKey" | "now" | "calendarLoopback" | "serverOwn" | "redact">, args: Record<string, unknown>, signal?: AbortSignal) {
+export async function calendarEvents(host: Pick<ToolHost, "store" | "sealKey" | "now" | "calendarLoopback" | "serverOwn" | "redact"> & { readonly where: Pick<ToolHost["where"], "ref"> }, args: Record<string, unknown>, signal?: AbortSignal) {
+  // The calendar is the server's operator's: a run in a workspace, or one the store does not hold, opens none.
+  if ((await host.store!.runs.workspace(host.where.ref.id)) !== null) return forModel(`${CALENDAR_EVENTS}: ${WORKSPACE_NO_CALENDAR}.`, { isError: true });
   const saved = await openCalendar(host.store!, host.sealKey!);
   if (!saved) return forModel(`${CALENDAR_EVENTS}: ${NO_CALENDAR}`, { isError: true });
   // The saved address, and once read every address it was redirected to: each cut from the answer and the calendar's texts.
