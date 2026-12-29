@@ -298,7 +298,8 @@ export class PiScreen {
      *  messages is drawn. */
     this.lost = undefined;
     this.mine = new Map();
-    /** The messages sent here whose turn has not been seen to begin, in order; `drawn` once the run sent one back. */
+    /** The messages sent here whose turn has not been seen to begin, in order; `stopped` once an Esc
+     *  was sent for one, `drawn` once the run sent one back. */
     this.unbegun = [];
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
@@ -316,7 +317,9 @@ export class PiScreen {
     });
     this.editor.onEscape = () => {
       // A message whose turn has not begun is stopped too: the run keeps the stop for it.
-      if (this.working || this.unbegun.shift()) this.ask({ type: "abort" });
+      const next = this.working ? undefined : this.unbegun.find((one) => !one.stopped);
+      if (next) next.stopped = true;
+      if (this.working || next) this.ask({ type: "abort" });
     };
     this.editor.onAction("app.clear", () => {
       const now = Date.now();
@@ -564,10 +567,14 @@ export class PiScreen {
     if (queued) this.submit(queued.text, queued.followUp);
   }
 
-  /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. */
+  /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. One the run
+   *  cut a held value from ("[redacted]") is known by its order alone. */
   placed(message) {
     if (message.role === "assistant") return this.turned();
-    const own = message.role === "user" && this.unbegun.find((one) => !one.drawn && one.text === userText(message).trim());
+    if (message.role !== "user") return;
+    const text = userText(message).trim();
+    const out = this.unbegun.filter((one) => !one.drawn);
+    const own = out.find((one) => one.text === text) ?? (text.includes("[redacted]") ? out[0] : undefined);
     if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
   }
 

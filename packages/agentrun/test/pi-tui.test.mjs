@@ -394,6 +394,32 @@ test("Esc right after a message stops that message: one stop a message, none onc
     assert.equal(hub.got.length, had, `${text}: its turn is over`);
   }
 
+  // The same words twice: the stopped one, once back, is not taken for the one that still waits.
+  await say("again");
+  await term.type("\x1b");
+  await until(() => types().at(-1) === "abort", "the first one's stop");
+  await say("again");
+  back("again");
+  hub.live({ type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted" } });
+  await settle();
+  const sent = hub.got.length;
+  await term.type("\x1b");
+  await until(() => hub.got.length === sent + 1, "the second one's stop");
+  back("again");
+  hub.live({ type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted" } });
+  await settle();
+
+  // It comes back without a value the run holds: its turn is seen all the same.
+  await say("the word is hunter");
+  back("the word is [redacted]");
+  hub.live({ type: "agent_start" });
+  hub.live({ type: "agent_settled" });
+  await settle();
+  const done = hub.got.length;
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, done, "a cut message's turn is over");
+
   // Sent while a turn runs: the first Esc is the turn's, the next the message's once that turn is over.
   hub.live({ type: "agent_start" });
   await until(async () => (await term.screen()).includes("Working."), "the run working");
