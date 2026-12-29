@@ -25,7 +25,7 @@ pnpm run build
 node packages/serve/dist/cli.js
 ```
 
-Leave the server running. The runner starts alongside it. In a second terminal, export `AGENTRUN_BASE_URL` (normally `http://127.0.0.1:7340/v2`) and `AGENTRUN_API_KEY` using the values printed at first start. On later starts, read the token from the indicated `.token` file. For a backend you can also create a separate key in the console under **Settings → AgentRun API keys**. Enter a name, choose **Create key** and copy it while it is shown.
+Leave the server running. The runner starts alongside it. In a second terminal, export `AGENTRUN_BASE_URL` (normally `http://127.0.0.1:7340/v2`) and `AGENTRUN_API_KEY` using the values printed at first start. On later starts, read the token from the indicated `.token` file. The console needs a sign-in in the browser, which the API token doesn't give: a fresh server prints a `Set your password:` link, and a server that has an owner asks you to sign in. For a backend you can also create a separate key in the console under **Settings → AgentRun API keys**. Enter a name, choose **Create key** and copy it while it is shown.
 
 With learning on, configure a server model and its credentials under **Settings → API Keys → Model keys** before starting a run. The server checks these even for owner corrections alone. The example below uses learning Off. You need curl and Node.js in the reporting terminal, and no model key.
 
@@ -80,4 +80,4 @@ The helper can register a missing agent with the same runtime and platform. Do n
 
 ## What to send
 
-Send only what you want stored in AgentRun. A reporter that runs inside a platform decides which sessions it reports and how much of each: for private conversations, report the run with its usage and send empty strings for the required `input`, `instructions` and `answer`, omit tool payloads and set `evidence_complete: false`.
+Send only what you want stored in AgentRun. A reporter that runs inside a platform decides which sessions it reports and how much of each: for private conversations, report the run with its usage and send empty strings for the required `input`, `instructions` and `answer`, send no `text` events, omit tool payloads and set `evidence_complete: false`.
