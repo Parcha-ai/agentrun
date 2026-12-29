@@ -16,6 +16,7 @@ import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.j
 import { adapterBinds } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type Tooling, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { mcpToolName, monidWebToolsOf } from "./tool-names.js";
+import { WAKE_TOOL } from "./wake-names.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { placeRefusal, TOOLS } from "./tools.js";
 
@@ -127,7 +128,8 @@ export const runTools = (tools: readonly string[] | undefined, launch: { readonl
 
 /** `revision` as its run runs it: its body's `tools` the run's (runTools), and its body's `toolSettings` with the run's
  *  own denies over them (`launch.toolSettings`, run-tool-settings.ts withRunToolSettings), as if its definition denied
- *  each. A pane's extra servers grant exactly the tools its start pinned, alongside the definition's grants.
+ *  each. One whose `wake` is denied, by its start or its definition, isn't given that tool at all, so it has no wake, not
+ *  the server's own either (adapter-run-spec.ts goesOnOf). A pane's extra servers grant exactly the tools its start pinned, alongside the definition's grants.
  *  Applied twice, the same as once. */
 export function runRevision<R extends { readonly body?: unknown }>(
   revision: R, launch: Pick<RunLaunch, "defaultTools" | "toolsLeftOut" | "toolSettings" | "paneMcpPin"> | undefined,
@@ -138,8 +140,10 @@ export function runRevision<R extends { readonly body?: unknown }>(
   const defaults = !workflow && (launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool)) === true || (launch?.toolsLeftOut?.length ?? 0) > 0);
   const denies = launch?.toolSettings !== undefined && Object.keys(launch.toolSettings).length > 0;
   const extra = workflow ? undefined : launch?.paneMcpPin;
-  if (!defaults && !denies && !extra) return revision;
   const body = (revision.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };
+  const toolSettings = (denies ? withRunToolSettings(body.toolSettings, launch!.toolSettings) : body.toolSettings) as ToolSettingsMap | undefined;
+  const asleep = body.tools?.includes(WAKE_TOOL) === true && toolSettings?.[WAKE_TOOL]?.permission === "deny";
+  if (!defaults && !denies && !extra && !asleep) return revision;
   // Give every reader the exact tools selected at start, even if the server now lists others.
   const tools = extra
     ? [...(body.tools ?? []), ...Object.entries(extra).flatMap(([server, at]) => at.tools.map((tool) => mcpToolName(server, tool.name)))]
@@ -149,8 +153,8 @@ export function runRevision<R extends { readonly body?: unknown }>(
     ...(extra ? { mcpPin: { ...extra, ...(revision as { mcpPin?: McpPin }).mcpPin } } : {}),
     body: {
       ...body,
-      ...(defaults || extra ? { tools: runTools(tools, launch) } : {}),
-      ...(denies ? { toolSettings: withRunToolSettings(body.toolSettings, launch!.toolSettings) } : {}),
+      ...(defaults || extra || asleep ? { tools: (defaults || extra ? runTools(tools, launch) : tools!).filter((tool) => !asleep || tool !== WAKE_TOOL) } : {}),
+      ...(denies ? { toolSettings } : {}),
     },
   };
 }
