@@ -2,7 +2,8 @@
 // @parcha/agentrun-computer/mount and loads src/mount.ts alone, with node's built-ins: no provider, no vendor SDK and no
 // conformance code. A host reads a provider's MOUNT through providerModule(id), which loads that one provider's file.
 // The package is published, and its tarball holds dist, box (the recipes the Archil computers' images are built from, with
-// the root helper they install), the README, LICENSE and NOTICE, and nothing else.
+// the root helper they install), the README, LICENSE and NOTICE, and nothing else. The live Archil checks
+// (dist/conformance/archil-live) run from the repository only, so `files` leaves them out.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -24,7 +25,7 @@ test("the package is published, and its manifest exports ./mount beside the root
 	assert.equal(manifest.private, undefined, "no private flag: a release publishes it");
 	assert.deepEqual(manifest.exports["."], { types: "./dist/index.d.ts", default: "./dist/index.js" });
 	assert.deepEqual(manifest.exports["./mount"], { types: "./dist/mount.d.ts", default: "./dist/mount.js" });
-	assert.deepEqual(manifest.files, ["dist", "box", "media", "documents", "README.md", "LICENSE", "NOTICE"]);
+	assert.deepEqual(manifest.files, ["dist", "!dist/conformance/archil-live", "box", "media", "documents", "README.md", "LICENSE", "NOTICE"]);
 	assert.deepEqual(manifest.dependencies ?? {}, {}, "no dependency: a vendor SDK is the host's, imported only when its provider is built");
 });
 
@@ -70,6 +71,7 @@ test("a pack holds dist, box, the media and documents images' recipes, the READM
 	const paths = files.map((file) => file.path);
 	for (const path of paths) assert.match(path, /^(?:package\.json|README\.md|LICENSE|NOTICE|dist\/.+|box\/.+|media\/Dockerfile|documents\/(?:Dockerfile|documents\.sh))$/, `${path} is outside dist, box, media/Dockerfile, documents/, the README, LICENSE and NOTICE`);
 	for (const path of paths) assert.doesNotMatch(path, /\.(?:map|tsbuildinfo)$/, path);
+	assert.deepEqual(paths.filter((path) => path.startsWith("dist/conformance/archil-live/")), [], "the live Archil checks run from the repository and stay out of the pack");
 	for (const path of ["README.md", "LICENSE", "NOTICE", "dist/index.js", "dist/index.d.ts", "dist/mount.js", "dist/mount.d.ts", "box/agentrun-archil", "box/Dockerfile", "box/install.sh", "media/Dockerfile", "documents/Dockerfile", "documents/documents.sh"]) assert.ok(paths.includes(path), `the pack holds ${path}`);
 	// The Docker provider binds dist/docker and package.json into each egress proxy container, which runs these with Node
 	// alone: no other module of the package is there.

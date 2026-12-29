@@ -99,6 +99,8 @@ export interface RunLaunch {
   readonly raises?: "never";
   /** The start asked the run to wait, not end, when the gateway refuses its own model key (RunCreate `on_model_key_spent`). */
   readonly onModelKeySpent?: "wait";
+  /** The start brought a model key of the run's own (never the key): run-wakes.ts needsOwnKey. */
+  readonly ownKey?: true;
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
@@ -386,6 +388,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
+    ...(launch.ownKey ? { own_key: true } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.goal ? { goal: { ...(launch.goal.hostKey ? { host_key: true } : {}), ...(launch.goal.byHost ? { by_host: true } : {}) } } : {}),
     ...(launch.github ? { github: launch.github } : {}),
@@ -533,6 +536,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(limits ? { limits } : {}),
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
+    ...(stored.own_key === true ? { ownKey: true as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...goalOnLaunch(stored.goal),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),

@@ -254,6 +254,15 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
+/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
+ *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+ *  what it asks where that is not what the request itself asks (a share of what the run has left). */
+export interface RequestAlone {
+  readonly inputTokensMax: number;
+  readonly outputTokensLeast?: number;
+  readonly outputTokensAsked?: number;
+}
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -315,6 +324,9 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** Its bounds by itself (RequestAlone). Only a refusal's figures read them (RefusalFigures.freshNeedsUsd), never what is
+   *  admitted or held. Absent: not known. */
+  alone?: RequestAlone;
   /** Its size as it left (booking.ts InputSize), and the same without the note: kept on its record, a number and its
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
@@ -683,6 +695,9 @@ export const TURN_UNANSWERED = "The last message may not have been answered.";
 
 export interface AdapterSession {
   readonly state: SessionState;
+  /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
+   *  the session cannot tell. */
+  readonly turning?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */
@@ -699,7 +714,8 @@ export interface AdapterSession {
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
-   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+   *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
+   *  is no turn of its own any more, and the next prompt carries its words. Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */

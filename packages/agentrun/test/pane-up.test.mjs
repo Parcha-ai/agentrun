@@ -105,6 +105,9 @@ test("a refusal past 16 KiB is cut at the bound, never waited out, and says the 
   assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
 });
 
+const queued = { status: "queued", claim: null, computer: { kind: "sandbox", provider: "docker", state: "starting" } };
+const claimed = { ...queued, claim: { runner: "runner-1", epoch: 1, until: "2030-01-01T00:00:00.000Z" } };
+
 /** A wait message, a refusal and a failure reason as a hostile server would say them: an OSC that retitles the terminal, a bell, a
  *  screen clear, a right-to-left override, a line break, a right-to-left mark and more than a line's worth of words. */
 const HOSTILE = `boot\u001b]0;PWNED\u0007\u001b[2J‮evil\nnext line‏ ${"x".repeat(1000)}`;
@@ -143,7 +146,7 @@ for (const name of ["codex", "claude", "pi"]) {
     const wait = (base) => runLocal(waitAs(name), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
     const cases = [
       // The wait message the default `say` prints while the session comes up.
-      [0, 200, { run_id: "run-9", status: "running", waiting: { message: HOSTILE } }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
+      [0, 200, { run_id: "run-9", ...queued, waiting: { for: "runner", ahead: 0, message: HOSTILE } }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
       [1, 409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } }, "GET /runs/run-9: conflictboot ]0;PWNED [2J evil next line x"],
       [1, 200, { run_id: "run-9", status: "failed", error: { message: HOSTILE } }, `Run run-9 has ended (failed): it has no ${name} session to attach to: boot ]0;PWNED [2J evil next line x`],
     ];
@@ -221,28 +224,28 @@ async function agentMissing(t, { agent, message, name = "claude", harness = "cla
 }
 const WAY_OUT = "`agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID.";
 
-test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the server's words, then the way out", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   for (const [name, harness] of [["claude", "claude-agent"], ["codex", "codex"], ["grok", "grok"], ["muse", "muse"], ["pi", "pi"]]) {
     const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "Nothing is at this path.", name, harness });
     assert.equal(code, 1, err);
-    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. not_found: Nothing is at this path. ${WAY_OUT}\n`);
+    assert.equal(err, `agentrun ${name}: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
   }
 });
 
-test("an agent that isn't there, on a server whose 404 names it already: the id stands there twice at most", { timeout: 30_000 }, async (t) => {
+test("an agent that isn't there, on a server whose 404 names it already: the id stands there once, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "no agent wrong-id" });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. not_found: no agent wrong-id. ${WAY_OUT}\n`);
-  assert.ok(err.split("wrong-id").length - 1 <= 2, err);
+  assert.equal(err, `agentrun claude: there is no agent wrong-id on this server, so no run was started. ${WAY_OUT}\n`);
+  assert.equal(err.split("wrong-id").length - 1, 1, err);
 });
 
-test("the default agent isn't there: its own next step is the one way out, after the server's words", { timeout: 30_000 }, async (t) => {
+test("the default agent isn't there: its own next step is the one way out, with no server code behind it", { timeout: 30_000 }, async (t) => {
   const { noAgentHint } = await import("../lib/pane.mjs");
   const missing = noAgentHint("claude", "AGENTRUN_CLAUDE_AGENT");
   const { code, err } = await agentMissing(t, { agent: "claude", message: "Nothing is at this path.", missing });
   assert.equal(code, 1, err);
-  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. not_found: Nothing is at this path. ${missing}\n`);
-  assert.doesNotMatch(err, /agents list/);
+  assert.equal(err, `agentrun claude: there is no agent claude on this server, so no run was started. ${missing}\n`);
+  assert.doesNotMatch(err, /agents list|not_found:/);
 });
 
 test("the way out names the server the command named: --base-url and --data both, as a shell reads them", { timeout: 30_000 }, async (t) => {
@@ -271,7 +274,7 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   let reads = 0;
   const server = createServer((req, res) => {
     reads += 1;
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", waiting: { message: "waiting for a free runner" } }));
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", ...queued, waiting: { for: "runner", ahead: 0, message: "Waiting for a free runner." } }));
   });
   server.on("upgrade", (_req, socket) => socket.end(reads > 1 ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -281,7 +284,7 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
   const code = await runLocal(wait(false), ["wait", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
   assert.equal(code, 0, said.join(""));
-  assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
+  assert.equal(said.join("").split("Waiting for a free runner.").length, 2, said.join(""));
 });
 
 /** A server that keeps when each read of the run came (`reads`) and answers it `answer(n, res)`, `n` from 1; its attach
@@ -298,7 +301,7 @@ async function counted(t, { answer, up }) {
   t.after(() => (server.closeAllConnections(), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
-const starting = (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", computer: { kind: "sandbox", state: "starting" } }));
+const starting = (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", ...claimed }));
 const limited = (res, headers) => res.writeHead(429, { "content-type": "application/json", ...headers }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
 const waited = async (name, base, patient = false) => {
   const said = [];
@@ -667,11 +670,11 @@ test("--continue opens the run last open in this folder, on this server; with no
 for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a terminal ticks in place" : "a pipe prints each state once"}`, { timeout: 15_000 }, async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 100_000 });
   const states = [
-    { status: "queued", computer: { kind: "sandbox", state: "starting" } },
-    { status: "running", computer: { kind: "sandbox", state: "starting" } },
-    { status: "queued", waiting: { for: "runner", ahead: 2, message: "Waiting for a free runner. Runs ahead of it: 2." } },
-    { status: "running", computer: { kind: "sandbox", state: "unknown" } },
-    { status: "running" },
+    queued,
+    claimed,
+    { ...queued, waiting: { for: "runner", ahead: 2, message: "Waiting for a free runner. Runs ahead of it: 2." } },
+    queued,
+    queued,
   ];
   const { base, seen } = await counted(t, {
     answer: (n, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(states[n - 1])),
@@ -685,8 +688,8 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   const io = { stdout: { write: () => true }, stderr: { isTTY, write: (text) => writes.push(text) } };
   assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
   assert.equal(seen.reads.length, states.length);
-  if (!isTTY) return assert.deepEqual(writes, ["waiting for a free runner", "starting the computer", "Waiting for a free runner. Runs ahead of it: 2.", "starting"].map((words) => `agentrun pi: ${words}\n`));
-  for (const words of ["waiting for a free runner, 6 s", "starting the computer, 12 s", "Waiting for a free runner. Runs ahead of it: 2, 23 s", "starting, 34 s", "starting, 41 s"]) {
+  if (!isTTY) return assert.deepEqual(writes, ["starting", "starting the computer", "Waiting for a free runner. Runs ahead of it: 2.", "starting"].map((words) => `agentrun pi: ${words}\n`));
+  for (const words of ["starting (6 s)", "starting the computer (12 s)", "Waiting for a free runner. Runs ahead of it: 2 (23 s)", "starting (34 s)", "starting (41 s)"]) {
     assert.ok(writes.includes(`\r\x1b[2Kagentrun pi: ${words}`), writes.join(""));
   }
   assert.equal(writes.at(-1), "\r\x1b[2K");
@@ -695,17 +698,78 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   assert.equal(writes.length, count);
 });
 
-for (const columns of [44, 45, 50, undefined]) test(`a long wait keeps the clock on one row at ${columns ?? "unknown"} columns`, async (t) => {
+for (const [columns, visible] of [
+  [44, "Waiting for a free runne"],
+  [45, "Waiting for a free runner"],
+  [46, "Waiting for a free runner"],
+  [50, "Waiting for a free runner. Run"],
+  [undefined],
+]) test(`a long wait keeps the clock on one row at ${columns ?? "unknown"} columns`, async (t) => {
   const message = "Waiting for a free runner. Runs ahead of it: 123. The next available runner will take this run.";
-  const base = await saying(t, 200, { status: "queued", waiting: { message } });
+  const base = await saying(t, 200, { ...queued, waiting: { for: "runner", ahead: 123, message } });
   const { env } = scratch("pane-narrow");
   const writes = [];
   const io = { stdout: { write: () => true }, stderr: { isTTY: true, columns, write: (text) => writes.push(text) } };
   assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
-  const line = writes.find((text) => text.includes("Waiting for a free runner"));
-  assert.match(line, /^\r\x1b\[2Kagentrun pi: Waiting for a free runner.*, \d+ s$/);
+  const line = writes.find((text) => text.includes("Waiting for a free"));
+  assert.match(line, /^\r\x1b\[2Kagentrun pi: Waiting for a free.* \(\d+ s\)$/);
   const text = line.slice("\r\x1b[2K".length);
-  assert.doesNotMatch(text, /\., \d+ s$/);
   if (columns) assert.ok(text.length <= columns - 1, line);
-  else assert.ok(text.startsWith(`agentrun pi: ${message.slice(0, -1)}, `), line);
+  assert.equal(text.replace(/ \(\d+ s\)$/, ""), `agentrun pi: ${visible ?? message.slice(0, -1)}`);
+});
+
+test("a run started with --task that failed before its terminal opened does not overwrite --continue; one that completed does", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-continue-ended");
+  const states = { "run-a": { status: "working", up: true }, "run-b": { status: "failed", up: false }, "run-c": { status: "completed", up: false } };
+  const attached = [];
+  const server = createServer((req, res) => {
+    const id = req.url?.match(/^\/v2\/runs\/([^/]+)$/)?.[1];
+    const one = id && states[id];
+    if (req.method === "GET" && one) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: id, status: one.status, ...(one.up ? {} : { ended_at: "2026-12-01T09:00:00.000Z" }) }));
+    res.writeHead(404).end();
+  });
+  server.on("upgrade", (req, socket) => {
+    const id = req.url?.match(/^\/v2\/runs\/([^/]+)\/attach\/claude$/)?.[1];
+    if (id) attached.push(id);
+    const up = id && states[id]?.up;
+    socket.end(up ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+
+  const run = async (args, startedId) => {
+    let over;
+    const command = {
+      command: ["open"], pathParams: [], help: [], summary: "", route: "",
+      options: { run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" } },
+      run: async ({ values, env, io, cli }) => {
+        const target = cli.targetOf(values, env);
+        const { sent } = await joinRun({ cli, target, io, env, name: "claude", values });
+        const runId = values.run ?? startedId;
+        await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path: `/v2/runs/${runId}/attach/claude`, name: "claude", label: "Claude Code session", flags: targetFlags(values), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
+        return 0;
+      },
+    };
+    const stderr = new PassThrough();
+    const code = await runLocal(command, ["open", "--base-url", base, ...args], { ...env, AGENTRUN_API_KEY: TOKEN }, { stdin: new PassThrough(), stdout: { write: () => true }, stderr });
+    return { code, over };
+  };
+
+  // Run A opened -> remembered for --continue.
+  assert.equal((await run(["--run", "run-a"])).code, 0);
+  // Run B started with --task failed before its terminal opened -> must NOT overwrite run-a.
+  const failed = await run(["--task", "Fix it"], "run-b");
+  assert.deepEqual([failed.code, failed.over], [0, "failed"]);
+  attached.length = 0;
+  assert.equal((await run(["--continue"])).code, 0);
+  assert.equal(attached[0], "run-a", "--continue still opens run A after run B failed");
+
+  // Run C started with --task completed before its terminal opened -> remembered for --continue.
+  const done = await run(["--task", "Fix it"], "run-c");
+  assert.deepEqual([done.code, done.over], [0, "completed"]);
+  states["run-c"].up = true;
+  attached.length = 0;
+  assert.equal((await run(["--continue"])).code, 0);
+  assert.equal(attached[0], "run-c", "--continue opens run C after run C completed");
 });

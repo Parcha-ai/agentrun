@@ -1174,6 +1174,25 @@ test("a claude-agent run the server keeps going, its turn ended by an Esc: no re
   await standing.gone();
 });
 
+test("a claude-agent run the server keeps going, stopped right after its first message: the model is not asked, no wake is set, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
+  const wakes = [];
+  const run = await idleClaude(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
+    const close = store.closeToMessages.bind(store);
+    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
+  } });
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "hang here");
+  tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+  await run.paused();
+  assert.equal(run.fake.messages().length, 0, "the model is not asked");
+  assert.deepEqual(wakes.filter((wake) => wake?.set), [], "no wake is set");
+  assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
+  await until(() => run.askedWith("after esc") === 1, "the next message on the model", 120_000);
+  await run.paused();
+  assert.deepEqual([run.askedWith("after esc"), run.askedWith("hang here"), run.askedWith("was stopped before any work on it began")], [1, 1, 1], "one request, with the stopped words and the note");
+});
+
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const { run, requests, pausedAgain } = await claudePausedAfterEsc(t, { maxCostUsd: 2 });
   const raised = await run.api("PATCH", `/runs/${run.id}`, { max_cost_usd: 5 });

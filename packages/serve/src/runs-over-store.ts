@@ -465,6 +465,7 @@ export async function message(
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
       if (error instanceof RevisionMovedOn) throw revisionMovedOn();
+      if (error instanceof RunKeyNeeded) throw keyNeeded(error);
       // A firing's own door reads the run again (trigger-targets.ts openingMessage).
       if (firing || !(error instanceof RunFinal)) throw error;
       if (revision) throw modeNotExpected(modeOf(moment));
@@ -529,6 +530,8 @@ const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: t
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
 export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };
+
+const keyNeeded = ({ message }: RunKeyNeeded): ApiError => new ApiError("model_key_required", message, { fields: [{ field: "model_key", reason: "missing", message }] });
 
 /** A message that hands a new model key: `beside`, the runner beside this server, when there is one. */
 export type NewKey = { readonly beside?: BesideRunner };
@@ -614,7 +617,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
-      if (again instanceof RunKeyNeeded) throw new ApiError("model_key_required", again.message, { fields: [{ field: "model_key", reason: "missing", message: again.message }] });
+      if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
@@ -1941,6 +1944,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // kept only where the run will: an agentic run with its own model_key, on a harness whose requests the model proxy
     // sends. Its read says it (`on_model_key_spent`), so a host that asked knows when it was not taken.
     ...(!protectedTurn && body.on_model_key_spent === "wait" && ownModelKey === true && revision.kind === "agentic" && !native && !mediaProgram && !pane && !hold && !agentless && harnessOfBody(revision.body) !== "cursor" ? { onModelKeySpent: "wait" as const } : {}),
+    ...(ownModelKey === true ? { ownKey: true as const } : {}),
     // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
     // checked with the body's fields).
     ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),

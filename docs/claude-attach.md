@@ -25,7 +25,8 @@ stand-in session with the CLI's own recorded output:
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
   (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
-  reaches the agent. Esc is an `interrupt`.
+  reaches the agent. Esc is an `interrupt`: it stops the turn running, or, with none running yet, the oldest message sent
+  whose turn has not begun.
 
 ## Step 1: the attach point (this package)
 

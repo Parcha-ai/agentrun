@@ -2364,6 +2364,8 @@ export class Triggers {
       throw firingRefused("not_allowed", "The device or its target is no longer available.");
     }
     if (own && trigger.disabled !== null) throw notDue("trigger_firing.firing_id", `${what}, and its wake is over: nothing is delivered for it.`);
+    // Left as it is for a server that wakes runs (TriggerDeps.wakes): the same firing goes in there.
+    if (own && !this.deps.wakes) throw new ApiError("not_continuable", "This server wakes no run.", { details: { reason: "wakes_off" } });
     // A stop of the lead turns its team's rows off, this one with the host or not (team-stop.ts endWorker).
     const team = teamOf(trigger.target);
     const stopped = () => notDue("trigger_firing.firing_id", `${what}, and its team was stopped: nothing is delivered for it.`);
@@ -2424,6 +2426,8 @@ export class Triggers {
       if (!isFinalRunState((await this.store.runs.get(runId))?.state ?? "ended")) return;
       const detail = typeof why === "string" ? why : why.message;
       await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, receipt });
+      // One that came without the model key its run needs is skipped alone, as on a server with no host: the next may bring it.
+      if (why instanceof ApiError && why.code === "model_key_required") return this.sleptOut(row.agentId, runId);
       return this.restWakes(row.agentId, runId, detail);
     }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });

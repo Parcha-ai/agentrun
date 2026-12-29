@@ -64,6 +64,9 @@ export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(su
  *  sent once a run, in the same session, as a turn of its own. Only once the turn is over, every call's result in the
  *  session's history, so "finish it with your tools first" asks for work not yet done, never again for a call it made. */
 export const CONTINUE_WORDS = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** The same message to a run told to wrap up near its spend cap that has room for one more step and an answer: it asks for
+ *  the answer alone, no new work. */
+export const CONTINUE_NEAR_CAP_WORDS = "Your last turn ended without an answer, and this run is near its spend cap. Don't start new work or sub-agents. Reply now with your final answer: what is done, and what is not.";
 /** A run's failed end (cause `no_answer`) when the turn after CONTINUE_WORDS gave no answer either. */
 export const NO_ANSWER_WORDS = "The model ended its turn without an answer, and again when asked to go on.";
 

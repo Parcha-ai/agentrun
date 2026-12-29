@@ -13,6 +13,8 @@ const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { piAttachHub, EMPTY, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { stoppedLine } = await import("@parcha/agentrun-kernel/kernel");
+const { HOST_PHASE } = await import("../dist/timeline/index.js");
 const { TOO_LONG } = await import("../dist/too-long.js");
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -484,6 +486,21 @@ test("of every kind of entry a journal holds, a client is shown only pi's user, 
   assert.deepEqual(transcript(one), [...expected("history"), ...expected("live")]);
 });
 
+test("a message stopped before its turn began is shown stopped, as pi shows it, in the history and live alike, never in the record's own words; any other step of the host's is not shown", async (t) => {
+  const user = (id, text) => ({ id, kind: "pi.user", model: [{ role: "user", content: text }] });
+  const step = (id, model) => ({ id, kind: HOST_PHASE, data: { summary: "a step", at: id }, ...(model ? { model: [{ role: "user", content: [{ type: "text", text: stoppedLine(1) }], timestamp: id }] } : {}) });
+  const root = fakeRoot({ store: [user(1, "one"), step(2, true), step(3, false)], first: { entries: [], before: 3, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  const stopped = { role: "assistant", content: [], stopReason: "aborted" };
+  assert.deepEqual(one.frames[0].history, [{ role: "user", content: "one" }, stopped]);
+  await root.emit({ entries: [user(4, "two"), step(5, true), step(6, false)], docs: {} });
+  assert.deepEqual(one.frames.slice(1), [{ role: "user", content: "two" }, stopped].map((message) => ({ message: { type: "message_end", message } })));
+});
+
 test("a history and a window's read back each end exactly where the frames begin: no message twice, none missed", async (t) => {
   // The watch stands at 2 as the client joins; 3 is committed then, and comes live after the history.
   const root = fakeRoot({ store: [said(1, "one"), said(2, "two"), said(3, "three")], first: { entries: [said(1, "one"), said(2, "two")], docs: {} } });
@@ -529,6 +546,24 @@ test("a client that joins while messages wait for the turn is sent them after it
   await until(() => two.frames.length > 0, "the history");
   await sleep(20);
   assert.deepEqual(two.frames, [{ history: [], open: true }]);
+});
+
+test("a stop whose door answers that it found what it stops goes once, also with a turn the door still holds back", async (t) => {
+  const hub = await piAttachHub(fakeRoot(), ctx);
+  t.after(() => hub.close());
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const own = door({ submit: (text) => (text === "typed" ? taking : undefined), interrupt: () => true });
+  const one = client();
+  const attached = hub.attach(one, own);
+  await until(() => one.frames.length === 1, "the history");
+  attached.receive({ event: { type: "prompt", message: "typed" }, ack: "p1" });
+  attached.receive({ event: { type: "abort" }, ack: "s1" });
+  attached.receive({ event: { type: "prompt", message: "after" }, ack: "p2" });
+  await until(() => one.acks().some((frame) => frame.ack === "s1"), "the stop's answer");
+  take();
+  await until(() => one.acks().length === 3, "every answer");
+  assert.deepEqual(own.calls.map((call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt")), ["submit typed", "interrupt", "submit after"]);
 });
 
 test("a stop also stops the turns its client sent before it that the door takes after it, once taken, never one the door refused; the turns sent after it wait for it", async (t) => {

@@ -1221,8 +1221,9 @@ test("continuing a completed run shows its computer starting in the footer until
     answers: (n) => n === 1 || ready ? undefined : 404,
     status: "completed",
     onMessage: (_entry, { json, run }) => {
-      run.status = "running";
-      run.computer = { kind: "sandbox", state: "starting" };
+      run.status = "queued";
+      run.claim = { runner: "runner-1", epoch: 1, until: "2030-01-01T00:00:00.000Z" };
+      run.computer = { kind: "sandbox", provider: "docker", state: "starting" };
       return json(202, { message_id: "m-1", status: "queued" });
     },
   });
@@ -1236,7 +1237,7 @@ test("continuing a completed run shows its computer starting in the footer until
   await drawn(run);
   run.term.type("\x04");
   assert.equal(await within(run.code), 0, run.err());
-  assert.match(screen, /starting the computer, \d+ s/);
+  assert.match(screen, /starting the computer \(\d+ s\)/);
   assert.doesNotMatch(screen, /reconnecting/i);
   assert.equal(stand.seen.messages.length, 1);
 });

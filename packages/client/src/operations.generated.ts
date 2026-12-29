@@ -56,6 +56,7 @@ export type Agent = {
         spent_usd?: number;
         held_usd?: number;
         needs_usd?: number;
+        fresh_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -737,6 +738,7 @@ export type RunSummary = {
     spent_usd?: number;
     held_usd?: number;
     needs_usd?: number;
+    fresh_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1242,6 +1244,7 @@ export type Run = {
     spent_usd?: number;
     held_usd?: number;
     needs_usd?: number;
+    fresh_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1866,6 +1869,14 @@ export type TimelineRow = {
     source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection" | "run";
     owner: boolean;
     name?: string;
+  };
+  wake?: {
+    why: string;
+    at: string | null;
+    pull_request?: {
+      repository: string;
+      number: number;
+    };
   };
   learned_nodes?: Array<{
     label: string;
