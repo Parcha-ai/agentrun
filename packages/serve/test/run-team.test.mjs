@@ -439,9 +439,12 @@ test("a person's message that waits as a stop ends the turn is a turn of its own
   assert.deepEqual([await rows("w3"), await rows("w4")], [[["steer", undefined, undefined, null], ["stop", true, true, null]], [["steer", undefined, undefined, null], ["stop", undefined, true, null]]]);
   // The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
   await writeFile(file("w3"), "");
+  const asked = Date.now();
   await one.call({ action: "stop", name: "w4" });
   for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
     await stoppedOf(one, run[id]);
+    const { state, outcome, epoch, endedAt } = await one.store().runs.get(run[id]);
+    t.diagnostic(`${id}: ${JSON.stringify({ state, outcome, epoch, ended_after_the_stop_was_asked_ms: endedAt - asked, rows: (await one.store().commands(run[id], 0)).map(({ kind, body, refused, createdAt, takenAt }) => ({ kind, by_team: body.by_team, went_on: body.went_on, refused, created_ms: createdAt - asked, taken_ms: takenAt - asked })) })}`);
     assert.deepEqual(await pendingOf(one, run[id]), says, id);
   }
 });
