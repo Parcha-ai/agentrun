@@ -846,6 +846,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     get stopped() {
       return stopping;
     },
+    get turning() {
+      return state === "open_turn" && !stopping;
+    },
     ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
       stopping = false;

@@ -683,6 +683,9 @@ export const TURN_UNANSWERED = "The last message may not have been answered.";
 
 export interface AdapterSession {
   readonly state: SessionState;
+  /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
+   *  the session cannot tell. */
+  readonly turning?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */
@@ -699,7 +702,8 @@ export interface AdapterSession {
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
-   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+   *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
+   *  is no turn of its own any more, and the next prompt carries its words. Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */

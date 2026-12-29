@@ -10,6 +10,8 @@ export interface SettleOptions {
   /** The submission of a host's own prompt (`AdapterSession.settleOpenTurn`'s `opening`): withdrawn
    *  while pending, never carried, and the only one withdrawn. */
   readonly host?: string;
+  /** Leaves the steers still pending: the session goes on, and they are its next turn's (`settleUnread`). */
+  readonly keepSteers?: boolean;
 }
 
 /**
@@ -34,7 +36,7 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
   }
   // A host's settle of its own prompt names it (`host`): that one is withdrawn and never carried, and the rest is left
   // as it is. A person's stop withdraws every prompt pending.
-  const pending = pendingSubmissions(drive.state()).filter((s) => options.host === undefined || s.id === options.host);
+  const pending = pendingSubmissions(drive.state()).filter((s) => (options.host === undefined || s.id === options.host) && !(options.keepSteers && s.kind === "steer"));
   for (const submission of pending) {
     // A prompt or follow-up the person stopped stays in the conversation: its text is carried into the next one
     // (pendingSubmissions). A stopped steer is dropped, and so is a host's prompt: one that never ran is not sent.
@@ -45,4 +47,18 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
   const journal = new NativeJournal(drive);
   journal.message({ type: "turn", status, ...(error === undefined ? {} : { error }) });
   await journal.flush();
+}
+
+/**
+ * Settles the turn a person stopped before its harness had their message, in a session that goes on: nothing of it is to
+ * be resumed, so what comes next must not send the message as a turn. Its words are carried into the next prompt, as
+ * `settleTurn` carries them. False, and nothing written, for a turn whose message the harness had, or that lost a steer
+ * its CLI was handed (`unsent`): that turn stays open, for the next message to go on in.
+ */
+export async function settleUnread(drive: Drive, unsent: readonly string[]): Promise<boolean> {
+  const state = drive.state();
+  const steer = (id: string) => state.submissions.find((s) => s.id === id)?.kind === "steer";
+  if (unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) return false;
+  await settleTurn(drive, { unsent, keepSteers: true });
+  return true;
 }
