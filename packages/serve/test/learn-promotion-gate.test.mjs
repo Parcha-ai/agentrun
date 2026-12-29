@@ -95,7 +95,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     agents: { revision: async (id) => ({ id, body: { instructions: "Answer.", learning: setting, ...(sourceBinding ? { sourceSync: sourceBinding } : {}) } }) },
     runOfOrigin: async () => undefined,
     // No team, and no message that gave a run anything (given-place.ts).
-    triggers: { list: async () => [] },
+    triggers: { all: async () => [] },
     commands: async () => [],
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
