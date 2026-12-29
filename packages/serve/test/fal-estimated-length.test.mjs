@@ -219,3 +219,24 @@ for (const [what, audio] of JOBS) {
     });
   }
 }
+
+/** A submit's answer whose head arrived and whose body was cut. */
+const cutBody = (headers) => () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"requ')), pull: (c) => c.error(new Error("socket closed")) }), { status: 200, headers });
+for (const [what, audio] of JOBS) {
+  for (const [how, answered] of [["cut", cutBody], ["without a request id", (headers) => json({ ok: true }, 200, headers)], ["lost behind the gateway", (headers) => json({ error: { type: "fal_answer_lost" } }, 202, headers)]]) {
+    test(`a submit's answer ${how}, an audio ${what}: no result can be read, so it counts at the amount the gateway says`, async () => {
+      for (const [said, counted] of [["1.5", 1.5], ["0.000000", 0], ["hold", 0]]) {
+        const store = memorySessionStore();
+        const paid = await capOver(store);
+        const base = baseOf();
+        const routes = fake({ ...onGateway(base), [`POST ${base}/fal-submit/${H3}`]: answered(limited(said)) });
+        const answer = await falTool({ paid }, audio, { base, fetch: routes.fetch });
+        assert.equal(answer.ok, false);
+        if (how !== "without a request id") assert.match(answer.error, counted > 0 ? /\$1\.50?\b/ : /\$0/, said);
+        near(paid.spentUsd(), counted, said);
+        near((await capOver(store)).spentUsd(), counted, `${said}, the next claim`);
+        assert.equal(routes.calls.filter((call) => call.startsWith("POST")).length, 1, "sent once");
+      }
+    });
+  }
+}

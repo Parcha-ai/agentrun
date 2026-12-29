@@ -593,7 +593,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   } catch (error) {
     // The answer's head arrived (its status, any charge it states and a 429's Retry-After) and its body was cut: all are
     // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
-    throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS);
+    throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS, countUpTo);
   }
   return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), ...(countUpTo === undefined ? {} : { countUpTo }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
@@ -625,7 +625,7 @@ export function retryAfterOf(said: string | null, now: number): number | undefin
  *  `status`, the charge it states (`cost`, FAL_COST_HEADER) and the units fal says it billed (`billableUnits`,
  *  FAL_BILLABLE_UNITS_HEADER), as a whole answer's are read. */
 class AnswerCut extends Error {
-  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null, readonly retryAfterS?: number) {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null, readonly retryAfterS?: number, readonly countUpTo?: typeof FAL_COUNT_AT_HOLD | number) {
     super(String((cause as Error)?.message ?? cause));
   }
 }
@@ -955,10 +955,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // can't price: no price), else unknown with its receipt: the cost or units its result states are booked into it once
   // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway). A job the
   // gateway says an amount above 0 for, beside its $0 (amountSaid), is unknown the same way, priced here or not: its cost
-  // comes with its result and counts up to that amount.
-  const amountSaid = (result: { countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): boolean => typeof result.countUpTo === "number" && result.countUpTo > 0;
-  const takenAt = (result: { cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): number | null => {
-    if (amountSaid(result)) return null;
+  // comes with its result and counts up to that amount. Where its answer names no request id (lost, cut or unread), no
+  // result can say it later: it counts at that amount, the most it can cost.
+  const amountSaid = (result: { countUpTo?: typeof FAL_COUNT_AT_HOLD | number }): number | undefined => (typeof result.countUpTo === "number" && result.countUpTo > 0 ? result.countUpTo : undefined);
+  const takenAt = (result: { cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; text?: string }): number | null => {
+    const amount = amountSaid(result);
+    if (amount !== undefined) return result.text !== undefined && requestOf(result.text) !== undefined ? null : amount;
     const stated = deps.route === "direct" ? undefined : result.cost;
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
     return unpriced ? stated || null : stated ?? settleUsd;
@@ -984,7 +986,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           const limitUsd = result.countUpTo === FAL_COUNT_AT_HOLD ? heldAtUsd : result.countUpTo;
           const upTo = limitUsd === undefined ? {} : { countUpToUsd: limitUsd };
           // An amount takes the place of an estimate's own limits, which would leave a cost above the estimate unread.
-          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(amountSaid(result) ? undefined : estimatedLength, unitUsd), ...upTo };
+          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(amountSaid(result) !== undefined ? undefined : estimatedLength, unitUsd), ...upTo };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
           // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
@@ -1032,7 +1034,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     submitted = stepped.result;
   } catch (error) {
     const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
-    const booked = stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
+    const amount = stated !== undefined && error instanceof AnswerCut ? amountSaid(error) : undefined;
+    const booked = amount !== undefined ? `it counts at ${money(amount)}, the most the gateway's answer said it can cost`
+      : stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
       : estimatedLength ? (deps.route === "direct" ? "its charge is unknown until fal states one" : "it is booked at $0 here, as the model gateway bills the run's key for it")
       : unpriced ? "its charge is unknown" : "it is booked at its price";
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
@@ -1065,7 +1069,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     // This submit's own job, unpriced here and stated no charge by the gateway (takenAt: unknown): its receipt is the one
     // a completed result with no price evidence books at $0 (receiptUnpriced), as is one the gateway says an amount for.
     // Not any other estimated job, whose limits price it.
-    if (charge === null && (amountSaid(submitted) || (unpriced && !estimatedLength))) UNPRICED_SUBMITS.add(pending);
+    if (charge === null && (amountSaid(submitted) !== undefined || (unpriced && !estimatedLength))) UNPRICED_SUBMITS.add(pending);
     return pending;
   }
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
