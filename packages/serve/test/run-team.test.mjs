@@ -20,6 +20,9 @@ import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries, teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { teamWakeId } from "../dist/team-workers.js";
+import { Triggers } from "../dist/triggers.js";
+import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -216,6 +219,21 @@ test("a worker its own wakes opened three times with no answer waits for its per
   for (let n = 0; n < 2; n++) await one.tick();
   assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
+test("a stop that is told once the worker stands at another one is no news: its lead hears of the stop it stands at, once", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await one.worker("a", calls([team({ action: "list" })], `Hold until ${join(one.dir, "never")}.`));
+  await follow(one.api, run, ["working"], { deadlineMs: 60_000 });
+  assert.equal((await one.api("POST", `/runs/${run}/stop`)).status, 200);
+  await stoppedOf(one, run);
+  const heard = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).length;
+  await until(async () => (await heard()) === 1, 60_000, "the lead hears of it");
+  const { endedAt, agentId } = await one.store().runs.get(run);
+  const late = new Triggers({ store: one.store(), clock: fakeClock(new Date(one.clock.now()).toISOString()), wakes: true, settings: () => undefined, targetIssues: async () => [], say: () => {} });
+  t.after(() => late.close());
+  for (const at of [endedAt - 60_000, endedAt]) await late.ranNews({ run_id: run, agent_id: agentId, agent_name: "", status: "input_required", title: "" }, stopMarkerOf(at), "stopped");
+  assert.equal(await heard(), 1);
 });
 
 test("what a lead writes to a worker, its task and a later message, is nobody's goal: no end of it is read and the server sets no wake; a person's word to it is one", { timeout: 240_000 }, async (t) => {

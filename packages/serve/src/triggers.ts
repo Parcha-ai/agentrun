@@ -972,11 +972,11 @@ export class Triggers {
     // open it.
     const run = await this.store.runs.get(news.run_id);
     if (waits === "stopped" || run?.state === "stopped") {
-      if (run?.state !== "stopped" || (await sleeps(this.store, run, this.clock.now()))) return;
-      // Nor is a stop told that is over by now: that wake, or a message, opened the run as this was read. Its next end is,
-      // under that end's own mark.
+      // Nor is a stop told that is over by now: that wake, or a message, opened the run since, or as this was read. Its next
+      // end is, under that end's own mark.
+      if (run?.state !== "stopped" || (waits === "stopped" && (run.endedAt === null || stopMarkerOf(run.endedAt) !== marker)) || (await sleeps(this.store, run, this.clock.now()))) return;
       const still = await this.store.runs.get(news.run_id);
-      if (still?.state !== "stopped" || still.endedAt !== run.endedAt || (waits === "stopped" && marker !== stopMarkerOf(still.endedAt ?? 0))) return;
+      if (still?.state !== "stopped" || still.endedAt !== run.endedAt) return;
     }
     if (waits === undefined) {
       // An end the run goes on from is none.
