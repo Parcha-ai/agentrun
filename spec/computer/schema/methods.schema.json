@@ -2026,7 +2026,7 @@
       ]
     },
     "MountSyncResult": {
-      "description": "mount.sync: asks the computer's resident Archil sync server (its socket, ARCHIL_SYNC_SOCKET) for one sync of\n/workspace, coalesced with any in flight, and answers its exit code: 0 is every write so far durable. A computer with\nno Archil mount has no server: not_found.",
+      "description": "mount.sync: asks the computer's resident Archil sync server (its socket, ARCHIL_SYNC_SOCKET) for one sync of\n/workspace, coalesced with any in flight, and answers its exit code: 0 is every write so far durable, and the folder\nstill takes writes (90 where it does not). A computer with no Archil mount has no server: not_found.",
       "title": "MountSyncResult",
       "type": "object",
       "properties": {
