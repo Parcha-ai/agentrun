@@ -54,6 +54,16 @@ for (const [harness, what, more, summary] of [
   });
 }
 
+test("a run its own wake opened goes on from that message on: it reads as working before a runner has it, never as waiting for its person", { timeout: 150_000 }, async (t) => {
+  const { store, run, wake, view, crashRunner } = await broken(t, "claude-agent", "End interrupted.");
+  assert.deepEqual([(await view()).status, (await view()).pending?.kind], ["input_required", "stopped"]);
+  await crashRunner();
+  assert.deepEqual(await wake(), ["sent", null]);
+  assert.equal((await store.runs.get(run)).runner, null, "nobody has it yet");
+  const { status, state, pending } = await view();
+  assert.deepEqual([status, state, pending], ["working", "working", undefined]);
+});
+
 for (const [what, more, act] of [
   ["a Stop at rest", "End interrupted.", "stop"],
   ["a cancel at rest", "End interrupted.", "cancel"],

@@ -228,9 +228,8 @@ test("a worker with a model key of its own whose turn broke off is not opened by
   await stoppedOf(one, run);
   const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
   assert.deepEqual(await ends(), [true]);
-  // The key comes with a person's message, for that message's turn alone.
-  const sent = await one.api("POST", `/runs/${run}/messages`, { content: "And now?", model_key: `not-a-secret-${"worker-key"}-9d02` });
-  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  // A person's message as the server keeps one that brought a key: a scripted model has no gateway to take the key itself.
+  await one.store().runs.reopen(run, { kind: "steer", body: { text: "And now?", message_id: "with-a-key", goal: { host_key: false } } });
   await until(async () => (await ends()).length === 2, 60_000, "that turn breaks off too");
   await stoppedOf(one, run);
   assert.deepEqual(await ends(), [true, true]);
