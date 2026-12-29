@@ -1,7 +1,7 @@
 // `npm run test:pg`: the store's tests on Postgres. Every test file that opens the store through the tests' helpers
 // (store-helpers, store-support, runner-support, store-target) runs with AGENTRUN_TEST_PG_URL set: the given one, or the
 // local database `npm run test:pg:up` starts (test/pg/compose.yaml). `--shard=<k>/<n>` runs the k-th of n shares of those
-// files (scripts/test-pg-files.mjs), as CI's Postgres job does, one share a job; without it every file runs. Other
+// files (scripts/test-pg-files.mjs, dealt by expected time), as CI's Postgres job does, one share a job; without it every file runs. Other
 // arguments go to node --test. Each test has 3 minutes (--test-timeout), so one that hangs fails by its name instead of
 // holding the job to its own limit. A file exits once its tests are done (--test-force-exit): a store a test left open
 // (its connections, which its end names: store-target.mjs) fails that test, and never holds the file open on its owner
@@ -15,13 +15,10 @@
 // Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseShard, pgTestFiles, shareOf } from "./test-pg-files.mjs";
+import { ALONE, parseShard, pgTestFiles, shareOf } from "./test-pg-files.mjs";
 import { countConnections } from "./test-pg-peak.mjs";
 import { runTests } from "./test-run.mjs";
 
-/** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
- *  and a share's four files at a time then take the database over its limit of 100. */
-const ALONE = ["answer-at-question", "message-at-approval", "message-at-stop", "question-beside-a-tool", "run-child-pinned-key"].map((name) => `test/${name}.test.mjs`);
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const shardArgs = args.filter((arg) => arg.startsWith("--shard"));
@@ -46,10 +43,10 @@ if (shardArgs.length) {
   if (!files.length) { console.error(`test-pg: share ${shard.k} of ${shard.n} has no test file`); process.exit(1); }
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
-const alone = files.filter((file) => ALONE.includes(file));
+const alone = files.filter((file) => file in ALONE);
 // A share of those alone runs them as its files.
 const apart = alone.length > 0 && alone.length < files.length;
-if (apart) files = files.filter((file) => !ALONE.includes(file));
+if (apart) files = files.filter((file) => !(file in ALONE));
 const counted = await countConnections(env.AGENTRUN_TEST_PG_URL, files);
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
 const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", `--test-concurrency=${alone.length && !apart ? 1 : 4}`, "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];

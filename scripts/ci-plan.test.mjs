@@ -291,9 +291,21 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const count = files.filter(heavy).length;
   assert.ok(count <= n, `${count} heavy Postgres tests exceed the ${n} CI shards\n${split}`);
   assert.ok(shares.every((share) => share.filter(heavy).length <= 1), `Heavy Postgres tests share a shard\n${split}`);
-  const sizes = shares.map((share) => share.length);
-  assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `Unbalanced Postgres shares\n${split}`);
   assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
+});
+
+test("the Postgres job's shares hold every file once and take about the same expected time, for 1 to 7 shares", async () => {
+  const { expectedSeconds, pgTestFiles, shareOf, TIMED } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const files = pgTestFiles(join(root, 'packages/serve'));
+  assert.deepEqual(Object.keys(TIMED).filter((file) => !files.includes(file)), [], 'a listed time names no test file that opens the store');
+  const sum = (share) => share.reduce((total, file) => total + expectedSeconds(file), 0);
+  for (let n = 1; n <= 7; n++) {
+    const shares = Array.from({ length: n }, (_, index) => shareOf(files, { k: index + 1, n }));
+    assert.deepEqual(shares.flat().sort(), [...files].sort(), `${n} shares hold every file once`);
+    const times = shares.map(sum);
+    const most = Math.max(1.1 * sum(files) / n, ...files.map(expectedSeconds));
+    assert.ok(Math.max(...times) <= most, `of ${n} shares one is expected to take over ${Math.round(most)} s: ${times.map(Math.round).join(', ')}`);
+  }
 });
 
 test("a pull request's Postgres shares grow with its picks, about a minute of tests each; no pick, no job", () => {

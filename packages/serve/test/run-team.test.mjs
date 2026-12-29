@@ -504,6 +504,10 @@ for (const [what, says, ...commands] of [
   ["the team's before a message that went on", false, TEAMS, ["steer", {}]],
   ["the team's before a message that went on, then the team's that found the turn over", false, TEAMS, ["steer", {}], LATE],
   ["the team's before a message that was refused", true, TEAMS, ["steer", {}, "the run is over"]],
+  ["the team's, and a message that waited at it and went on", false, ["steer", {}], ["stop", { by_team: true, went_on: true }]],
+  ["a person's, a message that waited at it and went on, then the team's", true, ["steer", {}], ["stop", { went_on: true }], TEAMS],
+  ["the team's, a message that waited at it and went on, then a person's", false, ["steer", {}], ["stop", { by_team: true, went_on: true }], ["stop", {}]],
+  ["the team's, after a message its turn took", true, ["steer", {}], TEAMS],
   ["none", false],
 ]) test(`what stopped a worker: ${what}: ${says ? "its team" : "not its team"}`, () => {
   assert.equal(stoppedByTeam(commands.map(([kind, body, refused = null], n) => ({ id: n + 1, kind, body, refused }))), says);
@@ -528,6 +532,39 @@ test("a worker's turn that ended by itself is not its team's stop: with its lead
   await one.say("Go on.", late);
   await until(async () => ((row) => row.state === "stopped" && row.epoch > before)(await one.store().runs.get(late)), 60_000, "its next turn ended");
   assert.equal((await pendingOf(one, late))?.by_team, undefined);
+});
+
+test("a person's message that waits as a stop ends the turn is a turn of its own: who stopped the turn before it is not who stopped that one", { timeout: 300_000 }, async (t) => {
+  const dir = await scratch(t);
+  const file = (id) => join(dir, id);
+  const waits = (id) => ({ harness: "claude-agent", instructions: `End interrupted.\nWait for ${file(id)}` });
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w3: waits("w3"), w4: waits("w4") } });
+  const run = {};
+  for (const id of ["w3", "w4"]) {
+    run[id] = await one.worker(id, "Hello.", { agentId: id });
+    await one.is(run[id], "working");
+    await until(async () => (await one.messages(run[id])).length === 1, 60_000, "its turn has begun");
+  }
+  // With no runner there, the message and the stop behind it both wait for the next one.
+  await one.restart({ runner: false });
+  for (const id of ["w3", "w4"]) await one.say("Go on.", run[id]);
+  await one.call({ action: "stop", name: "w3" });
+  assert.equal((await one.api("POST", `/runs/${run.w4}/stop`)).body.stopped, true);
+  await one.restart({ runner: true });
+  const rows = async (id) => (await one.store().commands(run[id], 0)).map(({ kind, body, refused }) => [kind, body.by_team, body.went_on, refused]);
+  for (const id of ["w3", "w4"]) await until(async () => {
+    const [steer, stop] = await one.store().commands(run[id], 0);
+    return steer.takenAt !== null && stop.takenAt !== null;
+  }, 60_000, "the message's turn is at work");
+  assert.deepEqual([await rows("w3"), await rows("w4")], [[["steer", undefined, undefined, null], ["stop", true, true, null]], [["steer", undefined, undefined, null], ["stop", undefined, true, null]]]);
+  // Each of the two turns waits for its file. The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
+  await writeFile(file("w3"), "");
+  await one.call({ action: "stop", name: "w4" });
+  for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
+    await stoppedOf(one, run[id]);
+    assert.deepEqual(await pendingOf(one, run[id]), says, id);
+  }
+  assert.deepEqual((await rows("w4")).slice(2), [["stop", true, undefined, null]], "the team's stop ended the turn, which waited for it");
 });
 
 test("a wake left between the two halves of its lead's stop opens no worker: at rest, or its turn stopped where it had opened one", { timeout: 300_000 }, async (t) => {
