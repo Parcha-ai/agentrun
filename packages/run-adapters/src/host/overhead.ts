@@ -635,13 +635,18 @@ function messagesAdded(added: readonly unknown[], model: unknown): number | unde
  * CLI sends its environment message as a block in one request and a string in the next). A thinking block the API leaves
  * out of a later request's context (an earlier turn's) only makes the later request cheaper.
  *
+ * A host note can change the last user message or sit before trailing system messages. Use the longer shared prefix
+ * of the sent and client bodies. The bill covers the client's messages and the note, so matching without the note
+ * can only overcount its cost.
+ *
  * It needs no tokenizer, so it bounds a Claude model through a gateway (OpenRouter), which counts nothing and whose
  * tokenizer is not o200k_base: the CLI's second request, read at its bytes, is four times what it bills.
  */
 export function messagesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const shared = messagesShared(earlier.body, body);
+  let shared = messagesShared(earlier.body, body);
   if (shared === undefined) return undefined;
+  if (plain(earlier.clientBody)) shared = Math.max(shared, messagesShared(earlier.clientBody, body) ?? 0);
   const added = messagesAdded(list(body.messages).slice(shared), body.model);
   return added === undefined ? undefined : earlier.inputTokens + added;
 }
@@ -768,9 +773,9 @@ function responsesAppended(before: Record<string, unknown>, after: Record<string
  *
  * Why it never undercounts: the provider renders a request as its instructions and tools, then each input item in turn,
  * and bills each item's tokens whatever follows it, as `messagesInputAfter` argues for a Messages body. The later request
- * is the earlier one with items after its last, so all the earlier request was billed for, it is billed for again, and
- * no more. What it appends is bounded as the byte bound bounds any body (`inputTokensMaxOf`): a byte-level BPE token
- * covers at least one byte, the JSON keys each item spends cover its framing, and the margin adds 16 tokens an item and
+ * carries the earlier input whole, except that it may omit the host's appended note. The earlier bill still includes
+ * that note, so omitting it can only leave slack. The byte bound (`inputTokensMaxOf`) applies to appended items:
+ * a byte-level BPE token covers at least one byte, the JSON keys cover framing, and the margin adds 16 tokens an item and
  * 256 beside. Nothing is read through a tokenizer, so the figure rests on no count's accuracy, and a reasoning item's
  * encrypted content is counted at its bytes, as the byte bound counts it. The Responses API's own context rule (a
  * reasoning model's reasoning items from turns before the latest user message are dropped) only takes from a later
@@ -778,7 +783,7 @@ function responsesAppended(before: Record<string, unknown>, after: Record<string
  */
 export function responsesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const added = responsesAppended(earlier.body, body);
+  const added = responsesAppended(earlier.body, body) ?? (plain(earlier.clientBody) ? responsesAppended(earlier.clientBody, body) : undefined);
   const most = added === undefined ? undefined : responsesAdded(added, body.model);
   return most === undefined ? undefined : earlier.inputTokens + most;
 }

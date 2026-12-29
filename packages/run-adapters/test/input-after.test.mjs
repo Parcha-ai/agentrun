@@ -146,10 +146,13 @@ test('the cap admits the next request by the earlier noted bill only in the same
   assert.equal(JSON.parse(await send(next)).error.code, 'spend_cap_reached');
   assert.equal(asked[1].inputTokensMax, bytes(next));
   thread = 'main';
+  const edited = { ...next, messages: [{ ...ask, content: 'Edited.' }, ...next.messages.slice(1)] };
+  assert.equal(JSON.parse(await send(edited)).error.code, 'spend_cap_reached');
+  assert.equal(asked[2].inputTokensMax, bytes(edited));
   assert.equal(await send(next), '{}');
-  assert.equal(asked[2].inputTokensMax, noted.inputTokens + bytes(added));
-  assert.ok(asked[2].inputTokensMax < bytes(next));
-  assert.equal(bounds[1], 'earlier');
+  assert.equal(asked[3].inputTokensMax, noted.inputTokens + bytes(added));
+  assert.ok(asked[3].inputTokensMax < bytes(next));
+  assert.deepEqual(bounds, ['bytes', 'bytes', 'bytes', 'earlier']);
 });
 
 /** A proxy on a gateway (no provider count) under a Messages-like policy whose answers report `usage` (or none): what
