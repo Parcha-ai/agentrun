@@ -643,6 +643,9 @@ export interface PlanLimit {
   usedPercent?: number;
   /** When the limit resets, in milliseconds since the epoch. */
   resetsAt?: number;
+  /** What paid for an answer in the plan's place once the limit was reached, where the provider goes on past it: the
+   *  person's own `balance` with it. */
+  paidFrom?: "balance";
 }
 
 /** Why a provider refused a request made on a person's plan, where its credential was not the reason:
