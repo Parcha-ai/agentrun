@@ -49,6 +49,13 @@ async function request(fetcher: typeof fetch, url: string, path: string, token: 
   });
 }
 
+/** A refusal's status and, where the server gave one, its reason: ` (HTTP 409): <reason>`, or ` (HTTP 409).` alone. */
+async function refusal(response: Response): Promise<string> {
+  const body = await response.json().catch(() => undefined) as { error?: { message?: unknown } } | null | undefined;
+  const reason = body?.error?.message;
+  return ` (HTTP ${response.status})${typeof reason === 'string' && reason ? `: ${reason}` : '.'}`;
+}
+
 async function revoke(fetcher: typeof fetch, connection: Pick<CliLearningConnection, 'url' | 'connection_id'>, token: string): Promise<void> {
   const response = await request(fetcher, connection.url, `/v2/cli-learning/connections/${encodeURIComponent(connection.connection_id)}`, token, 'DELETE');
   if (!response.ok && response.status !== 404) throw new Error(`Server refused disconnection (HTTP ${response.status}).`);
@@ -175,14 +182,14 @@ export async function learningMain(argv: string[], io: CliIO = {}): Promise<numb
       const installation = await installCliLearning({ ...options, url, command: io.command });
       if (sourceSync) {
         const synced = await request(fetcher, url, '/v2/cli-learning/connections', await ownerToken(dataDir), 'POST', { project, runtime, source_sync: sourceSync });
-        if (!synced.ok) throw new Error(`Capture is connected, but setup sync was refused (HTTP ${synced.status}). Check the source and server are on the same machine, then retry connect.`);
+        if (!synced.ok) throw new Error(`Capture is connected, but setup sync was refused${await refusal(synced)} Check the source and server are on the same machine, then retry connect.`);
       }
       output(JSON.stringify({ ...installation, connection_id: existing.connection_id, agent_id: existing.agent_id }, null, 2));
       return 0;
     }
     const token = await ownerToken(dataDir);
     const response = await request(fetcher, url, '/v2/cli-learning/connections', token, 'POST', { project, runtime, ...(sourceSync ? { source_sync: sourceSync } : {}) });
-    if (!response.ok) throw new Error(`Server refused the learning connection (HTTP ${response.status}).`);
+    if (!response.ok) throw new Error(`Server refused the learning connection${await refusal(response)}`);
     const body = await response.json() as Record<string, unknown>;
     if (!body || typeof body.connection_id !== 'string' || typeof body.agent_id !== 'string' || typeof body.token !== 'string'
       || !body.connection_id || !body.agent_id || !body.token) throw new Error('The server returned an invalid learning connection.');
