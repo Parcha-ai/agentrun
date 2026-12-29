@@ -640,6 +640,31 @@ for (const [what, press, marked] of [
   });
 }
 
+// The stop came before the message's turn, and was kept for it (unbegun-messages.ts): `begun` says so as the turn begins.
+for (const [what, holds] of [["opens the run again", false], ["comes while its terminal holds the run", true]]) {
+  test(`a message that ${what}, its person's stop kept for it: its turn's end does not say that it broke off`, { timeout: 120_000 }, async (t) => {
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    let held = holds;
+    let kept = 0;
+    let ends;
+    const out = await run(t, [{ hang: () => hang() }], {
+      woke: true,
+      attached: { held: () => held, stopped: () => false, begun: (id) => id === "early" && ((kept += 1), (held = false), true) },
+      drive: async ({ server, interrupt }) => {
+        const message = { kind: "steer", body: { text: "Read the whole repository. Once more.", message_id: "early" } };
+        await hung;
+        await interrupt();
+        if (holds) return void (await server.command("run-1", message));
+        for (const end = Date.now() + 30_000; (await server.runs.get("run-1")).endedAt === null; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "its first turn's end");
+        await server.runs.reopen("run-1", message);
+      },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.state, data.brokeOff]); },
+    });
+    assert.deepEqual([out.state, kept, ends], ["stopped", 1, [...(holds ? [] : [["stopped", true]]), ["stopped", undefined]]]);
+  });
+}
+
 test("a turn that broke off in a run that never set a wake ends as it always did", { timeout: 120_000 }, async (t) => {
   let hang;
   const hung = new Promise((resolve) => (hang = resolve));

@@ -4474,6 +4474,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         else if (alone) data = { state: "ended" };
         else for (;;) {
           turnNow = turn;
+          // The message that opened this claim had its stop before there was a turn to stop (stopIfStopped): it is this one's.
+          if (stoppedUnbegun) pressedIn = turn;
           // A turn sent after the recorded one is in flight: a message may steer it.
           if (fromRecord && turn !== fromRecord) holding = false;
           let end = await Promise.race([turn.then((ended) => (ended === "lapsed" ? ("lapsed" as const) : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
