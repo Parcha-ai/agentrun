@@ -49,7 +49,7 @@ import { approvalsOf } from "../approvals.js";
 import { loadSavedBy, ownerAnswers } from "../tool-settings-saved-by.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
-import { ASK_TOOL, askPersonExtension, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
+import { ASK_TOOL, askPersonExtensionWith, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { WEB_SAVE_TOOL } from "../web-save-path.js";
@@ -1203,7 +1203,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   //   (adapter-loop waitInClaim, the browser's personWait below). It stays out of this session's host tools: a CLI
   //   harness gets the same tool as a host tool (cli-run-spec.ts), whose turn the loop cuts at the question.
   // - the browser's durable extension, when the run gets one (bindNonHandTools, below, before the session opens).
-  const native: Extension[] = granted.includes(ASK_TOOL) ? [askPersonExtension] : [];
+  const native: Extension[] = granted.includes(ASK_TOOL) ? [askPersonExtensionWith(launch.deviceAnswers ?? [])] : [];
   // pi-native tools in the session's own extension (PiAdapterOptions.tools): the subagent tool, pushed below.
   const piTools: ToolRegistration[] = [];
   // A run granted subagent (runner/subagent.ts): the model of each of its tiers, the revision's own (modelTiers) else the

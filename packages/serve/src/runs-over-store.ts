@@ -851,6 +851,7 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  them in the old order, with the old words. */
 export interface StartDeps {
   readonly runFeatures?: RunLaunch["features"];
+  readonly deviceAnswers?: RunLaunch["deviceAnswers"];
   /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
   readonly subagentsDefault?: SubagentsSetting;
   /** A new run id; defaults to a UUIDv7. */
@@ -1929,6 +1930,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
+    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: deps.deviceAnswers } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),

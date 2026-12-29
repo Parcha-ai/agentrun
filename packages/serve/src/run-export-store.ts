@@ -4,6 +4,7 @@
 // (`agentrun-serve scrub`, scrub-command.ts) read a run the same way, so the count is the export's own.
 
 import type { Context } from "@earendil-works/chord/context";
+import { holdsPlace } from "./given-place.js";
 import { getAgent } from "./agents-store.js";
 import type { ExportReads } from "./run-export.js";
 import { runCutValues } from "./run-cut.js";
@@ -37,6 +38,8 @@ export function exportReadsOverStore(store: Store, runId: string, deps: ExportSt
       const files = workspace ? listed.files.map((file) => ({ path: file.path, size: file.size_bytes, ...(file.unreadable ? { unreadable: true } : {}), read: (limit: number) => workspace.read(file.path, { offset: 0, length: limit }) })) : [];
       return { files, truncated: listed.truncated };
     },
+    // From the messages as they were written: the row a person reads may show no answers.
+    stays: () => holdsPlace(store, runId),
     agentName: async (agentId) => (await getAgent(store, agentId))?.agent.name,
     // Read last, after everything above was served under it: the cut only grows.
     cut: () => runCutValues(deps.cut, store, runId),

@@ -7,6 +7,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { givePlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -959,4 +960,63 @@ test("a saved file goes through no link and no further than the count", async (t
   assert.equal(readFileSync(join(dir, "team/taken.txt"), "utf8"), "old");
   for (let n = 0; n < 200; n++) writeFileSync(join(dir, `team/f${n}`), "old");
   assert.match(await said("team/a/x"), /holds 200 files/);
+});
+
+test("where a person is, given to one run of a team, keeps every run of it from being exported, and no other", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), [undefined, undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["location", "location", "location"]);
+  assert.equal((await one.api("GET", `/runs/${beside}/export`)).body.error?.code, "not_exportable");
+  // The message that gave it goes with its run. What the others read of it does not.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["location", "location"]);
+  for (const run of [beside, one.lead]) assert.equal((await one.api("GET", `/runs/${run}/export`)).body.error?.code, "not_exportable");
+  const other = await one.start("other");
+  await one.is(other);
+  assert.equal(await holds(other), undefined);
+  assert.equal((await one.api("GET", `/runs/${other}/export`)).status, 200);
+});
+
+test("a place given to a worker stays with its team, a worker started later too, whoever is deleted", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  // An answer refused as it is written gave nothing: the team is as it was.
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  const refused = (run) => assert.rejects(givePlace(one.store(), run, () => Promise.reject(new Error("refused"))), /refused/);
+  await refused(asks);
+  assert.deepEqual(await Promise.all([asks, one.lead].map(holds)), [undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  const later = await one.worker("later", "Hello.", { agentId: "w3" });
+  await one.is(later);
+  const closed = async (...runs) => {
+    // The lead is woken by its workers' ends, and settles again.
+    for (const run of runs) assert.equal(await until(async () => {
+      const { code } = (await one.api("GET", `/runs/${run}/export`)).body.error ?? { code: "none" };
+      return code !== "run_not_final" && code;
+    }, 60_000, run), "not_exportable", run);
+  };
+  await closed(asks, one.lead, later);
+  // The whole agent of the run that was given it, then the lead, which joined the two.
+  assert.equal((await one.api("POST", "/agents/w2/archive")).status, 200);
+  assert.equal((await one.api("DELETE", "/agents/w2")).status, 204);
+  await closed(one.lead, later);
+  assert.equal((await one.api("DELETE", `/runs/${one.lead}`)).status, 204);
+  await closed(later);
+  // Marked before, it stays marked.
+  await refused(later);
+  await closed(later);
+  // A mark that can't be read closes the run as well.
+  t.mock.method(one.store().settings, "get", async (key) => { if (key.startsWith("run_holds_place:")) throw new Error("unreadable"); });
+  assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });

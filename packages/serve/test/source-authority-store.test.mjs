@@ -329,8 +329,12 @@ for (const external of [true, false]) {
         throw new Error("fixture source removal failed before it wrote");
       }
     });
+    // The whole store, its own methods too, but for its end: the test reads it after the server's.
+    const keptOpen = new Proxy(store, {
+      get: (target, key) => key === "close" ? async () => {} : typeof target[key] === "function" ? target[key].bind(target) : target[key],
+    });
     server = await startServe({
-      data: dir, port: 0, faux: FAUX, openStore: async () => ({ ...store, close: async () => {} }),
+      data: dir, port: 0, faux: FAUX, openStore: async () => keptOpen,
     });
     const api = client(server.baseUrl, server.token);
     calls.length = 0;
