@@ -7,7 +7,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { browserRecipeHash, PROGRAMS, RECIPE } from "../browser/recipe.mjs";
 import { DOCKER_BASE } from "../dist/index.js";
 import { GATE_UID, PAGE_UID, RELAY_PORT } from "../dist/listed-browser/main.js";
@@ -97,6 +97,15 @@ test("the hash is of every one of its files, so a changed program is a new image
     assert.notEqual(browserRecipeHash(copy), before, name);
     writeFileSync(join(copy, name), own);
   }
+});
+
+test("the list can be read where nothing is built: a check of the packed package imports it in a clean checkout", (t) => {
+  const copy = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "browser-recipe-"));
+  t.after(() => rmSync(copy, { recursive: true, force: true }));
+  cpSync(join(PACKAGE, "browser/recipe.mjs"), join(copy, "browser/recipe.mjs"));
+  const script = "const { RECIPE } = await import(process.env.RECIPE_URL); console.log(RECIPE.join());";
+  const read = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", env: { ...process.env, RECIPE_URL: pathToFileURL(join(copy, "browser/recipe.mjs")).href } });
+  assert.equal(read, `${RECIPE.join()}\n`);
 });
 
 test("its two users are the ones the supervisor starts its children as, with no shell and no home", () => {

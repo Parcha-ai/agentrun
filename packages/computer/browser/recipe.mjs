@@ -1,6 +1,6 @@
 // The listed browser image's recipe: every file it is made of, from the package's root, and their hash, the first 12 hex
 // of their sha256, which names what is built from them (Dockerfile). The programs are the package's compiled ones, so a
-// changed program is a new image too.
+// changed program is a new image too. This file imports nothing built, so the list can be read in a clean checkout.
 //
 //	node browser/recipe.mjs          the hash
 //	node browser/recipe.mjs files    the files, a line each
@@ -8,7 +8,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isCommand } from "../dist/entry.js";
 
 /** main.js and gate.js, and everything they import, in dist/. */
 export const PROGRAMS = [
@@ -36,4 +35,4 @@ export function browserRecipeHash(root = PACKAGE) {
 	return hash.digest("hex").slice(0, 12);
 }
 
-if (isCommand(import.meta)) console.log(process.argv[2] === "files" ? RECIPE.join("\n") : browserRecipeHash());
+if (import.meta.main) console.log(process.argv[2] === "files" ? RECIPE.join("\n") : browserRecipeHash());
