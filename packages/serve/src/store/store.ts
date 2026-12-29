@@ -1394,9 +1394,8 @@ export interface Triggers {
   all(about?: string): Promise<TriggerRow[]>;
   /** How many workers each of the runs `leads` started that have a run still there, by its id; none for a run that has
    *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
-   *  started that run in the lead's workspace. `wakes`: the rows one of which every lead has, by which a page with no lead
-   *  among its runs is answered without a look at the start rows. */
-  workersOf(leads: readonly string[], wakes: readonly string[]): Promise<Map<string, number>>;
+   *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
+  workersOf(leads: readonly string[]): Promise<Map<string, number>>;
   /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
    *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
   leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;

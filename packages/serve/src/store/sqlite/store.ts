@@ -1701,8 +1701,8 @@ class SqliteStore implements Store, LeaseStore {
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
       all: async (about) =>
         (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers${about === undefined ? "" : " WHERE target LIKE ?"} ORDER BY created_at, id`, ...(about === undefined ? [] : [`%${about}%`]))).map(triggerOf),
-      workersOf: async (leads, wakes) => {
-        if (leads.length === 0 || !(await db.get(`SELECT 1 AS leads FROM triggers WHERE id IN (${marks(wakes)}) LIMIT 1`, ...wakes))) return new Map();
+      workersOf: async (leads) => {
+        if (leads.length === 0) return new Map();
         const rows = await db.all<{ lead: string; workers: number | string }>(`SELECT ${startLead} AS lead, COUNT(DISTINCT t.id) AS workers ${startedRuns} AND ${startLead} IN (${marks(leads)}) GROUP BY ${startLead}`, ...leads);
         return new Map(rows.map((row) => [row.lead, Number(row.workers)]));
       },

@@ -12,6 +12,7 @@ import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -979,10 +980,17 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
   assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
   assert.ok(!("team" in (await read(alone))));
-  const shared = await one.api("GET", `/runs/${one.lead}/export`);
-  assert.equal(shared.status, 200, JSON.stringify(shared.body));
-  const sharedWorker = await one.api("GET", `/runs/${a}/export`);
-  assert.equal(sharedWorker.status, 200, JSON.stringify(sharedWorker.body));
+  // The number goes by the workers' own start rows: the wake that brings the lead their news may be gone.
+  await one.store().triggers.remove(teamWakeId(one.lead));
+  assert.deepEqual([(await read(one.lead)).team, (await listed()).get(one.lead)], [{ workers: 2 }, { workers: 2 }]);
+  // Each exports once it has ended: news or a message may have opened it again.
+  const exported = async (run) => {
+    let sent;
+    await until(async () => (sent = await one.api("GET", `/runs/${run}/export`)).status !== 409, 60_000, "it has ended");
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    return sent;
+  };
+  const [shared, sharedWorker] = [await exported(one.lead), await exported(a)];
   for (const { body } of [shared, sharedWorker]) assert.deepEqual([typeof body.run, "team" in body.run, "team" in body], ["object", false, false]);
   const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
   try {
